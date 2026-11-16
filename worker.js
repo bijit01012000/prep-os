@@ -2,7 +2,39 @@
 // Every request must carry a valid session cookie; otherwise the visitor gets a
 // simple login page. Credentials + session token are verified server-side, so the
 // static content is never served to unauthenticated visitors.
+import { mergeStores } from './src/lib/merge.js';
+
 const encoder = new TextEncoder();
+const KV_KEY = 'progress:v1';
+const MAX_BODY = 1024 * 1024; // 1 MB
+
+const json = (obj, status = 200) =>
+  new Response(JSON.stringify(obj), { status, headers: { 'content-type': 'application/json', 'cache-control': 'no-store', 'x-robots-tag': 'noindex, nofollow' } });
+
+// Progress sync: single-user doc in KV (binding PROGRESS). Never overwrites blindly — merges (src/lib/merge.js).
+async function progressApi(request, env) {
+  if (!env.PROGRESS) return json({ error: 'sync-not-configured' }, 501);
+  if (request.method === 'GET') {
+    const doc = (await env.PROGRESS.get(KV_KEY, 'json')) ?? null;
+    return json({ doc: doc ? mergeStores(doc, null) : null, serverTime: Date.now() });
+  }
+  if (request.method === 'PUT') {
+    const origin = request.headers.get('origin');
+    if (origin && origin !== new URL(request.url).origin) return json({ error: 'bad-origin' }, 403);
+    const len = Number(request.headers.get('content-length') || 0);
+    if (len > MAX_BODY) return json({ error: 'too-large' }, 413);
+    const text = await request.text();
+    if (text.length > MAX_BODY) return json({ error: 'too-large' }, 413);
+    let body;
+    try { body = JSON.parse(text); } catch { return json({ error: 'invalid-json' }, 400); }
+    if (!body || typeof body !== 'object' || Array.isArray(body)) return json({ error: 'invalid-doc' }, 400);
+    const stored = (await env.PROGRESS.get(KV_KEY, 'json')) ?? null;
+    const merged = mergeStores(stored, body);
+    await env.PROGRESS.put(KV_KEY, JSON.stringify(merged));
+    return json({ doc: merged, serverTime: Date.now() });
+  }
+  return json({ error: 'method-not-allowed' }, 405);
+}
 
 const html = (body, status = 200, headers = {}) =>
   new Response(body, { status, headers: { 'content-type': 'text/html; charset=utf-8', 'x-robots-tag': 'noindex, nofollow', ...headers } });
@@ -89,7 +121,9 @@ export default {
 
     const cookie = request.headers.get('cookie') || '';
     const m = cookie.match(/(?:^|;\s*)prepos=([0-9a-f]{64})/);
-    if (m && safeEqual(m[1], expected)) {
+    const authed = !!(m && safeEqual(m[1], expected));
+    if (url.pathname === '/api/progress') return authed ? progressApi(request, env) : json({ error: 'unauthorized' }, 401);
+    if (authed) {
       const asset = await env.ASSETS.fetch(request);
       const res = new Response(asset.body, asset);
       res.headers.set('x-robots-tag', 'noindex, nofollow');

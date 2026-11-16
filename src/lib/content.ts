@@ -109,3 +109,18 @@ export function resolveSources(topic: Topic, ids: unknown): SourceInfo[] {
     return { id, title: title || id, url: (exact ?? near)?.url };
   });
 }
+
+/** Learn-block indices (top level) whose answer the user may edit: for `behavioral` topics, markdown/StarToggle blocks
+ *  under a heading containing "answer" (e.g. "The answer"); StarToggle blocks anywhere. Keys → 'md' | 'star'. */
+export function editableBlocks(topic: Topic): Map<number, 'md' | 'star'> {
+  const out = new Map<number, 'md' | 'star'>();
+  let inAnswer = false;
+  (topic.learn as any[]).forEach((b, i) => {
+    if (!b || typeof b !== 'object') return;
+    if (b.type === 'heading') { inAnswer = /answer/i.test(String(b.text ?? '')); return; }
+    if (b.type === 'interactive' && b.component === 'StarToggle') out.set(i, 'star');
+    else if (b.type === 'markdown' && topic.subject === 'behavioral' && inAnswer) out.set(i, 'md');
+  });
+  return out;
+}
+export const STAR_PARTS = ['situation', 'task', 'action', 'result', 'oneLiner'] as const;

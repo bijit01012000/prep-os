@@ -4,6 +4,7 @@ import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import {
   load, subscribe, getTopic, isDue, streak, questionsDue, todayStr, addDays, exportJson, importJson, resetAll, type Store,
 } from '../lib/progress';
+import { onSyncStatus, syncNow, type SyncStatus } from '../lib/sync';
 import './app-ui.css';
 
 export interface DashTopic { id: string; title: string; subject: string; learnUrl: string; reviseUrl: string; difficulty: string; minutes?: number; questions?: number }
@@ -12,6 +13,7 @@ export interface DashGroup { id: string; label: string; subjects: DashSubject[] 
 interface Props { topics: DashTopic[]; groups: DashGroup[]; sheetUrl: string; searchUrl: string }
 
 const WEEKS = 16;
+const fmtTime = (ms?: number) => (ms ? new Date(ms).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' }) : '');
 const rel = (ms?: number) => {
   if (!ms) return '';
   const d = Math.round((Date.now() - ms) / 86400000);
@@ -58,8 +60,10 @@ export default function Dashboard({ topics, groups, sheetUrl }: Props) {
   const [s, setS] = useState<Store | null>(null);
   const [msg, setMsg] = useState('');
   const fileRef = useRef<HTMLInputElement>(null);
+  const [sync, setSync] = useState<SyncStatus>({ state: 'idle' });
+  useEffect(() => onSyncStatus(setSync), []);
   useEffect(() => { setS(load()); return subscribe(setS); }, []);
-  const store: Store = s ?? { version: 1 as const, topics: {}, days: [], recent: [], qa: {} };
+  const store: Store = s ?? { version: 1 as const, topics: {}, days: [], recent: [], qa: {}, notes: {} };
   const byId = useMemo(() => new Map(topics.map((t) => [t.id, t])), [topics]);
   const today = todayStr();
 
@@ -102,12 +106,17 @@ export default function Dashboard({ topics, groups, sheetUrl }: Props) {
   const doImport = async (e: Event) => {
     const f = (e.target as HTMLInputElement).files?.[0];
     if (!f) return;
-    try { setS(importJson(await f.text())); setMsg('Progress imported.'); }
-    catch (err: any) { setMsg(`Import failed: ${err?.message ?? 'invalid file'}`); }
+    try {
+      const text = await f.text();
+      let mode: 'merge' | 'replace' | null = null;
+      if (confirm('Merge this file into your current progress?\n\nOK = merge (keeps newest changes from both)\nCancel = more options')) mode = 'merge';
+      else if (confirm('Replace ALL current progress with this file instead?\n\nOK = replace (also on your other devices after sync)\nCancel = do nothing')) mode = 'replace';
+      if (mode) { setS(importJson(text, mode)); setMsg(mode === 'merge' ? 'Progress merged.' : 'Progress replaced.'); void syncNow(); }
+    } catch (err: any) { setMsg(`Import failed: ${err?.message ?? 'invalid file'}`); }
     (e.target as HTMLInputElement).value = '';
   };
   const doReset = () => {
-    if (confirm('Erase all progress stored in this browser? Export first if you want a backup.')) { resetAll(); setMsg('Progress reset.'); }
+    if (confirm('Erase all progress? If sync is on, it is erased on your other devices too. Export first if you want a backup.')) { resetAll(); setMsg('Progress reset.'); }
   };
 
   return (
@@ -232,8 +241,17 @@ export default function Dashboard({ topics, groups, sheetUrl }: Props) {
 
       <section class="card" aria-labelledby="db-io">
         <div class="card__head"><h2 id="db-io" class="card__title">Backup progress</h2></div>
-        <p class="muted" style="font-size:14px">Progress lives only in this browser. Export a JSON file to back it up or move it to another device.</p>
+        <p class="muted" style="font-size:14px">
+          {sync.state === 'unconfigured'
+            ? 'Progress is stored in this browser. Cross-device sync isn’t set up yet (see docs/SYNC.md). Export a JSON file to back it up or move it.'
+            : 'Progress is stored in this browser and synced across your signed-in devices. Export a JSON file for a backup.'}
+        </p>
         <div class="io">
+          <span class={`sync-pill sync-pill--${sync.state}`} role="status" aria-live="polite" title={sync.message ?? ''}>
+            {sync.state === 'synced' ? `Synced ${fmtTime(sync.lastSynced)}` : sync.state === 'syncing' ? 'Syncing…' : sync.state === 'offline' ? 'Offline — will retry'
+              : sync.state === 'unconfigured' ? 'Sync not set up' : sync.state === 'unauthorized' ? 'Sign in to sync' : sync.lastSynced ? `Last synced ${fmtTime(sync.lastSynced)}` : 'Not synced yet'}
+          </span>
+          <button type="button" class="btn btn--sm" disabled={sync.state === 'syncing' || sync.state === 'unconfigured'} onClick={() => void syncNow()}>Sync now</button>
           <button type="button" class="btn btn--sm" onClick={doExport}>Export JSON</button>
           <button type="button" class="btn btn--sm" onClick={() => fileRef.current?.click()}>Import JSON</button>
           <input ref={fileRef} type="file" accept="application/json,.json" class="sr-only" tabIndex={-1} aria-hidden="true" onChange={doImport} />
