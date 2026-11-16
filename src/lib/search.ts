@@ -14,7 +14,7 @@ export async function globalIndex() {
   const sIdx = new Map(subjects.map((s, i) => [s.id, i]));
   return {
     s: subjects.map((s) => [s.id, s.label]),
-    t: topics.map((t) => [t.title, sIdx.get(t.subject) ?? 0, [t.group, t.subgroup].filter(Boolean).join(' › '), learnUrl(t.subject, t.slug)]),
+    t: topics.map((t) => [t.title, sIdx.get(t.subject) ?? 0, [t.group, t.subgroup].filter(Boolean).join(' › '), learnUrl(t.subject, t.slug), t.id]),
     q: topics.flatMap((t, ti) => [
       ...t.questions.map((q, i) => [q.q, ti, qAnchor(q, i)]),
       ...t.revise.topQuestions.filter((rq) => !t.questions.some((q) => q.q === rq.q)).map((rq) => [rq.q, ti, '']),

@@ -3,10 +3,11 @@
 // full-text chunks (sections, answers, revise bullets) load lazily — when a subject filter is chosen,
 // when the global index finds few hits, or when the user asks for full text.
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
+import { load, subscribe } from '../lib/progress';
 
-interface Global { s: [string, string][]; t: [string, number, string, string][]; q: [string, number, string][] }
+interface Global { s: [string, string][]; t: [string, number, string, string, string][]; q: [string, number, string][] }
 type Chunk = [string, string, string, string][];
-interface Item { k: string; t: string; c: string; u: string; s: string }
+interface Item { k: string; t: string; c: string; u: string; s: string; tid?: string }
 
 const KIND: Record<string, string> = { topic: 'Topic', question: 'Question', section: 'Section', answer: 'Answer', revise: 'Revision note', summary: 'Topic summary' };
 const WEIGHT: Record<string, number> = { topic: 4, question: 2.5, section: 2, summary: 1.5, answer: 1.2, revise: 1 };
@@ -27,6 +28,12 @@ export default function SearchApp({ indexUrl, chunkBase }: { indexUrl: string; c
   const [subj, setSubj] = useState('');
   const [full, setFull] = useState(false);
   const input = useRef<HTMLInputElement>(null);
+  const [done, setDone] = useState<Set<string>>(new Set());
+  useEffect(() => {
+    const read = () => setDone(new Set(Object.entries(load().topics).filter(([, t]) => t.status === 'done').map(([id]) => id)));
+    read();
+    return subscribe(read);
+  }, []);
   const pending = useRef(new Set<string>());
 
   useEffect(() => {
@@ -54,7 +61,7 @@ export default function SearchApp({ indexUrl, chunkBase }: { indexUrl: string; c
   // Global items (cheap)
   const globalItems = useMemo<(Item & { sid: string })[]>(() => {
     if (!g) return [];
-    const topics = g.t.map(([t, si, grp, u]) => ({ k: 'topic', t, c: grp, u, s: g.s[si]?.[1] ?? '', sid: g.s[si]?.[0] ?? '' }));
+    const topics = g.t.map(([t, si, grp, u, tid]) => ({ k: 'topic', t, c: grp, u, s: g.s[si]?.[1] ?? '', sid: g.s[si]?.[0] ?? '', tid }));
     const qs = g.q.map(([t, ti, a]) => {
       const tp = topics[ti];
       return { k: 'question', t, c: tp?.t ?? '', u: a ? `${tp?.u}#${a}` : tp?.u ?? '', s: tp?.s ?? '', sid: tp?.sid ?? '' };
@@ -140,7 +147,7 @@ export default function SearchApp({ indexUrl, chunkBase }: { indexUrl: string; c
       <ul class="results">
         {results.map(({ it }) => (
           <li><a class="result" href={it.u}>
-            <span class="result__kind">{KIND[it.k] ?? it.k} · {it.s}</span>
+            <span class="result__kind">{KIND[it.k] ?? it.k} · {it.s}{it.tid && done.has(it.tid) ? <span class="result__done" aria-label="Done"> · ✓ Done</span> : null}</span>
             <div class="result__title">{highlight(it.t, terms)}</div>
             {it.c && <div class="result__ctx">{highlight(it.c.length > 160 ? it.c.slice(0, 160) + '…' : it.c, terms)}</div>}
           </a></li>
