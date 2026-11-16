@@ -1,0 +1,516 @@
+{
+  "id": "hld.questions.q-fanout-updates",
+  "subject": "hld",
+  "slug": "q-fanout-updates",
+  "title": "Fan Out Updates",
+  "summary": "Fan-out is a decision about when to do the distribution work: push at publish time for ordinary accounts, pull at read time for high-follower accounts, and merge both into a cursor-paginated feed with idempotent writes.",
+  "group": "HLD Questions",
+  "order": 2036,
+  "difficulty": "intermediate",
+  "estMinutes": {
+    "learn": 9,
+    "revise": 2
+  },
+  "origin": "source",
+  "tags": [
+    "hld",
+    "questions",
+    "fanout",
+    "updates"
+  ],
+  "sources": [
+    {
+      "id": "site:hld/interview-course/questions/fanout-updates.html",
+      "title": "Fan Out Updates — Interview Answer",
+      "url": "https://bijit01012000.github.io/java-full-course-notes/hld/interview-course/questions/fanout-updates.html"
+    }
+  ],
+  "related": [],
+  "learn": [
+    {
+      "type": "callout",
+      "variant": "note",
+      "title": "One-line answer",
+      "md": "Fan-out is a decision about when to do the distribution work: push at publish time for ordinary accounts, pull at read time for high-follower accounts, and merge both into a cursor-paginated feed with idempotent writes.",
+      "sources": [
+        "site:hld/interview-course/questions/fanout-updates.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Requirements",
+      "id": "requirements",
+      "sources": [
+        "site:hld/interview-course/questions/fanout-updates.html"
+      ]
+    },
+    {
+      "type": "compare",
+      "items": [
+        {
+          "label": "Functional",
+          "md": "- When a user publishes, the item appears in the feeds of everyone who should see it.\n- Handle accounts with a few hundred followers and accounts with tens of millions.\n- Serve a feed that is ordered, paginated, and hydrated with item bodies.\n- Reflect edits, deletes, and unfollows without rewriting every copy.\n- Backfill a feed when a user follows someone new.\n- Let notifications, search indexing, and webhooks consume the same publish event."
+        },
+        {
+          "label": "Non-functional",
+          "md": "- Publish returns without waiting for distribution, so latency does not depend on audience size.\n- Feed read p99 is close to a single cache lookup plus one batched hydration call.\n- Pagination is stable under constant inserts, with no duplicates or skipped items.\n- Fan-out lag is measured and bounded; followers of ordinary accounts see posts within seconds.\n- Feed insertion is idempotent, so retries and at-least-once delivery cannot duplicate a post.\n- Feed storage is capped per user so it cannot grow without bound."
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/questions/fanout-updates.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Assume 10M posts per day, about 120 per second on average and 500 per second at peak.\n- Assume 200 followers on average, so average push work is about 24k feed writes per second; one account with 50M followers would create 50M writes from a single post.\n- Assume 50M daily readers at five feed loads each, about 3k reads per second average and 10k at peak, each read touching one feed shard.\n- A capped feed of 800 item ids at 8 bytes is about 6.4 KB per user, roughly 320 GB for 50M users before replicas, while post bodies stay in one shared store.",
+      "sources": [
+        "site:hld/interview-course/questions/fanout-updates.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Key entities",
+      "id": "entities",
+      "sources": [
+        "site:hld/interview-course/questions/fanout-updates.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- **Post**: post_id, author_id, body_ref, created_at, edited_at, status\n- **Follow**: follower_id, followee_id, created_at\n- **FeedEntry**: user_id, post_id, author_id, score, inserted_at\n- **FanoutJob**: post_id, author_id, last_follower_id, shard, attempts, status\n- **AuthorStats**: author_id, follower_count, fanout_class (push or pull), updated_at\n- **DeliveryCursor**: user_id, last_post_id, last_seen_at",
+      "sources": [
+        "site:hld/interview-course/questions/fanout-updates.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "API design",
+      "id": "api",
+      "sources": [
+        "site:hld/interview-course/questions/fanout-updates.html"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Method",
+        "Path",
+        "Purpose"
+      ],
+      "rows": [
+        [
+          "`POST`",
+          "`/posts`",
+          "Persists the post, emits a publish event, and returns immediately with a post id."
+        ],
+        [
+          "`GET`",
+          "`/feed?cursor={post_id}&limit=50`",
+          "Returns a stable page of hydrated items from the precomputed feed plus pulled high-follower authors."
+        ],
+        [
+          "`GET`",
+          "`/posts/{id}`",
+          "Fetches one item body, used for hydration, shares, and detail views."
+        ],
+        [
+          "`POST`",
+          "`/follows`",
+          "Creates a follow and schedules a bounded backfill of the followee's recent items."
+        ],
+        [
+          "`DELETE`",
+          "`/follows/{followee_id}`",
+          "Removes the follow; existing feed entries are filtered at read time or trimmed."
+        ],
+        [
+          "`GET`",
+          "`/admin/fanout/{post_id}`",
+          "Shows fan-out progress, worker lag, failure count, and whether the post took the push or pull path."
+        ]
+      ],
+      "sources": [
+        "site:hld/interview-course/questions/fanout-updates.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Data modelling",
+      "id": "model",
+      "sources": [
+        "site:hld/interview-course/questions/fanout-updates.html"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Decision",
+        "Choice",
+        "Why"
+      ],
+      "rows": [
+        [
+          "Feed contents",
+          "Ordered list of post ids per user, capped to a recent window, sharded by user id",
+          "Keeps the hot structure small, makes a feed read single-shard, and lets item bodies be cached once for all readers."
+        ],
+        [
+          "Item storage",
+          "One row per post in an item store, with a version for edits",
+          "A single source of truth means an edit updates one body instead of every feed copy."
+        ],
+        [
+          "Follow graph",
+          "Two indexes: (follower_id, followee_id) and (followee_id, follower_id)",
+          "Fan-out workers need the follower list, while the pull path needs the list of accounts a user follows."
+        ],
+        [
+          "Push or pull",
+          "fanout_class stored on the author, set from a follower-count threshold",
+          "The threshold is a cost decision, and storing the class keeps the publish path a single lookup instead of a count."
+        ],
+        [
+          "Idempotent insertion",
+          "Upsert keyed by (user_id, post_id) with a score that preserves order",
+          "Retried jobs and duplicate queue deliveries then cannot place the same post twice in a timeline."
+        ],
+        [
+          "Pagination",
+          "Cursor anchored to (created_at, post_id) rather than an offset",
+          "New posts constantly arrive at the top, so offsets shift and produce duplicates or gaps."
+        ]
+      ],
+      "sources": [
+        "site:hld/interview-course/questions/fanout-updates.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Architecture",
+      "id": "architecture",
+      "sources": [
+        "site:hld/interview-course/questions/fanout-updates.html"
+      ]
+    },
+    {
+      "type": "code",
+      "lang": "mermaid",
+      "code": "flowchart LR\n  A[✍️ Author] --> P[⚙️ Post service]\n  P --> DB[🗄️ Post store]\n  P --> Q[📬 Fan-out queue]\n  Q --> W[👷 Fan-out workers]\n  G[🕸️ Follow graph] --> W\n  W -->|push ordinary authors| F[⚡ Feed store]\n  R[📱 Reader] --> S[⚙️ Feed service]\n  S --> F\n  S -->|pull high-follower authors| DB\n  S --> H[🧩 Merge, dedupe, rank]\n  H --> R\n  classDef client fill:#e8efff,stroke:#4d74dc,color:#17211f;\n  classDef svc fill:#e2f4ef,stroke:#0f766e,color:#17211f;\n  classDef store fill:#f0e9ff,stroke:#6d3fc4,color:#17211f;\n  classDef queue fill:#ffe8ec,stroke:#b42342,color:#17211f;\n  classDef cache fill:#fff2d6,stroke:#b26a08,color:#17211f;\n  class A,R client;\n  class P,S,W,H svc;\n  class DB,G store;\n  class Q queue;\n  class F cache;",
+      "caption": "Publishing is asynchronous: workers push ordinary authors into per-user feed lists, while the feed reader pulls recent posts from high-follower authors and merges, deduplicates, and ranks both sources.",
+      "sources": [
+        "site:hld/interview-course/questions/fanout-updates.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- State both halves up front: the publish pipeline that does distribution, and the read path that assembles a page.\n- Pure push makes reads a single lookup but turns one celebrity post into millions of writes; pure pull handles celebrities but makes a feed load depend on how many accounts a user follows.\n- Hybrid sets a follower threshold, pushes below it, pulls above it, and deduplicates the merged candidates by post id.\n- Fan-out must be asynchronous and resumable: durable event, partitioned workers, a checkpoint per job, and an idempotent insert.\n- The author should see their own post immediately, which means merging their own recent posts at read time or reading from the primary.\n- Deletes and edits are filtered at hydration time rather than rewritten into millions of feeds, so dead ids linger until the feed is trimmed.",
+      "sources": [
+        "site:hld/interview-course/questions/fanout-updates.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Optimisation & trade-offs",
+      "id": "tradeoffs",
+      "sources": [
+        "site:hld/interview-course/questions/fanout-updates.html"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Decision",
+        "Gain",
+        "Cost / risk"
+      ],
+      "rows": [
+        [
+          "Fan-out on write (push)",
+          "Feed read becomes one fast lookup with predictable latency",
+          "Write work and storage multiply by follower count, and a publish can saturate workers"
+        ],
+        [
+          "Fan-out on read (pull)",
+          "Writes are constant cost and celebrities are handled naturally",
+          "Read cost grows with the number of accounts a user follows, with tail-latency risk"
+        ],
+        [
+          "Hybrid fan-out",
+          "Bounds the worst case in both directions and keeps ordinary reads cheap",
+          "Two sources must be merged, deduplicated, and ranked on every read"
+        ],
+        [
+          "Asynchronous fan-out",
+          "Publish latency is independent of audience size and bursts are absorbed",
+          "Followers see posts after a delay, and queue lag needs monitoring"
+        ],
+        [
+          "Capped feed length",
+          "Bounds storage and read cost per user",
+          "Users cannot scroll back through older items from the feed"
+        ],
+        [
+          "Rank at read time",
+          "Flexible, tunable ordering over fresh candidates",
+          "CPU per request instead of cheaper precomputed order"
+        ],
+        [
+          "Filter deletes at hydration",
+          "No mass rewrite of millions of feeds when a post or author is removed",
+          "Dead ids keep consuming space until trimmed and cost a filter step on every read"
+        ],
+        [
+          "Backfill on follow",
+          "A new follow produces a useful feed immediately",
+          "Bursty reads for popular accounts unless the backfill is rate-limited"
+        ]
+      ],
+      "sources": [
+        "site:hld/interview-course/questions/fanout-updates.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Store ids in the feed and hydrate bodies with one batched multi-get, so bodies are cached once and shared by all readers.\n- Cap feed length and trim on insert; a timeline is a recent window, not an archive.\n- Page the follower list during fan-out and checkpoint the last processed follower so a restart resumes instead of restarting.\n- Batch feed writes per storage shard to cut round trips when one post targets many users.\n- Give high-fan-out authors their own queue and worker pool so one post cannot monopolise the ordinary path.\n- Cache each high-follower author's recent posts once and reuse them across all their readers.\n- Rank over the merged candidate set at read time, so ranking changes do not require rewriting feeds.\n- Rate-limit backfill on follow and read only a bounded recent window of the followee's items.",
+      "sources": [
+        "site:hld/interview-course/questions/fanout-updates.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Follow-ups — one-line answers",
+      "id": "followups",
+      "sources": [
+        "site:hld/interview-course/questions/fanout-updates.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**Compare fan-out on write and fan-out on read.** Push writes the item into every follower's feed so reads are one lookup but writes scale with followers; pull stores the item once and merges at read time, so writes are cheap but reads scale with how many accounts a user follows.",
+      "sources": [
+        "site:hld/interview-course/questions/fanout-updates.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**Why does pure push fail for celebrities?** One post from an account with tens of millions of followers becomes tens of millions of feed writes, which can monopolise the worker fleet and delay everyone else's fan-out.",
+      "sources": [
+        "site:hld/interview-course/questions/fanout-updates.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**How do you choose the celebrity threshold?** It is the follower count where pushing to everyone costs more than merging that author at read time, so it follows worker capacity, read volume, and the follower distribution.",
+      "sources": [
+        "site:hld/interview-course/questions/fanout-updates.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**Why should fan-out be asynchronous?** Publish latency should not scale with audience size, and traffic is bursty, so persisting the post and enqueueing a job lets workers scale independently.",
+      "sources": [
+        "site:hld/interview-course/questions/fanout-updates.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**How do you make fan-out idempotent?** Key every feed insertion by (user_id, post_id) and write it as an upsert, so retries and duplicate deliveries cannot create a second entry.",
+      "sources": [
+        "site:hld/interview-course/questions/fanout-updates.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**How do you store a feed?** An ordered list of post ids per user, sharded by user, capped to a recent window, paginated by cursor, and hydrated with a batched multi-get.",
+      "sources": [
+        "site:hld/interview-course/questions/fanout-updates.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**Why cursor pagination instead of offsets?** New items arrive at the top constantly, so offsets shift and users see duplicates or miss items; a cursor anchored to the last item is stable.",
+      "sources": [
+        "site:hld/interview-course/questions/fanout-updates.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**What happens when a user follows someone new?** Either backfill a bounded recent window of that account's posts or let the feed fill naturally, with the backfill rate-limited so popular accounts do not cause a spike.",
+      "sources": [
+        "site:hld/interview-course/questions/fanout-updates.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**How do you handle deletes and edits?** Keep one body per post, filter deleted or unauthorised items at hydration time, and update the body in place for edits instead of rewriting feeds.",
+      "sources": [
+        "site:hld/interview-course/questions/fanout-updates.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**How does the author see their own post immediately?** Merge the author's own recent posts into their feed at read time, or read their own timeline from the primary store, while fan-out catches up.",
+      "sources": [
+        "site:hld/interview-course/questions/fanout-updates.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**What do you do when the fan-out queue backs up?** Scale workers, prioritise ordinary posts, isolate or skip high-fan-out jobs, and surface staleness; shed low-value fan-out such as digest notifications first.",
+      "sources": [
+        "site:hld/interview-course/questions/fanout-updates.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**What are the main bottlenecks?** Write amplification and worker throughput for push, merge latency for pull, feed storage growth, and skew from a handful of very popular authors.",
+      "sources": [
+        "site:hld/interview-course/questions/fanout-updates.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Traps",
+      "id": "traps",
+      "sources": [
+        "site:hld/interview-course/questions/fanout-updates.html"
+      ]
+    },
+    {
+      "type": "callout",
+      "variant": "mistake",
+      "title": "Traps",
+      "md": "- Choosing pure push or pure pull without ever mentioning the celebrity case.\n- Running fan-out inside the publish request so posting latency grows with follower count.\n- Estimating capacity without write amplification, then being surprised by the worker fleet size.\n- Making feed insertion non-idempotent, so a retry duplicates the post in thousands of timelines.\n- Using offset pagination on a feed that changes every second.\n- Forgetting that deletes, edits, and unfollows must be reflected in a precomputed feed.",
+      "sources": [
+        "site:hld/interview-course/questions/fanout-updates.html"
+      ]
+    }
+  ],
+  "questions": [],
+  "revise": {
+    "mustKnow": [
+      "Fan-out is a decision about when to do distribution work: push at publish time for ordinary accounts, pull at read time for high-follower accounts, and merge both into a cursor-paginated feed with idempotent writes.",
+      "Scale: 10M posts/day is ~120/s average and ~500/s peak; at 200 followers average that is ~24k feed writes/s, but one account with 50M followers means 50M writes from a single post.",
+      "Reads: 50M daily readers at five feed loads each is ~3k reads/s average and ~10k peak; a capped feed of 800 ids at 8 bytes is ~6.4 KB per user, roughly 320 GB for 50M users before replicas.",
+      "Pure push makes reads a single lookup but one celebrity post saturates workers; pure pull handles celebrities but a feed load depends on how many accounts the user follows.",
+      "Hybrid: store fanout_class on the author from a follower-count threshold (a cost decision), push below it, pull above it, then merge, deduplicate by post_id and rank at read time.",
+      "Publish persists the post and a durable event and returns immediately; a queue and partitioned workers page the follower list, batch writes per feed shard, and checkpoint the last processed follower so a restart resumes.",
+      "Give high-fan-out authors their own queue and worker pool so one post cannot monopolise the ordinary path, and cache each high-follower author's recent posts once for all readers.",
+      "Make feed insertion idempotent as an upsert keyed by (user_id, post_id) so retries and duplicate deliveries cannot duplicate a post.",
+      "Feed = capped ordered list of post ids sharded by user id (single-shard read); item bodies live once in a post store and are hydrated with a batched multi-get.",
+      "Follow graph has two indexes, (follower_id, followee_id) and (followee_id, follower_id), since fan-out needs followers and the pull path needs followees.",
+      "Cursor pagination anchored to (created_at, post_id), not offsets, since new posts constantly shift the top; the author sees their own post immediately by merging their recent posts at read time.",
+      "Edits update one body and deletes or unfollows are filtered at hydration instead of rewriting feeds; follows trigger a rate-limited, bounded backfill; on queue backlog prioritise ordinary posts and shed digests first."
+    ],
+    "traps": [
+      "Pure push or pure pull without ever mentioning the celebrity case.",
+      "Running fan-out inside the publish request.",
+      "Estimating capacity without write amplification.",
+      "Non-idempotent feed insertion that duplicates a post in thousands of timelines.",
+      "Offset pagination on a feed that changes every second.",
+      "Forgetting deletes, edits and unfollows in a precomputed feed."
+    ],
+    "compare": [
+      {
+        "title": "Push vs pull vs hybrid",
+        "headers": [
+          "",
+          "Push",
+          "Pull",
+          "Hybrid"
+        ],
+        "rows": [
+          [
+            "Read cost",
+            "One lookup",
+            "Merge across followees",
+            "Lookup + small merge"
+          ],
+          [
+            "Write cost",
+            "Scales with followers",
+            "One write",
+            "Bounded"
+          ],
+          [
+            "Celebrity",
+            "Saturates workers",
+            "Natural",
+            "Pulled"
+          ],
+          [
+            "Storage",
+            "Per recipient",
+            "Once",
+            "Mixed"
+          ]
+        ]
+      }
+    ],
+    "complexity": [
+      {
+        "op": "Posts",
+        "value": "~120/s avg, ~500/s peak",
+        "note": "10M per day"
+      },
+      {
+        "op": "Push work",
+        "value": "~24k feed writes/s",
+        "note": "200 avg followers"
+      },
+      {
+        "op": "Feed reads",
+        "value": "~3k/s avg, ~10k/s peak",
+        "note": "50M readers x 5 loads"
+      },
+      {
+        "op": "Feed storage",
+        "value": "~320 GB",
+        "note": "800 ids x 8 B x 50M users"
+      }
+    ],
+    "topQuestions": [
+      {
+        "q": "Compare push and pull.",
+        "a": "Push writes into every follower's feed (one-lookup reads, writes scale with followers); pull stores once and merges at read."
+      },
+      {
+        "q": "Why does pure push fail for celebrities?",
+        "a": "One post becomes tens of millions of writes and monopolises the worker fleet."
+      },
+      {
+        "q": "How do you choose the threshold?",
+        "a": "Where pushing costs more than merging at read time, based on worker capacity, read volume and follower distribution."
+      },
+      {
+        "q": "How do you make fan-out idempotent?",
+        "a": "Upsert keyed by (user_id, post_id)."
+      },
+      {
+        "q": "How does the author see their own post immediately?",
+        "a": "Merge their recent posts at read time while fan-out catches up."
+      },
+      {
+        "q": "What if the queue backs up?",
+        "a": "Scale workers, prioritise ordinary posts, isolate high-fan-out jobs, shed digest fan-out first."
+      }
+    ],
+    "memoryCue": "Publish -> save post + event -> queue -> workers page followers and upsert ids into feeds; read = feed ids + pulled celebrity posts -> merge, dedupe, rank -> hydrate.",
+    "sheet": [
+      "Hybrid: push below a follower threshold, pull above it, merge and dedupe by post_id.",
+      "Async resumable fan-out: durable event, partitioned workers, per-job checkpoint, upsert by (user_id, post_id).",
+      "Feed = capped list of ids per user shard; bodies hydrated once from a shared store.",
+      "Cursor of (created_at, post_id); filter deletes at hydration.",
+      "One 50M-follower post = 50M writes: that is why celebrities are pulled."
+    ]
+  },
+  "subgroup": "Real-Time, Search & Delivery"
+}

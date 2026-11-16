@@ -1,0 +1,446 @@
+Section 5: Deployment of AI Apps (GenAI, MCP,
+Agents)
+45 questions across four sub-themes: LLM serving and inference infrastructure, MCP server
+deployment (transports, OAuth 2.1, stateless scaling, Tasks), agent deployment (state, budgets,
+safety, multi-agent), and gateways, reliability, and CI/CD for shipping AI changes safely at scale.
+LLM Serving and Inference Infrastructure
+Q1.
+EASY
+AMAZON
+What are the main options for deploying an LLM: hosted API versus self-hosted?
+Answer
+Hosted API (OpenAI, Anthropic, Bedrock) is fastest, with no GPU operations and pay-per-token pricing,
+but offers less control and raises data-residency and vendor-lock concerns. Self-hosted (vLLM or TGI on
+your own GPUs) gives full control, keeps data in-house, and is cheaper at high scale, but you own
+scaling, reliability, and GPU cost. Many teams start hosted and self-host once volume justifies it.
+Q2.
+EASY
+NVIDIA
+What is vLLM and why is it popular for serving?
+Answer
+An open-source inference server built around PagedAttention (KV-cache paging) and continuous
+batching to maximize GPU throughput. It packs many concurrent requests efficiently, supports streaming,
+quantization, and tensor parallelism, and delivers high tokens per second with strong utilisation compared
+to naive serving loops.
+Q3.
+EASY
+GOOGLE
+What is continuous or in-flight batching and why does it matter for deployment?
+Answer
+Instead of waiting to assemble a static batch, the server adds and removes requests from the running
+batch as sequences finish and new ones arrive. This keeps the GPU continuously busy, improving
+throughput and cutting queueing latency under mixed-length workloads, which is a key reason modern
+servers beat request-at-a-time inference.
+
+Q4.
+MEDIUM
+META
+How do you autoscale GPU-backed LLM inference, and why is it harder than autoscaling stateless
+web services?
+Answer
+GPUs are expensive, slow to start (a cold start is node provisioning plus loading the model into VRAM,
+often minutes), and memory-bound by the KV cache. Scale on queue depth, tokens-in-flight, or GPU
+utilisation rather than CPU. Keep warm pools to avoid cold starts, add admission control and request
+queueing, scale in coarse steps, and consider disaggregating prefill and decode pools.
+Q5.
+MEDIUM
+DATABRICKS
+How do you deploy many fine-tuned variants cost-effectively?
+Answer
+Serve LoRA adapters on top of a single base model (multi-LoRA serving): base weights are shared in
+VRAM while adapters are swapped or batched per request. This serves many task-specific variants on
+one GPU instead of one full model per variant. Merge an adapter into the base only when you need
+maximum single-model speed for that variant.
+Q6.
+MEDIUM
+CLOUDFLARE
+How do quantized models change your deployment footprint and trade-offs?
+Answer
+INT8 and INT4 quantization (GPTQ, AWQ) shrinks VRAM and speeds up memory-bandwidth-bound
+decoding, letting large models fit on smaller, cheaper GPUs. The trade-off is a small accuracy loss, worse
+at 4-bit for small models, plus kernel and hardware support requirements. It is ideal for cost-sensitive or
+edge deployment, but validate quality with your eval suite before shipping.
+Q7.
+MEDIUM
+NETFLIX
+Compare blue-green, canary, and shadow deployment for shipping a new model or prompt.
+Answer
+Blue-green keeps a full standby environment for an instant switch and rollback. Canary sends a small
+percentage of live traffic and ramps up gradually behind metric gates. Shadow mirrors traffic to the new
+version without serving its output to users, so you compare quality and latency safely. Use shadow for
+correctness, canary for gradual live rollout, and blue-green for fast rollback.
+Q8.
+MEDIUM
+UBER
+How do you handle streaming responses in production infra: load balancers and timeouts?
+Answer
+Use SSE or WebSocket with long-lived connections; raise LB and proxy idle timeouts, disable response
+buffering, set TCP_NODELAY, and flush per token. Track TTFT separately from total duration. Handle
+client disconnects gracefully by stopping generation to save cost, and support reconnection so a dropped
+stream does not force a full re-run.
+
+Q9.
+HARD
+META
+Design the serving stack to deliver an LLM to millions of users under tight latency SLOs.
+Answer
+Model layer: quantize, enable KV cache, run vLLM or TGI with PagedAttention and continuous batching,
+and disaggregate prefill and decode pools to avoid head-of-line blocking. Gateway: load balancer, rate
+limiting, semantic cache, prompt router, fallbacks. Scaling: Kubernetes with GPU autoscaling and warm
+pools, multi-region for latency and failover. Reliability: circuit breakers, timeouts, retries with backoff.
+Observability: TTFT, TPS, cost, and error dashboards with SLO burn alerts.
+Q10.
+HARD
+NVIDIA
+How do you optimize for both throughput and latency when they pull in opposite directions?
+Answer
+Throughput wants large batches; latency wants small ones. Balance them with continuous batching (fills
+the GPU without forcing large static batches), priority queues (interactive versus batch), speculative
+decoding (cuts per-step latency), KV-cache quantization (fits more sequences), and prefill and decode
+disaggregation. Set per-tier SLOs and route accordingly, and run offline or async work on a separate path
+from interactive traffic.
+MCP (Model Context Protocol) Deployment
+Q11.
+EASY
+ANTHROPIC
+What are MCP's two transports, and when do you use each?
+Answer
+stdio is local and process-bound: the host spawns the server as a subprocess communicating over stdin
+and stdout, which is the default for local development and Claude Desktop. Streamable HTTP is a
+network transport over a single HTTP endpoint, required for remote hosting, multiple concurrent clients,
+and container orchestration.
+Q12.
+EASY
+MICROSOFT
+Why was HTTP+SSE deprecated in favour of Streamable HTTP?
+Answer
+HTTP+SSE needed two endpoints (initialization plus messages) and sticky sessions, which broke load
+balancing and made horizontal scaling impractical, with no standard security model. Streamable HTTP
+uses a single endpoint, is stateless-capable, and works behind standard load balancers and proxies, so it
+replaced SSE, which was deprecated in the 2025-06-18 spec and is being sunset across providers in
+2026.
+
+Q13.
+MEDIUM
+ANTHROPIC
+Why does stdio fall apart when you try to deploy an MCP server to the cloud?
+Answer
+stdio assumes one client spawning one local subprocess over pipes. It cannot handle concurrent
+connections, network access, or container orchestration; there is no networking, no multi-client fan-out,
+and no path to horizontal scaling. Remote deployment therefore requires Streamable HTTP, proper
+authentication, and scalable infrastructure.
+Q14.
+MEDIUM
+OKTA
+Walk through the OAuth requirements for a remote MCP server.
+Answer
+HTTP transports require OAuth 2.1 with mandatory PKCE. The MCP server acts as an OAuth Resource
+Server: it exposes /.well-known/oauth-protected-resource (RFC 9728) so clients can discover the
+authorization server and supported scopes. Clients must use Resource Indicators (RFC 8707) so tokens
+are audience-bound to that specific server URL; a stolen token cannot be replayed against a different
+MCP server because the audience check fails.
+Q15.
+MEDIUM
+RENDER
+Why is stateless operation important for scaling MCP servers, and how do you achieve it?
+Answer
+Stateful servers need sticky sessions, pinning each client to one instance and blocking horizontal scaling.
+Stateless Streamable HTTP makes each request self-contained, with context carried in headers and
+_meta, so any instance behind a standard load balancer can serve any request. You then scale MCP
+servers exactly like REST APIs (Kubernetes pods, serverless functions, edge workers) with autoscaling
+and no session affinity.
+Q16.
+MEDIUM
+ATLASSIAN
+How would you deploy an internal MCP server exposing company tools like Jira or Confluence to
+AI clients securely?
+Answer
+Run Streamable HTTP behind your gateway, with OAuth 2.1 plus PKCE and audience-bound tokens
+(RFC 8707) so tokens only work for this server. Scope tools by least privilege per user, validate and
+redact tool inputs and outputs, rate-limit, and log every tools/call with trace context. Run stateless for
+scaling, and treat all retrieved and tool content as untrusted to defend against indirect prompt injection.
+
+Q17.
+MEDIUM
+STRIPE
+What security risks are unique to hosting MCP servers, and how do you mitigate them?
+Answer
+Risks include over-broad tool permissions, token replay across servers, prompt and tool-response
+injection, unauthenticated access, and confused-deputy problems. Mitigate with OAuth 2.1 plus PKCE,
+audience-bound tokens (RFC 8707), least-privilege scopes per tool, input validation, output sanitization,
+human approval for destructive actions, and comprehensive audit logging.
+Q18.
+MEDIUM
+CLOUDFLARE
+How do you deploy MCP servers on serverless or edge platforms, and what are the constraints?
+Answer
+Stateless Streamable HTTP maps cleanly onto serverless functions and edge workers since each
+request is self-contained. Constraints: cold starts, execution-time limits (long-running tools need the
+Tasks poll pattern rather than a held connection), and per-request auth overhead. Keep tools fast and
+idempotent, and use the Tasks primitive for anything asynchronous.
+Q19.
+MEDIUM
+ANTHROPIC
+What is the MCP Tasks primitive and why does it matter for deployment?
+Answer
+Tasks, introduced experimentally around the 2025-11-25 spec, support long-running or asynchronous
+operations that exceed a normal HTTP request lifetime: instead of holding a connection open, clients poll
+for completion. This lets stateless HTTP infrastructure handle slow tools without long-lived connections,
+which matters for serverless and scale-out. Treat it as forward-looking until it stabilizes.
+Q20.
+HARD
+MICROSOFT
+Design a production deployment for a fleet of remote MCP servers used by many agents across
+an enterprise.
+Answer
+Streamable HTTP, stateless, behind an API gateway and load balancer, on Kubernetes with horizontal
+autoscaling. OAuth 2.1 plus PKCE, per-server audience-bound tokens, a centralized authorization server,
+and per-tool least-privilege scopes. Maintain a registry or catalog of approved servers and pin
+mcp.protocol.version. Observability: trace every tools/call with W3C context, mcp.session.id, and per-tool
+latency and error SLOs. Add guardrails against indirect injection, audit logs, and blue-green upgrades.
+
+Q21.
+HARD
+DATABRICKS
+How do you handle versioning and backward compatibility as the MCP spec evolves, for example
+SSE sunset and stateless migration?
+Answer
+Pin and advertise mcp.protocol.version and negotiate it during initialization. Run old and new transports in
+parallel during migration, keeping SSE clients served until sunset while defaulting new clients to
+Streamable HTTP. Gate on capability negotiation, use feature flags, and monitor the client version
+distribution so you can deprecate the old transport safely once traffic has moved off it.
+Q22.
+HARD
+META
+How do you trace and debug failures across the agent to MCP client to MCP server boundary in
+production?
+Answer
+Propagate W3C Trace Context so the server span nests under the client span in one trace. Capture
+mcp.method.name, mcp.session.id, mcp.protocol.version, gen_ai.tool.name, network.transport, and
+jsonrpc.request.id. On failure, follow the trace from the agent's tool decision to client tools/call to server
+execution to the downstream API to localize whether the cause is bad arguments, auth, tool logic, or the
+upstream service.
+Agent Deployment
+Q23.
+EASY
+AMAZON
+What extra deployment concerns do agents add beyond a single LLM call?
+Answer
+Multi-step loops that must be bounded for cost, tool integrations (auth and reliability), memory and state
+persistence, non-determinism, longer latency, and safety since agents take real actions. You must add
+step and cost caps, tool sandboxing, external state stores, retries and timeouts, and human-approval
+gates for irreversible actions.
+Q24.
+EASY
+LANGCHAIN
+Where does agent memory and state live in a deployed system?
+Answer
+Short-term conversation state lives in a request or session store (Redis, a database) keyed by session or
+thread id; long-term memory lives in a vector store or database. The agent runtime should be stateless
+per instance and load and save state externally, so any instance can handle any turn and the service
+scales horizontally.
+
+Q25.
+MEDIUM
+UBER
+How do you make agent runs stateless and horizontally scalable?
+Answer
+Externalize all state (conversation, memory, task progress) to shared stores keyed by session or task id,
+and keep the runtime process stateless. Each turn: load state, run, persist state. This lets a load balancer
+send turns to any instance and enables autoscaling, restarts, and failover without losing context
+mid-conversation.
+Q26.
+MEDIUM
+STRIPE
+How do you enforce cost and safety limits on autonomous agents in production?
+Answer
+Set hard per-run caps (max steps, max tool calls, max tokens, max wall-clock) and interrupt on breach.
+Sandbox tool execution with least privilege, allowlist tools, and require human-approval gates for
+irreversible or destructive actions. Add circuit breakers that degrade to a cheaper model or refuse, and
+monitor for loops (repeated spans) and per-run cost distributions.
+Q27.
+MEDIUM
+NETFLIX
+How do you handle tool and API failures gracefully in a deployed agent?
+Answer
+Use timeouts plus retries with exponential backoff and jitter, circuit breakers on flaky tools, and fallbacks
+(an alternate tool, a cached result, or graceful degradation). Validate tool outputs before feeding them
+back to the model, and surface a clean error or finish rather than looping. Trace every tool call so you can
+root-cause upstream failures quickly.
+Q28.
+MEDIUM
+ATLASSIAN
+How would you deploy an agent that acts inside a SaaS product, creating tickets or editing docs,
+safely?
+Answer
+Scope permissions to the acting user with no privilege escalation, require confirmation for writes and
+destructive actions, and run tools with per-tenant least privilege. Validate and preview actions, and
+audit-log every action with its trace. Rate-limit, sandbox, and treat all document and tool content as
+untrusted input to prevent indirect prompt injection from turning your agent against the user.
+Q29.
+MEDIUM
+DATABRICKS
+How do you deploy multi-agent systems and manage their failure modes?
+Answer
+Use an orchestrator and worker pattern with structured message contracts, bounded delegation depth,
+and a global step and cost budget. Add per-agent timeouts, loop detection, a critic or verifier agent for
+checkpoints, and full tracing with sub-agent spans nested under callers. Guard against the classic failure
+modes: error cascades, ping-pong loops, conflicting instructions, and context fragmentation across
+agents.
+
+Q30.
+MEDIUM
+OPENAI
+How do you version and roll back agents (prompt, tools, model) as a unit?
+Answer
+Treat the agent configuration (prompt templates, tool schemas, model and parameters, orchestration
+graph) as versioned artifacts bundled under one release version. Deploy via canary or shadow, stamp
+every trace with the version, and roll the whole bundle back atomically. Gate releases on the eval
+regression suite so a prompt or tool change cannot silently regress behaviour.
+Q31.
+HARD
+GOOGLE
+Design a production deployment for a customer-facing agent with tools, memory, and strict latency
+and safety needs.
+Answer
+Stateless runtime with external session, memory, and task stores. Tool layer: sandboxed, least-privilege,
+timeouts, retries, circuit breakers, and human gates for writes. Guardrails: input and output filters for
+injection and PII, allowlisted tools. Budgets: step, tool, token, and time caps. Serving: streaming for TTFT,
+a model gateway with fallbacks, and autoscaling. Observability and evals: full trajectory tracing, online
+quality and safety evals, and SLO alerts. Rollout: canary plus shadow with atomic versioned rollback.
+Q32.
+HARD
+META
+How do you deploy an agent for low latency when it makes many sequential LLM and tool calls?
+Answer
+Parallelize independent tool calls and sub-tasks, execute likely tools early or speculatively, and cache
+retrievals and repeated LLM calls with a semantic cache. Use smaller, faster models for routing and
+simple steps while reserving the large model for hard steps, stream partial results, prefetch likely-needed
+data, and bound the plan depth. Trace phase timings so you attack the single biggest latency contributor
+first.
+Q33.
+HARD
+ANTHROPIC
+How do you defend a deployed agent against indirect prompt injection from tool or retrieved
+content?
+Answer
+Treat all tool, retrieved, and document content as untrusted data, never as instructions. Separate
+instruction context from data context, use spotlighting and delimiters, constrain tool permissions to least
+privilege, require human approval for high-impact actions, run output and action validators, and monitor
+for injection patterns in tool responses. Assume any external text your agent reads may be adversarial.
+
+Q34.
+HARD
+UBER
+How do you load-test and capacity-plan an agentic system before launch?
+Answer
+Model realistic trajectories (variable step counts, tool latencies, prompt lengths), not single calls.
+Load-test at production-like concurrency, measuring p95 and p99 end-to-end latency, tokens and steps
+per run, GPU and queue saturation, tool-dependency limits, and cost per run. Find the bottleneck (model,
+tool, or KV cache), set autoscaling policies and per-run budgets, and validate failover under partial tool
+outages.
+Gateways, Reliability and CI/CD
+Q35.
+EASY
+CLOUDFLARE
+What is an LLM or model gateway and why deploy one?
+Answer
+A middleware layer between apps and model backends that provides a unified API, routing and
+load-balancing across providers and models, auth, rate limiting, caching, cost tracking, logging, and
+fallbacks. It centralizes cross-cutting concerns so applications do not hardcode provider logic, and it lets
+you switch or route models without changing application code.
+Q36.
+EASY
+AMAZON
+What is rate limiting and why is it critical for AI deployments?
+Answer
+Capping requests or tokens per client or tenant over a time window to protect capacity, control cost, and
+ensure fairness. It is critical because LLM calls are expensive and GPU capacity is finite; without limits,
+one tenant or a runaway loop can exhaust capacity or budget. Implement per-tenant token and request
+quotas with backpressure.
+Q37.
+MEDIUM
+NETFLIX
+How do fallback chains and circuit breakers improve LLM app reliability?
+Answer
+A fallback chain retries a backup model or provider (or a cached or degraded response) on error, timeout,
+or rate-limit, so users still get an answer. A circuit breaker, after repeated failures to a backend,
+temporarily stops sending it traffic to avoid cascading failures and give it time to recover. Together they
+turn a provider outage into graceful degradation instead of a full incident.
+
+Q38.
+MEDIUM
+RAMP
+How does semantic caching work and what are its risks?
+Answer
+It caches responses keyed by embedding similarity of prompts rather than exact match, so a new prompt
+close to a cached one returns the cached answer, cutting cost and latency. Risks: false cache hits
+(semantically close but materially different prompts get the wrong answer), staleness, and cross-tenant
+privacy leakage. Mitigate with tight similarity thresholds, tenant-scoped caches, and TTLs.
+Q39.
+MEDIUM
+MICROSOFT
+How do you manage prompts as deployable, versioned artifacts (PromptOps)?
+Answer
+Store prompts in version control with IDs and versions, review changes, and deploy them through CI/CD
+like code. Stamp traces with prompt_version, gate changes on eval regression tests, support A/B and
+canary of prompt versions, and enable instant rollback. Never edit production prompts ad hoc, because
+that is how silent quality regressions ship.
+Q40.
+MEDIUM
+STRIPE
+How do you secure secrets and API keys in AI deployments?
+Answer
+Store provider keys in a secrets manager (Vault, KMS), never in code or prompts, and inject them at
+runtime. Scope and rotate keys, use per-tenant or per-service keys for attribution and blast-radius control,
+and monitor for key leakage in logs and outputs. Redact secrets from all telemetry so they never land in a
+trace.
+Q41.
+MEDIUM
+DATABRICKS
+How do you deploy embeddings and vector search for RAG at scale?
+Answer
+Batch-embed and index documents into a scalable vector DB with metadata and access control, serve
+ANN queries with replicas for QPS, and handle incremental re-indexing as documents change. Version
+the embedding model and re-embed on model change, monitor retrieval latency and recall, and co-locate
+the index with the app region to keep retrieval latency low.
+Q42.
+MEDIUM
+ATLASSIAN
+What CI/CD gates should exist before an AI change reaches production?
+Answer
+Lint and tests, a prompt and agent eval regression suite with quality gates (faithfulness, task success),
+safety and red-team checks, latency and cost budget checks, schema and tool-contract validation, and a
+staged rollout (shadow to canary to full) with automated rollback on metric breach. No AI change should
+ship without passing the eval gates.
+
+Q43.
+HARD
+GOOGLE
+Design a multi-region, highly-available deployment for a global GenAI product.
+Answer
+Deploy inference, gateway, and vector store per region for latency and data residency, routing users to
+the nearest healthy region via GeoDNS or anycast. Add cross-region failover with health checks and
+circuit breakers, replicate indexes and config, and apply region-aware rate limits and budgets. Handle
+provider-region outages with fallback providers, keep observability and evals consistent across regions,
+and use per-region blue-green for safe upgrades.
+Q44.
+HARD
+META
+How do you roll out a risky model or prompt change to a billion-user product with confidence?
+Answer
+Use a layered rollout: an offline eval gate, then shadow (mirror traffic, compare quality, latency, and cost
+with no user impact), then canary (a tiny metric-gated percentage), then a progressive rollout by region or
+tenant, all with automated rollback on SLO, quality, or cost burn. Stamp versions on traces, run online
+evals on the canary, and keep blue-green available for instant revert.
+Q45.
+HARD
+DATADOG
+How do you unify deployment, observability, and evaluation into one production feedback loop?
+Answer
+Instrument with the OTel GenAI conventions so every request emits traces, metrics, and cost. Attach
+online evals to sampled traces (quality and safety scores on spans). Monitor SLOs, drift, and cost with
+burn-rate alerts. Promote interesting and failing production traces into versioned golden datasets, gate
+every deploy on the eval suite, canary or shadow new versions, and auto-rollback on regression. The
+loop (deploy, observe, eval, curate datasets, gate the next deploy) means every production failure
+permanently hardens the system.

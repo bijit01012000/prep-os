@@ -1,0 +1,286 @@
+DESIGN 11
+
+
+Design a Payment System
+  Frequency: high (especially fintech/e-commerce). What it really tests: correctness under retries and partial failures
+  — idempotency, a payment state machine, PSP integration with webhooks, a double-entry ledger, and
+  reconciliation.
+
+
+   45-MINUTE PLAN
+
+   Deep dives: (1) exactly-once effect: idempotency keys at every hop, (2) state machine + handling unknown
+   outcomes (timeouts, webhooks), (3) ledger and reconciliation. Mention PCI scope and payouts briefly.
+
+
+
+1. Requirements
+You ask                           Assume
+
+What are we building?             Pay-in for an e-commerce site (customers pay merchants); payouts as follow-up
+
+Methods?                          Cards, UPI, wallets via external PSPs (Stripe, Razorpay, Adyen)
+
+Do we store card numbers?         No — PSP tokens only
+
+Scale?                            10M payments/day; peak 5× during sales
+
+Refunds?                          Full and partial
+
+
+Functional: (1) create and execute a payment for an order, (2) report status to the order service, (3) refunds, (4)
+record every money movement for accounting. Non-functional: never double-charge, never lose a payment
+(correctness > latency); strong consistency for payment state; auditability; high availability; PCI-DSS compliance
+by design.
+
+
+2. Capacity estimates
+Quantity                Calculation                                                           Result
+
+Payments                10M/day                                                               ~120 /s, peak ~600/s
+
+Ledger entries          ~4 per payment (+ refunds, fees)                                      ~500 /s peak 2.5K/s
+
+Storage                 10M × ~2 KB (payment + attempts + entries)                            ~20 GB/day
+
+
+Implication: volume is modest; the hard part is correctness, not throughput — a well-tuned relational database
+handles this.
+
+
+3. API design
+  API
+
+  POST /v1/payments                                    Idempotency-Key: order-9812
+  { "orderId": "9812", "amount": 129900, "currency": "INR",
+    "method": { "type": "card", "token": "tok_psp_…" }, "customerId": "c42" }
+  → 201 { "paymentId": "pay_77", "status": "PROCESSING", "nextAction": { "redirectUrl": "…3DS…" } }
+  GET /v1/payments/pay_77                → { "status": "SUCCEEDED", "attempts": [...] }
+  POST /v1/payments/pay_77/refunds       Idempotency-Key: refund-9812-1   { "amount": 50000 } → 201
+  POST /v1/webhooks/psp/{provider}       (PSP → us; signature verified; idempotent by event id)
+4. Data model (PostgreSQL, sharded by merchant or payment id when needed)
+Table                      Columns
+
+idempotency_keys           key (PK, scoped by client), request_hash , status , response , created_at
+
+payments                   payment_id , order_id , amount , currency , status , psp , psp_reference ,
+                           version
+
+payment_attempts           attempt_id , payment_id , psp , request , response , status , timestamps
+
+ ledger_entries (append-   entry_id , txn_id , account_id , direction (DEBIT/CREDIT) , amount , currency ,
+only)                      created_at
+
+accounts                   account_id , type (customer_clearing, merchant_payable, psp_receivable, fees, refunds)
+
+outbox                     events to publish ( PaymentSucceeded , …)
+
+psp_events                 event_id (unique), payload, processed
+5. Architecture
+
+
+                            Outbox relay
+
+
+
+
+                                           Kafka: payment
+                                               events
+
+                                                     PaymentSucceeded /
+                                                           Failed
+
+
+                                           Checkout / order
+                                               service
+
+                                                       create payment
+                                                     (idempotency key)
+
+
+
+                                           Payment service
+
+
+
+
+                                                         Routing + PSP
+                                                         adapters (retry,
+                                                         circuit breaker)
+
+                                                                   authorize /
+                                                                  capture (our
+                                                                   reference)
+
+
+                                                          PSPs (Stripe /
+                                                           Razorpay /
+                                                            Adyen)
+
+                                                                   webhook (signed)
+
+
+                                                                                          Reconciliation
+                                                         Webhook handler
+                                                                                             (daily)
+
+                                                                                 compare ledger
+
+
+
+                                       Payments DB
+                                                                                         PSP settlement
+                                       (state + ledger
+                                                                                              files
+                                          + outbox)
+
+
+  The payment service owns state, ledger and outbox in one database; PSP calls go through adapters; reconciliation compares with PSP
+                                                               reports.
+6. Flow
+
+      Checkout                                          Payment                                                              DB    PSP adapter                                                           PSP                            Webhook handler   Outbox relay                                     Kafka
+
+
+                 1. POST /payments (key = order-9812)
+
+                                                                  2. insert idempotency key + payment CREATED (one txn)
+
+                                                                                    3. charge(amount, token, reference = pay_77)
+
+                                                                                                                                                 4. authorize/capture (PSP idempotency key = pay_77)
+
+                                                                                                                                                         5. PENDING (3DS) or SUCCEEDED
+
+                 6. 201 PROCESSING (+ 3DS redirect)
+
+                                                                                                                                                                                                                7. payment.succeeded (signed)
+
+                                                                                                                                                     8. txn: status → SUCCEEDED, ledger entries, outbox event
+
+                                                                                                                                                                                                                                                                    9. PaymentSucceeded → order confirms
+
+
+
+
+                                                                                                             Card payment with an asynchronous confirmation.
+
+
+
+
+7. Deep dives
+7.1 Idempotency at every hop
+Hop                                                               Mechanism
+
+Checkout → payment                                                 Idempotency-Key stored with unique constraint in the same txn as the payment row; repeats return
+service                                                           the stored response; different payload with same key → 422
+
+Payment service →                                                 Send our payment_id as the PSP’s idempotency key/reference; retries never create a second charge
+PSP
+
+PSP → webhook                                                     Dedupe on PSP event_id (unique); handlers check current state before transitioning
+
+Payment events →                                                  Consumers dedupe by event id
+order service
+
+
+7.2 State machine and unknown outcomes
+CREATED → PROCESSING → SUCCEEDED | FAILED ; SUCCEEDED → PARTIALLY_REFUNDED → REFUNDED . Transitions are
+conditional updates ( WHERE status = 'PROCESSING' ), so duplicate or out-of-order webhooks can’t move state
+backwards.
+
+Timeout ≠ failure. If the PSP call times out, the payment stays PROCESSING / UNKNOWN . Resolve by: webhook arrival,
+an active status query to the PSP by our reference after a delay, and finally reconciliation. Never retry with a new
+reference (risk of double charge).
+
+7.3 Double-entry ledger
+Every movement writes balanced entries in one transaction with the state change:
+
+Event                                                                                                          Debit                                                                                              Credit
+
+Customer pays ₹1,299                                                                                           PSP receivable 1,299                                                                               Merchant payable 1,299
+
+Platform fee ₹30                                                                                               Merchant payable 30                                                                                Fee revenue 30
+
+Refund ₹500                                                                                                    Merchant payable 500                                                                               PSP receivable 500
+
+
+Append-only; corrections are new entries; balances = sum of entries (cached with versioned updates). Sum of
+debits = sum of credits per transaction — a built-in consistency check.
+
+7.4 Reconciliation
+Daily job ingests PSP settlement files and bank statements, matches them to ledger entries by reference, and flags
+mismatches (missing in ours, missing in theirs, amount differences) for automated fixes or ops review. It is the
+safety net for every failure mode not handled online.
+7.5 Routing, resilience, compliance
+PSP adapters behind one interface; routing by method, cost and current success rate; circuit breaker + failover to
+a secondary PSP for new payments (not retries of an in-flight one). Card data never touches our servers (PSP-
+hosted fields/SDK → token) to minimise PCI scope; encrypt sensitive fields; strict access audit.
+
+
+8. Scaling and failures
+Failure                                      Outcome
+
+Our service crashes after PSP charge, before Webhook or status query records it later; payment stays PROCESSING until then
+recording
+
+Webhook delivered twice / out of order       Event-id dedupe + conditional transitions
+
+PSP outage                                   Breaker opens, new payments routed to backup PSP; in-flight ones resolved by
+                                             query/reconciliation
+
+DB primary failure                           Sync replica in another AZ (no committed loss); brief unavailability preferred
+                                             over inconsistency (CP)
+
+Monitoring                                   Success rate per PSP/method, time in PROCESSING, reconciliation mismatches,
+                                             refund rate
+
+
+
+9. Wrap-up — say this
+“Correctness drives everything: an idempotency key per payment stored atomically with the payment, our
+payment id passed to the PSP as its idempotency key, deduplicated webhooks, and a state machine with
+conditional transitions so retries and duplicates can’t double-charge or move backwards. Timeouts are treated as
+unknown and resolved by status queries, webhooks and reconciliation. Every state change writes balanced
+double-entry ledger rows and an outbox event in the same transaction. Volume is modest, so a strongly consistent
+relational store is the right foundation.”
+
+
+Interviewer follow-ups
+
+   INTERVIEWER   The user clicks Pay twice. Walk me through what happens.
+
+   YO U
+
+   Both requests carry the same idempotency key, derived from the order id. The first inserts the key row and the
+   payment in one transaction; the second hits the unique constraint, sees the existing key and returns the same
+   payment and status — or a 409 “in progress” if the first hasn’t finished. Only one PSP call is made, and even if we
+   retried it, the PSP dedupes on our payment id. So the customer is charged once.
+
+
+
+   INTERVIEWER   How do payouts to merchants work?
+
+   YO U
+
+   Merchant balances come from the ledger: payable accounts credited by captured payments minus fees and
+   refunds. A scheduled payout job, say daily, computes each merchant’s available balance after holding periods,
+   creates payout records idempotently, sends them to the bank or payout provider with our reference, and writes
+   ledger entries moving money from merchant payable to a payout clearing account. Bank confirmations and
+   returns are reconciled the next day.
+INTERVIEWER   Why not use eventual consistency here like in the feed?
+
+YO U
+
+Because a stale or conflicting read here means real money lost or charged twice, and auditors need exact records.
+Payment state and ledger writes are strongly consistent in one relational database with transactions. We do use
+asynchronous events to notify other services — orders, emails — but those are driven by the committed state via
+the outbox, so they can lag without ever being wrong.
+
+
+
+HOW TO RECALL THIS DESIGN
+
+“Key in → payment CREATED (same txn) → PSP with our id → PROCESSING → webhook/status query →
+conditional transition + ledger + outbox → reconcile nightly. Timeout means unknown.”
+

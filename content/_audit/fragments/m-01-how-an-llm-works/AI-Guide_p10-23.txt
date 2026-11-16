@@ -1,0 +1,599 @@
+PA R T 1 · F O U N D AT I O N S
+Foundations: one model call
+Before RAG, agents or evaluation, you need one clear picture: what happens inside a
+single LLM call. This part builds that picture one layer at a time, then teaches you to call,
+prompt, structure and test it.
+1 How an LLM works: the architecture mental model
+2 Tokens, context and sampling: the three dials
+3 Calling an LLM from code: APIs, streaming, errors, retries
+4 Prompting and context engineering
+5 Structured outputs and validation
+6 Evaluation basics: how do we know it works?
+WHAT THIS PART ANSWERS
+What happens inside one model call
+Why cost and latency behave the way they do
+How to call, prompt, structure and test an LLM
+KEY INTERVIEW QUESTIONS
+What actually happens when I send a prompt?
+Why is a long prompt slower?
+How do I call and test one model call?
+“The model predicts the next token. Every other idea in this
+book is a consequence of that sentence.”
+• 
+• 
+• 
+1. 
+2. 
+3. 
+
+M O D U L E 1 · 
+P0
+FOUNDATIONS · 60 MIN
+How an LLM works: the architecture mental model
+After this module you can explain what happens between pressing “send” and seeing the first word, without
+hand-waving — and answer the common follow-ups about tokens, context, latency and hallucination.
+YOU WILL BE ABLE TO
+✓Explain the full request path
+✓Debug latency and cost
+✓Answer token/context/KV questions
+PREREQUISITES
+You can write a basic Python function and you know what an API is. No AI or machine-learning background is
+assumed. Every AI term is defined in this module before it is used.
+1. Why this module exists
+Every later topic in this guide is a consequence of one loop:
+Why does RAG exist? Because the model’s knowledge is frozen and it can invent answers.
+Why is a long prompt slower? Because of how the model reads the prompt.
+Why do agents need budgets? Because the model generates one step at a time and can keep
+going.
+Why is evaluation hard? Because the output is sampled, not computed.
+If you understand the loop, the rest of the guide becomes “what happens when we add something
+around this loop.” If you skip it, you end up memorising words like logits, KV cache and temperature
+without knowing what they do.
+2. The one-sentence idea
+THE IDEA
+An LLM is a very good next-word predictor. It reads the text so far, assigns a probability to every possible
+next token, picks one, appends it, and repeats.
+That is the whole architecture in one sentence. Everything else is about how it does that quickly and
+why it sometimes gets it wrong.
+ANALOGY
+Your phone keyboard suggests the next word. An LLM is that idea trained on a library the size of the internet,
+then coached to be helpful. The keyboard suggests one word; the LLM accepts its own suggestion and asks
+for the next one — which is how a whole answer appears.
+• 
+• 
+• 
+• 
+
+3. The whole journey
+Here is the full trip. We will walk through each box.
+Your text
+The prompt: instructions, question, documents, chat history.
+1 · Tokenizer
+Text → token IDs, using a fixed vocabulary.
+2 · Embedding table
+Token IDs → vectors: lists of numbers representing meaning and position.
+3 · Transformer
+Vectors → richer vectors, through many layers of attention and feed-forward processing.
+4 · Output layer
+Final vector → one raw score for every token in the vocabulary.
+5 · Softmax
+Raw scores → probabilities that add up to 100%.
+6 · Sampling
+Probabilities → one chosen token.
+7 · Append and repeat
+The chosen token becomes part of the input; repeat until a stop signal or a limit.
+Two things to notice before the details:
+The model does not look up an answer in a database. It produces a probability distribution over the
+next token.
+The process is one token at a time during generation. That is why output length matters so much
+for latency and cost.
+4. Step 1 — Tokens: the model does not read words
+A computer cannot read “hello.” It reads numbers. So the first job is to turn text into pieces the model
+knows.
+A token is a chunk of text from the model’s fixed vocabulary. It can be:
+a whole common word: the
+part of a word: token + ization
+punctuation: .
+a number or part of an ID: 99231
+a space plus a word: the
+A tokenizer is the program that does this splitting. The vocabulary is the set of all tokens the model
+knows — often 30,000 to 250,000 entries.
+• 
+• 
+• 
+• 
+• 
+• 
+• 
+
+EXAMPLE: ONE SENTENCE BECOMES MANY PIECES
+"Unbelievably, order #A7X-99231 shipped."
+might become:
+["Un", "bel", "iev", "ably", ",", " order", " #", "A", "7", "X", "-", "992", "31", "
+shipped", "."]
+The exact split depends on the tokenizer. That is the point: it is not obvious, and it is not the same as words.
+Why it matters
+What it means in practice
+Cost
+You pay per token, not per word. A page of English is roughly 650–700 tokens; code, JSON and
+non-English text usually cost more.
+Context limit
+The maximum the model can read is counted in tokens, not pages.
+Output speed
+Generation speed is measured in tokens per second.
+Exact IDs
+A long order number or error code is split into pieces. That is one reason models struggle to
+copy them exactly.
+Character tasks
+“How many r’s are in strawberry?” is hard because the model never sees individual letters; it
+sees token pieces.
+A token is not a word. A rough English planning rule is 0.75 words per token, or about 4 characters
+per token. Always count with the model’s own tokenizer when money or limits matter.
+OPTIONAL DEPTH: HOW TOKENS ARE LEARNED
+Many tokenizers use BPE (Byte-Pair Encoding). It starts from characters or bytes and repeatedly merges the
+most frequent adjacent pair into a new token. Common sequences become one token; rare sequences stay as
+pieces. That is why the is one token but a random product code is many. The advanced chapter covers BPE,
+WordPiece and SentencePiece in detail.
+Check yourself: Why might the same sentence cost different amounts on two providers?
+Answer: They may use different tokenizers, so the token count differs, and their per-token prices dif‐
+fer.
+5. Step 2 — Embeddings: turning tokens into meaning
+The tokenizer gives the model IDs. IDs are just labels; they do not carry meaning. The model converts
+each ID into a vector — an ordered list of numbers.
+An embedding is the vector that represents a token (or, later, a whole sentence or document). A di‐
+mension is how many numbers are in the vector. A common size is 1,024 or 4,096 numbers.
+
+ANALOGY
+Imagine a map. “Cat” and “dog” are close together; “cat” and “bicycle” are far apart. An embedding is a set of
+coordinates on a map with thousands of dimensions. We cannot picture it, but the maths of distance and
+direction still works.
+The model learns these vectors during training. Tokens that tend to appear in similar contexts end up
+with similar vectors. That is the beginning of “meaning” in the model.
+Two details matter:
+Position. The model also needs to know word order. “Dog bites man” is not “man bites dog.”
+Modern models inject position information into the vectors — commonly with a technique called 
+RoPE (rotary position embeddings), which you can treat as “a way to encode where each token
+sits.”
+Input embeddings vs search embeddings. The vectors inside the LLM are part of the model.
+Later, in retrieval, we will use a separate embedding model to turn a whole passage into one vector.
+Same idea, different job. We will not mix them.
+Check yourself: Does a token’s embedding mean “the dictionary definition of the word”?
+Answer: No. It is a learned numerical representation of how the token is used in context. It captures
+patterns, not a dictionary entry.
+6. Step 3 — The transformer: where the model “reads”
+The vectors now pass through a stack of transformer layers. A layer is one round of two operations:
+Attention — each token looks at other tokens and decides which ones matter.
+Feed-forward network — each token’s vector is transformed on its own.
+The stack might be dozens of layers. Each layer adds to the running vector, so a token’s representa‐
+tion becomes richer as it moves up: from “the word bank” to “bank, as in a river bank, in a sentence
+about fishing.”
+Attention, in plain language
+Take this sentence:
+“The trophy didn’t fit in the suitcase because it was too big.”
+What does “it” refer to — the trophy or the suitcase? A human uses context. Attention lets the model
+do something similar: for each token, it asks “which other tokens should I listen to?”
+Each token produces three vectors:
+Vector
+Plain meaning
+Library analogy
+Query (Q)
+“What am I looking for?”
+The question you bring to the library
+Key (K)
+“What do I contain / what can I be matched
+on?”
+The label on each book’s spine
+• 
+• 
+1. 
+2. 
+
+Vector
+Plain meaning
+Library analogy
+Value (V)
+“What information do I hand over?”
+The book’s actual content
+For one token, the model:
+compares its query with every token’s key (a similarity score),
+turns those scores into weights,
+mixes the values using those weights.
+So “it” ends up with a representation that is mostly “trophy” and a little “suitcase,” because that is
+what the sentence implies.
+FOR THE CURIOUS — THE FORMULA
+Attention(Q, K, V) = softmax(QKᵀ / √d) · V
+QKᵀ compares each query with each key. √d keeps the scores from getting too large. softmax turns the
+scores into weights that sum to 1. Multiplying by V mixes the information. You do not need to memorise this to
+answer interview questions; you need to know what each part is doing. The advanced chapter derives it.
+Three more attention facts:
+Causal mask. In a decoder model, a token may only look at tokens before it. It cannot peek at the
+word it is trying to predict.
+Multi-head attention. The same operation runs several times in parallel with different learned
+projections (“heads”). One head may track grammar, another may track which noun a pronoun
+refers to.
+Why it is expensive. Every token compares with every other token. Double the sequence length
+and the work grows roughly four times. That is why long prompts are slow and costly.
+The feed-forward network
+After attention, each token’s vector goes through a small neural network on its own. This is where
+much of the model’s stored “knowledge” is believed to live. Attention mixes information between
+tokens; the feed-forward network transforms each token’s representation.
+RESIDUAL CONNECTION
+The layer adds its result back to the original vector. This is like keeping the original draft while an editor adds
+notes, so information is not lost. You will see this term in architecture diagrams; the plain meaning is “add the
+original back.”
+Check yourself: Why does doubling the prompt roughly quadruple attention work?
+Answer: Every token compares with every other token, so the number of comparisons grows with the
+square of the sequence length.
+1. 
+2. 
+3. 
+• 
+• 
+• 
+
+7. Step 4 — From scores to a word
+After the last layer, the model has a final vector for the current position. It converts that vector into one
+raw score per token in the vocabulary. These raw scores are called logits.
+A logit is just a score before it becomes a probability. It can be any number; it is not a percentage.
+Softmax turns the logits into probabilities: positive numbers that add up to 1. A high logit gets a high
+probability; a low logit gets a low probability.
+Then the model samples one token according to those probabilities. That is the “pick a word” step.
+Temperature and top-p
+Two controls shape the choice:
+Temperature flattens or sharpens the probabilities. Low temperature makes the top choice
+dominate (more predictable); high temperature gives lower-probability words a better chance (more
+varied, more risk).
+Top-p (nucleus sampling) keeps only the smallest set of tokens whose probabilities add up to p ,
+then samples among them. It cuts off the unlikely tail.
+Setting
+Effect
+Use it for
+Low temperature (0–0.3)
+Predictable, conservative
+Extraction, classification, code, grounded
+Q&A
+Moderate (0.7–1.0)
+More varied
+Brainstorming, creative writing
+Top-p 0.9
+Ignore the unlikely tail
+A safe default when you want some variety
+Greedy decoding always picks the highest-probability token. It is simple, but it can get repetitive and
+it is not guaranteed to be reproducible across different hardware or batching.
+TRAP
+“Temperature 0 makes the output deterministic.” Not guaranteed. GPU arithmetic, batching with other re‐
+quests, and some model architectures can change results between runs. If you need reproducibility, cache
+outputs, use seeds where offered, and design tests that tolerate variation.
+Check yourself: Does a lower temperature make the model more truthful?
+Answer: No. It reduces random sampling. If the model does not know a fact, a confident wrong
+answer can still win at temperature 0.
+8. Step 5 — The generation loop
+The chosen token is appended to the input, and the model runs again to get the next one. This is
+called autoregressive generation: each output becomes part of the next input.
+Two phases matter:
+• 
+• 
+
+Phase
+What happens
+What it determines
+Prefill
+The whole prompt is processed in parallel
+TTFT — time to first token
+Decode
+Output tokens are generated one at a time
+tokens per second and total generation time
+TTFT is the time between sending the request and seeing the first token. It is dominated by prefill,
+queueing and network time.
+The KV cache. During decode, the keys and values of earlier tokens do not change. The model stores
+them instead of recomputing them for every new token. That store is the KV cache — the model’s
+short-term memory for the current request.
+It makes generation much faster.
+It costs GPU memory, and the cost grows with sequence length and batch size.
+It is why serving many long conversations at once is expensive.
+At the API level, providers may offer prompt caching: reusing the cache for an identical prefix
+across requests. That is why stable instructions go first and the variable question goes last.
+The context window. The context window is the maximum number of tokens the model can process
+in one call — usually input plus output. Think of it as the size of the desk. Everything the model can
+see must fit on the desk.
+If you exceed it, you usually get an error; some frameworks silently truncate, often dropping the
+oldest messages.
+The model has no memory between API calls. A chat app re-sends the conversation every turn.
+“Memory” is an application feature, not a property of the model.
+Long contexts are not automatically better. Models tend to use information at the beginning and
+end more reliably than information buried in the middle — the “lost in the middle” effect. Test this
+on your own documents.
+Check yourself: Why does streaming improve perceived latency but not total generation time?
+Answer: Streaming shows the first token sooner. The model still has to generate every token, so the
+total time is unchanged.
+9. Where the knowledge comes from
+The model did not read a database. It learned statistical patterns from a very large amount of text. The
+training happens in stages:
+Stage
+Plain-language explanation
+Pretraining
+The model reads trillions of tokens and repeatedly predicts the next one. It learns grammar, facts,
+reasoning patterns and code as a side effect, because all of those help prediction.
+Instruction tuning
+Humans provide examples of instructions and good responses. The model learns to behave like an
+assistant rather than a raw text continuer.
+• 
+• 
+• 
+• 
+• 
+• 
+• 
+
+Stage
+Plain-language explanation
+Preference tuning
+Humans compare answers and say which is better. The model is nudged toward the preferred style
+— helpful, harmless, honest. A common method is RLHF (reinforcement learning from human
+feedback); a simpler variant is DPO (direct preference optimization). You do not need the maths
+here.
+Reasoning training
+Some models are trained to spend extra tokens “thinking” before answering, often with
+reinforcement learning on tasks that can be checked, such as maths and code.
+The important consequence: knowledge lives in the model’s weights, not in a lookup table. That is
+why it can be stale, why it can be wrong, and why retrieval exists.
+10. Why hallucination is built in
+A hallucination is fluent, confident output that is false or unsupported.
+It is not a bug bolted on top. It follows from the objective:
+The model is trained to produce plausible next tokens, not verified true ones.
+Its knowledge may be missing, outdated or rare.
+It has no reliable internal “I don’t know” signal.
+Sampling can pick a lower-probability wrong token, and later tokens build on it.
+If you give it bad or conflicting context, it can use that context confidently.
+Later modules will show the fixes — grounding in sources, citations, abstention, verification and
+evaluation. For now, remember: the model is optimized for a convincing continuation, not for
+truth. A lower temperature does not fix missing knowledge.
+Check yourself: Why can a model sound more confident when it is wrong?
+Answer: Fluency and confidence come from the same next-token prediction. A plausible-sounding
+false statement can be generated just as smoothly as a true one.
+11. What this means in production
+Change
+What it affects
+Why
+Longer prompt
+Cost, TTFT, attention work
+More tokens to prefill; attention grows with length
+Longer answer
+Cost, total latency
+Output is generated one token at a time; output tokens are
+often priced higher
+Bigger model
+Quality, cost, latency
+More parameters and compute
+Higher temperature
+Variety, error rate
+Flatter probabilities
+Longer conversation
+Context limit, cost
+History is re-sent every turn unless the app manages it
+More concurrent users
+GPU memory, throughput
+KV caches compete for memory
+This is why “just use a bigger model” or “just put everything in the prompt” is not an engineering plan.
+• 
+• 
+• 
+• 
+• 
+
+12. Common misunderstandings
+Wrong idea
+Correct mental model
+“The model looks up answers in a database.”
+It predicts the next token from learned patterns. Knowledge is in the weights.
+“One token equals one word.”
+A token can be a word, part of a word, punctuation or a number. Count with
+the tokenizer.
+“Temperature 0 is deterministic.”
+Not guaranteed across hardware, batching and model architectures.
+“The model remembers yesterday’s
+conversation.”
+API calls are stateless. The app stores and re-sends the history.
+“A bigger context window removes the need
+for retrieval.”
+Long context costs more, can miss middle facts, and has no per-document
+permissions.
+“The model understands like a human.”
+It models statistical relationships in text. That is powerful, but it is not human
+understanding.
+“Streaming makes generation faster.”
+It makes the first token appear sooner; total time is unchanged.
+13. Jargon decoder
+Term
+Plain definition
+Token
+A chunk of text from the model’s vocabulary.
+Tokenizer
+The program that splits text into tokens.
+Vocabulary
+The set of tokens the model knows.
+Embedding
+A vector that represents a token’s learned meaning/position.
+Vector
+An ordered list of numbers.
+Dimension
+How many numbers are in a vector.
+Parameter / weight
+A learned number inside the model.
+Transformer
+The stack of layers that processes tokens.
+Layer
+One attention step plus one feed-forward step.
+Attention
+Lets each token gather information from other tokens.
+Query / key / value
+Three vectors used to decide what to look for, what each token offers, and what it contributes.
+Logit
+A raw score before softmax.
+Softmax
+Turns raw scores into probabilities that sum to 1.
+Sampling
+Picking a token according to probabilities.
+Greedy decoding
+Always picking the highest-probability token.
+Temperature
+A dial that sharpens or flattens the probability distribution.
+Top-p
+Keep the smallest set of tokens whose probabilities reach p .
+Context window
+The maximum tokens the model can process in one call.
+Prefill
+Processing the prompt in parallel; sets TTFT.
+Decode
+Generating output tokens one at a time.
+KV cache
+Saved internal notes for tokens already processed.
+
+Term
+Plain definition
+TTFT
+Time to first token.
+Hallucination
+Fluent output that is false or unsupported.
+14. Check your understanding
+Question
+Answer
+What are the five main stages between text and a
+generated token?
+Tokens → embeddings → transformer layers → logits/probabilities →
+sampling.
+Why does the model not see words?
+It sees token IDs and vectors. Tokens are chunks, not words.
+What is the difference between prefill and decode?
+Prefill processes the prompt in parallel and sets TTFT; decode generates
+output one token at a time and sets tokens per second.
+Why is the KV cache useful, and what does it cost?
+It avoids recomputing earlier tokens, making decode faster. It costs GPU
+memory, which grows with sequence length and batch size.
+What happens when you exceed the context window?
+Usually an error; some frameworks truncate. The model has no memory
+outside the current call.
+Why can the same prompt give different answers?
+Sampling, floating-point arithmetic, batching and model architecture can all
+change a close call. Temperature 0 is not a guarantee.
+Why does the model hallucinate?
+It predicts plausible text, not verified truth; knowledge may be missing or
+stale; there is no reliable “I don’t know”; bad context can be used
+confidently.
+Why is a long prompt slower?
+More tokens to prefill, and attention compares every token with every other
+token, so work grows faster than linearly.
+15. Interview drills
+Every question uses only concepts from this module. The section reference tells you where the answer
+was taught.
+M1.1 What happens between sending a prompt and seeing the first token?
+P0
+· BASIC · §4–§8
+The tokenizer turns the text into token IDs. The model looks up a vector for each token, adds
+position information, and passes the sequence through transformer layers. The final vector is
+scored against every token in the vocabulary, softmax turns those scores into probabilities, and
+one token is sampled. That first token is the end of prefill and the start of decode. Prefill
+dominates time-to-first-token because the whole prompt is processed before generation starts.
+FOLLOW-UP “What happens after the first token?” → decode, one token at a time, reusing the KV cache.
+
+M1.2 What is a token, and why does it matter to an engineer?
+P0
+· BASIC · §4
+A token is a chunk of text from the model’s fixed vocabulary — a word, part of a word, punctu‐
+ation, or a number. It matters because pricing, context limits, rate limits and output speed are all
+counted in tokens, not words. Tokenization also explains why exact IDs and character counting
+are unreliable. I always count tokens with the model’s own tokenizer when budgeting cost or
+context.
+FOLLOW-UP “Estimate tokens for a 50-page PDF.” → about 500 words/page, ~25k words, ~33k tokens for English
+prose; verify with the tokenizer because tables and code inflate it.
+M1.3 Why does the model hallucinate?
+P0
+· BASIC · §10
+Because it is trained to produce plausible next tokens, not verified facts. Its knowledge can be
+missing or stale, it has no reliable internal “I don’t know” signal, and sampling can pick a wrong
+token that later text builds on. Bad or conflicting context makes it worse. Lower temperature
+reduces random sampling but does not fix missing knowledge.
+FOLLOW-UP “So how do you reduce it?” → ground in sources, require citations, allow abstention, verify claims, and
+measure hallucination rate. Those are later modules, not this one.
+M1.4 Why is a 10,000-token prompt slower than a 1,000-token prompt?
+P1
+· INTERMEDIATE · §6, §8
+Prefill has to process every prompt token, so a bigger prompt means more work before the first
+output token. Attention also compares every token with every other token, so its cost grows
+roughly with the square of the sequence length. The result is higher TTFT, more compute and
+higher cost. The fix is not just a faster model: shorter prompts, better retrieval, and cached
+prefixes often help more.
+FOLLOW-UP “How would you reduce TTFT?” → shorten the prompt, reuse a cached prefix if supported, use a smaller/
+faster model, and put the service closer to the user.
+M1.5 What is the KV cache, and what does it cost?
+P1
+· INTERMEDIATE · §8
+During decode, the keys and values computed for earlier tokens do not change. The model
+stores them so each new token only computes its own query, key and value instead of redoing
+
+the whole sequence. That store is the KV cache. It makes generation much faster but consumes
+GPU memory, and the memory grows with sequence length and batch size. It is the main reason
+serving many long conversations at once is expensive.
+FOLLOW-UP “What is prompt caching?” → reusing the KV cache for an identical prefix across requests; stable
+instructions first, variable question last.
+M1.6 Why can the same prompt produce different answers?
+P1
+· INTERMEDIATE · §7
+Because generation is sampled, not computed. Even at temperature 0, tiny numerical differences
+from GPU arithmetic or batching can change a close call, and some model architectures intro‐
+duce additional variation. If I need reproducibility, I cache outputs, use seeds where the provider
+offers them, and design evaluation to tolerate variation rather than expecting identical strings.
+FOLLOW-UP “Does that make evaluation impossible?” → no; use repeated runs, aggregate metrics and tolerances,
+and compare distributions rather than single outputs.
+M1.7 What happens when you exceed the context window?
+P0
+· BASIC · §8
+Usually the API returns an error. Some frameworks silently truncate, often dropping the oldest
+messages, which can remove the system prompt or a key fact. The model itself has no memory
+between calls; the application decides what history to resend. For long conversations I pin the
+system prompt, keep recent turns, summarize older state, and retrieve durable facts instead of
+replaying everything.
+FOLLOW-UP “Does a bigger context window solve long documents?” → not automatically; cost, lost-in-the-middle and
+per-document permissions still matter.
+M1.8 Why can’t the model count letters in a word?
+P0
+· BASIC · §4
+Because it sees tokens, not characters. “Strawberry” may be split into two or three tokens, and
+the model never receives a sequence of individual letters. Asking it to count letters is like asking
+someone to count the letters in a word written as two glued-together blocks. For character-level
+work, spell the word out, use a tool, or do the check in code.
+FOLLOW-UP “What other tasks are weak for the same reason?” → exact IDs, long numbers, character-level formatting
+and some code edits.
+
+M1.9 How would you reduce TTFT versus total latency?
+P1
+· ADVANCED · §8, §11
+TTFT is dominated by prefill, queueing and network time. I would shorten or cache the prompt,
+use a smaller or faster model, and put the service closer to the user. Total latency is dominated
+by the number of output tokens, because decode is sequential. I would ask for shorter answers,
+cap max_tokens , use a faster model, and parallelize independent calls. Streaming improves
+perceived latency but does not reduce total generation time.
+FOLLOW-UP “What would you measure first?” → per-step traces: retrieval, queueing, TTFT and decode, not just a
+single end-to-end number.
+M1.10 A model ignores a fact buried in the middle of a long prompt. What is happening?
+P2
+· ADVANCED · §8, §12
+This is the “lost in the middle” effect: models tend to use information at the beginning and end of
+a long context more reliably than information buried in the middle. It is not that the fact is absent;
+it is that attention and training do not weight it as strongly. I would shorten the context, place the
+most important evidence near the start or end, and test with my own documents rather than
+assuming a bigger window fixes it.
+FOLLOW-UP “Would a bigger context window fix it?” → not necessarily; it increases cost and can make the middle
+harder to use. Measure on your own data.
+16. What we deliberately did not cover
+LATER MODULES, ON PURPOSE
+RAG (grounding answers in documents) → Module 10. Embeddings for search → Module 7. Tools and
+agents → Modules 12–14. Evaluation metrics → Module 6 and Module 11. Fine-tuning → Module 19. Ad‐
+vanced transformer maths → Advanced chapter A1. Nothing in this module depends on those topics.
+17. 60-second revision
+SAY THIS FROM MEMORY
+An LLM turns text into tokens, turns tokens into vectors, passes them through transformer layers where
+attention lets each token gather context, produces a score for every possible next token, turns those scores
+into probabilities, and samples one. It appends that token and repeats. Prefill sets TTFT; decode sets tokens
+per second; the KV cache trades memory for speed. The context window is the desk, and the model has no
+memory between calls. Hallucination follows from predicting plausible text, not verified truth.

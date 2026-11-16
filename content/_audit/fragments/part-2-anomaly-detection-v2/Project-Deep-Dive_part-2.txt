@@ -1,0 +1,574 @@
+Part 2 — Anomaly Detection v2
+2.1 The problem
+Two thousand workloads run on Kubernetes — databases, brokers, storage, applications. Each publishes
+five to ten metrics every fifteen minutes. That's tens of thousands of numbers per window.
+Nobody watches that. So problems are caught either by a user complaining, or by a threshold alarm that
+someone configured months ago.
+Thresholds have two failure modes, and you can't fix both with a better number:
+• Cry wolf. CPU above 80% pages someone. On a batch system that's normal every night. People stop
+reading the alerts.
+• Miss the problem. A database's query rate triples from 40 to 120. Still nowhere near any threshold, but
+it's in crisis for that system.
+The reason is simple: "normal" is different for every metric. Four thousand queries a second is healthy for
+one database and impossible for another. A fixed number can't express that.
+There's a second problem on top. When one system fails, everything that talks to it complains separately. A
+single database outage becomes forty alarms across ten services, and the on-call engineer has to work out
+by hand that it's one incident.
+And a third: nothing is recorded consistently, so nobody can answer "how often does this system actually
+misbehave?"
+v2 attacks all three: learn what normal looks like per metric, group what fires together, verify before alarming,
+and store every decision.
+
+2.2 The 30-second explanation
+We run about two thousand workloads, each publishing five to ten metrics every fifteen minutes.
+Nobody can watch that by eye. Anomaly Detection v2 learns each metric's own daily pattern from the
+last week, flags anything unusual for that metric at that hour, groups flags that fire together into a
+candidate incident, and then double-checks the group against raw history before anyone is paged.
+About nine hundred raw flags per window become two or three verified alarms, each written in plain
+language with the values and the normal range attached. Everything is recorded for thirty days, so you
+can query and trend it.
+
+
+
+2.3 The pipeline
+Prometheus (5–10 metrics × ~2,000 workloads, every 15 min)
+│
+▼
+┌──────────────────────────────────────────────────────────┐
+│ STAGE 1 — DETECT
+│
+│
+per series: last 7 days → daily pattern (STL)
+│
+│
+residual → robust deviation (MAD) → score
+│
+│
+deliberately over-reports: ~900 flags / window
+│
+└───────────────────────────┬──────────────────────────────┘
+│ rolling 4-hour flag window
+▼
+┌──────────────────────────────────────────────────────────┐
+│ STAGE 2a — GROUP
+│
+│
+consecutive flags → one event
+│
+│
+events within ±30 min → candidate pair
+│
+│
+chance filter: p-value + FDR correction
+│
+│
+best-friends linking → cluster
+│
+└───────────────────────────┬──────────────────────────────┘
+▼
+┌──────────────────────────────────────────────────────────┐
+│ STAGE 2b — VERIFY
+│
+│
+go back to raw history, ignore stage 1's opinion
+│
+│
+compare with the same hour on previous days
+│
+│
+verdict: VERIFIED / BORDERLINE / COINCIDENCE
+│
+└───────────────────────────┬──────────────────────────────┘
+▼
+┌──────────────────────────────────────────────────────────┐
+│ STAGE 2c — EXTRA DETECTORS
+│
+│
+multivariate: combination-only failures (record only) │
+│
+chronic escalation: a noisy system getting noisier
+│
+└───────────────────────────┬──────────────────────────────┘
+▼
+one alarm per VERIFIED cluster → Kafka → FM console
+(console merges repeats into the existing alarm)
+│
+▼
+everything stored 30 days: flags, clusters, members
+
+The single most important idea in this design: detection is allowed to be wrong, but paging is not. Stage
+one is deliberately noisy. The filtering happens in stages two and three, where the system has more context.
+
+2.4 Stage 1 — Detect
+What "normal" means
+For each series — one metric of one workload — keep the last seven days. Split it into two parts:
+• a repeating daily pattern: busy at 10 a.m., quiet at 3 a.m.
+• a residual: whatever is left after subtracting that pattern.
+The technique is called STL (seasonal-trend decomposition using LOESS). You don't need the maths; you
+need the idea. If a metric normally triples every afternoon, then tripling at 2 p.m. is not an anomaly. The daily
+pattern is removed before judging.
+
+
+
+How "unusual" is measured
+On the residual, measure how far today's point sits from typical, using a robust measure of spread called
+MAD — median absolute deviation.
+Why MAD and not a standard deviation? Because one huge historical spike inflates a standard deviation so
+much that real anomalies stop looking anomalous. MAD is based on the median, so a single outlier can't
+poison it.
+The result is a z-score-like number: "how many normal steps away from typical is this value?" Two is a bit
+odd. Seven is extreme.
+
+Why it over-reports
+Stage one is tuned to catch almost everything, which means roughly 900 flags per fifteen-minute window —
+unusable on its own.
+That's deliberate. A missed incident is invisible forever; a false flag only costs a filter step downstream.
+Recall first, then precision. The cost is that the system only works as a whole — you can't ship stage one
+alone.
+
+Cold start
+A new series needs about a week of history before it can be judged. Before that it records but doesn't judge.
+Judging a metric with no history is guessing, and guessing is worse than silence.
+
+2.5 Stage 2a — Group
+Events, not flags
+Three consecutive anomalous readings on one series are one event, not three. A run of bad readings is one
+symptom.
+
+Candidate pairs
+Any two events that fire within ±30 minutes of each other are a candidate pair. Time is the only signal
+available, because there is no reliable dependency topology to correlate against.
+
+The chance filter
+The obvious question: do these two things always fire together anyway?
+If a noisy workload fires every window, then it will co-fire with everything. Correlation by coincidence would
+be useless. So the system asks: given each series' base firing rate over the last seven days, how surprising is
+it that these two fired together now?
+That's a p-value — the probability of seeing a coincidence this strong by chance. Small means surprising.
+But there's a subtlety. If you test thousands of pairs at once, some will look surprising purely by luck. Testing
+2,900 pairs at p < 0.05 means about 145 false positives per window. So a correction is applied — false
+discovery rate (FDR) — which raises the bar based on how many tests were run. This is why the funnel
+shows about 2,900 "significant" pairs but only about 20 survive.
+
+
+
+Best-friends linking
+Now you have pairs. The naive next step is "anything connected is one incident". That fails badly: on real
+data it glued 14 unrelated members into one blob.
+Instead: two events join a cluster only if each is among the other's strongest links. A mutual-best-friend
+rule. It's asymmetric-aware, so a noisy system can't drag a quiet one in just because it fires near everything.
+On the same real data, best-friends produced 4 clean groups and recovered all planted incidents at 100%
+purity.
+
+Structural relations rank, they don't filter
+Same workload, same namespace, same platform — those make a link more plausible. They're used to rank
+candidate links, never to force or block one.
+Why not filter on namespace? Because the most interesting failures cross boundaries: a bad release, a
+shared network, a shared database. Hard filtering would make those invisible.
+
+2.6 Stage 2b — Verify
+This is the credibility step, and it's the one most anomaly systems skip.
+For every member of a cluster, ignore stage one entirely. Go back to the raw recorded history and ask a
+simpler question: did this value actually move, compared with what it normally does at this hour?
+The comparison uses recent quiet periods plus the same hours on previous days. A member counts as
+strong only if it moved meaningfully in real terms and statistically — both conditions, not either.
+Then the cluster gets a verdict:
+Verdict
+
+Meaning
+
+What happens
+
+VERIFIED
+
+Enough strong members; the movement is real
+
+One alarm
+
+BORDERLINE
+
+Something moved, but not convincingly
+
+Recorded, not paged
+
+COINCIDENCE
+
+Things co-fired, but nothing actually moved
+
+Recorded, not paged
+
+In staging, roughly nine in ten candidate groups end up BORDERLINE or COINCIDENCE. They're still stored,
+so you can audit the filter's decisions later — which is how you answer "why didn't I get paged for that?"
+Why this matters: the most common failure mode in anomaly detection is statistical artefacts on nearconstant series. Asking the raw data directly catches most of them.
+
+2.7 Stage 2c — The two extra detectors
+Multivariate — combination-only failures
+Sometimes every metric looks fine on its own, but the combination is wrong. A budget where income and
+spending are each normal, but no longer match.
+
+
+
+The detector learns how a workload's metrics normally move together, then measures how unusual today's
+combination is using Mahalanobis distance — a distance that accounts for correlation between variables,
+not just each one's spread.
+In injection testing it caught 60 of 60 planted faults of this type with zero false positives. Live, it records
+findings but doesn't alarm yet — deliberately, until there's a longer track record. A detector that's right in a
+test and untested in production shouldn't be allowed to page anyone.
+
+Chronic escalation
+Some systems fire anomalies all day, every day. A chronically noisy neighbour is invisible to pairwise
+correlation, because its baseline is already chaos.
+So this detector compares a workload's firing rate over the last few hours against the same hours on
+previous days. If it jumped, you get one alarm with the named metrics: "flagged in 17 of the last 24 windows,
+normally around 4 at these hours."
+That sentence is the difference between "this system is always noisy" and "this system just got worse".
+
+2.8 Alarm and storage
+One alarm per VERIFIED cluster, sent through Kafka to the fault-management console.
+The alarm text is written for a human at 3 a.m.:
+Anomaly detected on rmdp-minio-001-s3-z1-ss: 9 related metrics changed
+together over about 210 minutes, which usually points to one underlying
+issue rather than random noise.
+- minio drive errors timeout: rose to 1,354,406 (normally around 736,822)
+- an extreme change for this metric
+- minio s3 requests per min: rose to 24,856,506 (normally around 2,146)
+- an extreme change for this metric
+
+Three things to notice: it names the system, it says how many metrics moved and over what period, and
+every line gives the value and what's normal at that time of day. The engineer doesn't have to open a graph
+to decide whether it's real.
+Deduplication: if the same system still has the same problem next window, the console updates the existing
+alarm's count and timestamp instead of opening a new one. One incident, one alarm.
+What's stored, and why thirty days:
+Store
+
+Holds
+
+Why
+
+Object storage (Parquet,
+
+Raw metric history
+
+The source of truth for
+
+MinIO)
+
+verification
+
+Raw-anomaly table
+
+Every flag: series, time, value, scores, model version
+
+Audit and tuning
+
+Cluster table
+
+One row per candidate incident: verdict, timespan, lead system,
+
+Trend and evaluation
+
+whether alarmed
+Cluster-member table
+
+One row per metric in each incident: value, normal, movement
+
+
+Explains the alarm
+
+
+Keeping the last two is what makes "how often is the billing database actually anomalous?" a query instead
+of a meeting.
+
+2.9 The funnel, with real numbers
+One typical window in staging:
+Stage
+
+Count
+
+What it means
+
+Series monitored
+
+~400 series across ~260 metrics
+
+Will grow to ~2,000 workloads
+
+Raw flags
+
+~900
+
+Stage one over-reports on purpose
+
+Significant pairs after chance filter
+
+~2,900
+
+Coincidences removed
+
+Links after best-friends
+
+~20
+
+Only mutual strong links survive
+
+Clusters formed
+
+7–11
+
+Candidate incidents
+
+VERIFIED (alarmed)
+
+2–3
+
+Everything else recorded, not paged
+
+This table is the best single answer to "does it work?" It shows the system doing exactly what it was
+designed to do: turn an unreadable volume into a small number of evidenced events.
+
+2.10 How it runs
+Aspect
+
+Detail
+
+Shape
+
+One scheduled job every 15 minutes, ~10 minutes per run (detect ~8, correlate ~2)
+
+Scale today
+
+~400 series in staging; designed for ~2,000 workloads
+
+Hardware
+
+CPU only, no GPUs
+
+Missed runs
+
+A watermark makes the next run catch up; a data gap delays detection, never invents data
+
+Deployment
+
+Standard Helm package; the program is a versioned bundle pulled from shared storage at start-up
+
+Release
+
+Build, upload, restart. A failed upload is refused rather than half-applied
+
+Tests
+
+60 automated tests before every build; verified in staging before release
+
+Secrets
+
+Not in the repository; injected at deploy time
+
+2.11 Failure modes
+Problem
+
+What happens
+
+Monitoring data stops flowing
+
+The run fails safely; the next slot retries; the watermark back-fills the missed
+window
+
+A series is nearly constant
+
+A minimum-wobble floor caps the score; display values are capped and flagged
+
+A read hits a slightly-behind replica
+
+Read retry when a window comes back unexpectedly empty
+
+
+
+Problem
+
+What happens
+
+Thirty days of history is large
+
+Detection reads only the ~7 days and columns it needs — measured 74% less
+memory, 4× faster
+
+A workload fires all day, every day
+
+The chance filter ignores its co-firing; the chronic detector still catches it getting
+worse
+
+An alarm for a workload the console
+
+The console drops it silently; those drops are being registered
+
+doesn't know
+A deploy fails halfway
+
+The deploy refuses to half-apply: bundle and dependency list are verified before
+the next run
+
+2.12 Honest limitations
+1. No end-to-end accuracy number yet. The multivariate detector is injection-tested; the full pipeline's
+recall and precision is the next milestone.
+2. Alarms stay open until closed by hand. Automatic closure needs a console-side configuration; our side
+is built and tested.
+3. The console freezes the description at first occurrence. It updates count and timestamp, not the text.
+Latest evidence is in the tables and every message.
+4. Alarms for unknown workloads are dropped by the console.
+5. Multivariate records but doesn't alarm yet, by design.
+6. A new workload is silent for its first week.
+7. Correlation is time-based. Two unrelated problems within half an hour can land in one cluster;
+verification usually demotes one side, but not always cleanly.
+8. Detection delay is 15–30 minutes by construction. It complements instant "service is down" alerting; it
+doesn't replace it.
+9. Staging scale only. Production is designed for, not measured.
+10. No feedback loop yet. There's no "this alarm was wrong" button feeding an accuracy measure.
+
+2.13 The statistics, explained without maths
+Seasonality. A metric's repeating daily rhythm. Traffic peaks in the afternoon, backups run at 2 a.m. "Normal"
+depends on the time of day, so you must remove the rhythm before judging.
+STL. A standard method that splits a time series into a repeating pattern, a slow trend, and a residual. You
+only need to know that it lets you compare today's value to "what this hour usually looks like".
+Residual. What's left after subtracting the pattern. The part that should be small. We alarm on its size.
+MAD (median absolute deviation). A robust measure of how much a metric normally wobbles. Robust
+means one historical spike doesn't distort it — unlike a standard deviation, which a single outlier can inflate
+enormously.
+z-score. How many normal steps away from typical a value is. Two is mildly odd; seven is extreme.
+
+
+
+p-value. The probability that a coincidence this strong would happen by chance. Small p means surprising.
+False discovery rate (FDR). A correction for testing many pairs at once. If you test 2,900 pairs at a 5%
+threshold, ~145 will pass by luck. FDR raises the bar so luck doesn't get through.
+Best friends. A linking rule: two events join only if each is among the other's strongest links. It stops a noisy
+series from dragging everything into one cluster.
+Mahalanobis distance. A distance that accounts for how variables normally move together. It's how you
+detect "each value is normal but the combination is wrong".
+Precision and recall. Recall is "of the real incidents, how many did we catch?" Precision is "of what we
+alarmed on, how many were real?" Stage one maximises recall; stage two maximises precision. You cannot
+maximise both in one step, which is why the pipeline has stages.
+Injection testing. Plant a known fault in a copy of real data and check whether the system finds it. It's how
+you measure accuracy without waiting for real incidents — and it's the only way to know recall, because real
+incidents you missed are invisible.
+
+2.14 Follow-up questions
+A. Basics
+"What is it in one sentence?" It watches every metric of every workload, groups related anomalies into
+single incidents, double-checks them against raw data, and raises one plain-language alarm per real incident.
+"Who is it for?" On-call engineers who need to know which system is in trouble and what changed, and
+managers who want incident history they can query.
+"Does it replace monitoring?" No. It sits on top of monitoring — it reads Prometheus — and below the
+engineer, who acts on the alarm. It replaces the "nobody watches two thousand graphs" gap.
+"How is it different from threshold alerting?" Thresholds use one fixed number. This learns each metric's
+normal, including its daily rhythm, and judges "unusual for this series at this hour". A value that's normal for
+one system is an anomaly for another.
+"How is it different from v1?" v1 covered a fixed shortlist of metrics, one at a time, and alarmed each
+separately. v2 covers everything, groups related flags, verifies before alarming, records a queryable history,
+and adds combination-failure and chronic-noise detection.
+"How fast is it?" Every fifteen minutes, about a ten-minute run. So an incident is typically alarmed within
+fifteen to thirty minutes.
+"What does the on-call engineer have to do?" Nothing to trigger it. Read the alarm — it already contains
+what changed and what's normal for that time of day.
+"What happens when nothing is wrong?" No alarms. Detection keeps running and recording, so the quiet
+is visible: the tables keep growing, the alarms don't.
+
+B. Accuracy and trust
+"How do you know it's right?" Three layers. The chance filter asks whether co-firing is statistically
+surprising. The best-friends rule only links mutually strong relations. Verification goes back to raw history and
+
+
+
+asks whether the values actually moved. All three are visible in staging: coincidence groups come back with
+zero strong members; real incidents come back with named metrics and concrete before/after values.
+"What about false alarms?" They're suppressed before anyone is paged — roughly nine in ten candidate
+groups are demoted to BORDERLINE or COINCIDENCE. Suppressed ones stay recorded, so the filter's
+decisions can be audited.
+"What about missed incidents?" Stage one is deliberately over-sensitive for that reason. The known gap is
+a failure where no single metric looks wrong — that's the multivariate detector, currently in record-only mode.
+"Has it detected anything real?" Yes, in its first weeks in staging: a storage system with drives going offline,
+several databases with query and transaction rates spiking three to ten times normal, and an inventory
+service with connection spikes. Each was alarmed once, with evidence, while routine noise stayed silent.
+"What's the measured accuracy?" For the multivariate detector: 100% recall, zero false positives on 60
+injected faults. For the full pipeline: injection evaluation is the next milestone. Live output looks right, but I
+won't quote an overall number until it's measured.
+"Can the same incident alarm twice?" The console merges repeats: an ongoing incident updates its
+existing alarm's count and timestamp instead of opening duplicates.
+
+C. How it works, deeper
+"How does it know what normal is?" From each series' own last seven days: the repeating daily pattern
+plus its typical wobble. No hand-tuned thresholds anywhere.
+"Why does a new system wait a week?" Judging a stranger is guesswork. A week gives the daily pattern.
+Before that it records but doesn't judge — marked cold-start.
+"What relates two anomalies — time only?" Time proximity brings candidates together. Statistical surprise
+and mutual strength decide the grouping. Structural relations rank links but never force or block them.
+Verification is the final judge.
+"Why not use the dependency map?" No reliable topology exists as input today. Where structure exists —
+same workload — it's used for ranking. The design has a defined place to plug topology in later.
+"Why statistics instead of machine learning?" No labelled incidents exist to train on. These methods work
+from day eight, need no retraining as workloads change, and every decision can be explained: "value 40
+against a normal of 7 at this hour". The planned AI stage adds learned triage on top, not instead.
+"What is Mahalanobis distance, in plain words?" A way of measuring how unusual a combination of values
+is, given how those values normally move together. If memory and CPU always rise together, then high
+memory with low CPU is unusual even if each value alone is normal.
+"What's the difference between a cluster and an incident?" A cluster is a candidate — a group of events
+that fired together. It becomes an incident only after verification says something actually moved. Clusters are
+cheap; incidents are earned.
+"What does BORDERLINE mean?" Something moved, but not convincingly enough to page someone. It's
+recorded so you can see the system considered it.
+
+D. Operations and scale
+"How does it run?" One scheduled job every fifteen minutes, about ten minutes per run, CPU only.
+
+
+
+"What if monitoring data stops?" A gap delays detection by roughly the gap's length — the watermark
+catches up — and never back-fills invented data. Pipeline failures alert us.
+"How do you release changes?" Build a versioned bundle, upload, restart; the next run picks it up. Sixty
+automated tests before each build, verified in staging first. A failed upload is refused rather than half-applied.
+"How does it scale to two thousand workloads?" Per-series work is constant, so total run time scales with
+series count. The design target is two thousand workloads on plain CPU nodes, but that needs a scale test to
+confirm.
+"What does it cost?" One scheduled job, CPU only, ten minutes per run. Production sizing needs
+measuring. MEASURE
+"What would you improve next?" End-to-end injection evaluation for a defensible accuracy number; a
+feedback loop and dashboard; console-side closure and workload registration; then the AI triage stage, and
+production scale.
+
+E. What if
+"What if fifty systems fail at once?" Each affected workload gets its own incident and alarm, and
+correlation records the shared timing in each one's evidence. The console keeps them separate per system.
+"What if a problem builds slowly over days?" Gradual drift is caught once it crosses "unusual for this
+hour". Very slow month-long drift is genuinely hard for any anomaly system, because the baseline adapts to
+it. That's an honest limitation, not a bug.
+"What if two unrelated problems overlap in time?" They can land in one cluster. Verification usually
+demotes the unrelated side to weak or BORDERLINE. Worst case, the alarm names one extra system with
+small movement — annoying, not misleading.
+"What if a workload is chronically noisy?" The chance filter ignores its routine co-firing so it doesn't pollute
+grouping. Separately, the chronic detector alarms if it gets worse than its own normal.
+"What if we add five hundred workloads?" Each starts in cold-start, silent for a week, then joins normally.
+Per-series cost is constant; total run time grows with the count.
+"What if a metric is nearly constant?" Dividing by a tiny wobble explodes the score. A minimum-wobble
+floor caps it, and display values are capped and flagged.
+
+2.15 The whiteboard version
+Draw it as a funnel, because that's the story.
+1. Left: Prometheus. "Two thousand workloads, five to ten metrics each, every fifteen minutes."
+2. Box: DETECT. "Learn each series' daily pattern from a week. Score the residual. Over-report on purpose
+— nine hundred flags."
+3. Box: GROUP. "Merge runs into events. Pair events within thirty minutes. Remove coincidences with a
+chance filter. Link best friends only."
+4. Box: VERIFY. "Go back to raw history. Did it actually move, compared to this hour on other days?
+VERIFIED, BORDERLINE, COINCIDENCE."
+5. Right: two or three alarms. "Plain language, with values and normal ranges."
+
+
+
+6. Underneath: storage. "Thirty days of flags, clusters and members — so you can audit and trend."
+Then the two judgment sentences:
+"Detection is allowed to be wrong. Paging is not. That's why stage one over-reports and verification
+decides."
+"And every suppressed decision is stored, so 'why didn't I get paged?' has an answer."
+If they push on statistics, don't bluff. Say: "The two I'd want to explain properly are MAD and the chance filter
+— MAD because a single spike shouldn't define normal, and FDR because testing thousands of pairs
+guarantees false positives unless you correct for it." That's enough, and it's true.

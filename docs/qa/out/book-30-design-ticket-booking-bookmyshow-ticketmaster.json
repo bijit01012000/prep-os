@@ -1,0 +1,39 @@
+{
+"mustKnow":[
+"Requirements: browse events, live seat map, hold seats (10 min, max 10 seats), pay and confirm; normal 1K bookings/s, hot concert 2M users in 10 min for 50K seats; never double-sell a seat.",
+"Problem is contention and spikes, not data size: 10K shows/day x 300 seats = 3M rows/day; hot-event seat-map reads ~400K/s (2M users every 5 s) must be cached; ~3.3K hold attempts/s on one show.",
+"Browsing and seat maps are cached/CDN and eventually consistent (seat map TTL 1-2 s); seat ownership is strongly consistent in relational SQL sharded by show_id.",
+"Hold = one conditional UPDATE: set HELD + hold_id + expires_at WHERE status='AVAILABLE' OR (HELD and hold_expires_at < now); if rows affected < seats requested, ROLLBACK and return 409.",
+"Holds are all-or-nothing in one transaction; partial holds would leave awkward splits and orphaned seats; the client refreshes the map after a 409.",
+"Compare options: conditional update (simple, DB-enforced), SELECT FOR UPDATE (lock waits, deadlocks unless sorted), Redis SETNX per seat with TTL (fast pre-filter only, second source of truth).",
+"Final safety net: unique constraint on bookings (show_id, seat_id) makes double booking impossible even with bugs; Redis alone can lose locks on failover, so the DB stays the truth.",
+"Expiry is lazy (the hold query treats expired holds as available) plus a sweeper to clean seat maps; abandon releases the hold explicitly.",
+"Payment saga: charge with holdId as idempotency key; on success webhook confirm HELD(hold) -> BOOKED only if the hold is still ours.",
+"Paid but expired: confirm fails -> automatic idempotent refund + notify; reduce by extending the hold to PAYMENT_PENDING for a few extra minutes when payment starts.",
+"Flash crowd: virtual waiting room admits users at the rate booking can serve (expiring tokens), per-user limits, bot detection/CAPTCHA, pre-scale and isolate the hot event's shard; stale maps only cost a 409.",
+"General admission (80,000 tickets) is an inventory counter: UPDATE remaining = remaining - n WHERE remaining >= n, split into ~100 buckets or Redis Lua decrement reconciled with DB."
+],
+"traps":[
+"Locking seats only in Redis (failover can lose locks, double sale).",
+"Partial holds when one of several seats is taken.",
+"Confirming payment without checking the hold is still yours.",
+"Serving hot-event seat maps directly from the DB.",
+"Not refunding automatically in the paid-but-expired case."
+],
+"compare":[{"title":"Seat locking","headers":["Option","Pros","Cons"],"rows":[["Conditional update","Simple, no long locks","Retries under contention"],["SELECT FOR UPDATE","Explicit","Lock waits, deadlocks"],["Redis SETNX + TTL","Absorbs contention","Not source of truth"],["Unique constraint","Final guard","Only at confirm"]]}],
+"complexity":[{"op":"Seat-map reads (hot)","value":"~400K/s","note":"2M users every 5 s, cached 1-2 s"},{"op":"Hold attempts (hot)","value":"~3.3K/s","note":"2M users over 10 min"},{"op":"Seat rows","value":"3M/day","note":"10K shows x 300 seats"}],
+"topQuestions":[
+{"q":"Why not lock seats in Redis instead of the DB?","a":"Redis NX is a fast gate but async replication can lose locks on failover; DB conditional update and unique constraint decide."},
+{"q":"User picks 4 seats, one is taken?","a":"All-or-nothing transaction rolls back, returns 409 listing the unavailable seat."},
+{"q":"80,000 general-admission tickets?","a":"Inventory counter with guarded decrement, bucketed or Redis Lua to avoid a hot row."},
+{"q":"Paid but hold expired?","a":"Confirm fails, auto refund and notify; extend hold on payment start."},
+{"q":"Hot concert flash crowd?","a":"Waiting room, cached seat maps, per-user limits, isolated shard."}
+],
+"memoryCue":"Cache the browse -> waiting room for hot events -> hold = one conditional UPDATE (all or nothing) -> pay with holdId -> confirm only if still mine -> unique constraint guard -> expire lazily + sweeper.",
+"sheet":[
+"Hold = one conditional UPDATE (AVAILABLE or expired), all-or-nothing, 10 min.",
+"Unique (show_id, seat_id) on bookings is the last guard; Redis is only a pre-filter.",
+"Payment keyed by holdId; paid-but-expired -> auto refund.",
+"Waiting room + 1-2 s cached seat maps for flash crowds."
+]
+}

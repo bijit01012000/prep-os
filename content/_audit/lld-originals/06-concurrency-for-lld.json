@@ -1,0 +1,595 @@
+{
+  "id": "lld.book.06-concurrency-for-lld",
+  "subject": "lld",
+  "slug": "06-concurrency-for-lld",
+  "title": "Concurrency for LLD",
+  "summary": "Enough concurrency to answer “is your design thread-safe?” with a reasoned yes — race conditions, the three cures, synchronized vs volatile vs atomics, ConcurrentHashMap, locks, deadlock, executors.",
+  "group": "LLD Interview Book",
+  "order": 6,
+  "difficulty": "core",
+  "estMinutes": {
+    "learn": 50,
+    "revise": 2
+  },
+  "origin": "source",
+  "tags": [
+    "lld",
+    "book"
+  ],
+  "sources": [
+    {
+      "id": "pdf:LLD-Book#p33-39",
+      "title": "LLD Interview Book — Chapter 6 Concurrency for LLD (pp.33–39)"
+    }
+  ],
+  "related": [],
+  "learn": [
+    {
+      "type": "callout",
+      "variant": "note",
+      "title": "Chapter 6 · P0 · Concepts · 50 min",
+      "md": "Enough concurrency to answer “is your design thread-safe?” with a reasoned yes — race conditions, the three cures, synchronized vs volatile vs atomics, ConcurrentHashMap, locks, deadlock, executors.",
+      "sources": [
+        "pdf:LLD-Book#p33"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "1. Race conditions",
+      "id": "1-race-conditions",
+      "sources": [
+        "pdf:LLD-Book#p33"
+      ]
+    },
+    {
+      "type": "code",
+      "lang": "java",
+      "caption": "Counters.java — lld.threads",
+      "code": "import java.util.concurrent.atomic.AtomicInteger;\n\nclass UnsafeCounter {\n    private int count;\n    void increment() { count++; }                        // looks like one step; is really three\n    int get() { return count; }\n}\n\nclass SynchronizedCounter {\n    private int count;\n    synchronized void increment() { count++; }           // (1) one thread at a time, per object\n    synchronized int get() { return count; }             // (2) readers lock too\n}\n\nclass AtomicCounter {\n    private final AtomicInteger count = new AtomicInteger();\n    void increment() { count.incrementAndGet(); }        // (3) a single indivisible hardware step\n    int get() { return count.get(); }\n}\n\nclass CounterDemo {\n    static void hammer(Runnable increment) throws InterruptedException {    // 4 threads x 100,000 calls\n        Thread[] threads = new Thread[4];\n        for (int i = 0; i < threads.length; i++) {\n            threads[i] = new Thread(() -> {                                 // (4) the code a thread runs\n                for (int n = 0; n < 100_000; n++) increment.run();\n            });\n            threads[i].start();                                             // (5) begin running it\n        }\n        for (Thread thread : threads) thread.join();                        // (6) wait until it finishes\n    }\n\n    public static void main(String[] args) throws InterruptedException {\n        UnsafeCounter unsafe = new UnsafeCounter();\n        SynchronizedCounter locked = new SynchronizedCounter();\n        AtomicCounter atomic = new AtomicCounter();\n        hammer(unsafe::increment);\n        hammer(locked::increment);\n        hammer(atomic::increment);\n        System.out.println(\"expected     : 400000\");\n        System.out.println(\"unsafe       : \" + unsafe.get());\n        System.out.println(\"synchronized : \" + locked.get());\n        System.out.println(\"atomic       : \" + atomic.get());\n    }\n}",
+      "sources": [
+        "pdf:LLD-Book#p33"
+      ]
+    },
+    {
+      "type": "code",
+      "lang": "text",
+      "caption": "Output — lld.threads.CounterDemo",
+      "code": "expected     : 400000\nunsafe       : 333686\nsynchronized : 400000\natomic       : 400000",
+      "sources": [
+        "pdf:LLD-Book#p33"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "`count++` is read → add → write; two threads interleave and one update is lost. The dangerous LLD version is **check-then-act**:",
+      "sources": [
+        "pdf:LLD-Book#p34"
+      ]
+    },
+    {
+      "type": "code",
+      "lang": "java",
+      "caption": "Double-booking race",
+      "code": "if (!booked.containsKey(seat)) {   // A: free   B: free\n    booked.put(seat, user);        // A books   B books too\n}",
+      "sources": [
+        "pdf:LLD-Book#p34"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "A race needs **shared + mutable + uncoordinated**. Remove one:",
+      "sources": [
+        "pdf:LLD-Book#p34"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Cure",
+        "How"
+      ],
+      "rows": [
+        [
+          "Don’t share",
+          "Local variables, per-request objects"
+        ],
+        [
+          "Don’t mutate",
+          "Immutable values, records, snapshots"
+        ],
+        [
+          "Coordinate",
+          "Lock, atomic, or an atomic method on a concurrent collection"
+        ]
+      ],
+      "sources": [
+        "pdf:LLD-Book#p34"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "2. The tools",
+      "id": "2-the-tools",
+      "sources": [
+        "pdf:LLD-Book#p34"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Tool",
+        "Gives",
+        "Use for"
+      ],
+      "rows": [
+        [
+          "`synchronized`",
+          "Mutual exclusion + visibility",
+          "Any compound action on shared state"
+        ],
+        [
+          "`volatile`",
+          "Visibility only",
+          "A flag written by one thread ( `running = false` ). **Not** `count++` ."
+        ],
+        [
+          "`AtomicInteger/Long/ Reference`",
+          "Lock-free single-variable ops via CAS",
+          "Counters, id generators"
+        ],
+        [
+          "`ConcurrentHashMap`",
+          "Per-bin locking + atomic `putIfAbsent` , `computeIfAbsent` , `compute` , `merge`",
+          "Shared registries, seat maps, rate-limit buckets"
+        ],
+        [
+          "`ReentrantLock`",
+          "`tryLock` , timeouts, fairness",
+          "When you must not wait forever"
+        ],
+        [
+          "`ReadWriteLock`",
+          "Many readers, one writer",
+          "Read-heavy config/catalogue"
+        ],
+        [
+          "`CopyOnWriteArrayList`",
+          "Lock-free reads, copy on write",
+          "Listener lists"
+        ],
+        [
+          "`BlockingQueue`",
+          "`put` waits when full, `take` when empty",
+          "Producer-consumer, job queues"
+        ],
+        [
+          "`ExecutorService`",
+          "Thread pool + futures",
+          "Running tasks; always `shutdown()`"
+        ],
+        [
+          "`Semaphore(n)` **/** `CountDownLatch(n)`",
+          "N permits / wait for N events",
+          "Cap concurrency / wait for workers"
+        ]
+      ],
+      "sources": [
+        "pdf:LLD-Book#p34"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**Synchronized version:**",
+      "sources": [
+        "pdf:LLD-Book#p34"
+      ]
+    },
+    {
+      "type": "code",
+      "lang": "java",
+      "caption": "SeatInventory.java — lld.threads",
+      "code": "import java.util.HashMap;\nimport java.util.Map;\n\nclass SeatInventory {\n    private final Map<String, String> bookedBy = new HashMap<>();     // guarded by \"this\"\n\n    synchronized boolean book(String seat, String user) {             // (1) check and act as ONE step\n        if (bookedBy.containsKey(seat)) return false;\n        bookedBy.put(seat, user);\n        return true;\n    }\n\n    synchronized String owner(String seat) {                          // (2) reads take the same lock\n        return bookedBy.get(seat);\n    }\n}",
+      "sources": [
+        "pdf:LLD-Book#p34"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**Lock-free per-key version (preferred answer):**",
+      "sources": [
+        "pdf:LLD-Book#p35"
+      ]
+    },
+    {
+      "type": "code",
+      "lang": "java",
+      "caption": "BookingService.java — lld.concurrency",
+      "code": "import java.util.concurrent.ConcurrentHashMap;\nimport java.util.concurrent.ConcurrentMap;\n\nclass BookingService {\n    private final ConcurrentMap<String, String> bookedBy = new ConcurrentHashMap<>();\n    private final ConcurrentMap<String, Integer> attempts = new ConcurrentHashMap<>();\n\n    boolean book(String seat, String user) {\n        attempts.merge(seat, 1, Integer::sum);                  // (1) atomic \"add one\"\n        return bookedBy.putIfAbsent(seat, user) == null;        // (2) atomic check-and-insert, per seat\n    }\n\n    boolean cancel(String seat, String user) {\n        return bookedBy.remove(seat, user);                     // (3) removes only if still owned by user\n    }\n\n    int attempts(String seat) { return attempts.getOrDefault(seat, 0); }\n}",
+      "sources": [
+        "pdf:LLD-Book#p35"
+      ]
+    },
+    {
+      "type": "code",
+      "lang": "java",
+      "caption": "BookingServiceTest.java — lld.concurrency — JUnit 5",
+      "code": "import static org.junit.jupiter.api.Assertions.*;\n\nimport java.util.concurrent.CountDownLatch;\nimport java.util.concurrent.ExecutorService;\nimport java.util.concurrent.Executors;\nimport java.util.concurrent.TimeUnit;\nimport java.util.concurrent.atomic.AtomicInteger;\nimport org.junit.jupiter.api.Test;\n\nclass BookingServiceTest {\n    @Test\n    void exactlyOneWinnerUnderContention() throws InterruptedException {\n        BookingService service = new BookingService();\n        AtomicInteger winners = new AtomicInteger();\n        int users = 100;\n        ExecutorService pool = Executors.newFixedThreadPool(8);\n        CountDownLatch done = new CountDownLatch(users);                  // (1) counts down to zero\n        for (int i = 0; i < users; i++) {\n            String user = \"user-\" + i;\n            pool.execute(() -> {\n                if (service.book(\"A1\", user)) winners.incrementAndGet();\n                done.countDown();\n            });\n        }\n        assertTrue(done.await(5, TimeUnit.SECONDS));                      // (2) wait for all tasks\n        pool.shutdown();\n\n        assertEquals(1, winners.get());\n        assertEquals(users, service.attempts(\"A1\"));\n    }\n\n    @Test\n    void onlyTheOwnerCanCancel() {\n        BookingService service = new BookingService();\n        service.book(\"A1\", \"asha\");\n        assertFalse(service.cancel(\"A1\", \"someone-else\"));\n        assertTrue(service.cancel(\"A1\", \"asha\"));\n        assertTrue(service.book(\"A1\", \"ravi\"));\n    }\n}",
+      "sources": [
+        "pdf:LLD-Book#p35"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "`putIfAbsent` is check-then-act as one atomic step for that key; bookings for different seats never wait for each other.",
+      "sources": [
+        "pdf:LLD-Book#p36"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "3. Deadlock",
+      "id": "3-deadlock",
+      "sources": [
+        "pdf:LLD-Book#p36"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "Two threads each hold a lock the other needs. Requires mutual exclusion + hold-and-wait + no pre-emption + **circular wait**. Break the cycle: **always lock in a global order.**",
+      "sources": [
+        "pdf:LLD-Book#p36"
+      ]
+    },
+    {
+      "type": "code",
+      "lang": "java",
+      "caption": "Transfers.java — lld.concurrency",
+      "code": "import java.util.concurrent.locks.ReentrantLock;\n\nclass Account {\n    final int id;\n    final ReentrantLock lock = new ReentrantLock();\n    private long balancePaise;\n\n    Account(int id, long balancePaise) {\n        this.id = id;\n        this.balancePaise = balancePaise;\n    }\n\n    long balancePaise() { return balancePaise; }\n    void add(long paise) { balancePaise += paise; }\n}\n\nclass TransferService {\n    void transfer(Account from, Account to, long paise) {\n        Account first = from.id < to.id ? from : to;            // (1) global order: lower id first\n        Account second = first == from ? to : from;\n        first.lock.lock();\n        try {\n            second.lock.lock();\n            try {\n                if (from.balancePaise() < paise) throw new IllegalStateException(\"insufficient funds\");\n                from.add(-paise);                               // (2) both updates under both locks\n                to.add(paise);\n            } finally {\n                second.lock.unlock();                           // (3) release in reverse order\n            }\n        } finally {\n            first.lock.unlock();\n        }\n    }\n}",
+      "sources": [
+        "pdf:LLD-Book#p36"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "Other cures: hold one lock at a time; `tryLock(timeout)` and back off; never call listeners/strategies while holding a lock. **Livelock** = busy retrying, no progress. **Starvation** = never gets the lock.",
+      "sources": [
+        "pdf:LLD-Book#p36"
+      ]
+    },
+    {
+      "type": "interactive",
+      "component": "DeadlockSim",
+      "props": {},
+      "caption": "Run two threads taking locks in opposite order, then fix the lock order.",
+      "origin": "authored"
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "4. Producer-consumer",
+      "id": "4-producer-consumer",
+      "sources": [
+        "pdf:LLD-Book#p36"
+      ]
+    },
+    {
+      "type": "code",
+      "lang": "java",
+      "caption": "ProducerConsumerDemo.java — lld.concurrency",
+      "code": "import java.util.concurrent.ArrayBlockingQueue;\nimport java.util.concurrent.BlockingQueue;\n\nclass ProducerConsumerDemo {\n    public static void main(String[] args) throws InterruptedException {\n        BlockingQueue<String> queue = new ArrayBlockingQueue<>(2);        // (1) bounded: capacity 2\n        Thread consumer = new Thread(() -> {\n            try {\n                while (true) {\n                    String job = queue.take();                            // (2) waits while empty\n                    if (job.equals(\"STOP\")) return;                       // (3) a \"poison pill\"\n                    System.out.println(\"processed \" + job);\n                }\n            } catch (InterruptedException e) {\n                Thread.currentThread().interrupt();                       // (4) restore the interrupt flag\n            }\n        });\n        consumer.start();\n        for (int i = 1; i <= 4; i++) queue.put(\"job-\" + i);               // (5) waits while full\n        queue.put(\"STOP\");\n        consumer.join();\n    }\n}",
+      "sources": [
+        "pdf:LLD-Book#p36"
+      ]
+    },
+    {
+      "type": "code",
+      "lang": "text",
+      "caption": "Output — lld.concurrency.ProducerConsumerDemo",
+      "code": "processed job-1\nprocessed job-2\nprocessed job-3\nprocessed job-4",
+      "sources": [
+        "pdf:LLD-Book#p37"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "Bounded queue = back-pressure. Never swallow `InterruptedException` ; restore the flag.",
+      "sources": [
+        "pdf:LLD-Book#p37"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "5. Locking granularity (say this in every design)",
+      "id": "5-locking-granularity-say-this-in-every-design",
+      "sources": [
+        "pdf:LLD-Book#p37"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Level",
+        "Example",
+        "Trade-off"
+      ],
+      "rows": [
+        [
+          "One lock per service",
+          "`synchronized book()`",
+          "Simple, every request queues"
+        ],
+        [
+          "Per aggregate",
+          "Lock per show / floor / account",
+          "Good default"
+        ],
+        [
+          "Per key",
+          "`ConcurrentHashMap` atomic ops per seat",
+          "Highest throughput; multi-key needs ordering"
+        ],
+        [
+          "Optimistic",
+          "Version check, CAS, `UPDATE … WHERE version = ?`",
+          "No waiting; retry on conflict"
+        ]
+      ],
+      "sources": [
+        "pdf:LLD-Book#p37"
+      ]
+    },
+    {
+      "type": "callout",
+      "variant": "note",
+      "title": "How to answer ‘is it thread-safe?'",
+      "md": "“Shared mutable state is X. The compound action is Y. I guard it with Z. Value objects are immutable so they need nothing. If contention shows up I’d move from one lock to per-key locking.” Across servers: a DB unique constraint or conditional update.",
+      "sources": [
+        "pdf:LLD-Book#p37"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "6. Interview questions",
+      "id": "6-interview-questions",
+      "sources": [
+        "pdf:LLD-Book#p37"
+      ]
+    },
+    {
+      "type": "callout",
+      "variant": "tip",
+      "title": "60-second revision",
+      "md": "Shared + mutable + uncoordinated = race. Check-then-act must be atomic. `volatile` = visibility only. Default answer: immutable values + `ConcurrentHashMap` atomic ops; locks in a global order; executors for tasks.",
+      "sources": [
+        "pdf:LLD-Book#p39"
+      ]
+    }
+  ],
+  "questions": [
+    {
+      "id": "q-06-concurrency-for-lld-q6-1",
+      "number": "Q6.1",
+      "q": "What is a race condition? Example?",
+      "a": "**Model answer:** A bug where correctness depends on thread timing. Two threads running `count++` both read the same value and one increment is lost. In designs it is usually check-then-act: two users both see a seat free and both book it. Fix by making the compound step atomic: a lock, an atomic, or `ConcurrentHashMap.putIfAbsent` .\n\n**Follow-up:** “How do you test it?” → Start many threads on the operation, wait with `join` or a latch, assert an invariant such as exactly one winner.",
+      "difficulty": "core",
+      "priority": "P0",
+      "sources": [
+        "pdf:LLD-Book#Q6.1",
+        "pdf:LLD-Book#p37"
+      ],
+      "origin": "source"
+    },
+    {
+      "id": "q-06-concurrency-for-lld-q6-2",
+      "number": "Q6.2",
+      "q": "synchronized vs volatile?",
+      "a": "**Model answer:** `synchronized` acquires a lock: mutual exclusion plus visibility, so compound actions are atomic. `volatile` only guarantees each read sees the latest write; it cannot make `count++` or check-then-act safe. `volatile` for simple flags; locks or atomics for read-modify-write.",
+      "difficulty": "intermediate",
+      "priority": "P0",
+      "sources": [
+        "pdf:LLD-Book#Q6.2",
+        "pdf:LLD-Book#p38"
+      ],
+      "origin": "source"
+    },
+    {
+      "id": "q-06-concurrency-for-lld-q6-3",
+      "number": "Q6.3",
+      "q": "How do you make a class thread-safe?",
+      "a": "**Model answer:** In order: avoid sharing (confinement); make shared things immutable; guard remaining shared mutable state with one consistent lock; use atomics for single variables and concurrent collections with their atomic compound methods for maps and queues. Identify the invariants and compound actions first, then pick the smallest mechanism, and document what guards what.",
+      "difficulty": "intermediate",
+      "priority": "P0",
+      "sources": [
+        "pdf:LLD-Book#Q6.3",
+        "pdf:LLD-Book#p38"
+      ],
+      "origin": "source"
+    },
+    {
+      "id": "q-06-concurrency-for-lld-q6-4",
+      "number": "Q6.4",
+      "q": "HashMap vs Collections.synchronizedMap vs ConcurrentHashMap?",
+      "a": "**Model answer:** `HashMap` is unsafe under concurrent writes. `synchronizedMap` wraps every call in one lock — safe per call, contended, and iteration needs manual locking. `ConcurrentHashMap` has lock-free reads and per-bin write locking, scales well, and offers atomic `putIfAbsent` / `compute` / `merge` . No null keys or values.\n\n**Follow-up:** “Is `if (!map.containsKey(k)) map.put(k, v)` safe on a ConcurrentHashMap?” → No — two calls. Use `putIfAbsent` .",
+      "difficulty": "intermediate",
+      "priority": "P0",
+      "sources": [
+        "pdf:LLD-Book#Q6.4",
+        "pdf:LLD-Book#p38"
+      ],
+      "origin": "source"
+    },
+    {
+      "id": "q-06-concurrency-for-lld-q6-5",
+      "number": "Q6.5",
+      "q": "What is deadlock and how do you prevent it?",
+      "a": "**Model answer:** Threads each holding a lock another needs, waiting forever. Needs mutual exclusion, hold-and-wait, no pre-emption and circular wait. Prevent mainly with a global lock order (e.g. lower account id first); also hold fewer locks, use `tryLock` with timeout, and never call foreign code under a lock.\n\n**Follow-up:** “Detect in production?” → Thread dump (`jstack`/`jcmd Thread.print`) reports the lock cycle.",
+      "difficulty": "intermediate",
+      "priority": "P0",
+      "sources": [
+        "pdf:LLD-Book#Q6.5",
+        "pdf:LLD-Book#p38"
+      ],
+      "origin": "source"
+    },
+    {
+      "id": "q-06-concurrency-for-lld-q6-6",
+      "number": "Q6.6",
+      "q": "Two users book the same seat at the same moment. How do you prevent double booking?",
+      "a": "**Model answer:** In one process: `ConcurrentHashMap.putIfAbsent(seatId, userId)` — exactly one caller gets null and wins; for multiple seats acquire in sorted order and roll back on failure. For payment time, add a HELD state with expiry: FREE → HELD(user, until) → BOOKED. Across servers: a DB unique constraint or `UPDATE seat SET status='HELD' WHERE id=? AND status='FREE'` and check affected rows.",
+      "difficulty": "advanced",
+      "priority": "P1",
+      "sources": [
+        "pdf:LLD-Book#Q6.6",
+        "pdf:LLD-Book#p38"
+      ],
+      "origin": "source"
+    },
+    {
+      "id": "q-06-concurrency-for-lld-q6-7",
+      "number": "Q6.7",
+      "q": "AtomicInteger vs synchronized for a counter? What is CAS?",
+      "a": "**Model answer:** `AtomicInteger` for a single counter: compare-and-swap, never blocks, scales. CAS sets a value only if it still equals the expected value and reports success, so callers retry on conflict. Use a lock when several variables must change together — two atomic ops in a row are not atomic.",
+      "difficulty": "intermediate",
+      "priority": "P1",
+      "sources": [
+        "pdf:LLD-Book#Q6.7",
+        "pdf:LLD-Book#p39"
+      ],
+      "origin": "source"
+    },
+    {
+      "id": "q-06-concurrency-for-lld-q6-8",
+      "number": "Q6.8",
+      "q": "Why a thread pool? How do you size it?",
+      "a": "**Model answer:** Threads are expensive; unbounded creation exhausts memory. A pool reuses N workers with a task queue and gives one place to control concurrency and shutdown, and returns futures. CPU-bound: about the core count. I/O-bound: more, then measure. Bound the queue so overload is visible.",
+      "difficulty": "intermediate",
+      "priority": "P1",
+      "sources": [
+        "pdf:LLD-Book#Q6.8",
+        "pdf:LLD-Book#p39"
+      ],
+      "origin": "source"
+    },
+    {
+      "id": "q-06-concurrency-for-lld-q6-9",
+      "number": "Q6.9",
+      "q": "ReentrantLock vs synchronized?",
+      "a": "**Model answer:** `ReentrantLock` when I need `tryLock` , a timeout, interruptible waits, fairness or multiple conditions; `ReadWriteLock` for read-heavy data. Otherwise `synchronized` , which cannot be forgotten in a `finally` . Reentrant = the holder can acquire it again.",
+      "difficulty": "intermediate",
+      "priority": "P1",
+      "sources": [
+        "pdf:LLD-Book#Q6.9",
+        "pdf:LLD-Book#p39"
+      ],
+      "origin": "source"
+    },
+    {
+      "id": "q-06-concurrency-for-lld-q6-10",
+      "number": "Q6.10",
+      "q": "Optimistic vs pessimistic locking?",
+      "a": "**Model answer:** Pessimistic locks before touching data: no conflicts, but waiting. Optimistic reads a version, works without a lock, and commits only if the version is unchanged, retrying otherwise. Optimistic for low contention and long think-times (seat holds during payment); pessimistic for hot contention where retries waste work.",
+      "difficulty": "advanced",
+      "priority": "P2",
+      "sources": [
+        "pdf:LLD-Book#Q6.10",
+        "pdf:LLD-Book#p39"
+      ],
+      "origin": "source"
+    }
+  ],
+  "revise": {
+    "mustKnow": [
+      "A race needs shared + mutable + uncoordinated state; cure by not sharing, not mutating (immutable values), or coordinating (lock, atomic, concurrent collection).",
+      "count++ is read, add, write, so two threads interleave and lose an update; the dangerous LLD form is check-then-act (both users see the seat free and both book).",
+      "synchronized gives mutual exclusion plus visibility and fixes compound actions; volatile gives visibility only and cannot fix count++ (use it for a flag like running = false).",
+      "AtomicInteger/Long/Reference do lock-free single-variable ops via compare-and-swap (CAS), ideal for counters and id generators; two atomic ops in a row are not atomic.",
+      "Preferred seat-booking answer: ConcurrentHashMap.putIfAbsent(seat, user) == null is an atomic check-and-insert per key; bookedBy.remove(seat, user) removes only if still owned; different seats never wait on each other.",
+      "ConcurrentHashMap gives lock-free reads, per-bin write locks and atomic putIfAbsent/computeIfAbsent/compute/merge; no null keys or values.",
+      "Deadlock needs mutual exclusion, hold-and-wait, no pre-emption and circular wait; break the cycle by always locking in a global order (lower account id first) and unlocking in reverse.",
+      "Other deadlock cures: hold one lock at a time, tryLock(timeout) and back off, never call listeners or strategies while holding a lock; livelock is busy retrying, starvation is never getting the lock.",
+      "Producer-consumer uses a bounded BlockingQueue (put waits when full, take waits when empty) which gives back-pressure; use a poison pill to stop, and restore the interrupt flag, never swallow InterruptedException.",
+      "Locking granularity: one lock per service (simple), per aggregate (good default), per key with ConcurrentHashMap (highest throughput), optimistic version check/CAS/UPDATE ... WHERE version = ? (no waiting, retry on conflict).",
+      "Tool picks: ReentrantLock for tryLock/timeouts/fairness, ReadWriteLock for read-heavy, CopyOnWriteArrayList for listeners, ExecutorService always shutdown(), Semaphore caps concurrency, CountDownLatch waits for N events."
+    ],
+    "traps": [
+      "if (!map.containsKey(k)) map.put(k, v) on a ConcurrentHashMap is still not safe: two calls; use putIfAbsent.",
+      "Collections.synchronizedMap is safe per call but contended, and iteration needs manual locking.",
+      "Reads must take the same lock as writes in the synchronized version.",
+      "Multi-key operations (several seats) need sorted acquisition order and rollback on failure."
+    ],
+    "compare": [
+      {
+        "title": "Synchronized vs volatile vs atomic",
+        "headers": [
+          "Tool",
+          "Gives",
+          "Use for"
+        ],
+        "rows": [
+          [
+            "synchronized",
+            "Mutual exclusion + visibility",
+            "Compound actions on shared state"
+          ],
+          [
+            "volatile",
+            "Visibility only",
+            "Single-writer flags, not count++"
+          ],
+          [
+            "Atomic*",
+            "Lock-free single-variable CAS",
+            "Counters, id generators"
+          ],
+          [
+            "ConcurrentHashMap",
+            "Per-bin locking + atomic compute methods",
+            "Registries, seat maps, rate-limit buckets"
+          ]
+        ]
+      }
+    ],
+    "topQuestions": [
+      {
+        "q": "Two users book the same seat at once; how do you prevent double booking?",
+        "a": "In process: ConcurrentHashMap.putIfAbsent, exactly one gets null. Add HELD state with expiry: FREE, HELD(user, until), BOOKED. Across servers: DB unique constraint or UPDATE ... WHERE status='FREE' and check affected rows."
+      },
+      {
+        "q": "synchronized vs volatile?",
+        "a": "synchronized is lock plus visibility so compound actions are atomic; volatile only guarantees latest-write visibility, fine for flags."
+      },
+      {
+        "q": "How do you make a class thread-safe?",
+        "a": "Avoid sharing, make shared things immutable, guard the rest with one consistent lock, use atomics and concurrent collections' atomic methods; identify invariants first."
+      },
+      {
+        "q": "What is deadlock and how to prevent it?",
+        "a": "Threads holding locks the others need. Prevent with a global lock order, fewer locks, tryLock with timeout, no foreign code under a lock.",
+        "followUps": [
+          "Detect in production? A thread dump (jstack) shows the lock cycle."
+        ]
+      },
+      {
+        "q": "Optimistic vs pessimistic locking?",
+        "a": "Pessimistic locks first, no conflicts but waiting; optimistic checks a version at commit and retries; optimistic for low contention and long think-times such as seat holds."
+      },
+      {
+        "q": "How do you answer 'is it thread-safe?'",
+        "a": "Name the shared mutable state, the compound action, and the guard; immutable values need nothing; move to per-key locking if contention shows."
+      }
+    ],
+    "memoryCue": "Shared + mutable + uncoordinated = race; fix by not sharing, not mutating, or making check-then-act atomic (putIfAbsent), and lock in a global order.",
+    "sheet": [
+      "Race = shared + mutable + uncoordinated; check-then-act must be one atomic step.",
+      "volatile is visibility only; synchronized or atomics for read-modify-write.",
+      "Default answer: immutable values + ConcurrentHashMap atomic ops (putIfAbsent, merge, compute).",
+      "Deadlock cure: lock in a global order (lower id first), release in reverse, or tryLock with timeout.",
+      "Across servers: DB unique constraint or conditional UPDATE; optimistic version check for low contention."
+    ]
+  }
+}

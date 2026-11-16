@@ -1,0 +1,112 @@
+{
+ "mustKnow": [
+  "Use cache-aside for reads, delete after commit plus a TTL for writes, and propagate invalidation as an event so every copy converges without treating the cache as the source of truth.",
+  "Targets: p99 under 20 ms on a hit and under 200 ms on a miss, 99.95% read availability, invalidation propagation p99 under 1 s, and losing the cache costs latency, never correctness.",
+  "Staleness budgets: catalog 60 s, stock 5 s, checkout price and balance 0 s; a 60 s TTL means an untouched key can be stale up to 60 s (about 30 s on average).",
+  "Sizing: 100k reads/s and 1k writes/s; 10M objects at ~2 KB is ~20 GB; a 95% hit ratio sends 5,000 reads/s to the DB and 99% only 1,000; one invalidation broadcast to 20 instances is ~20k messages/s.",
+  "Cache-aside: check cache, on a miss read the database, store with a TTL and return; it works with plain Redis, caches only what is read, and still serves if the cache is down.",
+  "Commit the database first, then delete (not update) the cache entry: concurrent writers can finish in reverse order and leave an older value cached, and deleting before commit lets a read repopulate the old value.",
+  "Write the state change and an outbox row in one transaction; a relay publishes to an invalidation bus and every instance deletes its local and shared copy, since a Redis delete alone leaves per-instance caches stale.",
+  "Every key keeps a TTL even with explicit invalidation, so a lost event is bounded staleness; retry failed deletes from the outbox relay.",
+  "Version keys (product:{id}:v{version}) so a late writer with an old version cannot clobber the current value.",
+  "Stampede protection: a short per-key refresh lock or single-flight, stale-while-revalidate for public responses, background refresh of popular keys, and 10% TTL jitter.",
+  "Hot keys: a very short-TTL local cache plus suffixed key copies (delete all on write); negative-cache not-found for 30 s and clear it on create.",
+  "Read-your-writes is per request: pin the writer to the primary briefly or wait for a version watermark."
+ ],
+ "traps": [
+  "Updating the cache before the database commit and calling the pair consistent.",
+  "Relying on invalidation alone with no TTL, so one lost event leaves data stale forever.",
+  "Caching user-specific data under a shared key or at the CDN.",
+  "Treating the cache as the source of truth.",
+  "Write-behind for payments or orders.",
+  "Invalidating only Redis and forgetting local caches on each instance."
+ ],
+ "compare": [
+  {
+   "title": "Write strategies",
+   "headers": [
+    "Strategy",
+    "Gain",
+    "Cost"
+   ],
+   "rows": [
+    [
+     "Delete on write",
+     "Avoids write-order race",
+     "Next read pays a miss"
+    ],
+    [
+     "Short TTL",
+     "Bounds staleness",
+     "More misses, DB load"
+    ],
+    [
+     "Write-through",
+     "Fresh for next read",
+     "Writes still wait on DB"
+    ],
+    [
+     "Write-behind",
+     "Fast writes, batching",
+     "Acknowledged writes can be lost"
+    ],
+    [
+     "Event invalidation",
+     "Reaches every cache",
+     "Queue lag, duplicates"
+    ]
+   ]
+  }
+ ],
+ "complexity": [
+  {
+   "op": "DB reads at 95% hit",
+   "value": "5,000/s",
+   "note": "99% hit ratio gives 1,000/s"
+  },
+  {
+   "op": "Cache footprint",
+   "value": "~20 GB",
+   "note": "10M objects at ~2 KB"
+  },
+  {
+   "op": "Invalidation fan-out",
+   "value": "~20k msgs/s",
+   "note": "1k writes/s x 20 instances"
+  }
+ ],
+ "topQuestions": [
+  {
+   "q": "Why delete instead of update the cache after a write?",
+   "a": "Concurrent writers can hit DB and cache in opposite orders and leave an old value; delete forces a reload of truth."
+  },
+  {
+   "q": "Delete before or after the commit?",
+   "a": "After; deleting before opens a window where a read repopulates the old value."
+  },
+  {
+   "q": "What if the cache delete fails?",
+   "a": "Retry from the outbox relay and rely on the TTL as a backstop, so the worst case is bounded staleness."
+  },
+  {
+   "q": "How do you give read-your-writes?",
+   "a": "Pin that user to the primary briefly or return a version watermark and wait for the cache or replica."
+  },
+  {
+   "q": "What is a stampede and how do you stop it?",
+   "a": "A hot key expires and all misses hit the DB; use a per-key lock or single-flight, stale serving and jitter."
+  },
+  {
+   "q": "When is write-behind acceptable?",
+   "a": "Only high-volume, low-value data with a durable pending buffer; never payments, orders or balances."
+  }
+ ],
+ "memoryCue": "DB commit + outbox row -> relay -> invalidation bus -> every instance deletes local and Redis copy; TTL is the backstop.",
+ "sheet": [
+  "Cache-aside reads; commit DB first, then delete the entry (never update).",
+  "Outbox plus invalidation bus reaches local caches too; every key keeps a TTL with jitter.",
+  "Stampede: single-flight or lock, stale-while-revalidate; hot key: local cache and suffixed copies.",
+  "Read-your-writes by pinning to primary or a version watermark.",
+  "Cache is derived data: rebuildable, never the source of truth."
+ ]
+}

@@ -1,0 +1,490 @@
+{
+  "id": "hld.questions.q-design-rate-limiter",
+  "subject": "hld",
+  "slug": "q-design-rate-limiter",
+  "title": "Design a Rate Limiter",
+  "summary": "Count requests per key in Redis with one atomic token-bucket script, keep versioned rules in a local policy cache, and pick fail-open or fail-closed per route so the limiter never becomes the outage.",
+  "group": "HLD Questions",
+  "order": 2001,
+  "difficulty": "intermediate",
+  "estMinutes": {
+    "learn": 11,
+    "revise": 2
+  },
+  "origin": "source",
+  "tags": [
+    "hld",
+    "questions",
+    "design",
+    "rate",
+    "limiter"
+  ],
+  "sources": [
+    {
+      "id": "site:hld/interview-course/questions/design-rate-limiter.html",
+      "title": "Design a Rate Limiter — Interview Answer",
+      "url": "https://bijit01012000.github.io/java-full-course-notes/hld/interview-course/questions/design-rate-limiter.html"
+    }
+  ],
+  "related": [],
+  "learn": [
+    {
+      "type": "callout",
+      "variant": "note",
+      "title": "One-line answer",
+      "md": "Count requests per key in Redis with one atomic token-bucket script, keep versioned rules in a local policy cache, and pick fail-open or fail-closed per route so the limiter never becomes the outage.",
+      "sources": [
+        "site:hld/interview-course/questions/design-rate-limiter.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Requirements",
+      "id": "requirements",
+      "sources": [
+        "site:hld/interview-course/questions/design-rate-limiter.html"
+      ]
+    },
+    {
+      "type": "compare",
+      "items": [
+        {
+          "label": "Functional",
+          "md": "- Enforce limits per API key, user, IP, tenant, and route, with different limits per plan or endpoint.\n- Support sustained rate plus a short burst allowance, for example 100 requests per minute with a burst of 20.\n- Return HTTP 429 with Retry-After and rate-limit headers (limit, remaining, reset) on rejection.\n- Allow operators to create, update, and disable rules without redeploying the gateway.\n- Expose current usage per key and aggregate allow/deny metrics for dashboards.\n- Choose a failure mode per route: fail-open for browsing, fail-closed for login, payments, and expensive writes."
+        },
+        {
+          "label": "Non-functional",
+          "md": "- Add no more than a few milliseconds at p99 to every request; the limiter is on the hot path.\n- Stay available and correct enough during a Redis node or zone failure, without a global stop-the-world.\n- Scale horizontally with the gateway fleet and support at least 100k checks per second at peak.\n- Rule changes propagate within a few seconds and are versioned so a bad rule can be rolled back.\n- Never let one hot tenant or key consume the capacity of the whole limiter cluster."
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/questions/design-rate-limiter.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Assume 100k rate-limit checks per second at peak and 20M active keys across users, keys, IPs, and tenants.\n- One token-bucket hash per active key; at roughly 100 bytes plus Redis overhead, 20M keys is a few GB, which fits a small Redis cluster.\n- Each check is one Redis round trip plus one Lua script, so the limiter's own capacity is bounded by Redis ops and network latency.\n- Keep counters only as long as the longest window plus a safety margin; a 1-day window needs a 25-hour TTL, not permanent storage.\n- Budget roughly 2-3 limiter checks per user request when both a global tenant limit and a per-route limit apply.",
+      "sources": [
+        "site:hld/interview-course/questions/design-rate-limiter.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Key entities",
+      "id": "entities",
+      "sources": [
+        "site:hld/interview-course/questions/design-rate-limiter.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- **Rule**: rule_id, scope (global/user/api_key/ip/tenant), route_pattern, limit, window_seconds, burst, algorithm, fail_mode, enabled, version\n- **Bucket**: key (rule_id + scope value), tokens, last_refill_ms, window_start, count, ttl\n- **ClientIdentity**: api_key_id, user_id, tenant_id, plan, ip, region\n- **LimitEvent**: key, rule_id, allowed, remaining, reset_at, latency_ms, sampled_at",
+      "sources": [
+        "site:hld/interview-course/questions/design-rate-limiter.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "API design",
+      "id": "api",
+      "sources": [
+        "site:hld/interview-course/questions/design-rate-limiter.html"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Method",
+        "Path",
+        "Purpose"
+      ],
+      "rows": [
+        [
+          "`POST`",
+          "`/v1/check`",
+          "Internal endpoint used by gateway middleware: evaluate one key against the matching rules and return allow/deny plus headers."
+        ],
+        [
+          "`GET`",
+          "`/v1/usage/{key}`",
+          "Return current consumption, limit, and reset time for a key so support and customers can debug throttling."
+        ],
+        [
+          "`POST`",
+          "`/admin/rules`",
+          "Create a rule with scope, route, limit, window, burst, and failure mode."
+        ],
+        [
+          "`PUT`",
+          "`/admin/rules/{rule_id}`",
+          "Update an existing rule and bump its version so caches invalidate deterministically."
+        ],
+        [
+          "`GET`",
+          "`/admin/rules`",
+          "List and filter rules by scope, route, or tenant for review and rollback."
+        ]
+      ],
+      "sources": [
+        "site:hld/interview-course/questions/design-rate-limiter.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Data modelling",
+      "id": "model",
+      "sources": [
+        "site:hld/interview-course/questions/design-rate-limiter.html"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Decision",
+        "Choice",
+        "Why"
+      ],
+      "rows": [
+        [
+          "Counter storage",
+          "Redis hash per key, mutated by a Lua script that refills and consumes in one atomic step.",
+          "The read-modify-write must not race; a single script avoids lost updates and extra round trips, and Redis gives sub-millisecond local latency and TTL for free."
+        ],
+        [
+          "Key layout",
+          "rl:rule_id:scope:value, for example rl:r123:api_key:abc, with no Redis hash tag, so different tenants and rules spread across cluster slots.",
+          "Each check touches one key, so cross-slot scripts are not needed; forcing related keys onto one slot would concentrate load and create a hot node."
+        ],
+        [
+          "Rule storage",
+          "Rules in a small SQL table as the source of truth, replicated to an in-process policy cache keyed by route and scope.",
+          "The check path should not query a database; a versioned cache makes rule evaluation local while a pub/sub invalidation keeps it fresh within seconds."
+        ],
+        [
+          "Algorithm",
+          "Token bucket for most routes, with a fixed-window counter only for coarse daily quotas.",
+          "Token bucket allows a controlled burst and enforces a smooth sustained rate, while daily quotas are cheaper and more intuitive as a window counter."
+        ],
+        [
+          "Failure fallback",
+          "Per-instance in-memory token bucket with conservative limits when Redis is unreachable, plus a circuit breaker.",
+          "It keeps low-risk traffic flowing and bounds over-admission, but the local state is approximate and must never be the only enforcement for money-moving routes."
+        ],
+        [
+          "Observability",
+          "Emit counters and sampled decision events asynchronously; never write an audit row synchronously per check.",
+          "A synchronous log write would multiply latency and couple availability to the metrics pipeline; sampling is enough to see deny rates and hot keys."
+        ]
+      ],
+      "sources": [
+        "site:hld/interview-course/questions/design-rate-limiter.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Architecture",
+      "id": "architecture",
+      "sources": [
+        "site:hld/interview-course/questions/design-rate-limiter.html"
+      ]
+    },
+    {
+      "type": "code",
+      "lang": "mermaid",
+      "code": "flowchart LR\n  C[📱 Client] --> G[🛡️ API Gateway]\n  G --> R[⚙️ Limiter Middleware]\n  R -->|load rules| P[📋 Policy Cache]\n  P --> D[(🗄️ Rule DB)]\n  R -->|atomic Lua check| B[⚡ Redis Bucket Cluster]\n  B -->|allow or deny| G\n  R -.->|Redis down| F[🧮 Local Fallback Bucket]\n  R --> M[📊 Metrics Pipeline]\n  M --> A[📈 Dashboards and Alerts]\n  classDef client fill:#e8efff,stroke:#4d74dc,color:#17211f;\n  classDef edge fill:#e2f4ef,stroke:#0f766e,color:#17211f;\n  classDef svc fill:#f0e9ff,stroke:#7c55c9,color:#17211f;\n  classDef store fill:#fff2d6,stroke:#c07a12,color:#17211f;\n  classDef obs fill:#ffe8ec,stroke:#c23a57,color:#17211f;\n  class C client;\n  class G,R edge;\n  class P,F,B,D svc;\n  class M,A obs;",
+      "caption": "The gateway asks a local policy cache for the matching rule, then makes one atomic token-bucket call to Redis; a local bucket and metrics pipeline keep the check path alive when Redis or the rule store is unhealthy.",
+      "sources": [
+        "site:hld/interview-course/questions/design-rate-limiter.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Run the check as gateway middleware or a sidecar so every request passes through it before touching application code; a separate network hop per service is easy to forget and bypass.\n- Load the matching rule from an in-process cache keyed by route and identity type; rebuild the cache on a version change delivered by pub/sub, not on every request.\n- Execute refill and consume in one Lua script. Read the clock inside Redis, not in the application, so multiple gateway hosts do not disagree about elapsed time.\n- Use token bucket state of tokens and last_refill_ms; on each check add elapsed time times the refill rate, cap at burst, and subtract one only if a token is available.\n- Set a TTL of window plus a safety margin on every key so idle keys disappear; otherwise memory grows with every IP that ever made a request.\n- Put a circuit breaker around Redis with a short timeout. When it opens, switch to the local fallback for routes marked fail-open and reject fail-closed routes immediately with 503, not 429.\n- Apply multiple rules in a defined order: global tenant limit first, then per-user or per-key, then per-route cost. Deny on the first failure and report which rule fired.",
+      "sources": [
+        "site:hld/interview-course/questions/design-rate-limiter.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Optimisation & trade-offs",
+      "id": "tradeoffs",
+      "sources": [
+        "site:hld/interview-course/questions/design-rate-limiter.html"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Decision",
+        "Gain",
+        "Cost / risk"
+      ],
+      "rows": [
+        [
+          "Token bucket",
+          "Allows a controlled burst and enforces a smooth long-run rate with only two numbers of state per key.",
+          "A key can spend its whole burst instantly, so downstream capacity must tolerate that spike; the bucket is not a strict per-second guarantee."
+        ],
+        [
+          "Central Redis counters",
+          "One shared view across all gateway instances, so limits are accurate no matter which node serves the request.",
+          "Every check pays a network round trip and Redis becomes a critical dependency; a hot key or cluster outage affects the whole fleet."
+        ],
+        [
+          "Local-only counters",
+          "No network hop and no shared failure domain, so the limiter is extremely fast and available.",
+          "Each instance enforces its own limit, so the effective global limit is the per-instance limit times the fleet size and drifts as instances scale."
+        ],
+        [
+          "Fail-open for low-risk routes",
+          "Browsing and read traffic keep working when the limiter is down, which protects the user experience.",
+          "A misbehaving client can overrun limits during the outage and pressure downstream services exactly when they are already fragile."
+        ],
+        [
+          "Fail-closed for sensitive routes",
+          "Login, payment, and expensive write paths cannot be abused when the limiter cannot make a decision.",
+          "A limiter outage becomes a product outage for those flows; it needs a very high availability target and a tested manual override."
+        ],
+        [
+          "Sliding-window counter",
+          "Smoother than a fixed window and much cheaper than storing every request timestamp.",
+          "It is an approximation that can still allow a small burst at the boundary, and it needs two counters and a weighted calculation."
+        ],
+        [
+          "Gateway middleware",
+          "One enforcement point that covers every route and cannot be bypassed by a forgotten service call.",
+          "The gateway team owns policy plumbing, custom per-route logic is harder, and a gateway incident now affects all rate limiting."
+        ]
+      ],
+      "sources": [
+        "site:hld/interview-course/questions/design-rate-limiter.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Keep rule evaluation local and versioned so the common path is a map lookup plus one Redis call.\n- Cache the parsed rule per route in the gateway worker; avoid regex evaluation on every request.\n- Batch or pipeline limit checks when one request must satisfy several rules, rather than making one round trip per rule.\n- Use Redis Cluster so counters spread across nodes; each check touches one key, and a hot tenant can be split into several counter keys if one node saturates.\n- Return Retry-After based on the actual refill time, and add jitter guidance so clients do not retry in lockstep.\n- Sample decision logs at a low rate and aggregate per-rule allow/deny counts; do not log every allowed request.\n- Pre-warm policy caches and Redis connections before a known traffic spike, and load-test the limiter at the target peak rather than at average traffic.\n- Separate cheap request-count limits from expensive-operation quotas so a costly endpoint cannot be hammered within a generous request limit.",
+      "sources": [
+        "site:hld/interview-course/questions/design-rate-limiter.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Follow-ups — one-line answers",
+      "id": "followups",
+      "sources": [
+        "site:hld/interview-course/questions/design-rate-limiter.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**What happens if Redis is down?** The circuit breaker opens, low-risk routes fall back to a conservative per-instance token bucket, and money-moving routes fail closed with 503 until Redis recovers.",
+      "sources": [
+        "site:hld/interview-course/questions/design-rate-limiter.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**Why use a Lua script instead of GET then SET?** GET then SET has a race where two gateway hosts both read the same token count and both allow, so the refill and consume must be one atomic operation.",
+      "sources": [
+        "site:hld/interview-course/questions/design-rate-limiter.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**Why token bucket instead of fixed window?** A fixed window lets a client send two full quotas around the boundary, while token bucket smooths the rate and still permits a bounded burst.",
+      "sources": [
+        "site:hld/interview-course/questions/design-rate-limiter.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**How do you enforce a global limit across regions?** Enforce a regional share locally and reconcile a global counter asynchronously, or lease a block of quota from a central store so each region can spend without a cross-region call per request.",
+      "sources": [
+        "site:hld/interview-course/questions/design-rate-limiter.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**How do you handle a hot tenant key?** Split its counter into N sub-keys, sum them for reads, and cap the tenant at the gateway so one key cannot saturate a single Redis node.",
+      "sources": [
+        "site:hld/interview-course/questions/design-rate-limiter.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**How do rule updates reach all gateways quickly?** Write the rule with a new version, publish an invalidation event, and have each gateway reload the full rule set or the changed route within a few seconds.",
+      "sources": [
+        "site:hld/interview-course/questions/design-rate-limiter.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**What do you return to a throttled client?** HTTP 429 with Retry-After, the applicable limit, remaining quota, and reset time, so well-behaved clients can back off instead of retrying immediately.",
+      "sources": [
+        "site:hld/interview-course/questions/design-rate-limiter.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**Can the check and the request race?** Yes, because the token is consumed before the work finishes; for expensive operations use a reservation that is released on failure, or accept a small over-admission and enforce a concurrency limit separately.",
+      "sources": [
+        "site:hld/interview-course/questions/design-rate-limiter.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**How do you avoid clock skew affecting refill?** Use Redis server time inside the Lua script and a monotonic elapsed calculation, never the application host clock.",
+      "sources": [
+        "site:hld/interview-course/questions/design-rate-limiter.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**How would you test it?** Unit-test boundary cases for each algorithm, load-test at the target peak, and run chaos tests that kill Redis and confirm the intended fail-open or fail-closed behavior.",
+      "sources": [
+        "site:hld/interview-course/questions/design-rate-limiter.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**Should limits be per request or per unit of work?** Charge weighted cost per endpoint, so a cheap read costs one token and an expensive export costs many, otherwise clients can bypass the intent of the limit with one heavy call.",
+      "sources": [
+        "site:hld/interview-course/questions/design-rate-limiter.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Traps",
+      "id": "traps",
+      "sources": [
+        "site:hld/interview-course/questions/design-rate-limiter.html"
+      ]
+    },
+    {
+      "type": "callout",
+      "variant": "mistake",
+      "title": "Traps",
+      "md": "- Using a read-then-write check without an atomic operation, which allows two gateway instances to admit the same last token.\n- Forgetting TTLs on counter keys, so Redis memory grows with every IP and one-off API key forever.\n- Making the limiter a synchronous database call, which turns a protection mechanism into the slowest and most fragile part of the request path.\n- Enforcing only at the public edge and leaving internal service-to-service calls unlimited, so a retry storm inside the network is never throttled.\n- Choosing fail-open globally, including for payments, or fail-closed globally, including for read-only browsing, instead of deciding per route.\n- Reporting a limit in headers that does not match the rule actually enforced, which makes client backoff behavior wrong and support tickets noisy.",
+      "sources": [
+        "site:hld/interview-course/questions/design-rate-limiter.html"
+      ]
+    }
+  ],
+  "questions": [],
+  "revise": {
+    "mustKnow": [
+      "Count requests per key in Redis with one atomic token-bucket Lua script, keep versioned rules in a local policy cache, and pick fail-open or fail-closed per route so the limiter never becomes the outage.",
+      "Requirements: per API key, user, IP, tenant and route limits with sustained rate plus burst (e.g. 100/min, burst 20), HTTP 429 with Retry-After and limit/remaining/reset headers, and rule changes without redeploys.",
+      "Non-functional targets: add only a few ms at p99, at least 100k checks/s at peak, rule changes propagate in seconds with versioning, and no hot tenant can consume the whole cluster.",
+      "Scale: about 100k checks/s and 20M active keys; one hash per key at ~100 bytes is a few GB, fitting a small Redis cluster, and each check is one Redis round trip plus one Lua script.",
+      "Entities: Rule (scope, route_pattern, limit, window, burst, algorithm, fail_mode, version), Bucket (tokens, last_refill_ms, ttl), ClientIdentity, LimitEvent; rules live in SQL as source of truth.",
+      "Run the check as gateway middleware so every request passes it; load the matching rule from an in-process cache refreshed by pub/sub version invalidation, not per request.",
+      "Refill and consume in one Lua script that reads the clock inside Redis: add elapsed time times refill rate, cap at burst, subtract a token only if available; this avoids the GET-then-SET race and host clock skew.",
+      "Key layout rl:rule_id:scope:value with no hash tag spreads load across cluster slots; set TTL of window plus a safety margin (a 1-day window needs 25 hours) so idle keys vanish.",
+      "Token bucket allows a controlled burst with two numbers of state but a key can spend its whole burst at once; fixed windows allow two full quotas around a boundary; sliding-window counters are cheaper approximations.",
+      "If Redis is down, a circuit breaker opens: fail-open routes use a conservative per-instance local bucket, while login, payments and expensive writes fail closed with 503 (not 429).",
+      "Apply rules in order (global tenant, then per-user or per-key, then per-route cost), deny on first failure and report which rule fired; charge weighted cost so an expensive export costs many tokens.",
+      "Handle hot tenants by splitting a counter into N sub-keys, enforce regional shares or leased quota blocks for global limits, and sample decision logs asynchronously instead of writing audit rows per check."
+    ],
+    "traps": [
+      "Read-then-write without an atomic operation lets two gateways admit the same last token.",
+      "No TTL on counter keys, so Redis memory grows with every IP and one-off key.",
+      "A synchronous database call in the limiter makes protection the slowest, most fragile part of the path.",
+      "Enforcing only at the public edge while internal calls stay unlimited.",
+      "Global fail-open (even for payments) or global fail-closed (even for browsing) instead of deciding per route.",
+      "Headers that do not match the rule actually enforced."
+    ],
+    "compare": [
+      {
+        "title": "Counting placement",
+        "headers": [
+          "Option",
+          "Gain",
+          "Cost"
+        ],
+        "rows": [
+          [
+            "Central Redis",
+            "Accurate shared view",
+            "Round trip, critical dependency"
+          ],
+          [
+            "Local-only",
+            "No hop, no shared failure",
+            "Global limit drifts with fleet size"
+          ],
+          [
+            "Fail-open",
+            "Browsing keeps working",
+            "Abuse during outage"
+          ],
+          [
+            "Fail-closed",
+            "Sensitive routes protected",
+            "Limiter outage is product outage"
+          ]
+        ]
+      }
+    ],
+    "complexity": [
+      {
+        "op": "Peak checks",
+        "value": "100k/s",
+        "note": "2-3 checks per user request with global + route limits"
+      },
+      {
+        "op": "Active keys",
+        "value": "20M",
+        "note": "~100 B each, a few GB in Redis"
+      },
+      {
+        "op": "Key TTL",
+        "value": "window + margin",
+        "note": "1-day window needs 25 h"
+      }
+    ],
+    "topQuestions": [
+      {
+        "q": "What happens if Redis is down?",
+        "a": "Breaker opens: low-risk routes use a per-instance token bucket, money-moving routes fail closed with 503."
+      },
+      {
+        "q": "Why a Lua script instead of GET then SET?",
+        "a": "The read-modify-write must be atomic or two gateways both read the same tokens and both allow."
+      },
+      {
+        "q": "Why token bucket over fixed window?",
+        "a": "Fixed windows allow two full quotas around the boundary; token bucket smooths the rate with a bounded burst."
+      },
+      {
+        "q": "How do you enforce a global limit across regions?",
+        "a": "Enforce a regional share locally and reconcile asynchronously, or lease quota blocks from a central store."
+      },
+      {
+        "q": "How do you handle a hot tenant key?",
+        "a": "Split its counter into N sub-keys, sum on read, and cap the tenant at the gateway."
+      },
+      {
+        "q": "What do you return to a throttled client?",
+        "a": "HTTP 429 with Retry-After, limit, remaining and reset so clients back off."
+      }
+    ],
+    "memoryCue": "Gateway middleware -> local policy cache -> one atomic Lua token-bucket call in Redis -> allow/deny (+headers); Redis down -> breaker -> per-route fail-open or fail-closed.",
+    "sheet": [
+      "Atomic Redis Lua token bucket; Redis clock, not app clock.",
+      "Rules in SQL, cached locally, invalidated by versioned pub/sub.",
+      "Fail-open for browsing, fail-closed (503) for login, payments, expensive writes.",
+      "TTL = window + margin on every key; split hot tenant keys into sub-keys.",
+      "Return 429 with Retry-After and rate-limit headers."
+    ]
+  },
+  "subgroup": "Full System Designs"
+}

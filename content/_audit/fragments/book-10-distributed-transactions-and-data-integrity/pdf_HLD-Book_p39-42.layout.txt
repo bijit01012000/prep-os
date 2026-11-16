@@ -1,0 +1,210 @@
+PA R T 1 · C H A P T E R 1 0
+
+
+Distributed transactions and data integrity
+   How to keep multi-service operations correct — 2PC and why it’s avoided, sagas with compensations (orchestrated
+   and choreographed), the outbox pattern and CDC, idempotency end to end, deduplication, ledgers and
+   reconciliation.
+
+
+   WHY INTERVIEWERS ASK THIS
+
+   Every design that moves money, inventory or seats across services hits this. The probe is always some version of
+   “payment succeeded but the order service crashed — now what?”
+
+
+
+1. The problem
+A business operation spans services with separate databases (order, payment, inventory). There’s no shared ACID
+transaction, networks fail between steps, and messages can be duplicated or delayed. Goal: never end in an
+invalid state, or detect and repair it.
+
+
+2. Two-phase commit (2PC)
+
+
+                                        Coordinator                      OrderDB          PaymentDB
+
+
+                                                      1. PREPARE
+
+                                                                    2. PREPARE
+
+                                                   3. YES (locks held)
+
+                                                                 4. YES (locks held)
+
+                                                      5. COMMIT
+
+                                                                    6. COMMIT
+
+
+
+
+                               2PC: prepare everywhere, then commit everywhere — participants block in between.
+
+
+
+Pros                             Cons
+
+Atomic across resources          Blocking: if the coordinator dies after PREPARE, participants hold locks and wait (in-doubt
+                                 transactions)
+
+Strong consistency               Latency of two round trips with locks held; availability = product of participants
+
+Supported by XA                  Not supported by most NoSQL stores, queues, or third-party APIs
+databases
+
+
+Used inside single systems (distributed SQL like Spanner uses 2PC over Paxos groups); avoided across
+microservices.
+
+
+3. Sagas
+A saga is a sequence of local transactions; each step has a compensating action that semantically undoes it.
+Consistency is eventual; intermediate states are visible (so model them: PENDING , RESERVED ).
+Step       Action                                            Compensation
+
+1          Create order PENDING                              Mark order CANCELLED
+
+2          Reserve inventory                                 Release reservation
+
+3          Charge payment                                    Refund
+
+4          Confirm order CONFIRMED                           — (pivot: after this, only forward recovery)
+
+
+            Orchestration                                                                           Choreography
+
+Control     Central orchestrator (state machine) sends commands, handles replies/                   Services react to each other’s
+            timeouts                                                                                events
+
+Visibility One place shows saga state                                                               Flow spread across services
+
+Coupling Services coupled to orchestrator’s API                                                     Coupled via event contracts
+
+Best for    Multi-step, branching, compensations (checkout, travel booking)                         Short, simple flows
+
+Tools       Temporal, Camunda, Step Functions, custom state table                                   Kafka events
+
+
+Design rules: each step and compensation is idempotent and retryable; compensations can’t fail permanently
+(retry until done, alert humans); handle timeouts (unknown outcomes → query, don’t assume); use semantic locks
+(e.g. RESERVED status) to stop other operations from using half-done data.
+
+
+4. Outbox pattern and CDC
+Dual-write problem: db.save(order); kafka.publish(OrderPlaced) — a crash between them leaves DB and
+events inconsistent; publish-then-save has the opposite problem.
+
+
+
+
+           Order service            1. one transaction             Orders DB
+                                                                (orders + outbox
+                                   2. read new outbox                tables)
+                                          rows
+
+
+
+          Relay / CDC
+        (Debezium reads                                                                       4. at-least-once        Consumers
+                                        3. publish
+             WAL)                                                      Kafka
+                                                                                                                     (idempotent)
+
+                            Outbox: the event row commits atomically with the business row; a relay publishes it.
+
+
+
+    • Relay polls the outbox table or CDC tails the database’s replication log (Debezium) → publishes → marks sent.
+     At-least-once → consumers dedupe by event id.
+    • Inbox pattern on the consumer side: record processed message ids in the same transaction as the effect.
+    • CDC also powers cache invalidation, search indexing and analytics without touching app code.
+
+
+5. Idempotency end to end
+Layer                 Technique
+
+Client → API           Idempotency-Key header; server table (key PK, request_hash, status, response) ; repeats return
+                      stored response; same key + different payload → 422
+
+Service → third       Pass a stable reference/idempotency key (PSPs, SMS vendors accept them)
+party
+Layer              Technique
+
+Consumer           Processed-ids table with unique constraint; upserts; state machines that ignore repeated transitions
+
+Natural             SET status = 'PAID' rather than balance = balance - x ; PUT instead of POST
+idempotency
+
+
+Concurrency detail: two simultaneous requests with the same key → insert the key row first
+( INSERT … ON CONFLICT DO NOTHING ); the loser sees IN_PROGRESS and returns 409/waits.
+
+
+6. Ledgers and reconciliation
+ • Double-entry ledger: each transfer writes balanced debit and credit entries, append-only; balances are sums
+   (or materialised with versioned updates). Corrections are new entries, never edits.
+ • Reconciliation: periodic jobs compare internal records with external truth (PSP settlement files, bank
+   statements, inventory counts) and raise discrepancies. It’s the safety net for every edge case the design
+   missed.
+
+
+7. Interviewer probes
+
+   INTERVIEWER   Payment succeeded, but the order service crashed before marking the order paid. What now?
+
+   YO U
+
+   The payment service records the success and publishes PaymentSucceeded through an outbox, so the event isn’t
+   lost even if it crashes too. The order service consumes it idempotently when it comes back and moves the order
+   to PAID. The saga orchestrator also has timeouts: an order stuck in PAYMENT_PENDING triggers a status query to
+   the payment service, and if payment really succeeded it completes the order, otherwise it cancels and
+   compensates. Nightly reconciliation against the PSP’s settlement report catches anything left over.
+
+
+
+   INTERVIEWER   Why not use two-phase commit across your microservices?
+
+   YO U
+
+   2PC holds locks across all participants until the coordinator decides, so a slow or failed coordinator blocks
+   everyone — in-doubt transactions with rows locked. It also needs every participant to support the protocol, which
+   queues, NoSQL stores and third-party APIs like payment providers don’t. Availability becomes the product of all
+   participants. Sagas trade atomic isolation for availability: local transactions, explicit intermediate states and
+   compensations, which fits services that own their data.
+
+
+
+   INTERVIEWER   Design the checkout saga. Orchestration or choreography?
+
+   YO U
+
+   Orchestration, because checkout has several steps, branches and compensations that I want visible in one place.
+   The orchestrator persists a saga state machine: create order pending, reserve inventory, charge payment, confirm
+   order. If payment fails, it releases the reservation and cancels the order; if inventory fails, it cancels before
+   charging. Every command carries the saga id as an idempotency key, every step has a timeout with a status
+   query, and compensations are retried until they succeed. Choreography is fine for simple two-step reactions but
+   becomes hard to follow beyond that.
+INTERVIEWER   How do you publish an event reliably when you update your database?
+
+YO U
+
+With the transactional outbox: in the same local transaction that changes the business tables, I insert an event row
+into an outbox table. A separate relay — a poller or a CDC connector like Debezium reading the write-ahead log —
+publishes outbox rows to Kafka and marks them sent, retrying until it succeeds. So the event exists if and only if
+the change committed. Delivery is at-least-once, so consumers deduplicate by event id.
+
+
+
+INTERVIEWER   How do you implement an idempotent API when two identical requests arrive at the same time?
+
+YO U
+
+The first thing the handler does is try to insert the idempotency key with status IN_PROGRESS using an insert-if-
+absent under a unique constraint. Exactly one request wins and does the work, then stores the response and
+marks it COMPLETED in the same transaction as the side effect where possible. The other request sees the
+existing row: if it’s completed it gets the stored response, if it’s still in progress it gets a 409 or polls briefly. If the
+payload differs from the stored request hash, it’s rejected as a misuse of the key.
+

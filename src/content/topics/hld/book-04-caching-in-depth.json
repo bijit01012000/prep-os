@@ -1,0 +1,538 @@
+{
+  "id": "hld.book.04-caching-in-depth",
+  "subject": "hld",
+  "slug": "book-04-caching-in-depth",
+  "title": "Caching in depth",
+  "summary": "Where to cache, the read and write strategies with their exact sequences and race conditions, eviction and sizing, invalidation, the failure modes (stampede, penetration, hot keys, avalanche), and Redis internals interviewers probe.",
+  "group": "HLD Fundamentals",
+  "order": 151,
+  "difficulty": "core",
+  "estMinutes": {
+    "learn": 9,
+    "revise": 2
+  },
+  "origin": "source",
+  "tags": [
+    "hld",
+    "book",
+    "part-1"
+  ],
+  "sources": [
+    {
+      "id": "pdf:HLD-Book#p16-19",
+      "title": "HLD Interview Book — Part 1 · Chapter 4 Caching in depth (pp.16–19)"
+    }
+  ],
+  "related": [],
+  "learn": [
+    {
+      "type": "callout",
+      "variant": "note",
+      "title": "Part 1 · Chapter 4",
+      "md": "Where to cache, the read and write strategies with their exact sequences and race conditions, eviction and sizing, invalidation, the failure modes (stampede, penetration, hot keys, avalanche), and Redis internals interviewers probe.",
+      "sources": [
+        "pdf:HLD-Book#p16"
+      ]
+    },
+    {
+      "type": "callout",
+      "variant": "interview",
+      "title": "Why interviewers ask this",
+      "md": "Nearly every design is read-heavy somewhere, and “add a cache” is the first scaling move. The deep dive is never “use Redis”; it’s *what* you cache, *how it stays correct*, *what happens on a miss storm*, and *how big it is*.",
+      "sources": [
+        "pdf:HLD-Book#p16"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "1. Cache layers",
+      "id": "1-cache-layers",
+      "sources": [
+        "pdf:HLD-Book#p16"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Layer",
+        "What it holds",
+        "Invalidation",
+        "Notes"
+      ],
+      "rows": [
+        [
+          "Client (browser/app)",
+          "Static files, API responses ( `Cache-Control` , `ETag` )",
+          "TTL, versioned URLs",
+          "Free, but you lose control"
+        ],
+        [
+          "CDN edge",
+          "Media, JS/CSS, public API responses",
+          "TTL, purge API, versioned URLs",
+          "Offloads bandwidth; global latency"
+        ],
+        [
+          "Gateway / reverse proxy",
+          "Whole responses",
+          "TTL",
+          "Micro-caching (1–5 s) absorbs spikes"
+        ],
+        [
+          "In-process (Caffeine, Guava)",
+          "Tiny hot sets, config",
+          "TTL; per-instance",
+          "Fastest (ns); inconsistent between instances"
+        ],
+        [
+          "Distributed (Redis/Memcached)",
+          "Objects, sessions, counters, rankings",
+          "TTL + explicit delete",
+          "Shared; ~0.5 ms; the default"
+        ],
+        [
+          "Database buffer pool",
+          "Pages",
+          "Automatic",
+          "Not something you design, but it’s why “hot” DB data is fast"
+        ]
+      ],
+      "sources": [
+        "pdf:HLD-Book#p16"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "2. Read strategies",
+      "id": "2-read-strategies",
+      "sources": [
+        "pdf:HLD-Book#p16"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**Cache-aside (lazy loading)** — the default:",
+      "sources": [
+        "pdf:HLD-Book#p16"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**Diagram** (labels as drawn): App · Redis · DB · 1. GET user:42 · 2. miss · 3. SELECT … WHERE id = 42 · 4. row · 5. SET user:42 (TTL 10 min)\n\n*Cache-aside read: the application fills the cache on a miss.*",
+      "sources": [
+        "pdf:HLD-Book#p16"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**Read-through:** the cache library/proxy loads from the DB itself on a miss (same behaviour, less app code). **Refresh-ahead:** reload popular keys shortly before they expire to avoid miss spikes.",
+      "sources": [
+        "pdf:HLD-Book#p16"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "3. Write strategies",
+      "id": "3-write-strategies",
+      "sources": [
+        "pdf:HLD-Book#p17"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Strategy",
+        "Sequence",
+        "Consistency",
+        "Write latency",
+        "Risk",
+        "Use for"
+      ],
+      "rows": [
+        [
+          "Write DB, then delete cache (cache-aside writes)",
+          "update DB → `DEL key`",
+          "Bounded staleness",
+          "Normal",
+          "Small race (below)",
+          "Most entities"
+        ],
+        [
+          "Write-through",
+          "write cache + DB synchronously",
+          "Fresh",
+          "Higher",
+          "Caches cold data",
+          "Read-after-write critical, small sets"
+        ],
+        [
+          "Write-back / write-behind",
+          "write cache → async batch to DB",
+          "Fresh in cache",
+          "Lowest",
+          "**Data loss** if cache dies before flush",
+          "Counters, likes, metrics"
+        ],
+        [
+          "Write-around",
+          "write DB only; cache filled on later read",
+          "Fresh after first miss",
+          "Normal",
+          "First read misses",
+          "Write-once, read-rarely data"
+        ]
+      ],
+      "sources": [
+        "pdf:HLD-Book#p17"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**Why delete instead of update the cache?** Two concurrent writers: W1 updates DB to v1, W2 updates DB to v2, then W2 sets cache=v2, then W1 sets cache=v1 → cache holds stale v1 indefinitely. Deleting avoids the out-of-order overwrite.\n\n**The remaining race:** reader R misses, reads old v1 from DB; writer W updates DB to v2 and deletes the key; R then sets cache=v1 (stale). Mitigations: short TTLs (bound the damage), **delayed double delete** (delete again ~1 s later), versioned values (only set if version newer), or invalidate from the DB’s change stream (CDC) so deletes follow commit order.",
+      "sources": [
+        "pdf:HLD-Book#p17"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "4. Sizing, eviction, TTL",
+      "id": "4-sizing-eviction-ttl",
+      "sources": [
+        "pdf:HLD-Book#p17"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- **Size:** working set ≈ hot 20% of daily read data; check hit ratio target (90–99%). Redis memory ≈ (key + value + ~50–100 B overhead) × items.\n- **Eviction:** LRU (default; Redis uses approximated LRU), LFU (stable popularity), TTL-based. Set Redis `maxmemory-policy` deliberately ( `allkeys-lru` for pure caches).\n- **TTL with jitter:**`TTL = base ± random(10%)` so keys created together don’t expire together.\n- **Negative caching:** cache “not found” briefly.",
+      "sources": [
+        "pdf:HLD-Book#p17"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "5. Failure modes and fixes",
+      "id": "5-failure-modes-and-fixes",
+      "sources": [
+        "pdf:HLD-Book#p17"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Failure",
+        "What happens",
+        "Fixes"
+      ],
+      "rows": [
+        [
+          "Stampede / thundering herd",
+          "Hot key expires → thousands of concurrent misses → DB overload",
+          "**Request coalescing / single-flight** (one loader, others wait), a short mutex key ( `SET lock NX PX` ), serve-stale-while-revalidate, refresh-ahead, TTL jitter"
+        ],
+        [
+          "Penetration",
+          "Requests for non-existent keys always miss",
+          "Negative caching; **Bloom filter** of existing ids; input validation; rate limits"
+        ],
+        [
+          "Hot key",
+          "One key’s traffic exceeds one node",
+          "Local in-process cache tier, key replication ( `k#1..k#N` random read), CDN for public data, split write counters"
+        ],
+        [
+          "Avalanche",
+          "Many keys expire together or a cache node dies → DB flood",
+          "TTL jitter, cache cluster with replicas, warm-up before cut-over, circuit breaker / load shedding in front of DB"
+        ],
+        [
+          "Big keys",
+          "A single huge value (MB list) blocks Redis, network spikes",
+          "Split into pages/hashes; cap sizes"
+        ]
+      ],
+      "sources": [
+        "pdf:HLD-Book#p17"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "6. Redis internals worth knowing",
+      "id": "6-redis-internals-worth-knowing",
+      "sources": [
+        "pdf:HLD-Book#p18"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Topic",
+        "Fact"
+      ],
+      "rows": [
+        [
+          "Execution",
+          "Single-threaded command execution (I/O threads optional) → each command atomic; one slow command ( `KEYS *` , huge `LRANGE` ) blocks everyone"
+        ],
+        [
+          "Data types",
+          "Strings, hashes, lists, sets, **sorted sets** (leaderboards, time-ordered feeds), streams, HyperLogLog, bitmaps, geo"
+        ],
+        [
+          "Atomic multi-step",
+          "**Lua scripts** or `MULTI/EXEC` transactions"
+        ],
+        [
+          "Persistence",
+          "**RDB** snapshots (compact, may lose minutes) and/or **AOF** append log (fsync every second → lose ≤ 1 s)"
+        ],
+        [
+          "HA",
+          "Async replication to replicas; **Sentinel** promotes a replica on failure (may lose recent writes)"
+        ],
+        [
+          "Scaling",
+          "**Redis Cluster**: 16,384 hash slots spread over primaries; key → `CRC16(key) mod 16384` ; **hash tags** `{user42}:cart` force related keys onto one slot for multi-key ops"
+        ],
+        [
+          "Memcached vs Redis",
+          "Memcached: multi-threaded, strings only, no persistence — pure cache. Redis: data structures, persistence, scripting — cache *and* fast store"
+        ]
+      ],
+      "sources": [
+        "pdf:HLD-Book#p18"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "7. What to cache in designs",
+      "id": "7-what-to-cache-in-designs",
+      "sources": [
+        "pdf:HLD-Book#p18"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Design",
+        "Cached data",
+        "Pattern"
+      ],
+      "rows": [
+        [
+          "URL shortener",
+          "`code → longUrl`",
+          "Cache-aside, LRU"
+        ],
+        [
+          "News feed",
+          "Per-user timeline of post IDs; post objects",
+          "Write-through on fan-out; cache-aside for posts"
+        ],
+        [
+          "Product catalogue",
+          "Product pages",
+          "CDN + cache-aside; invalidate via events"
+        ],
+        [
+          "Leaderboard",
+          "Sorted set",
+          "Redis as primary for ranking, DB as durable log"
+        ],
+        [
+          "Sessions",
+          "Session blobs / token denylist",
+          "Redis with TTL"
+        ],
+        [
+          "Rate limiting",
+          "Counters/buckets",
+          "Redis, Lua"
+        ]
+      ],
+      "sources": [
+        "pdf:HLD-Book#p18"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "8. Interviewer probes",
+      "id": "8-interviewer-probes",
+      "sources": [
+        "pdf:HLD-Book#p18"
+      ]
+    },
+    {
+      "type": "callout",
+      "variant": "interview",
+      "title": "Your cache and database can disagree. How do you keep them consistent?",
+      "md": "**You:** I accept bounded staleness and design for it. On writes, I update the database first and then delete the cache key, rather than updating it, so concurrent writers can’t leave an older value behind. Every key has a TTL as a safety net. There’s still a narrow race where a slow reader repopulates the old value after the delete, so for important entities I either do a delayed second delete or drive invalidation from the database’s change stream so deletes follow commit order. For data that must never be stale — balances, inventory at checkout — I read from the database, not the cache.",
+      "sources": [
+        "pdf:HLD-Book#p18"
+      ]
+    },
+    {
+      "type": "callout",
+      "variant": "interview",
+      "title": "A celebrity’s profile key gets 500K reads a second. What happens and what do you do?",
+      "md": "**You:** That key hashes to a single Redis node, which saturates its CPU or network — a hot key. First, an in-process cache in each app server with a TTL of a second or two absorbs most reads before they reach Redis. Second, I replicate the key under several names, like `profile:42#0` to `#9` , spread across nodes, and readers pick one at random. If it’s public data, a CDN or edge cache can serve it. I’d detect hot keys with per-key metrics or Redis’ hot-key sampling.",
+      "sources": [
+        "pdf:HLD-Book#p18"
+      ]
+    },
+    {
+      "type": "callout",
+      "variant": "interview",
+      "title": "The cache cluster goes down completely. What happens to your database?",
+      "md": "**You:** All reads fall through, often 10–100× the database’s normal load, which can take it down too — a cascading failure. To survive: run Redis with replicas across zones so a full outage is unlikely; protect the database with connection-pool limits, a circuit breaker and load shedding so it serves a fraction of traffic rather than none; serve stale data or degrade non-critical features; and warm the cache gradually when it returns instead of letting all traffic hit a cold cache at once.",
+      "sources": [
+        "pdf:HLD-Book#p19"
+      ]
+    },
+    {
+      "type": "callout",
+      "variant": "interview",
+      "title": "Write-through or write-back for a like counter?",
+      "md": "**You:** Write-back. Likes are extremely write-heavy and slight lag or even losing a few seconds of increments on a crash is acceptable. I’d increment in Redis (or buffer in memory) and flush aggregated counts to the database every few seconds, so the database sees one write per post per interval instead of one per like. Write-through would put every like on the database’s critical path.",
+      "sources": [
+        "pdf:HLD-Book#p19"
+      ]
+    },
+    {
+      "type": "callout",
+      "variant": "interview",
+      "title": "How does Redis Cluster decide where a key lives, and how do you do multi-key operations?",
+      "md": "**You:** It hashes the key with CRC16 modulo 16,384 slots, and each primary owns a range of slots; clients cache the slot map and get redirected if it changes. Multi-key commands only work when all keys are in the same slot, so I use hash tags — only the part inside braces is hashed, like `{cart:42}:items` and `{cart:42}:total` — to co-locate related keys.",
+      "sources": [
+        "pdf:HLD-Book#p19"
+      ]
+    }
+  ],
+  "questions": [],
+  "revise": {
+    "mustKnow": [
+      "The deep dive is never 'use Redis': say what you cache, how it stays correct, what happens on a miss storm, and how big it is.",
+      "Cache layers run from client and CDN edge through gateway micro-caching (1-5 s) and in-process caches (ns, inconsistent between instances) to distributed Redis/Memcached (about 0.5 ms, the default).",
+      "Cache-aside is the default read strategy (check cache, on miss read DB, then SET with a TTL); read-through lets the cache load on a miss and refresh-ahead reloads popular keys before expiry.",
+      "For writes, update the DB then delete the cache key rather than updating it, because concurrent writers can otherwise leave stale v1 in the cache indefinitely.",
+      "The remaining race is a slow reader repopulating the old value after the delete; mitigate with short TTLs, delayed double delete, versioned values, or CDC-driven invalidation in commit order.",
+      "Write-through is fresh but slower; write-back is fastest but loses data if the cache dies before flush (good for counters and likes); write-around suits write-once, read-rarely data.",
+      "Size the cache to the hot 20% of daily reads targeting a 90-99% hit ratio, use LRU or LFU with a deliberate `maxmemory-policy` (`allkeys-lru` for pure caches), TTL with about 10% jitter, and negative caching.",
+      "Stampede (hot key expires) is fixed with single-flight coalescing, a `SET lock NX PX` mutex, stale-while-revalidate or jitter; penetration (non-existent keys) with negative caching or a Bloom filter.",
+      "Hot keys need a local in-process tier, key replication (`k#1..k#N`) or a CDN; avalanche (many keys expiring or a node dying) needs jitter, replicas, warm-up and a circuit breaker in front of the DB.",
+      "Redis runs commands single-threaded (so `KEYS *` blocks everyone), persists via RDB snapshots or AOF (fsync each second loses at most 1 s), uses Sentinel for HA, and Redis Cluster uses 16,384 slots by CRC16(key) mod 16384."
+    ],
+    "traps": [
+      "A full cache outage can push 10-100x normal load onto the database and cascade; protect it with pool limits, circuit breakers, load shedding and gradual warm-up.",
+      "Data that must never be stale (balances, checkout inventory) should be read from the database, not the cache.",
+      "Big keys (MB-sized values) block Redis and spike the network; split them.",
+      "Write-back loses a few seconds of increments on a crash, which is only acceptable for things like likes.",
+      "Multi-key commands in Redis Cluster only work when all keys share a slot."
+    ],
+    "compare": [
+      {
+        "title": "Write strategies",
+        "headers": [
+          "Strategy",
+          "Sequence",
+          "Risk",
+          "Use for"
+        ],
+        "rows": [
+          [
+            "DB then delete cache",
+            "update DB, DEL key",
+            "Small race",
+            "Most entities"
+          ],
+          [
+            "Write-through",
+            "cache + DB synchronously",
+            "Higher latency, caches cold data",
+            "Read-after-write critical"
+          ],
+          [
+            "Write-back",
+            "cache then async to DB",
+            "Data loss if cache dies",
+            "Counters, likes, metrics"
+          ],
+          [
+            "Write-around",
+            "DB only, fill on read",
+            "First read misses",
+            "Write-once, read-rarely"
+          ]
+        ]
+      },
+      {
+        "title": "Failure modes",
+        "headers": [
+          "Failure",
+          "What happens",
+          "Fix"
+        ],
+        "rows": [
+          [
+            "Stampede",
+            "Hot key expires, DB overloaded",
+            "Single-flight, mutex, jitter"
+          ],
+          [
+            "Penetration",
+            "Non-existent keys always miss",
+            "Negative cache, Bloom filter"
+          ],
+          [
+            "Hot key",
+            "One key exceeds one node",
+            "Local tier, key replication, CDN"
+          ],
+          [
+            "Avalanche",
+            "Many keys expire or node dies",
+            "Jitter, replicas, warm-up, breaker"
+          ]
+        ]
+      }
+    ],
+    "topQuestions": [
+      {
+        "q": "How do you keep cache and DB consistent?",
+        "a": "Update the DB then delete the key, TTL as a safety net, delayed double delete or CDC invalidation, and read the DB for must-be-fresh data."
+      },
+      {
+        "q": "A celebrity key gets 500K reads/s. What do you do?",
+        "a": "Add an in-process cache with a 1-2 s TTL, replicate the key under several names across nodes, and use a CDN if public."
+      },
+      {
+        "q": "The cache cluster goes down. What happens?",
+        "a": "Reads fall through at 10-100x load; use zone replicas, DB protection (breaker, load shedding), stale serving and gradual warm-up."
+      },
+      {
+        "q": "Write-through or write-back for a like counter?",
+        "a": "Write-back: increment in Redis and flush aggregated counts every few seconds."
+      },
+      {
+        "q": "How does Redis Cluster place keys?",
+        "a": "CRC16(key) mod 16,384 slots; use hash tags to co-locate keys for multi-key operations."
+      }
+    ],
+    "memoryCue": "Aside, delete-not-update, jitter the TTL: read the cache first, write the DB then delete the key, and never let every key expire at once.",
+    "sheet": [
+      "Cache-aside read; write DB then DEL key; TTL + jitter.",
+      "Write-back only for counters you can afford to lose.",
+      "Stampede: single-flight/mutex; penetration: Bloom filter; hot key: local tier + replication.",
+      "Redis: single-threaded, RDB/AOF, Sentinel, Cluster 16,384 slots, hash tags for multi-key.",
+      "Cache down = DB flood: breaker, shed load, warm up slowly."
+    ]
+  },
+  "subgroup": "Caching & CDN"
+}

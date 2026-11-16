@@ -1,0 +1,811 @@
+{
+  "id": "hld.patterns.p-uploading-serving-large-files",
+  "subject": "hld",
+  "slug": "p-uploading-serving-large-files",
+  "title": "Uploading and Serving Large Files",
+  "summary": "Large files should not flow through the application tier: upload directly to **object storage** with short-lived credentials, transfer in resumable parts, and serve through a **CDN** with range support.",
+  "group": "HLD Interview Patterns",
+  "order": 1010,
+  "difficulty": "intermediate",
+  "estMinutes": {
+    "learn": 14,
+    "revise": 2
+  },
+  "origin": "source",
+  "tags": [
+    "hld",
+    "patterns",
+    "uploading",
+    "serving",
+    "large"
+  ],
+  "sources": [
+    {
+      "id": "site:hld/interview-course/patterns/uploading-serving-large-files.html",
+      "title": "Uploading and Serving Large Files — System Design Interviews",
+      "url": "https://bijit01012000.github.io/java-full-course-notes/hld/interview-course/patterns/uploading-serving-large-files.html"
+    }
+  ],
+  "related": [],
+  "learn": [
+    {
+      "type": "callout",
+      "variant": "note",
+      "title": "In one line",
+      "md": "Large files should not flow through the application tier: upload directly to **object storage** with short-lived credentials, transfer in resumable parts, and serve through a **CDN** with range support.",
+      "sources": [
+        "site:hld/interview-course/patterns/uploading-serving-large-files.html"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Term",
+        "Meaning"
+      ],
+      "rows": [
+        [
+          "Object storage",
+          "A service that stores opaque blobs by key, scales horizontally, and serves them over HTTP, such as Amazon S3."
+        ],
+        [
+          "Presigned URL",
+          "A time-limited URL signed by the backend that lets a client upload or download directly from object storage."
+        ],
+        [
+          "Multipart upload",
+          "Splitting a large file into parts that are uploaded independently and assembled by the storage service."
+        ],
+        [
+          "Resumable upload",
+          "An upload that can continue from the last acknowledged offset after a network failure instead of restarting."
+        ],
+        [
+          "Checksum",
+          "A hash of the file or part used to detect corruption and verify that what was stored matches what was sent."
+        ],
+        [
+          "CDN",
+          "A geographically distributed cache that serves file bytes from a location near the viewer and shields origin storage."
+        ],
+        [
+          "Range request",
+          "An HTTP request for a byte range of a file, enabling seeking, partial downloads, and parallel fetching."
+        ],
+        [
+          "Signed URL",
+          "A URL carrying a time-limited signature that authorizes access to a private object without exposing credentials."
+        ],
+        [
+          "Transcode",
+          "Converting media into other formats, resolutions, or bitrates as part of post-upload processing."
+        ],
+        [
+          "Lifecycle policy",
+          "Rules that move, expire, or delete objects automatically based on age or storage class."
+        ]
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/uploading-serving-large-files.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "The problem: files are far larger than API requests",
+      "id": "s1",
+      "sources": [
+        "site:hld/interview-course/patterns/uploading-serving-large-files.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "A typical API request carries a few kilobytes of JSON. A video, backup, or design file can be hundreds of megabytes or several gigabytes.",
+      "sources": [
+        "site:hld/interview-course/patterns/uploading-serving-large-files.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Sending the file through the same application servers that handle API traffic ties up those servers for the entire transfer.\n- Upload duration is dominated by the client's network, so a slow or unstable connection can hold resources for minutes.\n- The larger the transfer, the more likely it is to fail partway and have to start over.\n- Download traffic has the same shape: serving bytes from application servers competes with request processing.\n- The file itself is usually immutable, which makes it a poor fit for a relational row or a normal request body.\n- The design goal is to move bytes on a path optimized for bytes and keep application logic on the metadata path.",
+      "sources": [
+        "site:hld/interview-course/patterns/uploading-serving-large-files.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Where this pattern shows up",
+      "id": "s2",
+      "sources": [
+        "site:hld/interview-course/patterns/uploading-serving-large-files.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- **Cloud drives** (Dropbox, Google Drive): users upload and sync files that can be several gigabytes.\n- **Video platforms** (YouTube): creators upload large source videos that must be processed and served to many viewers.\n- **Messaging** (WhatsApp, Instagram): photos and videos sent over slow or unstable mobile networks.\n- **Object storage itself** (Amazon S3): the whole service is built around storing and serving files of any size.\n- **Backups, logs, and data exports**: large archives produced and downloaded on a schedule.\n- **Design and CAD tools**: large binary documents that are opened, edited, and re-uploaded.\n- In each case the hard parts are transfer reliability, integrity, and delivery cost, not the business logic.",
+      "sources": [
+        "site:hld/interview-course/patterns/uploading-serving-large-files.html"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Problem",
+        "Why files get large",
+        "Dominant concern"
+      ],
+      "rows": [
+        [
+          "Design Dropbox or Google Drive",
+          "Files can be several gigabytes",
+          "Resumable sync and integrity"
+        ],
+        [
+          "Design YouTube",
+          "Source videos are large and must be processed",
+          "Upload, transcode, and delivery"
+        ],
+        [
+          "Design WhatsApp or Instagram",
+          "Media sent over weak mobile networks",
+          "Retries and bandwidth"
+        ],
+        [
+          "Object storage (S3)",
+          "Storing and serving files of any size",
+          "Durability, scale, and cost"
+        ]
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/uploading-serving-large-files.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Why large files are hard",
+      "id": "s3",
+      "sources": [
+        "site:hld/interview-course/patterns/uploading-serving-large-files.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- **Memory:** buffering a whole file in the application process can exhaust memory and trigger restarts under concurrency.\n- **Time:** long requests exceed gateway and load-balancer timeouts, producing failures that look like client errors.\n- **Retries:** a dropped connection near the end forces a full restart unless the transfer is chunked and resumable.\n- **Slow clients:** a few slow uploads can occupy worker slots and connections that should serve many small requests.\n- **Proxies and limits:** request-size limits, buffering proxies, and idle timeouts interfere with long transfers.\n- **Integrity:** partial writes and truncated transfers must be detected, or corrupt files enter storage silently.\n- **Cost:** bandwidth through application servers is more expensive and less cacheable than object storage plus a CDN.\n- These problems compound: a design that fixes memory but not retries still fails on mobile networks.",
+      "sources": [
+        "site:hld/interview-course/patterns/uploading-serving-large-files.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "The core move: keep bytes off the application tier",
+      "id": "s4",
+      "sources": [
+        "site:hld/interview-course/patterns/uploading-serving-large-files.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "The backend authorizes the transfer and records metadata; the client talks directly to storage for the bytes.",
+      "sources": [
+        "site:hld/interview-course/patterns/uploading-serving-large-files.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- The client asks the API for permission to upload a file and describes its size, type, and name.\n- The API authenticates the user, checks quotas and permissions, and returns a **presigned URL** or temporary credentials.\n- The client sends the file bytes directly to object storage, bypassing application servers entirely.\n- Storage returns an identifier or ETag that the client reports back to the API.\n- The API verifies the object exists and matches expectations, then records the file in its metadata store.\n- Application servers now handle only small JSON requests, so their capacity is no longer tied to file size.\n- The same pattern in reverse serves downloads: the API authorizes, and the client fetches bytes from storage or a CDN.",
+      "sources": [
+        "site:hld/interview-course/patterns/uploading-serving-large-files.html"
+      ]
+    },
+    {
+      "type": "steps",
+      "items": [
+        {
+          "title": "Client requests upload"
+        },
+        {
+          "title": "API checks auth and quota"
+        },
+        {
+          "title": "API returns presigned URL"
+        },
+        {
+          "title": "Client uploads to object storage"
+        },
+        {
+          "title": "Client reports completion"
+        },
+        {
+          "title": "API verifies and saves metadata"
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/uploading-serving-large-files.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Presigned URLs in detail",
+      "id": "s5",
+      "sources": [
+        "site:hld/interview-course/patterns/uploading-serving-large-files.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- A presigned URL embeds the operation, object key, expiry, and a signature, so storage can authorize the request without calling the API.\n- Scope the signature tightly: a specific key, a specific method, a short expiry, and a maximum size where supported.\n- The key should be generated by the server, not chosen by the client, to prevent overwriting another user's object.\n- Include content-type and checksum constraints when the storage service supports them, so the client cannot substitute a different payload.\n- Never expose long-lived storage credentials to a browser or mobile app; short-lived scoped URLs are the substitute.\n- If the upload must be validated before it is visible, write to a quarantine prefix and promote after processing.\n- Presigned URLs also work for downloads, which keeps private objects private while allowing direct CDN or storage access.",
+      "sources": [
+        "site:hld/interview-course/patterns/uploading-serving-large-files.html"
+      ]
+    },
+    {
+      "type": "callout",
+      "variant": "note",
+      "md": "The URL is a bearer capability: anyone who obtains it before expiry can use it. Keep expiries short and avoid logging full URLs.",
+      "sources": [
+        "site:hld/interview-course/patterns/uploading-serving-large-files.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Multipart and resumable uploads",
+      "id": "s6",
+      "sources": [
+        "site:hld/interview-course/patterns/uploading-serving-large-files.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "For large files, a single PUT is fragile. Split the file into parts that can be retried independently.",
+      "sources": [
+        "site:hld/interview-course/patterns/uploading-serving-large-files.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- The client initiates a multipart upload and receives an upload id from storage.\n- It splits the file into fixed-size parts and uploads them, potentially in parallel to use available bandwidth.\n- Each part is acknowledged separately, so only failed parts are retried.\n- The client completes the upload with the list of part numbers and ETags, and storage assembles the object.\n- Resumability requires server-side or client-side **upload state**: which parts succeeded and where to continue.\n- Parts can be uploaded in any order, but assembly order is defined by part number, not arrival time.\n- Abandoned multipart uploads leave orphaned parts that cost money until aborted, so they need cleanup.\n- For very large files, parallelism must be bounded so the client does not saturate its own uplink or storage throughput.",
+      "sources": [
+        "site:hld/interview-course/patterns/uploading-serving-large-files.html"
+      ]
+    },
+    {
+      "type": "steps",
+      "items": [
+        {
+          "title": "Initiate multipart upload"
+        },
+        {
+          "title": "Receive upload id"
+        },
+        {
+          "title": "Upload parts in parallel"
+        },
+        {
+          "title": "Retry failed parts only"
+        },
+        {
+          "title": "Complete with part list"
+        },
+        {
+          "title": "Storage assembles object"
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/uploading-serving-large-files.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Tracking upload state and integrity",
+      "id": "s7",
+      "sources": [
+        "site:hld/interview-course/patterns/uploading-serving-large-files.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Persist an upload session with file id, owner, expected size, parts completed, and expiry.\n- The client can query the session after a crash and resume from the last acknowledged part.\n- Use a **checksum** per part and for the whole file so corruption is detected before the object is accepted.\n- Compare the stored size and checksum against what the client declared; reject mismatches rather than trusting the client.\n- Mark the file as pending until verification and processing finish, so readers never see a partial object.\n- Upload sessions need a TTL and a cleanup job; otherwise abandoned uploads accumulate in storage and metadata.\n- Idempotency matters: a retried completion call should not create a second file record for the same object.",
+      "sources": [
+        "site:hld/interview-course/patterns/uploading-serving-large-files.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Asynchronous post-processing",
+      "id": "s8",
+      "sources": [
+        "site:hld/interview-course/patterns/uploading-serving-large-files.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "Once bytes are stored, expensive work should happen in the background, not in the upload request.",
+      "sources": [
+        "site:hld/interview-course/patterns/uploading-serving-large-files.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- The upload completion event enqueues a processing job and returns immediately to the client.\n- Processing may include virus scanning, format validation, thumbnails, metadata extraction, or **transcoding**.\n- Workers read from storage, write derived artifacts back to storage, and update the metadata record.\n- The file stays in a pending state until processing succeeds, and the client polls or subscribes for status.\n- Failures are retried with backoff and eventually moved to a dead-letter queue for inspection.\n- Processing is idempotent by object key and version, so a retry overwrites derived artifacts rather than duplicating them.\n- Heavy processing should be isolated from upload handling; otherwise a backlog delays user-visible completion.",
+      "sources": [
+        "site:hld/interview-course/patterns/uploading-serving-large-files.html"
+      ]
+    },
+    {
+      "type": "steps",
+      "items": [
+        {
+          "title": "Upload completes"
+        },
+        {
+          "title": "Emit event"
+        },
+        {
+          "title": "Queue processing job"
+        },
+        {
+          "title": "Scan and validate"
+        },
+        {
+          "title": "Derive variants"
+        },
+        {
+          "title": "Mark file ready"
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/uploading-serving-large-files.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Serving downloads through a CDN",
+      "id": "s9",
+      "sources": [
+        "site:hld/interview-course/patterns/uploading-serving-large-files.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Serve file bytes from a **CDN** backed by object storage, not from application servers.\n- The CDN caches popular objects at edge locations, reducing latency and origin egress.\n- Use signed CDN URLs or signed cookies so only authorized users can fetch private objects.\n- Set cache-control deliberately: immutable content can be cached for a long time, while private content should not be cached publicly.\n- Use versioned or content-addressed keys so a changed file gets a new URL and caches never serve stale bytes.\n- The origin should be protected from cache misses and abusive clients by rate limits and request collapsing.\n- For very large audiences, most requests should be served from edge caches, with origin traffic a small fraction of total.",
+      "sources": [
+        "site:hld/interview-course/patterns/uploading-serving-large-files.html"
+      ]
+    },
+    {
+      "type": "steps",
+      "items": [
+        {
+          "title": "Viewer requests file"
+        },
+        {
+          "title": "CDN edge cache hit?"
+        },
+        {
+          "title": "Yes: serve bytes"
+        },
+        {
+          "title": "No: fetch from object storage"
+        },
+        {
+          "title": "Cache at edge"
+        },
+        {
+          "title": "Serve and bill egress"
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/uploading-serving-large-files.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Range requests and partial delivery",
+      "id": "s10",
+      "sources": [
+        "site:hld/interview-course/patterns/uploading-serving-large-files.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- HTTP **range requests** let a client fetch a byte range instead of the whole object.\n- This enables video seeking, resumable downloads, and parallel downloads of different ranges.\n- The server responds with a partial-content status and the requested range, and advertises range support.\n- CDNs and object storage support ranges natively, which is another reason not to proxy bytes through the app.\n- Range support must respect authorization: a signed URL should not let a client enumerate the whole object beyond its permission.\n- For media, ranges are the basis of segment-based streaming, where the player fetches small chunks rather than one huge file.\n- Incorrect range handling produces confusing player errors and broken resume behavior.",
+      "sources": [
+        "site:hld/interview-course/patterns/uploading-serving-large-files.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Security and access control",
+      "id": "s11",
+      "sources": [
+        "site:hld/interview-course/patterns/uploading-serving-large-files.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Authorize every upload and download against the user's rights to that specific file, not just to the service.\n- Keep buckets private by default; public access should be an explicit, reviewed decision.\n- Validate content type and extension, and scan untrusted uploads before serving them to other users.\n- Prevent path traversal and key collisions by generating keys server-side from ids.\n- Short-lived signed URLs limit the damage of a leaked link but do not replace authorization checks at issuance.\n- Log access to sensitive files and support revocation, especially for shared links.\n- Encrypt at rest and in transit, and consider per-tenant keys where isolation is a requirement.",
+      "sources": [
+        "site:hld/interview-course/patterns/uploading-serving-large-files.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Cost, lifecycle, and storage layout",
+      "id": "s12",
+      "sources": [
+        "site:hld/interview-course/patterns/uploading-serving-large-files.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Storage cost grows with every version and derived artifact, so define what must be retained.\n- Use **lifecycle policies** to move cold objects to cheaper tiers and expire temporary uploads.\n- Content-addressed keys deduplicate identical files and make caching and integrity checks natural.\n- Derived artifacts such as thumbnails and transcoded renditions can dwarf the original in count.\n- Egress is often the largest cost for media-heavy products, which is why CDN caching and range delivery matter.\n- Delete or abort incomplete multipart uploads; orphaned parts are invisible but billable.\n- Quotas and per-user limits prevent a single account from consuming unbounded storage.",
+      "sources": [
+        "site:hld/interview-course/patterns/uploading-serving-large-files.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Failure modes, monitoring, and interview framing",
+      "id": "s13",
+      "sources": [
+        "site:hld/interview-course/patterns/uploading-serving-large-files.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Partial uploads must never become visible; gate visibility on verification and processing state.\n- Stalled transfers need timeouts and resumable sessions, not silent retries from zero.\n- Checksum mismatches should fail closed and be recorded, since they indicate corruption or tampering.\n- Processing backlogs delay availability, so track queue depth and time from upload to ready.\n- CDN misconfiguration can leak private objects or serve stale versions; test cache and signing behavior.\n- Monitor upload success rate by network type, p99 time to ready, origin egress ratio, and storage growth.\n- Interview flow: separate metadata from bytes, authorize with presigned URLs, use multipart and resume, process asynchronously, serve via CDN with ranges, then cover security and cost.",
+      "sources": [
+        "site:hld/interview-course/patterns/uploading-serving-large-files.html"
+      ]
+    },
+    {
+      "type": "steps",
+      "items": [
+        {
+          "title": "Authorize"
+        },
+        {
+          "title": "Upload in parts"
+        },
+        {
+          "title": "Verify checksum"
+        },
+        {
+          "title": "Process asynchronously"
+        },
+        {
+          "title": "Publish"
+        },
+        {
+          "title": "Serve via CDN"
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/uploading-serving-large-files.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Trade-offs to say out loud",
+      "id": "tradeoffs",
+      "sources": [
+        "site:hld/interview-course/patterns/uploading-serving-large-files.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- **Direct-to-storage uploads** remove file size from application capacity, but add a two-step flow and require careful key and permission design.\n- **Presigned URLs** avoid exposing credentials, but act as bearer tokens that anyone holding the link can use until expiry.\n- **Multipart uploads** improve resilience and parallelism, but add session state, part bookkeeping, and orphan cleanup.\n- **Resumable sessions** survive flaky networks, but require persistent upload state and idempotent completion.\n- **Asynchronous processing** keeps uploads fast, but the file is temporarily unavailable and the pipeline needs retries and monitoring.\n- **CDN delivery** cuts latency and origin load, but adds cost, cache invalidation concerns, and signing complexity.\n- **Range requests** enable seeking and resume, but complicate authorization and byte-range correctness.\n- **Keeping originals plus derived variants** improves flexibility, but multiplies storage and lifecycle management work.\n- **Private buckets with signed access** are safer, but every consumer, including the CDN, must participate in signing.",
+      "sources": [
+        "site:hld/interview-course/patterns/uploading-serving-large-files.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Interview questions",
+      "id": "questions",
+      "sources": [
+        "site:hld/interview-course/patterns/uploading-serving-large-files.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "1. Why not upload large files through the application servers?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "It ties up memory, worker slots, and connections for the duration of a slow transfer, hits gateway timeouts, and makes retries expensive. Moving bytes directly to object storage keeps application capacity independent of file size.",
+          "sources": [
+            "site:hld/interview-course/patterns/uploading-serving-large-files.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/uploading-serving-large-files.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "2. How does a presigned URL work?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "The backend signs a URL that grants a specific operation on a specific object for a short time. The client uses it to talk to storage directly, so credentials never reach the client and the app tier never sees the bytes.",
+          "sources": [
+            "site:hld/interview-course/patterns/uploading-serving-large-files.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/uploading-serving-large-files.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "3. What do you scope in a presigned upload URL?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "The object key, the allowed method, a short expiry, and where supported the content type and size. The server generates the key so a client cannot overwrite another user's object.",
+          "sources": [
+            "site:hld/interview-course/patterns/uploading-serving-large-files.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/uploading-serving-large-files.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "4. How do you make a large upload resumable?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "Split the file into parts, track which parts succeeded in an upload session, and resume from the last acknowledged part. Only failed parts are retried, and completion is idempotent.",
+          "sources": [
+            "site:hld/interview-course/patterns/uploading-serving-large-files.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/uploading-serving-large-files.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "5. Why use multipart upload instead of one PUT?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "A single request must restart from zero on failure and cannot use bandwidth in parallel. Multipart uploads retry only failed parts, can upload in parallel, and let storage assemble the object.",
+          "sources": [
+            "site:hld/interview-course/patterns/uploading-serving-large-files.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/uploading-serving-large-files.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "6. How do you verify file integrity?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "Send a checksum per part and for the whole file, store it with the metadata, and compare after upload. Reject mismatches and never mark the file ready until verification passes.",
+          "sources": [
+            "site:hld/interview-course/patterns/uploading-serving-large-files.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/uploading-serving-large-files.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "7. What happens after the bytes are uploaded?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "The completion event enqueues asynchronous work such as scanning, validation, thumbnails, and transcoding. The file stays pending until processing succeeds, and the client polls or subscribes for status.",
+          "sources": [
+            "site:hld/interview-course/patterns/uploading-serving-large-files.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/uploading-serving-large-files.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "8. How do you serve downloads at scale?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "Authorize the user, then serve bytes from a CDN backed by object storage using signed URLs. Immutable, versioned keys maximize cache hits and avoid stale content.",
+          "sources": [
+            "site:hld/interview-course/patterns/uploading-serving-large-files.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/uploading-serving-large-files.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "9. What are range requests used for?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "Fetching part of a file: video seeking, resumable downloads, and parallel downloads. They require correct partial-content responses and careful authorization.",
+          "sources": [
+            "site:hld/interview-course/patterns/uploading-serving-large-files.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/uploading-serving-large-files.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "10. How do you keep private files private?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "Keep buckets private, authorize each request against the specific file, issue short-lived signed URLs, validate and scan untrusted content, and log access to sensitive objects.",
+          "sources": [
+            "site:hld/interview-course/patterns/uploading-serving-large-files.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/uploading-serving-large-files.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "11. How do you control storage cost?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "Cap feed and version retention, use lifecycle policies to tier or expire objects, abort incomplete multipart uploads, deduplicate by content hash, and watch egress, which often dominates for media.",
+          "sources": [
+            "site:hld/interview-course/patterns/uploading-serving-large-files.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/uploading-serving-large-files.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "12. What would you monitor?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "Upload success rate by network type, time from upload to ready, processing queue depth, checksum failures, CDN hit ratio, origin egress, and storage growth per tenant.",
+          "sources": [
+            "site:hld/interview-course/patterns/uploading-serving-large-files.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/uploading-serving-large-files.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "13. How do you avoid showing a partially uploaded file?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "Keep the object in a pending or quarantine state, verify size and checksum, finish processing, and only then mark it ready and expose it to readers.",
+          "sources": [
+            "site:hld/interview-course/patterns/uploading-serving-large-files.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/uploading-serving-large-files.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Traps",
+      "id": "traps",
+      "sources": [
+        "site:hld/interview-course/patterns/uploading-serving-large-files.html"
+      ]
+    },
+    {
+      "type": "callout",
+      "variant": "mistake",
+      "title": "Traps",
+      "md": "- Proxying file bytes through the application tier and then wondering why memory and timeouts spike.\n- Letting the client choose the object key, which enables overwriting another user's file.\n- Issuing presigned URLs with long expiries or broad permissions.\n- Treating a single large PUT as reliable on mobile networks.\n- Forgetting to track upload state, so every failure restarts from byte zero.\n- Marking a file ready before checksum verification and processing complete.\n- Leaving abandoned multipart uploads to accumulate invisible storage cost.\n- Caching private objects publicly or using unversioned keys that serve stale bytes.",
+      "sources": [
+        "site:hld/interview-course/patterns/uploading-serving-large-files.html"
+      ]
+    }
+  ],
+  "questions": [],
+  "revise": {
+    "mustKnow": [
+      "Large files must not flow through the app tier: upload directly to object storage with a presigned URL, transfer in resumable parts, and serve via a CDN with range support.",
+      "Why it is hard: a single big request exhausts memory and worker slots, hits gateway timeouts, restarts from zero on failure, and bytes through app servers cost more and cache worse.",
+      "Upload flow: client requests upload, API checks auth and quota and returns a presigned URL, client PUTs bytes straight to storage, reports the ETag, API verifies the object and writes metadata.",
+      "Scope the presigned URL tightly (server-generated key, one method, short expiry, content-type and size limits); it is a bearer token, so never log it or expose long-lived credentials.",
+      "Multipart upload: initiate to get an upload id, upload fixed-size parts in parallel with bounded concurrency, retry only failed parts, then complete with the part list and ETags; assembly order is by part number.",
+      "Persist an upload session (file id, owner, size, parts done, expiry) so the client can resume after a crash, and give it a TTL plus cleanup because abandoned multipart parts are invisible but billable.",
+      "Verify integrity with a checksum per part and for the whole file, compare size and checksum to the declared values, and keep the file pending so readers never see a partial object.",
+      "Post-processing is asynchronous: the completion event enqueues scanning, validation, thumbnails and transcoding; jobs are idempotent by object key and version, with retries and a dead-letter queue.",
+      "Serve downloads from a CDN with signed URLs or cookies, versioned or content-addressed keys for long immutable caching, and private content never publicly cached.",
+      "Range requests (206 Partial Content) enable seeking, resumable and parallel downloads and segment-based streaming, and must still respect authorization.",
+      "Keep buckets private, authorize per file, validate and scan untrusted uploads, generate keys server-side, and encrypt at rest and in transit.",
+      "Control cost with lifecycle policies, aborting incomplete multipart uploads, content-hash dedup, quotas and CDN caching, since egress often dominates for media."
+    ],
+    "traps": [
+      "Proxying file bytes through the app tier, then seeing memory and timeout spikes.",
+      "Letting the client choose the object key, enabling overwrite of another user's file.",
+      "Long-lived or broad presigned URLs.",
+      "One large PUT on mobile networks with no tracked upload state, so every failure restarts at byte zero.",
+      "Marking a file ready before checksum verification and processing finish.",
+      "Orphaned multipart uploads and unversioned or publicly cached private objects."
+    ],
+    "topQuestions": [
+      {
+        "q": "Why not upload through the application servers?",
+        "a": "It ties up memory, workers and connections for slow transfers and hits timeouts; direct-to-storage decouples capacity from file size."
+      },
+      {
+        "q": "How do you make an upload resumable?",
+        "a": "Split into parts, track completed parts in an upload session, resume from the last acknowledged part, and make completion idempotent."
+      },
+      {
+        "q": "How do you verify integrity?",
+        "a": "Per-part and whole-file checksums compared with declared values; reject mismatches and keep the file pending until verified."
+      },
+      {
+        "q": "What happens after bytes are stored?",
+        "a": "A completion event queues async scan, validation, thumbnails and transcoding; the file stays pending until ready."
+      },
+      {
+        "q": "How do you serve downloads at scale?",
+        "a": "Authorize, then serve from a CDN over object storage with signed URLs and versioned keys; ranges for seeking."
+      },
+      {
+        "q": "How do you keep private files private?",
+        "a": "Private buckets, per-file authorization, short-lived signed URLs, scanning, and access logging."
+      }
+    ],
+    "memoryCue": "Authorize -> presigned URL -> upload in parts straight to storage -> verify checksum -> process async -> publish -> serve via CDN with ranges.",
+    "sheet": [
+      "Bytes go client to object storage via presigned URL; the API only handles metadata.",
+      "Multipart plus upload-session state: retry only failed parts, resume from last ack.",
+      "Checksums and a pending state: never expose a partial or unverified file.",
+      "Async processing (scan, transcode) from a completion event; CDN with signed URLs and range requests to serve.",
+      "Clean up abandoned multipart uploads and use lifecycle policies."
+    ]
+  },
+  "subgroup": "Delivering Content & Real-Time Updates"
+}

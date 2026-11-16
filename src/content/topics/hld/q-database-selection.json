@@ -1,0 +1,521 @@
+{
+  "id": "hld.questions.q-database-selection",
+  "subject": "hld",
+  "slug": "q-database-selection",
+  "title": "SQL vs NoSQL / Choose a Database",
+  "summary": "Pick the engine whose storage layout matches the hardest access pattern, start with one relational database, and add specialised stores only when a measured workload outgrows it.",
+  "group": "HLD Questions",
+  "order": 2030,
+  "difficulty": "intermediate",
+  "estMinutes": {
+    "learn": 9,
+    "revise": 2
+  },
+  "origin": "source",
+  "tags": [
+    "hld",
+    "questions",
+    "database",
+    "selection"
+  ],
+  "sources": [
+    {
+      "id": "site:hld/interview-course/questions/database-selection.html",
+      "title": "SQL vs NoSQL / Choose a Database — Interview Answer",
+      "url": "https://bijit01012000.github.io/java-full-course-notes/hld/interview-course/questions/database-selection.html"
+    }
+  ],
+  "related": [],
+  "learn": [
+    {
+      "type": "callout",
+      "variant": "note",
+      "title": "One-line answer",
+      "md": "Pick the engine whose storage layout matches the hardest access pattern, start with one relational database, and add specialised stores only when a measured workload outgrows it.",
+      "sources": [
+        "site:hld/interview-course/questions/database-selection.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Requirements",
+      "id": "requirements",
+      "sources": [
+        "site:hld/interview-course/questions/database-selection.html"
+      ]
+    },
+    {
+      "type": "compare",
+      "items": [
+        {
+          "label": "Functional",
+          "md": "- Store users, orders, order items, and payments with multi-row atomicity.\n- Serve product detail, category browsing, and ranked text search.\n- Store sessions and carts with fast lookup by a known key and a TTL.\n- Record metrics and events for dashboards with time-window queries and retention.\n- Keep derived copies in sync and make each one rebuildable from the source.\n- Run sales reporting without adding load to the checkout database."
+        },
+        {
+          "label": "Non-functional",
+          "md": "- Orders and payments need strong consistency and must never lose an acknowledged write.\n- Checkout p99 under 200 ms; catalog reads p99 under 100 ms at 10k reads/s.\n- Search results may lag the catalog by up to 5 s; a just-created product can be briefly missing.\n- Session and cart lookups p99 under 10 ms.\n- Checkout availability 99.99%; a search or analytics outage must not block orders.\n- Every additional engine must be operable by the same small team, with backups, monitoring, and upgrades."
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/questions/database-selection.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- 5M users and 1M orders/day is about 12 order writes/s on average and roughly 50/s at peak.\n- Catalog reads are about 10k/s at peak, which is a read-scaling problem rather than a write problem.\n- 100k SKUs at about 5 KB each is about 500 MB of catalog data and roughly 1 GB in the search index.\n- 1M orders/day at about 2 KB each is about 2 GB/day, or roughly 730 GB/year before indexes and replicas.\n- 2M active carts at about 2 KB each is about 4 GB in Redis; 50k metric points/s fits a time-series store with a 7-day raw retention.",
+      "sources": [
+        "site:hld/interview-course/questions/database-selection.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Key entities",
+      "id": "entities",
+      "sources": [
+        "site:hld/interview-course/questions/database-selection.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- **User**: user_id, email, password_hash, status, created_at\n- **Order**: order_id, user_id, total_cents, currency, status, created_at, version\n- **OrderItem**: order_id, sku, quantity, unit_price_cents, line_total_cents\n- **Product**: sku, title, description, attributes_json, price_cents, category_id, version\n- **Cart**: cart_id, user_id, items, updated_at, expires_at\n- **SearchDocument**: sku, title, description, category, popularity, indexed_at",
+      "sources": [
+        "site:hld/interview-course/questions/database-selection.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "API design",
+      "id": "api",
+      "sources": [
+        "site:hld/interview-course/questions/database-selection.html"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Method",
+        "Path",
+        "Purpose"
+      ],
+      "rows": [
+        [
+          "`POST`",
+          "`/v1/orders`",
+          "Create an order atomically with its items and inventory reservation; idempotency key required."
+        ],
+        [
+          "`GET`",
+          "`/v1/orders/{id}`",
+          "Read an order and its items from the transactional store."
+        ],
+        [
+          "`GET`",
+          "`/v1/products?query=&category=&cursor=`",
+          "Browse the catalog; free-text queries are served by the search index, category pages by the primary or a replica."
+        ],
+        [
+          "`PUT`",
+          "`/v1/cart/items`",
+          "Add or update a cart line in Redis with a TTL; the cart is persisted on checkout."
+        ],
+        [
+          "`GET`",
+          "`/v1/admin/reports/sales?from=&to=`",
+          "Read precomputed sales aggregates from the warehouse or a reporting replica."
+        ],
+        [
+          "`POST`",
+          "`/internal/search/reindex`",
+          "Rebuild the search index from a snapshot and replay recent changes."
+        ]
+      ],
+      "sources": [
+        "site:hld/interview-course/questions/database-selection.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Data modelling",
+      "id": "model",
+      "sources": [
+        "site:hld/interview-course/questions/database-selection.html"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Decision",
+        "Choice",
+        "Why"
+      ],
+      "rows": [
+        [
+          "Orders and payments",
+          "PostgreSQL with foreign keys, unique constraints, integer minor units, and an append-only ledger",
+          "Multi-row correctness, refunds, and reconciliation need ACID; the write volume is small enough for one primary."
+        ],
+        [
+          "Large order tables",
+          "Range-partition by month and archive closed partitions",
+          "Keeps the active working set small and makes retention a partition drop instead of a mass delete."
+        ],
+        [
+          "Sessions and carts",
+          "Redis hash with a TTL, and a durable order on checkout",
+          "Reads are by a known key and must be fast; losing an unsubmitted cart is acceptable, losing a placed order is not."
+        ],
+        [
+          "Catalog and attributes",
+          "PostgreSQL rows with a JSONB column for variable attributes",
+          "Keeps prices and inventory transactional while avoiding a migration for every new product attribute."
+        ],
+        [
+          "Search",
+          "Elasticsearch index fed from an outbox or CDC stream",
+          "An inverted index provides ranking, stemming, and facets that a B-tree LIKE query cannot; the index stays a derived copy."
+        ],
+        [
+          "Metrics and reporting",
+          "Time-series database for metrics and a columnar warehouse for sales aggregates",
+          "Time-ordered compression and window queries fit metrics, while columnar scans fit reporting without touching the checkout primary."
+        ]
+      ],
+      "sources": [
+        "site:hld/interview-course/questions/database-selection.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Architecture",
+      "id": "architecture",
+      "sources": [
+        "site:hld/interview-course/questions/database-selection.html"
+      ]
+    },
+    {
+      "type": "code",
+      "lang": "mermaid",
+      "code": "flowchart LR\n  C[📱 Client] --> API[⚙️ Application services]\n  API --> PG[🗄️ PostgreSQL OLTP]\n  API --> RD[⚡ Redis carts]\n  API --> TS[📈 Time-series DB]\n  API --> SE[🔎 Search index]\n  PG --> RP[🗄️ Read replica]\n  PG --> OB[📤 CDC stream]\n  OB --> SE\n  OB --> WH[📊 Warehouse]\n  RP --> RPT[📊 Reporting]\n  MON[📊 Ops metrics] -.-> API\n  classDef client fill:#e8efff,stroke:#4d74dc,color:#17211f;\n  classDef svc fill:#e2f4ef,stroke:#0f766e,color:#17211f;\n  classDef store fill:#f0e9ff,stroke:#7c55c9,color:#17211f;\n  classDef cache fill:#dff3ee,stroke:#0f766e,color:#17211f;\n  classDef derived fill:#fff2d6,stroke:#c07a12,color:#17211f;\n  class C client;\n  class API,MON svc;\n  class PG,RP store;\n  class RD cache;\n  class TS,SE,WH,RPT,OB derived;",
+      "caption": "One transactional core owns orders and catalog, while Redis, search, metrics, and the warehouse are derived stores fed from the primary and kept rebuildable.",
+      "sources": [
+        "site:hld/interview-course/questions/database-selection.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Start with one well-tuned relational database; JSON columns, full-text search, and extensions cover many early needs before another engine is justified.\n- Choose from the access pattern, consistency need, write volume, schema churn, and team expertise, not from which database is currently popular.\n- Keep the transactional core small: orders, payments, and inventory live together so one local transaction protects the invariant.\n- A search index, cache, and warehouse are derived copies; each needs a propagation path, a reconciliation job, and a full rebuild procedure.\n- Reporting and analytics read from a replica or warehouse, never from the checkout primary during peak traffic.\n- Do not shard until a measured write or storage limit requires it; at 50 order writes/s, one primary is not the bottleneck.",
+      "sources": [
+        "site:hld/interview-course/questions/database-selection.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Optimisation & trade-offs",
+      "id": "tradeoffs",
+      "sources": [
+        "site:hld/interview-course/questions/database-selection.html"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Decision",
+        "Gain",
+        "Cost / risk"
+      ],
+      "rows": [
+        [
+          "Relational as the default",
+          "ACID transactions, constraints, joins, and mature backup and recovery",
+          "Writes are bound to one primary, and schema changes need migrations"
+        ],
+        [
+          "Key-value store",
+          "Sub-millisecond lookup by a known key with native TTL",
+          "Cannot query fields inside the value, and a hot key lands on one node"
+        ],
+        [
+          "Document store",
+          "Whole-object reads and a flexible schema for evolving payloads",
+          "Connected data needs duplication or application-side joins that drift"
+        ],
+        [
+          "Wide-column store",
+          "Very high write throughput and partition-local range reads",
+          "Query-first modelling means a second table for each new access path"
+        ],
+        [
+          "Search engine",
+          "Relevance ranking, stemming, typo tolerance, and facets",
+          "It is a derived copy that lags, must be rebuilt, and adds an engine to operate"
+        ],
+        [
+          "Time-series database",
+          "Compression and fast time-window aggregates with automatic retention",
+          "High-cardinality labels and non-time predicates perform badly"
+        ],
+        [
+          "Polyglot persistence",
+          "Each workload gets the engine that fits it best",
+          "Every extra store adds deployment, monitoring, backup, upgrades, and a sync path"
+        ],
+        [
+          "Denormalization",
+          "Cheap reads without joins",
+          "Write amplification and duplicated facts that must be kept consistent"
+        ]
+      ],
+      "sources": [
+        "site:hld/interview-course/questions/database-selection.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Verify the top queries with EXPLAIN ANALYZE and add the composite or covering indexes they actually need.\n- Use cursor pagination for catalog and order history instead of OFFSET, which scans and discards rows as the page number grows.\n- Partition orders by month and archive closed partitions to keep indexes shallow.\n- Serve product detail from a cache with delete-on-write invalidation rather than denormalizing the whole catalog.\n- Feed search and the warehouse from an outbox or CDC stream with idempotent consumers and reconciliation counts.\n- Precompute sales aggregates in the warehouse instead of running large GROUP BY queries against live orders.\n- Keep time-series labels low-cardinality; a user ID on every metric destroys the index and compression.",
+      "sources": [
+        "site:hld/interview-course/questions/database-selection.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Follow-ups — one-line answers",
+      "id": "followups",
+      "sources": [
+        "site:hld/interview-course/questions/database-selection.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**SQL or NoSQL first?** Start with a relational database unless a measured access pattern clearly needs something else, because transactions, constraints, and ad hoc queries are expensive to add later.",
+      "sources": [
+        "site:hld/interview-course/questions/database-selection.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**When would you actually choose NoSQL?** When the access pattern is known-key lookups at very high volume, append-heavy events, or a rapidly changing document shape, and multi-row transactions are not the hard requirement.",
+      "sources": [
+        "site:hld/interview-course/questions/database-selection.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**Does NoSQL automatically scale writes?** No; many systems still have a single primary or a partition limit, and all of them need a shard key, hot-partition handling, and operational work.",
+      "sources": [
+        "site:hld/interview-course/questions/database-selection.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**How do you choose a shard key?** It should spread writes evenly and keep data that is read together on one shard; hash a high-cardinality entity ID and avoid timestamps and auto-increment columns.",
+      "sources": [
+        "site:hld/interview-course/questions/database-selection.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**Why is the search index not the source of truth?** It is a denormalised index optimised for ranking, it lags the primary, and it can be rebuilt; using it as the source loses transactional guarantees.",
+      "sources": [
+        "site:hld/interview-course/questions/database-selection.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**How do you keep search in sync?** Write an outbox row in the same transaction as the catalog change, relay it to the index with an idempotent consumer, and reconcile counts and checksums periodically.",
+      "sources": [
+        "site:hld/interview-course/questions/database-selection.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**Can Redis hold carts durably?** It can hold the active cart with a TTL, but on checkout the cart must be persisted to the transactional database before the order is confirmed.",
+      "sources": [
+        "site:hld/interview-course/questions/database-selection.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**Why a time-series database instead of a relational table?** Append-only timestamped data compresses well in time order, and the access pattern is window aggregates with retention, which a row-store primary handles poorly.",
+      "sources": [
+        "site:hld/interview-course/questions/database-selection.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**When is a graph database worth it?** When variable-depth relationship traversal is central, such as fraud rings or friends-of-friends; for one-hop lookups and bulk scans a relational store is simpler.",
+      "sources": [
+        "site:hld/interview-course/questions/database-selection.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**When is polyglot persistence a mistake?** When it is adopted before a workload needs it, because every additional engine multiplies operational cost and adds another copy of the data that can drift.",
+      "sources": [
+        "site:hld/interview-course/questions/database-selection.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**How do you run reporting without hurting checkout?** Send reads to a replica or a warehouse and precompute aggregates; never run large analytical scans on the primary during peak order traffic.",
+      "sources": [
+        "site:hld/interview-course/questions/database-selection.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**What would you monitor across these stores?** Replication lag, slow queries and index bloat, search-index lag and mismatch rate, cache hit ratio, shard skew, and the age of the oldest unreconciled copy.",
+      "sources": [
+        "site:hld/interview-course/questions/database-selection.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Traps",
+      "id": "traps",
+      "sources": [
+        "site:hld/interview-course/questions/database-selection.html"
+      ]
+    },
+    {
+      "type": "callout",
+      "variant": "mistake",
+      "title": "Traps",
+      "md": "- Choosing a database from its reputation instead of the queries it must serve.\n- Assuming NoSQL always scales writes and skipping the shard-key and hot-partition work.\n- Using a search engine or vector index as the authoritative store.\n- Putting a high-cardinality label such as user_id on every time-series metric.\n- Forgetting that every copied fact needs a sync path, a reconciliation check, and a rebuild plan.\n- Storing money as a floating-point value instead of integer minor units.",
+      "sources": [
+        "site:hld/interview-course/questions/database-selection.html"
+      ]
+    }
+  ],
+  "questions": [],
+  "revise": {
+    "mustKnow": [
+      "Pick the engine whose storage layout matches the hardest access pattern, start with one relational database, and add specialised stores only when a measured workload outgrows it.",
+      "Choose from access pattern, consistency need, write volume, schema churn and team expertise, not popularity; every extra engine must be operable by the same small team.",
+      "Example scale: 5M users and 1M orders/day is ~12 order writes/s average and ~50/s peak, so one PostgreSQL primary is not the bottleneck and sharding is premature.",
+      "Catalog reads are ~10k/s at peak (a read-scaling problem), 100k SKUs at ~5 KB is ~500 MB (~1 GB in the search index), and orders at ~2 GB/day are ~730 GB/year before indexes.",
+      "Orders and payments go in PostgreSQL with foreign keys, unique constraints, integer minor units and an append-only ledger because they need ACID and must never lose an acknowledged write.",
+      "Range-partition orders by month and archive closed partitions so retention is a partition drop, not a mass delete; use cursor pagination instead of OFFSET.",
+      "Sessions and carts: a Redis hash with a TTL (2M carts at ~2 KB is ~4 GB), persisted to the transactional database on checkout; losing an unsubmitted cart is acceptable, a placed order is not.",
+      "Catalog: PostgreSQL rows with a JSONB column for variable attributes; serve product detail from a cache with delete-on-write invalidation.",
+      "Search: an Elasticsearch inverted index fed from an outbox or CDC stream with idempotent consumers, lagging up to ~5 s; it is a derived copy, never the source of truth, and must be rebuildable.",
+      "Metrics go in a time-series database (50k points/s, 7-day raw retention, low-cardinality labels only); reporting reads a replica or columnar warehouse, never the checkout primary at peak.",
+      "NoSQL fits known-key lookups at very high volume, append-heavy events or a fast-changing document shape; it does not automatically scale writes and still needs a shard key and hot-partition handling.",
+      "Polyglot persistence multiplies deployment, monitoring and backup cost and adds copies that can drift, so each derived store needs a propagation path, a reconciliation job and a rebuild plan."
+    ],
+    "traps": [
+      "Choosing a database from its reputation instead of the queries it must serve.",
+      "Assuming NoSQL always scales writes and skipping shard-key and hot-partition work.",
+      "Using a search engine or vector index as the authoritative store.",
+      "A high-cardinality label such as user_id on every time-series metric.",
+      "A copied fact with no sync path, reconciliation check or rebuild plan.",
+      "Storing money as a float instead of integer minor units."
+    ],
+    "compare": [
+      {
+        "title": "Engine fit",
+        "headers": [
+          "Engine",
+          "Gain",
+          "Cost"
+        ],
+        "rows": [
+          [
+            "Relational",
+            "ACID, constraints, joins",
+            "Writes bound to one primary"
+          ],
+          [
+            "Key-value",
+            "Sub-ms known-key lookup, TTL",
+            "No field queries, hot key on one node"
+          ],
+          [
+            "Document",
+            "Whole-object reads, flexible schema",
+            "Application-side joins drift"
+          ],
+          [
+            "Wide-column",
+            "Very high write throughput",
+            "Query-first, table per access path"
+          ],
+          [
+            "Search engine",
+            "Ranking, facets, typo tolerance",
+            "Derived copy that lags"
+          ],
+          [
+            "Time-series",
+            "Compression, window aggregates",
+            "High-cardinality labels hurt"
+          ]
+        ]
+      }
+    ],
+    "complexity": [
+      {
+        "op": "Order writes",
+        "value": "~12/s avg, ~50/s peak",
+        "note": "1M orders/day"
+      },
+      {
+        "op": "Catalog reads",
+        "value": "~10k/s peak",
+        "note": "read-scaling problem"
+      },
+      {
+        "op": "Order storage",
+        "value": "~2 GB/day, ~730 GB/year",
+        "note": "2 KB each, before indexes/replicas"
+      },
+      {
+        "op": "Carts in Redis",
+        "value": "~4 GB",
+        "note": "2M carts at ~2 KB"
+      }
+    ],
+    "topQuestions": [
+      {
+        "q": "SQL or NoSQL first?",
+        "a": "Relational unless a measured access pattern clearly needs else; transactions and constraints are costly to add later."
+      },
+      {
+        "q": "When would you actually choose NoSQL?",
+        "a": "Very high-volume known-key lookups, append-heavy events or fast-changing documents where multi-row transactions are not the hard requirement."
+      },
+      {
+        "q": "Does NoSQL automatically scale writes?",
+        "a": "No; it still needs a shard key, hot-partition handling and operations."
+      },
+      {
+        "q": "Why is the search index not the source of truth?",
+        "a": "It is a lagging, denormalised, rebuildable index with no transactional guarantees."
+      },
+      {
+        "q": "Can Redis hold carts durably?",
+        "a": "It holds the active cart with a TTL; persist to the transactional DB on checkout."
+      },
+      {
+        "q": "How do you run reporting without hurting checkout?",
+        "a": "Replica or warehouse with precomputed aggregates, never large scans on the primary."
+      }
+    ],
+    "memoryCue": "Postgres core (orders, payments, catalog JSONB) + Redis carts + CDC-fed search/warehouse + time-series metrics: add engines only when measured.",
+    "sheet": [
+      "Start relational; add an engine only for a measured workload (access pattern, consistency, write volume).",
+      "Orders/payments: PostgreSQL, ACID, integer minor units, monthly partitions.",
+      "Carts/sessions: Redis with TTL; search: Elasticsearch fed by outbox/CDC as a derived copy.",
+      "Reporting from a replica or warehouse, not the checkout primary.",
+      "Every extra store needs a sync path, reconciliation and a rebuild plan."
+    ]
+  },
+  "subgroup": "Data, Consistency & IDs"
+}

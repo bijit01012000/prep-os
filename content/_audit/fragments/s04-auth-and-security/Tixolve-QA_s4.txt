@@ -1,0 +1,30 @@
+4. Auth & Security
+Q: Explain the auth flow end to end. Frontend does Keycloak Authorization Code + PKCE login. Keycloak returns an auth code; the
+frontend exchanges it (with the PKCE code_verifier ) for tokens. The access token (short-lived JWT) lives in JavaScript memory; the
+refresh token lives in an httpOnly cookie. Every API call sends the access token as a Bearer header. The gateway validates the signature
+against Keycloak's cached JWKS, extracts userId / tenantId /role, and forwards trusted headers. Downstream services do no JWT
+validation — they trust the gateway.
+Q: What's PKCE and why do SPAs need it? PKCE stops authorization-code interception. The frontend generates a random
+code_verifier , hashes it into a code_challenge , sends the challenge on the auth request, then must present the original verifier when
+
+exchanging the code. An attacker who steals the code (logs, redirect, shared device) can't exchange it without the verifier. SPAs need it
+because they can't keep a client_secret — it'd be visible in the JS bundle.
+Q: Why keep the access token in memory, not localStorage? localStorage is readable by any script on the page — one XSS from a
+compromised dependency exfiltrates the token. In-memory means it lives in a closure that injected scripts can't reach. The cost is the token
+vanishes on refresh, which I handle with silent refresh via the httpOnly refresh cookie.
+Q: Where does role-based authorization actually happen? At each service with @PreAuthorize against ROLE_USER , ROLE_AGENT ,
+ROLE_ADMIN . The gateway forwards the role in X-User-Role ; each service reconstructs an Authentication from the gateway
+
+headers (via a GatewayAuthenticationFilter ) so method-level security works. So authentication is centralized at the gateway;
+authorization is enforced per-service where the business rules live.
+Q: Why both Keycloak AND an auth-service? Isn't that redundant? Keycloak owns identity — credentials, tokens, the OIDC protocol.
+auth-service owns application concerns Keycloak shouldn't: app-specific user metadata, tenant mapping, and role-to-app-permission
+mapping. You don't put "which tickets can this user's team see" in your identity provider. Clean separation: Keycloak = who you are, authservice = what you are in this app.
+Q: How is multi-tenancy enforced? Every row carries a tenant_id , and every query filters on it — e.g. findByIdAndTenantId(...)
+in ticket-service, and the search SQL has WHERE d.tenant_id = ? . The tenant comes from the validated JWT claim via the gateway
+header, never from a client-supplied parameter, so a user can't request another tenant's data by changing an ID. The design supports tenant
+switching; the v1 UI doesn't expose a switcher.
+Q: What's the trust boundary and its risk? The gateway is the single trust boundary. The risk is that if a service is reachable without going
+through the gateway, the header-trust model breaks — anyone could forge X-User-Id . The mitigation in real prod is network isolation
+(private subnets/security groups so services only accept traffic from the gateway) plus mTLS. I call this out as the assumption the whole
+model rests on.

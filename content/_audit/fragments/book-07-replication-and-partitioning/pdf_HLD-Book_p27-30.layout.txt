@@ -1,0 +1,213 @@
+PA R T 1 · C H A P T E R 7
+
+
+Replication and partitioning
+   How data is copied (replication models, sync vs async, lag anomalies, failover and split brain) and how it is split
+   (partitioning strategies, consistent hashing, rebalancing, secondary indexes, request routing, hot spots).
+
+
+   WHY INTERVIEWERS ASK THIS
+
+   Every “how does it scale?” and “what if a node dies?” question lands here. Seniors are expected to name the
+   replication model, the partition key, what rebalancing costs, and what a failover can lose.
+
+
+
+1. Replication models
+Model            Writes                 Reads              Conflicts        Failover              Examples
+
+Single           Leader only            Leader or          None             Promote a follower    PostgreSQL, MySQL, MongoDB,
+leader                                  followers                                                 Kafka partitions
+
+Multi-           Any leader (e.g. one   Local              Yes — must       Each region           Multi-region MySQL setups,
+leader           per region)                               resolve          independent           CouchDB, collaborative apps
+
+Leaderless       Any replica, quorum    Quorum R           Yes —            None needed           Cassandra, DynamoDB, Riak
+                 W                                         versioning
+
+
+How followers copy: physical WAL shipping (byte-level, same version) or logical (row-change) replication; Kafka-
+like logs replicate by offset.
+
+Sync vs async
+
+                                Synchronous                                  Asynchronous                    Semi-sync
+
+Write waits for                 Follower(s) to persist                       Leader only                     At least one follower
+
+Data loss on leader crash       None                                         Recent writes may be lost       Bounded
+
+Latency / availability          Higher / a slow follower stalls writes       Lowest / best                   Middle — common default
+
+
+
+2. Replication lag anomalies
+Anomaly              Symptom                             Fix
+
+Read-your-           User saves, refreshes, change       Read from leader for N seconds after the user writes, or until the replica’s log
+writes               missing                             position ≥ the write’s position
+
+Monotonic            Data appears then disappears        Pin a user to one replica (hash user → replica)
+reads                on refresh
+
+Consistent           Reply seen before the question      Keep causally related writes in one partition; causal ordering
+prefix
+
+
+
+3. Failover and split brain
+Failover steps: detect leader failure (missed heartbeats, timeout) → choose the most up-to-date follower
+(consensus/coordinator) → reconfigure clients to the new leader → old leader rejoins as follower.
+
+Risks: lost writes (async), split brain (two nodes think they’re leader and both accept writes), flapping from too-
+short timeouts. Prevent split brain with a consensus service (etcd/ZooKeeper) electing the leader, fencing tokens/
+epochs (storage rejects writes from an old epoch) and STONITH (“shoot the other node”).
+4. Partitioning (sharding) strategies
+Strategy             Mapping                                  Pros                  Cons                     Used by
+
+Range                Key ranges per shard                     Efficient range       Hot spots on             HBase, Bigtable, Spanner
+                                                              scans                 sequential keys
+                                                                                    (time)
+
+Hash mod N              hash(k) % N                           Even spread           Changing N               Simple app-level sharding
+                                                                                    remaps ~all keys
+
+Consistent           Ring; next node clockwise; virtual       Adding a node         Range queries lose Cassandra, Dynamo, caches
+hashing              nodes                                    moves ~1/N keys       locality
+
+Fixed number of Many partitions (e.g. 1,024)                  Simple                Must pick count up Kafka, Elasticsearch, Redis
+partitions      assigned to fewer nodes; move                 rebalancing, no       front              Cluster (16,384 slots),
+                whole partitions                              rehash                                   Couchbase
+
+Directory/           Mapping table                            Fully flexible        Lookup service on        Custom systems
+lookup                                                                              critical path
+
+Geo/tenant           By region or customer                    Data residency,       Uneven sizes             SaaS, regulated data
+                                                              isolation
+
+
+
+
+                                                  A1
+
+                                                                                Hash ring, 3 servers × 2 virtual nodes
+                    C2
+                                                                                • hash(key) gives a point on the circle
+                                                  k1→B
+                                                              B1                • walk clockwise to the first node → owner
+                          k3→A                                                  • k1 (50°) → B1 (75°) → server B
+                                    clockwise ↻
+                                                                                • add server D at 100°: only keys in 75°–100° move
+                                                                                • each server appears many times (virtual nodes)
+                   B2                                                           so load spreads evenly
+                                          k2→A
+                                                         C1
+
+
+                                    A2
+
+
+
+       Consistent hashing: keys belong to the next node clockwise; virtual nodes balance load and limit movement when nodes join or leave.
+
+
+
+
+5. Choosing the partition key
+Criteria: high cardinality, even load (no celebrity/today hotspot), query locality (the main query hits one partition),
+and bounded partition size.
+
+System              Partition key                                                            Avoid
+
+Chat                conversation_id (+ time bucket)                                           sender_id (a chat’s messages scattered)
+
+Feed timelines      user_id                                                                   date
+
+Orders              customer_id (customer views) or order_id (point lookups)                  status
+
+Metrics             metric + time window                                                     Raw timestamp
+
+Ride locations      Geo cell (S2/H3) per city                                                Global single index
+
+
+Hot keys: salt the key ( k#0..#N ) for writes, aggregate on read; isolate whales on dedicated shards; cache.
+6. Secondary indexes on partitioned data
+                           Local (document-partitioned) index                     Global (term-partitioned) index
+
+Stored                     Each shard indexes its own rows                        Index partitioned by the indexed value
+
+Writes                     Cheap (same shard)                                     Touch another shard; usually async
+
+Reads by indexed value     Scatter-gather to all shards                           One shard
+
+Examples                   Cassandra/Mongo local indexes, Elasticsearch           DynamoDB GSI
+
+
+
+7. Rebalancing and request routing
+ • Rebalancing: move partitions (not keys) to new nodes, throttle transfer, keep serving during moves; avoid fully
+   automatic rebalancing triggered by transient failures.
+ • Routing: client knows the map (smart client, Cassandra drivers, Redis Cluster) · routing tier/proxy (Vitess,
+   mongos) · any node forwards (gossip). The map is stored in a coordination service (ZooKeeper/etcd).
+ • Resharding a live system: pre-split into many logical shards; or double-write + backfill + switch (Ch 39, follow-
+   ups).
+
+
+8. Interviewer probes
+
+  INTERVIEWER   Your single PostgreSQL primary can’t keep up. Walk me through scaling it.
+
+  YO U
+
+  First I’d find whether it’s reads or writes. For reads: add a cache in front for hot data, then read replicas, routing
+  read-your-writes-sensitive queries to the primary. Then I’d optimise queries and indexes and partition big tables
+  by time. If writes are the bottleneck, I shard: pick a key that keeps the dominant queries on one shard — say
+  customer id — split into many logical shards mapped to a few physical databases so I can rebalance by moving
+  whole shards, and route through a sharding layer like Vitess or Citus or in the application. Cross-shard queries go
+  to an analytics replica or a search index, and cross-shard transactions become sagas.
+
+
+
+  INTERVIEWER   Explain consistent hashing and why we need virtual nodes.
+
+  YO U
+
+  With hash-mod-N, changing the number of nodes changes almost every key’s location, causing a massive
+  reshuffle. Consistent hashing puts nodes and keys on a hash ring and assigns each key to the next node
+  clockwise, so adding a node only takes keys from its neighbour — about one Nth of the data. With few nodes,
+  though, the arcs are uneven and one node’s failure dumps all its load on a single neighbour. Virtual nodes give
+  each physical node many positions on the ring, so load is balanced, a failed node’s data spreads across many
+  nodes, and bigger machines can take more positions.
+
+
+
+  INTERVIEWER   Synchronous or asynchronous replication for your database?
+
+  YO U
+
+  Async gives the lowest write latency and keeps writes available if a follower is slow, but a leader crash can lose
+  the last few writes. Sync guarantees no loss but every write waits for a follower and a slow follower stalls the
+  system. I’d use semi-synchronous — wait for one follower in another availability zone, async to the rest — so
+  committed data survives a node or zone failure with modest latency. For cross-region replicas I’d stay async
+  because of the 100+ ms round trips.
+INTERVIEWER   What is split brain and how do you prevent it?
+
+YO U
+
+Split brain is when a network partition or a slow leader leads two nodes to both believe they’re the leader and
+accept writes, so data diverges. Prevent it by electing the leader through a consensus system that requires a
+majority, so only one side of a partition can elect one; by giving each leadership an increasing epoch or fencing
+token that storage checks so writes from a stale leader are rejected; and by having an old leader step down when
+it can’t reach a quorum.
+
+
+
+INTERVIEWER   How do you query by a non-key attribute on a sharded table?
+
+YO U
+
+Either a local secondary index on every shard and a scatter-gather query across all shards — fine for occasional
+queries, costly at high QPS — or a global secondary index partitioned by the attribute, which makes reads a
+single-shard lookup but makes writes touch another shard, usually updated asynchronously so it’s eventually
+consistent. For rich queries I’d stream changes into Elasticsearch and query there.
+

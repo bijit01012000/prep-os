@@ -1,0 +1,219 @@
+PA R T 1 · C H A P T E R 5
+
+
+Databases I — storage engines, indexes and
+transactions
+   What happens inside a database when you write and read — B+ trees vs LSM trees, write-ahead logs, indexes and
+   how to design them, ACID, isolation anomalies including write skew, MVCC, and locking strategies.
+
+
+   WHY INTERVIEWERS ASK THIS
+
+   “Why that database?” and “how would you index this?” are standard deep-dive questions. Knowing the storage
+   engine lets you justify choices with mechanisms: “Cassandra because its LSM storage turns random writes into
+   sequential ones.”
+
+
+
+1. Two storage engine families
+B+ tree (PostgreSQL, MySQL InnoDB, most relational DBs)
+
+  • Data lives in fixed-size pages (8–16 KB) in a balanced tree; leaves hold rows (or pointers) in key order and are
+    linked for range scans.
+  • Update in place: modify the page in memory (buffer pool), write the change first to the write-ahead log (WAL),
+    flush pages later. Crash recovery replays the WAL.
+  • Point lookup ~3–4 page reads (mostly cached). Excellent for reads and range queries; random writes cost
+    page I/O.
+
+LSM tree (Cassandra, RocksDB, HBase, ScyllaDB, DynamoDB internals)
+
+
+
+                                Commit log
+                                (sequential
+                      1           append)
+
+       Write
+                      2
+                                    Memtable                                    SSTable files                          Compaction
+                                                       3. flush when full                               4
+                                    (sorted, in                                  (immutable,                          (merge, drop
+                                     memory)                                        sorted)                        overwritten/deleted)
+
+                             LSM write path: append to log, insert into memory, flush sorted files, merge in background.
+
+
+
+  • Writes are sequential (append to commit log + memtable) → very high write throughput.
+  • Reads may check the memtable and several SSTables → Bloom filters per SSTable skip files that can’t contain
+    the key; sparse indexes locate blocks.
+  • Deletes write tombstones; compaction removes them later (too many tombstones slow reads).
+  • Compaction strategies: size-tiered (write-friendly, more space), leveled (read-friendly, more write I/O), time-
+    window (time-series data).
+
+                          B+ tree                                               LSM tree
+
+Write throughput          Moderate (random I/O)                                 Very high (sequential)
+
+Read latency              Low, predictable                                      Higher/variable (multiple files)
+
+Range scans               Excellent                                             Good within a partition
+
+Space                     Some fragmentation                                    Temporary duplicates until compaction
+                    B+ tree                                           LSM tree
+
+Amplification       Write amp from page rewrites                      Write amp from compaction; read amp from levels
+
+Typical choice      OLTP with transactions, mixed reads/writes        Write-heavy: messages, events, metrics, logs, feeds
+
+
+
+2. Indexes
+Index type       Meaning
+
+Primary /        Table rows stored in primary-key order (InnoDB). Range by PK is cheapest
+clustered
+
+Secondary        Separate B+ tree: column → PK/row pointer; lookup = index seek + row fetch
+
+Composite        Multiple columns, ordered. (user_id, created_at) serves WHERE user_id = ? ORDER BY created_at
+                 and WHERE user_id = ? , not WHERE created_at > ? alone (leftmost-prefix rule)
+
+Covering         Index includes all columns a query needs → no row fetch
+
+Unique           Enforces uniqueness (use it for idempotency keys, seat bookings)
+
+Partial          Index only rows matching a condition ( WHERE status = 'PENDING' )
+
+Hash / GIN /     Equality-only; full-text/JSON/array; geo/ranges
+GiST
+
+
+Designing indexes in an interview: list the top queries → make the leading columns the equality filters, then the
+range/sort column → keep indexes few on write-heavy tables (each index is extra write work) → say which query
+each index serves.
+
+
+3. Transactions and ACID
+Property                Mechanism
+
+Atomicity               Undo/redo logging; all-or-nothing commit
+
+Consistency             Constraints, foreign keys, unique indexes, check constraints
+
+Isolation               Locks and/or MVCC
+
+Durability              WAL fsync on commit; replication
+
+
+
+4. Isolation levels and anomalies
+Anomaly            Example
+
+Dirty read         T2 sees T1’s uncommitted change, T1 rolls back
+
+Non-repeatable     T1 reads a row twice and sees different values because T2 committed in between
+read
+
+Phantom            T1 runs the same range query twice and new rows appear
+
+Lost update        Two transactions read balance 100, both write balance = read - 10 → 90 instead of 80
+
+Write skew         Two doctors on call; each checks “at least 2 on call”, each removes themselves → 0 on call. Each wrote a
+                   different row, so row locks didn’t conflict
+
+
+Level                         Prevents                                                                      Default in
+
+Read committed                Dirty reads                                                                   PostgreSQL,
+                                                                                                            Oracle
+Level                         Prevents                                                                     Default in
+
+Repeatable read /             + non-repeatable reads (snapshot); InnoDB also blocks most phantoms with     MySQL InnoDB
+snapshot                      gap locks
+
+Serializable                  All, including write skew (via locking or SSI)                               — (opt-in)
+
+
+MVCC (multi-version concurrency control): writers create new row versions; readers see a consistent snapshot
+as of their start without blocking writers. Old versions are cleaned up later (Postgres VACUUM).
+
+
+5. Preventing lost updates and double-spends
+Technique             How                                                                   When
+
+Atomic update          UPDATE accounts SET balance = balance - 10 WHERE id = ?              Counters, balances, inventory —
+                      AND balance >= 10 → check rows affected                               simplest and best
+
+Pessimistic lock      SELECT … FOR UPDATE then update in the same transaction               Complex read-modify-write with
+                                                                                            high contention
+
+Optimistic            Read version ; UPDATE … SET …, version = version + 1 WHERE Low contention; long user think-
+concurrency           id = ? AND version = ? ; retry if 0 rows                   time
+
+Unique constraint     Insert fails if duplicate                                             Bookings, idempotency keys
+
+Serializable          DB detects conflicts and aborts one                                   Complex invariants (write skew)
+isolation
+
+
+
+6. Interviewer probes
+
+   INTERVIEWER     Why would you pick Cassandra over PostgreSQL for chat messages?
+
+   YO U
+
+   Chat is overwhelmingly write-heavy — hundreds of thousands of messages per second — and reads are simple:
+   the latest messages of one conversation in time order. Cassandra’s LSM storage turns writes into sequential
+   appends, so a cluster sustains very high write throughput, and it scales linearly by adding nodes with automatic
+   partitioning and replication. I’d model a table partitioned by conversation id and clustered by message id
+   descending, so reading a chat’s latest page is one partition read. I don’t need joins or multi-row transactions for
+   messages, which is what Postgres would give me. For things like user accounts or payments I’d still use a
+   relational database.
+
+
+
+   INTERVIEWER     How would you index an orders table for “my recent orders” and “orders pending shipment”?
+
+   YO U
+
+   For “my recent orders”, a composite index on (customer_id, created_at DESC) : equality on customer first, then
+   the sort column, so the query is a single index range scan returning the newest first. For “pending shipment”, a
+   partial index on created_at where status = 'PENDING' , because pending orders are a small fraction of the
+   table and the index stays tiny. I wouldn’t index status alone — low cardinality makes it nearly useless.
+INTERVIEWER    Two requests try to buy the last item at the same time. How does the database prevent
+overselling?
+
+YO U
+
+Make the check and the decrement one atomic statement: UPDATE inventory SET qty = qty - 1 WHERE sku = ?
+AND qty > 0 , then look at the affected row count — one request gets 1 and proceeds, the other gets 0 and is told
+it’s sold out. The row lock taken by the update serializes them. Reading the quantity in one query and updating in
+another would allow a lost update unless I used SELECT … FOR UPDATE or optimistic versioning.
+
+
+
+INTERVIEWER    What is write skew and how do you prevent it?
+
+YO U
+
+Write skew is when two transactions read the same data, each makes a decision based on it, and each writes a
+different row, so together they break an invariant that each one alone preserved — like two doctors both going off
+call because each saw two on call. Snapshot isolation doesn’t catch it because there’s no write-write conflict on a
+single row. Prevent it with serializable isolation, by explicitly locking the rows the decision depends on with SELECT
+… FOR UPDATE , or by materialising the constraint into a single row or a unique constraint that both transactions
+must update.
+
+
+
+INTERVIEWER    B+ tree or LSM tree — explain the trade-off.
+
+YO U
+
+A B+ tree updates pages in place, so reads are fast and predictable — a few page reads for a lookup and efficient
+range scans — but writes involve random I/O and page splits. An LSM tree buffers writes in memory and flushes
+them as immutable sorted files, so writes are sequential and very fast, but a read might check several files, which
+Bloom filters and compaction mitigate, and compaction consumes background I/O. So B+ trees suit read-heavy
+transactional workloads; LSM trees suit write-heavy workloads like messages, metrics and event logs.
+

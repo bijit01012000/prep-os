@@ -1,0 +1,246 @@
+DESIGN 14
+
+
+Design E-commerce Checkout and a Flash Sale
+(Amazon / Flipkart)
+  Frequency: high (Amazon, Flipkart, Walmart). What it really tests: separating read-heavy browsing from consistent
+  checkout, inventory without overselling, the order saga, and surviving a 100× flash-sale spike.
+
+
+   45-MINUTE PLAN
+
+   Deep dives: (1) inventory reservation without overselling (normal and flash-sale paths), (2) the checkout/order saga
+   with payment and compensation, (3) absorbing the flash-sale spike (queueing, caching, protecting the core).
+
+
+
+1. Requirements
+You ask           Assume
+
+Scope?            Catalogue browse, cart, checkout, orders; search/recommendations out of scope
+
+Flash sales?      Yes: 10K units of a phone, 2M users at 12:00
+
+Inventory?        Multiple warehouses; reserve at checkout, commit at payment
+
+Scale?            100M DAU browsing; 5M orders/day normal
+
+
+Functional: (1) browse product pages, (2) cart, (3) checkout: reserve stock → pay → order confirmed, (4) order
+tracking, (5) flash sale with per-user limit. Non-functional: browse p99 < 200 ms, highly available, eventual OK;
+checkout never oversells, no double charge; flash sale fair and survivable; orders durable.
+
+
+2. Capacity estimates
+Quantity                       Calculation                            Result
+
+Page views                     100M × 30                              ~35K /s (peak 100K) → CDN + cache
+
+Orders                         5M/day                                 ~60 /s (peak ~500/s)
+
+Flash-sale attempts            2M users in ~60 s                      ~33K buy attempts/s on one SKU
+
+Inventory row writes           10K successful decrements              the hot-row problem
+
+
+
+3. API design
+  API
+
+  GET /v1/products/{id}                           → (CDN/cache) details, price, availability badge
+  PUT /v1/cart/items/{sku} { "qty": 2 }            → 200 cart
+  POST /v1/checkout          Idempotency-Key: …   { "cartId", "addressId", "paymentMethod" }
+  → 202 { "orderId": "o-81", "status": "PENDING_PAYMENT", "payBy": "…+10m" }
+  GET /v1/orders/{id}                              → { "status": "CONFIRMED", … }
+
+  Flash sale:
+  POST /v1/sales/{saleId}/reserve { "sku": "phone-x" }    (needs waiting-room token)
+  → 200 { "reservationId": "r-9", "expiresAt": "…+10m" } | 410 { "soldOut": true } | 429
+4. Data model
+Store              Content                                                                         Tech
+
+Catalogue          products, attributes, prices                                                    Document DB + search index; CDN/
+                                                                                                   cache
+
+Cart                user_id → items                                                                DynamoDB/Redis (always writable,
+                                                                                                   AP)
+
+Inventory           (sku, warehouse) → available, reserved                                         SQL (source of truth)
+
+Reservations        reservation_id, order_id, sku, qty, expires_at, status                         SQL
+
+Orders              order_id, user_id, items, amounts, status, payment_id (+                       SQL, sharded by user_id
+                   order_items)
+
+Flash-sale          sale:{id}:{sku}:stock counter, sale:{id}:buyers set                            Redis
+stock
+
+
+
+5. Architecture
+
+
+                                        Shoppers
+
+
+
+
+        CDN (pages,                   Waiting room
+          images)                      (flash sale)
+
+
+
+
+                                                   API gateway
+
+
+
+
+                                                                                  Checkout
+                     Catalogue +
+                                                   Cart service                  orchestrator
+                       search
+                                                                                    (saga)
+
+                                                                          reserve
+
+
+                                                   Inventory
+                                                                                Order service                   Payment service
+                                                    service
+
+                                                                                                           fulfilment, email,
+                                                          flash SKUs
+                                                                                                                analytics
+
+
+                                                 Flash-sale
+                                                                                                             Kafka (order
+               Inventory DB                   counter (Redis +                    Orders DB
+                                                                                                               events)
+                                                    Lua)
+
+         Browsing is cached; checkout runs an orchestrated saga; flash sales pass through a waiting room and an atomic Redis counter.
+6. Flows
+
+
+      Client                         Checkout                                          Order                Inventory   Payment
+
+
+               1. POST /checkout (key)
+
+                                                     2. create order PENDING
+
+                                                                3. reserve items (TTL 10 min)
+
+                                                                         4. reserved
+
+                                                                                5. charge (key = orderId)
+
+                                                                                       6. SUCCEEDED
+
+                                                                    7. commit reservation
+
+                                                8. CONFIRMED → event to fulfilment
+
+
+
+
+                                         Checkout saga (normal path) with compensation on payment failure.
+
+
+
+If payment fails or times out past the hold: release reservation → order CANCELLED . If reservation fails: order
+CANCELLED before charging.
+
+
+
+7. Deep dives
+7.1 Inventory without overselling
+Normal path — one atomic conditional update per SKU line, in one transaction:
+
+  Reserve
+
+  UPDATE inventory SET available = available - :qty, reserved = reserved + :qty
+  WHERE sku = :sku AND warehouse_id = :wh AND available >= :qty;   -- 0 rows → out of stock
+
+
+
+Commit after payment: reserved -= qty (stock leaves); release on failure/expiry: available += qty, reserved -=
+qty . A sweeper expires stale reservations.
+
+Flash sale: one SKU row receiving 33K updates/s would serialise on its row lock. Instead: - Pre-load stock =
+10000 into Redis; a Lua script atomically checks stock > 0 and the buyer isn’t already in buyers , then DECR and
+SADD → reservation created; else sold out. Redis handles ~100K ops/s on one key. - Successful reservations
+enqueue an order-creation message; the order service writes the DB reservation and order asynchronously. -
+Alternative without Redis: split inventory into N bucket rows (e.g. 100 × 100 units) and decrement a random non-
+empty bucket. - Redis is not the final truth: reconcile Redis reservations with DB, and if Redis fails over and loses
+recent decrements, sell slightly under capacity or freeze and reconcile.
+
+7.2 Order saga
+Orchestrated by the checkout service, persisted as a state machine ( PENDING → RESERVED → PAID → CONFIRMED /
+CANCELLED ); each step idempotent (order id as key), with timeouts and compensations (release stock, refund).
+Events published via outbox to fulfilment, notifications, analytics.
+
+7.3 Surviving the spike
+ • Waiting room issues admission tokens at a controlled rate; static sale page from CDN; countdown handled
+   client-side with server time.
+ • Per-user limit ( buyers set), bot detection, rate limits per user/IP.
+ • Isolate the flash-sale path (separate service instances, Redis cluster, queues) so normal shopping isn’t
+   affected.
+ • Load-test and pre-scale; degrade non-essential features (recommendations) during the sale.
+
+
+8. Scaling and failures
+Concern                Handling
+
+Catalogue spikes       CDN + cache; product pages are static-ish
+
+Cart writes at peak    AP key-value store; validate price/stock at checkout
+
+Payment provider       Hold expires → release stock automatically; idempotent retries
+slow
+
+Order DB growth        Shard by user_id; archive old orders
+
+Monitoring             Reserve success/sold-out rates, reservation expiries, oversell check (DB vs Redis), checkout p99,
+                       payment success
+
+
+
+9. Wrap-up — say this
+“Browsing is cached and eventually consistent; checkout is a saga — create order, reserve stock with an atomic
+conditional decrement, charge with the order id as idempotency key, commit or compensate. For a flash sale, the
+single stock row would be a hotspot, so admitted users hit an atomic Redis Lua decrement with a per-user limit,
+and successful reservations flow through a queue into normal order creation, with the database as the reconciled
+source of truth.”
+
+
+Interviewer follow-ups
+
+  INTERVIEWER     Why reserve at checkout instead of when items are added to cart?
+
+  YO U
+
+  Reserving on add-to-cart would lock stock for people who never buy, starving real buyers, especially in sales.
+  Carts are cheap and always writable; stock is checked and reserved only when the user commits to checkout,
+  with a short expiry so abandoned checkouts release it.
+
+
+
+  INTERVIEWER     Redis says sold out, but the database shows 3 units left. What happened and what do you do?
+
+  YO U
+
+  Some reservations were taken in Redis but the corresponding orders failed or expired and the release didn’t make
+  it back to Redis — or Redis lost writes in a failover and we froze sales conservatively. Reconciliation compares the
+  database’s committed and reserved counts with Redis and returns unsold units to the counter, or releases them to
+  a second wave. The database is the authority; Redis is the high-speed gate.
+
+
+
+  HOW TO RECALL THIS DESIGN
+
+  “Browse from cache → cart AP → checkout saga: order → reserve (conditional decrement) → pay (order id key) →
+  commit or release. Flash: waiting room → Redis Lua decrement + per-user set → queue → orders → reconcile.”
+

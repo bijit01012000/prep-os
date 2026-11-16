@@ -1,0 +1,517 @@
+{
+  "id": "hld.questions.q-upload-large-files",
+  "subject": "hld",
+  "slug": "q-upload-large-files",
+  "title": "Upload and Serve Large Files",
+  "summary": "Authorize the transfer with a short-lived presigned URL, upload directly to object storage in resumable parts, verify checksums before the file becomes visible, process asynchronously, and serve through a CDN with range support.",
+  "group": "HLD Questions",
+  "order": 2037,
+  "difficulty": "intermediate",
+  "estMinutes": {
+    "learn": 9,
+    "revise": 2
+  },
+  "origin": "source",
+  "tags": [
+    "hld",
+    "questions",
+    "upload",
+    "large",
+    "files"
+  ],
+  "sources": [
+    {
+      "id": "site:hld/interview-course/questions/upload-large-files.html",
+      "title": "Upload and Serve Large Files — Interview Answer",
+      "url": "https://bijit01012000.github.io/java-full-course-notes/hld/interview-course/questions/upload-large-files.html"
+    }
+  ],
+  "related": [],
+  "learn": [
+    {
+      "type": "callout",
+      "variant": "note",
+      "title": "One-line answer",
+      "md": "Authorize the transfer with a short-lived presigned URL, upload directly to object storage in resumable parts, verify checksums before the file becomes visible, process asynchronously, and serve through a CDN with range support.",
+      "sources": [
+        "site:hld/interview-course/questions/upload-large-files.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Requirements",
+      "id": "requirements",
+      "sources": [
+        "site:hld/interview-course/questions/upload-large-files.html"
+      ]
+    },
+    {
+      "type": "compare",
+      "items": [
+        {
+          "label": "Functional",
+          "md": "- Upload files from web and mobile, from a few megabytes up to several gigabytes.\n- Resume an interrupted upload from the last completed part instead of restarting.\n- Verify size and checksum and reject corrupt or truncated objects.\n- Serve downloads quickly and let clients seek or resume partial downloads.\n- Generate derived artifacts such as thumbnails, previews, and transcoded renditions.\n- List, delete, and share files with scoped access."
+        },
+        {
+          "label": "Non-functional",
+          "md": "- No file bytes pass through application servers; app capacity stays independent of file size.\n- Upload survives flaky mobile networks with only failed parts retried.\n- A file is never visible to readers before verification and processing complete.\n- Download p99 is low and mostly served from edge caches; origin egress is a small fraction.\n- Storage is durable and private by default, with access granted per file and per user.\n- Cost is bounded by retention rules, lifecycle policies, and cleanup of abandoned uploads."
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/questions/upload-large-files.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Assume 10M uploads per day at 20 MB average, about 200 TB per day of ingress, with a peak near 200 MB per second.\n- Assume 1M downloads per day at 50 MB average, about 50 TB per day of egress; a 95 percent CDN hit ratio leaves roughly 2.5 TB per day from origin.\n- With 8 to 16 MB parts, a 5 GB file is roughly 320 to 640 parts, which is small enough to track per part and large enough to limit overhead.\n- A presigned URL TTL of 15 minutes and an upload session TTL of 24 hours balance leakage risk against slow mobile uploads.\n- Metadata is about 1 KB per file, so 10M uploads per day is roughly 10 GB of rows, negligible next to the bytes.",
+      "sources": [
+        "site:hld/interview-course/questions/upload-large-files.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Key entities",
+      "id": "entities",
+      "sources": [
+        "site:hld/interview-course/questions/upload-large-files.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- **FileObject**: file_id, owner_id, object_key, size, content_type, checksum, version, status\n- **UploadSession**: upload_id, file_id, expected_size, part_size, parts_done, expires_at\n- **FilePart**: upload_id, part_no, etag, size, checksum, uploaded_at\n- **Variant**: file_id, version, kind (thumb, 720p), object_key, status\n- **ShareGrant**: file_id, grantee_id, permission, token, expires_at\n- **ProcessingJob**: file_id, version, stage, attempts, started_at, status",
+      "sources": [
+        "site:hld/interview-course/questions/upload-large-files.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "API design",
+      "id": "api",
+      "sources": [
+        "site:hld/interview-course/questions/upload-large-files.html"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Method",
+        "Path",
+        "Purpose"
+      ],
+      "rows": [
+        [
+          "`POST`",
+          "`/files`",
+          "Creates the file record and upload session, and returns a server-chosen object key plus presigned part URLs."
+        ],
+        [
+          "`POST`",
+          "`/uploads/{upload_id}/parts`",
+          "Returns a fresh presigned URL for one part, or records a part as completed after a client resume."
+        ],
+        [
+          "`POST`",
+          "`/uploads/{upload_id}/complete`",
+          "Idempotently completes the upload with the part list and whole-file checksum, then triggers verification."
+        ],
+        [
+          "`GET`",
+          "`/files/{file_id}`",
+          "Returns metadata plus a short-lived signed CDN URL for download or playback."
+        ],
+        [
+          "`GET`",
+          "`/files/{file_id}/status`",
+          "Reports pending, verified, processing, ready, or failed, so the client can poll or subscribe."
+        ],
+        [
+          "`DELETE`",
+          "`/files/{file_id}`",
+          "Soft-deletes metadata and schedules object and variant deletion by lifecycle policy."
+        ]
+      ],
+      "sources": [
+        "site:hld/interview-course/questions/upload-large-files.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Data modelling",
+      "id": "model",
+      "sources": [
+        "site:hld/interview-course/questions/upload-large-files.html"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Decision",
+        "Choice",
+        "Why"
+      ],
+      "rows": [
+        [
+          "Where the bytes live",
+          "Object storage keyed by an opaque id; only metadata in the relational database",
+          "Blobs and rows have completely different access patterns, sizes, and scaling limits, so separating them keeps both cheap."
+        ],
+        [
+          "Object key format",
+          "u/{owner_id}/f/{file_id}/v/{version}, generated by the server",
+          "A server-chosen key prevents a client from overwriting another user's object or attempting path traversal."
+        ],
+        [
+          "Upload state",
+          "A session row plus one row per part with etag and checksum, expired by a cleanup job",
+          "This is what makes resume possible and lets abandoned multipart uploads be aborted instead of billing silently."
+        ],
+        [
+          "Deduplication",
+          "Secondary index on content hash mapped to an existing object key",
+          "Identical files can share one object, cutting storage and upload work for common attachments and templates."
+        ],
+        [
+          "Visibility state machine",
+          "pending, uploaded, verified, processing, ready, failed, with readers allowed only on ready",
+          "Gating on state guarantees a partially uploaded or unscanned file is never served."
+        ],
+        [
+          "Cache keys for delivery",
+          "Versioned keys so each change produces a new URL, with long immutable cache headers",
+          "Immutable URLs give high CDN hit ratios without invalidation, and a changed file can never be served stale."
+        ]
+      ],
+      "sources": [
+        "site:hld/interview-course/questions/upload-large-files.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Architecture",
+      "id": "architecture",
+      "sources": [
+        "site:hld/interview-course/questions/upload-large-files.html"
+      ]
+    },
+    {
+      "type": "code",
+      "lang": "mermaid",
+      "code": "flowchart LR\n  C[📱 Client] --> A[⚙️ File API]\n  A --> M[🗄️ Metadata DB]\n  A -->|presigned URLs| C\n  C -->|bytes in parts| O[🪣 Object storage]\n  O -->|completion event| Q[📬 Processing queue]\n  Q --> W[👷 Workers: scan + transcode]\n  W --> O\n  W --> M\n  R[👀 Viewer] --> CDN[🌍 CDN edge]\n  CDN -->|cache miss| O\n  CDN --> R\n  classDef client fill:#e8efff,stroke:#4d74dc,color:#17211f;\n  classDef svc fill:#e2f4ef,stroke:#0f766e,color:#17211f;\n  classDef store fill:#f0e9ff,stroke:#6d3fc4,color:#17211f;\n  classDef queue fill:#ffe8ec,stroke:#b42342,color:#17211f;\n  classDef edge fill:#fff2d6,stroke:#b26a08,color:#17211f;\n  class C,R client;\n  class A,W svc;\n  class M,O store;\n  class Q queue;\n  class CDN edge;",
+      "caption": "The metadata path and the byte path are separate: the API only authorizes and records state, clients write parts straight to object storage, and readers are served from the CDN with storage as origin.",
+      "sources": [
+        "site:hld/interview-course/questions/upload-large-files.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Two paths, deliberately separated: small JSON requests on the API, large immutable byte streams on storage. This is what keeps app memory and request timeouts out of the picture.\n- A presigned URL is a bearer capability: it grants one operation on one key for a short time, so scope the key, method, expiry, content type, and size, and never log the full URL.\n- Completion is the gate. Verify size and checksum, keep the object in a pending state, then process asynchronously and only then mark it ready.\n- Downloads go through a CDN with signed URLs. Application servers issue the signature and never carry the bytes.\n- Failure modes to plan for: dropped parts, checksum mismatch, abandoned multipart uploads, stuck processing jobs, and a CDN rule that caches a private object.\n- Abuse and safety: validate content type, scan untrusted uploads before serving, enforce per-user quotas, and keep buckets private by default.",
+      "sources": [
+        "site:hld/interview-course/questions/upload-large-files.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Optimisation & trade-offs",
+      "id": "tradeoffs",
+      "sources": [
+        "site:hld/interview-course/questions/upload-large-files.html"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Decision",
+        "Gain",
+        "Cost / risk"
+      ],
+      "rows": [
+        [
+          "Direct-to-storage upload",
+          "App capacity is independent of file size and slow clients no longer hold worker slots",
+          "A two-step flow and a new place for key and permission mistakes"
+        ],
+        [
+          "Presigned URLs",
+          "No long-lived credentials in browsers or apps, and no proxying through the API",
+          "The URL is a bearer token, so a leak is usable until expiry"
+        ],
+        [
+          "Multipart upload",
+          "Parallel transfer and retry of only failed parts",
+          "Upload state, part bookkeeping, and orphan cleanup"
+        ],
+        [
+          "Resumable sessions",
+          "Survives flaky mobile networks without restarting a multi-gigabyte transfer",
+          "Persistent session state and an idempotent completion path"
+        ],
+        [
+          "Asynchronous processing",
+          "Fast uploads and isolated, retryable heavy work",
+          "The file is temporarily unavailable and the pipeline needs monitoring"
+        ],
+        [
+          "CDN delivery with signed URLs",
+          "Low download latency and much less origin egress",
+          "Signing complexity, cache configuration risk, and egress cost"
+        ],
+        [
+          "Keeping original plus variants",
+          "Flexibility to re-render and support many devices and formats",
+          "Storage multiplies, and every variant needs its own lifecycle"
+        ],
+        [
+          "Content-addressed deduplication",
+          "One stored object for identical files and natural integrity checking",
+          "An extra lookup and careful reference counting before deletion"
+        ]
+      ],
+      "sources": [
+        "site:hld/interview-course/questions/upload-large-files.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Move bytes off the app tier with presigned uploads scoped to a server-generated key and a short expiry.\n- Use multipart upload with 8 to 16 MB parts and bounded parallelism so only failed parts are retried.\n- Persist an upload session so a resumed client asks which parts are missing instead of restarting from zero.\n- Verify a checksum per part and for the whole file server-side before the object can become visible.\n- Run scanning, thumbnails, and transcoding from a queue so upload latency stays flat.\n- Cache immutable, versioned objects at the CDN for a long time and keep origin egress small.\n- Support HTTP range requests so video can seek and downloads can resume without refetching the whole object.\n- Abort incomplete multipart uploads and tier or expire cold objects with lifecycle rules.",
+      "sources": [
+        "site:hld/interview-course/questions/upload-large-files.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Follow-ups — one-line answers",
+      "id": "followups",
+      "sources": [
+        "site:hld/interview-course/questions/upload-large-files.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**Why not upload large files through the application servers?** It holds memory, worker slots, and connections for the whole transfer, hits gateway timeouts, and makes retries expensive, which is exactly what object storage is built to avoid.",
+      "sources": [
+        "site:hld/interview-course/questions/upload-large-files.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**How does a presigned URL work?** The backend signs a URL that grants one operation on one object for a short time, so the client talks to storage directly and no credentials ever reach the client.",
+      "sources": [
+        "site:hld/interview-course/questions/upload-large-files.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**What do you scope in a presigned upload URL?** The exact object key, the allowed method, a short expiry, and where supported the content type and maximum size, with the key always chosen by the server.",
+      "sources": [
+        "site:hld/interview-course/questions/upload-large-files.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**How do you make an upload resumable?** Split the file into parts, record which parts succeeded in an upload session, and have the client query the session and send only the missing parts.",
+      "sources": [
+        "site:hld/interview-course/questions/upload-large-files.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**Multipart versus a single PUT?** A single PUT restarts from zero on failure and cannot use bandwidth in parallel, while multipart retries only failed parts and lets storage assemble the object.",
+      "sources": [
+        "site:hld/interview-course/questions/upload-large-files.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**How do you verify integrity?** Send a checksum per part and for the whole file, store and compare them server-side, and fail closed rather than marking a mismatched object ready.",
+      "sources": [
+        "site:hld/interview-course/questions/upload-large-files.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**What happens after the bytes land?** Completion enqueues scanning, validation, thumbnails, and transcoding; the file stays pending until those succeed and the client polls or subscribes for status.",
+      "sources": [
+        "site:hld/interview-course/questions/upload-large-files.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**How do you serve downloads at scale?** Authorize the user, return a short-lived signed CDN URL, and serve immutable versioned objects from the edge with storage as the origin.",
+      "sources": [
+        "site:hld/interview-course/questions/upload-large-files.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**What are range requests for?** Fetching part of an object, which enables video seeking, resumable downloads, and parallel fetching, as long as partial responses and authorization are correct.",
+      "sources": [
+        "site:hld/interview-course/questions/upload-large-files.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**How do you keep private files private?** Private buckets, per-file authorization at signing time, short-lived signed URLs, content scanning, and access logging rather than public objects.",
+      "sources": [
+        "site:hld/interview-course/questions/upload-large-files.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**How do you control storage and egress cost?** Lifecycle-tier or expire cold objects, abort incomplete multipart uploads, deduplicate by content hash, cap versions, and watch egress since media traffic usually dominates.",
+      "sources": [
+        "site:hld/interview-course/questions/upload-large-files.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**How do you avoid showing a half-uploaded file?** Keep it pending or quarantined, verify size and checksum, finish processing, and only then mark it ready and expose a URL.",
+      "sources": [
+        "site:hld/interview-course/questions/upload-large-files.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Traps",
+      "id": "traps",
+      "sources": [
+        "site:hld/interview-course/questions/upload-large-files.html"
+      ]
+    },
+    {
+      "type": "callout",
+      "variant": "mistake",
+      "title": "Traps",
+      "md": "- Proxying file bytes through the application tier and then wondering why memory and timeouts spike.\n- Letting the client choose the object key, which allows overwriting another user's file.\n- Issuing presigned URLs with long expiries or permissions broader than one object and one method.\n- Treating a single large PUT as reliable on a mobile network.\n- Not tracking upload state, so every failure restarts from byte zero.\n- Marking a file ready before checksum verification and scanning complete, or caching private objects publicly.",
+      "sources": [
+        "site:hld/interview-course/questions/upload-large-files.html"
+      ]
+    }
+  ],
+  "questions": [],
+  "revise": {
+    "mustKnow": [
+      "Authorize the transfer with a short-lived presigned URL, upload directly to object storage in resumable parts, verify checksums before the file becomes visible, process asynchronously, and serve through a CDN with range support.",
+      "Scale: 10M uploads/day at 20 MB is ~200 TB/day ingress (peak ~200 MB/s) and 1M downloads/day at 50 MB is ~50 TB/day egress; a 95% CDN hit ratio leaves ~2.5 TB/day from origin.",
+      "Use 8-16 MB parts, so a 5 GB file is ~320-640 parts; metadata is ~1 KB per file (~10 GB of rows per day), negligible next to the bytes.",
+      "Keep two paths separate: small JSON on the API, large immutable byte streams on object storage, so no file bytes pass through application servers.",
+      "POST /files creates the file record and upload session and returns a server-generated key (u/{owner_id}/f/{file_id}/v/{version}) plus presigned part URLs, preventing overwrites of another user's object and path traversal.",
+      "A presigned URL is a bearer capability: scope key, method, expiry (~15 min), content type and size, and never log it; the upload session TTL is ~24 hours for slow mobile uploads.",
+      "Resume: an upload session row plus one row per part with etag and checksum; the client asks which parts are missing and sends only those, with parallelism bounded.",
+      "Complete idempotently with the part list and whole-file checksum; verify per-part and whole-file checksum and size server-side and fail closed on mismatch.",
+      "State machine pending, uploaded, verified, processing, ready, failed with readers allowed only on ready, so a partial or unscanned file is never served.",
+      "Completion event queues scanning, validation, thumbnails and transcoding in workers; processing is idempotent by object key and version, with retries and a dead-letter queue.",
+      "Serve through a CDN with signed URLs and versioned immutable keys with long cache headers; HTTP range requests enable seeking and resumable downloads but must respect authorization.",
+      "Control cost with lifecycle tiering, aborting incomplete multipart uploads, content-hash deduplication (with reference counting), per-user quotas and version caps; keep buckets private and scan untrusted uploads."
+    ],
+    "traps": [
+      "Proxying file bytes through the application tier.",
+      "Letting the client choose the object key.",
+      "Presigned URLs with long expiries or broad permissions.",
+      "A single large PUT on a mobile network, with no tracked upload state.",
+      "Marking a file ready before checksum verification and scanning complete.",
+      "Caching private objects publicly."
+    ],
+    "compare": [
+      {
+        "title": "Upload design choices",
+        "headers": [
+          "Decision",
+          "Gain",
+          "Cost"
+        ],
+        "rows": [
+          [
+            "Direct-to-storage",
+            "App capacity independent of file size",
+            "Two-step flow, key/permission risk"
+          ],
+          [
+            "Presigned URLs",
+            "No long-lived credentials",
+            "Bearer token until expiry"
+          ],
+          [
+            "Multipart upload",
+            "Parallel, retry failed parts only",
+            "Part bookkeeping, orphan cleanup"
+          ],
+          [
+            "Async processing",
+            "Fast uploads",
+            "File temporarily unavailable"
+          ],
+          [
+            "CDN + signed URLs",
+            "Low latency, less egress",
+            "Signing and cache config risk"
+          ]
+        ]
+      }
+    ],
+    "complexity": [
+      {
+        "op": "Ingress",
+        "value": "~200 TB/day, ~200 MB/s peak",
+        "note": "10M uploads at 20 MB"
+      },
+      {
+        "op": "Egress",
+        "value": "~50 TB/day, ~2.5 TB/day from origin",
+        "note": "95% CDN hit ratio"
+      },
+      {
+        "op": "Parts per 5 GB file",
+        "value": "~320-640",
+        "note": "8-16 MB parts"
+      },
+      {
+        "op": "Presigned URL TTL",
+        "value": "~15 min",
+        "note": "upload session TTL ~24 h"
+      }
+    ],
+    "topQuestions": [
+      {
+        "q": "Why not upload through the app servers?",
+        "a": "It holds memory, workers and connections for the whole transfer, hits timeouts and makes retries expensive."
+      },
+      {
+        "q": "What do you scope in a presigned URL?",
+        "a": "Exact key, method, short expiry, content type and max size, with the key chosen by the server."
+      },
+      {
+        "q": "How do you make an upload resumable?",
+        "a": "Parts tracked in an upload session; the client queries it and sends only missing parts."
+      },
+      {
+        "q": "How do you verify integrity?",
+        "a": "Per-part and whole-file checksums compared server-side; fail closed and keep the file pending."
+      },
+      {
+        "q": "How do you serve downloads at scale?",
+        "a": "Authorize, return a short-lived signed CDN URL, serve immutable versioned objects from the edge."
+      },
+      {
+        "q": "How do you avoid showing a half-uploaded file?",
+        "a": "Keep it pending, verify, finish processing, only then mark ready."
+      }
+    ],
+    "memoryCue": "API authorizes -> presigned part URLs -> client uploads parts straight to storage -> complete + checksum -> async scan/transcode -> ready -> CDN with ranges.",
+    "sheet": [
+      "Bytes go client to object storage via presigned URL; server picks the key.",
+      "Multipart 8-16 MB parts with an upload session: retry only failed parts.",
+      "Pending until checksum verified and processing done; readers only on ready.",
+      "CDN with signed URLs and versioned immutable keys; range requests for seek/resume.",
+      "Abort incomplete multipart uploads; lifecycle rules control cost."
+    ]
+  },
+  "subgroup": "Real-Time, Search & Delivery"
+}

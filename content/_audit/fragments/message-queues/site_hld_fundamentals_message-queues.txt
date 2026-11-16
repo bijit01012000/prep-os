@@ -1,0 +1,437 @@
+Message Queues
+
+In one lineA message queue is a durable buffer between producers and consumers that turns slow, bursty, failure-prone work into independent background tasks — at the price of duplicates, retries, and eventual completion.
+
+Broker
+
+The system that stores messages, delivers them to consumers, and tracks which ones have been acknowledged.
+
+Visibility timeout
+
+The period after delivery during which a message is hidden from other consumers; if it expires without an ack, the message becomes visible again.
+
+Acknowledgment and redelivery
+
+The consumer signals completion with an ack (SQS delete, RabbitMQ ack); without it, the broker redelivers the message after a timeout or connection loss.
+
+Competing consumers
+
+Multiple workers reading from the same queue so each message is processed by exactly one of them.
+
+Prefetch
+
+How many messages a consumer fetches or buffers at once; too high causes uneven load and long visibility timeouts.
+
+Queue depth
+
+The number of messages waiting to be processed; the usual autoscaling signal.
+
+Age of the oldest message
+
+How long the oldest pending message has waited; often a better health signal than depth alone.
+
+Poison message
+
+A message that fails every attempt to process it, usually because of corrupt data or a missing referenced entity.
+
+Dead-letter queue (DLQ)
+
+A separate queue that receives messages after a configured number of failed deliveries so they stop blocking normal work.
+
+Message group ID
+
+A FIFO queue attribute that keeps messages with the same group key in order while different groups process in parallel.
+
+The problem: slow work in the request path
+
+A video upload triggers transcoding into several resolutions, thumbnail generation, and a content check. Transcoding alone can take minutes.
+
+If the upload request waits for all of that work, the user stares at a spinner and the request may time out before processing finishes.
+
+A hundred simultaneous uploads make the servers attempt a hundred transcodes at once, exhausting CPU and memory.
+
+If transcoding fails halfway, the whole upload request fails even though the file was stored successfully.
+
+The root cause is that slow, resource-intensive work is tied directly to the user's synchronous request.
+
+The fix is to accept the upload quickly, record the work to be done, and let separate workers process it at their own pace.
+
+That record is a message, and the buffer that holds it is a queue.
+
+The core model
+
+Producers create work and publish a message describing a task, such as "transcode video 456".
+
+Consumers take a message, do the work, and tell the queue it is finished.
+
+The broker stores messages durably, hands them out, and tracks acknowledgments.
+
+The defining property is one message, one consumer: ten workers on the same queue means each message goes to only one of them.
+
+That is what separates a queue from pub/sub, where every subscriber gets its own copy.
+
+With a queue in place, the upload service stores the file, enqueues the task, and immediately returns "processing" to the user.
+
+The producer and consumers scale independently: producers can burst while consumers stay at a sustainable rate.
+
+The life of a message
+
+Send: the producer publishes to the queue, which writes the message durably — typically to disk and often to replicas — before confirming.
+
+The confirmation lets the producer move on knowing the message will survive a broker failure.
+
+Deliver: a consumer receives the message, but the queue does not delete it; it hides it from other consumers for the visibility timeout.
+
+While hidden, the message is "in flight": another worker cannot take it, so duplicate concurrent processing is avoided by default.
+
+Acknowledge: when the work finishes, the consumer acks (SQS deletes it; RabbitMQ sends an ack), and the broker removes it from the pending set.
+
+The ack is a statement about completed work, not about receipt — which is why it must come after the side effect, not before it.
+
+Until the ack, the broker must assume the work might still fail.
+
+Producer sends the message
+
+Broker stores it durably and confirms receipt
+
+Broker delivers it to one consumer and hides it for the visibility timeout
+
+Consumer performs the work
+
+Consumer acknowledges (or deletes) the message
+
+Broker removes it from the queue
+
+Crashes, visibility timeouts, and redelivery
+
+If the consumer crashes before acking, the message is still in the queue, so the work is not lost.
+
+In SQS, the visibility timeout expires and the message becomes visible to another consumer.
+
+In RabbitMQ, the broker notices the consumer's connection closed and requeues any unacknowledged deliveries.
+
+This is the core reliability mechanism: the broker never assumes success without an explicit ack.
+
+The visibility timeout must be longer than normal processing time; too short causes a second worker to start the same job while the first is still running.
+
+Too long a timeout delays recovery, because a crashed consumer's message stays invisible until the timeout expires.
+
+Long jobs often extend the timeout with periodic heartbeats rather than setting one huge value.
+
+A message that is redelivered many times without progress is heading for a poison-message problem.
+
+Duplicates and idempotency
+
+The safety net creates duplicates: a consumer that finishes the work but crashes before acking gets the message again and the work runs twice.
+
+Network partitions, broker failover, and client retries after a lost publish confirmation can also duplicate a message.
+
+Most queues therefore provide at-least-once delivery, not exactly-once.
+
+Consumers must be idempotent: record processed message IDs, or use a conditional write keyed by message ID.
+
+Prefer idempotent state transitions ("set status to processed") over increments ("add one credit") that double-apply.
+
+Deduplication state needs its own retention window; too short and a late duplicate slips through.
+
+For external side effects such as payments or emails, pass an idempotency key to the downstream API so it can reject the repeat.
+
+Exactly-once delivery, where offered, is usually scoped to the broker and a transactional consumer — not to arbitrary third parties.
+
+Scaling with competing consumers
+
+Add more consumers to the same queue and each worker picks up available messages; this is the competing consumers pattern.
+
+Throughput scales roughly with worker count until a shared dependency becomes the bottleneck.
+
+If every worker calls the same database or third-party API, that dependency saturates and more workers just add contention and retries.
+
+Workers should be stateless and pull work rather than being assigned specific messages, so any worker can handle any task.
+
+Uneven task duration causes imbalance: one worker may hold a long job while others idle, so monitor per-worker utilization.
+
+Scaling down should drain in-flight work before termination, or the message returns after the visibility timeout and runs again.
+
+Queue depth, prefetch, and autoscaling
+
+Autoscaling commonly uses queue depth: a growing backlog adds workers, a near-empty queue scales them down.
+
+Depth alone can mislead, because message sizes and processing times differ; pair it with the age of the oldest message.
+
+Prefetch controls how many messages a consumer buffers, reducing network round trips when several are fetched at once.
+
+A large prefetch can let one worker grab a hundred messages while others sit idle, which is bad for long-running tasks.
+
+A small prefetch spreads work evenly but increases round trips, which hurts throughput for tiny, fast tasks.
+
+Choose prefetch from task duration: small for video transcoding, larger for lightweight notifications.
+
+Scale-in should be slower than scale-out, because terminating a worker mid-task only creates redelivery and duplicate work.
+
+Absorbing traffic spikes
+
+A flash sale takes orders from 100 per second to 5,000 per second for ten minutes, while fulfillment can handle only 1,000 per second.
+
+Without a queue, fulfillment is overwhelmed in seconds, requests fail, and failures propagate back to the order service.
+
+With a queue between them, the extra orders wait while workers keep processing at a steady, sustainable rate.
+
+The backlog clears after traffic returns to normal; this smoothing is called load leveling.
+
+It works only because fulfillment can happen minutes later — a queue cannot make a synchronous requirement disappear.
+
+The user experience must reflect that delay: show "processing" and notify on completion rather than pretending the work is done.
+
+The queue also decouples availability: if fulfillment is down for maintenance, orders keep being accepted rather than failing.
+
+Spikes that are sustained rather than temporary do not get absorbed; they require real capacity, not a bigger buffer.
+
+The limits of buffering and backpressure
+
+A queue is a buffer, not infinite capacity; if arrival consistently exceeds processing, the backlog grows without bound.
+
+Growing backlog means longer waits for users and eventually a full queue that rejects new messages or loses retention.
+
+Queue depth tells you how many messages are waiting; age of the oldest message tells you how bad the wait actually is.
+
+A queue with only a hundred messages is unhealthy if the oldest has waited an hour — depth and age answer different questions.
+
+Backpressure must reach the producer eventually: reject with a clear error, shed low-priority work, or slow intake.
+
+Retention limits are a hard boundary — messages older than the retention window can be dropped, silently losing work.
+
+Monitoring should alert on both backlog growth rate and oldest-message age, not just a static depth threshold.
+
+Poison messages and dead-letter queues
+
+A message that always fails — a corrupt video, a deleted user account, an unparseable payload — is a poison message.
+
+Without a retry limit, it returns to the queue after every failure and is picked up again by another worker indefinitely.
+
+That cycle wastes capacity and delays every healthy message behind it.
+
+The standard fix is a delivery-attempt limit such as SQS maxReceiveCount: after that many receives, the message moves to a dead-letter queue.
+
+The DLQ isolates the bad message so normal processing continues, and preserves it for investigation instead of discarding it.
+
+Operationally you need a DLQ alarm, an owner, a documented inspection procedure, and a safe way to redrive after a fix.
+
+Redriving must be idempotent too, because some of those messages may have partially succeeded before failing.
+
+A DLQ that nobody watches is just a slower way to lose messages.
+
+Consumer fails to process the message
+
+Message returns to the queue
+
+Received fewer than maxReceiveCount times? If yes, retry
+
+Attempt limit reached: move the message to the DLQ
+
+Inspect the cause, fix it, then redrive deliberately
+
+Message ordering
+
+"Queue" suggests first in, first out, but standard queues generally do not guarantee order.
+
+Even in-order delivery breaks when consumers run in parallel: worker 1 takes the first message, stalls on a slow call, and worker 2 finishes the second first.
+
+Retries reorder further, because a failed message may be retried after newer ones have completed.
+
+For independent tasks such as transcoding two different videos, order does not matter and parallelism is more valuable.
+
+For dependent operations it does: if "ship order" is processed before "update address", the package goes to the wrong place.
+
+The usual solution is ordering within a group, via a message group ID or partition key, so messages for one order stay in order.
+
+Different groups still process in parallel, which keeps throughput without forcing the entire queue through one worker.
+
+Strict global ordering on a busy queue rarely scales; if you truly need it, you probably need a log with a single partition and a very good reason.
+
+Queue type
+
+Ordering
+
+Throughput
+
+Use when
+
+Standard
+
+Best effort, no guarantee
+
+Very high, no limits on in-flight groups
+
+Independent tasks where order is irrelevant
+
+FIFO with message groups
+
+Ordered per group
+
+Limited by group concurrency
+
+Events for the same entity must apply in order
+
+Single consumer
+
+Total order
+
+Lowest
+
+Rare cases where global order is unavoidable
+
+Designing messages
+
+Keep messages small; queues are built for many small messages and impose a size limit.
+
+Store large payloads in object storage and put only a reference in the message: the video ID and its location, not the video.
+
+Include a unique message ID so consumers can deduplicate.
+
+Include a message type so a consumer knows what kind of task it received, especially when a queue carries several types.
+
+Include a schema version so the format can change without breaking consumers that still expect the old shape.
+
+Add correlation or trace IDs so a task can be followed across producer, broker, and worker in logs and tracing.
+
+Do not put secrets or full personal data in messages, because queue contents are often visible to more operators than the database.
+
+Design the message as a self-contained instruction: the consumer should not need to call back to the producer to understand it.
+
+Choosing a queue — and when not to use one
+
+Queues fit slow, resource-intensive, or retryable work that does not need to finish before the user gets a response.
+
+Common examples: video and image processing, email and notifications, report generation, background payment workflows, and webhook events.
+
+They also fit when one service produces faster than another can consume, or when a downstream failure should be retried rather than lost.
+
+Use a queue when one worker should do a task; use pub/sub when several independent services should each react to an event.
+
+Use a log or stream when consumers need replay, ordering per partition, or multiple independent readers of the same history.
+
+Do not use a queue when the caller needs an immediate result — password verification during login is simpler as a direct call.
+
+Do not use a queue to hide a permanently undersized consumer; sustained overload needs capacity or admission control, not more buffer.
+
+Every queue you add is another component to monitor, secure, and drain during incidents.
+
+Pattern
+
+Delivery
+
+Best for
+
+Message queue
+
+One consumer per message
+
+Task distribution and load leveling
+
+Pub/sub topic
+
+Every subscriber gets a copy
+
+Broadcasting events to many services
+
+Append-only log
+
+Ordered per partition, replayable
+
+Stream processing, event sourcing, multiple readers
+
+Trade-offs to say out loud
+
+Asynchronous processing keeps the request fast and isolates failures, but the user gets eventual completion rather than an immediate result.
+
+A durable buffer absorbs spikes and survives broker failures, but adds storage cost, retention limits, and another critical dependency.
+
+At-least-once delivery avoids silent loss, but forces every consumer to be idempotent because duplicates are normal.
+
+Competing consumers scale throughput easily, but stop helping once a shared database or third-party API saturates.
+
+Large prefetch improves throughput for tiny tasks but causes uneven load and long visibility timeouts for slow ones.
+
+FIFO ordering makes dependent operations safe, but limits concurrency and can make a hot message group the bottleneck.
+
+Dead-letter queues stop poison messages from blocking the queue, but require alarms, ownership, and a deliberate redrive process.
+
+Long visibility timeouts reduce accidental double processing of slow jobs, but delay recovery when a consumer actually dies.
+
+Autoscaling on queue depth reacts to backlog quickly, but can add workers that only pile pressure on an already saturated dependency.
+
+Interview questions
+
+1. What is a message queue and what problem does it solve?
+
+It is a durable buffer between producers that create work and consumers that perform it. It decouples the request from slow processing, absorbs bursts, and lets failed work be retried instead of lost. The user gets an accepted response while the work happens asynchronously.
+
+2. How is a queue different from pub/sub?
+
+A queue delivers each message to exactly one consumer, which is how work is spread across workers. Pub/sub delivers a copy to every subscriber, which is how one event reaches many independent services. Many systems combine the two, with a topic fanning out into per-service queues.
+
+3. Walk through a message from send to acknowledgment.
+
+The producer sends it and the broker stores it durably before confirming. A consumer receives it, and the broker hides it for the visibility timeout. On success the consumer acks or deletes it. If the consumer dies first, the timeout expires or the connection closes, and the message is redelivered to another worker.
+
+4. What happens if a consumer crashes mid-processing?
+
+Because it never acked, the message is still the broker's responsibility. After the visibility timeout, or when the connection loss is detected, the message becomes available again and another consumer retries it. That is why consumers must tolerate processing the same message twice.
+
+5. Why do queues produce duplicates?
+
+Delivery is at-least-once. A consumer can finish the work and crash before acking, a producer can retry after a lost confirmation, or the broker can redeliver after failover. The fix is idempotent consumers using a message ID or an idempotency key at the downstream service.
+
+6. How do you scale consumers?
+
+Add workers to the same queue so they compete for messages. Throughput rises until a shared dependency saturates. Then optimize that dependency or split the queue by workload rather than adding more workers that only increase contention.
+
+7. What is prefetch and how do you set it?
+
+Prefetch is how many messages a consumer buffers at once. A large value cuts round trips for fast tasks but lets one worker hoard work. A small value spreads long-running jobs evenly. Set it based on task duration and the cost of an idle worker.
+
+8. Which metrics matter for a queue?
+
+Queue depth, age of the oldest message, arrival versus processing rate, redelivery count, DLQ size, and consumer utilization. Depth alone can look fine while the oldest message has waited an hour, so track both depth and age.
+
+9. How does a queue absorb a traffic spike?
+
+Producers write at the higher rate while consumers keep processing at a sustainable rate, and the difference waits as backlog. This is load leveling. It only works if the work can be delayed; a sustained overload just grows the backlog until retention or capacity fails.
+
+10. What is a poison message and how do you handle it?
+
+A message that fails every attempt, usually due to corrupt data or a missing referenced entity. Cap delivery attempts with something like maxReceiveCount and route exhausted messages to a dead-letter queue. Then alarm on the DLQ, investigate, fix, and redrive carefully.
+
+11. Does a queue guarantee ordering?
+
+Standard queues do not. Even ordered delivery breaks with parallel consumers and retries. FIFO queues with message groups preserve order per group while different groups run in parallel, which covers most business needs without serializing the entire queue.
+
+12. How do you design a good message?
+
+Keep it small, store large payloads in object storage and reference them, and include a unique ID, type, schema version, and trace ID. Avoid secrets and unnecessary personal data. A consumer should understand the task from the message alone.
+
+13. When should you not use a queue?
+
+When the caller needs the result immediately, such as authenticating a login or confirming a payment before proceeding. A direct call is simpler. Also avoid a queue as a substitute for capacity: if consumers are permanently too slow, the backlog only grows.
+
+14. How do you avoid double processing during deploys?
+
+Stop accepting new messages, let in-flight work finish within the visibility timeout, then ack and exit. If a worker is killed mid-task, the message is redelivered and the work repeats, so idempotency and a sensible timeout are still required.
+
+Traps
+
+Acking the message before the side effect completes, so a crash loses the work permanently.
+
+Setting the visibility timeout shorter than normal processing time and silently running every job twice.
+
+Assuming a queue gives exactly-once delivery and skipping idempotency.
+
+Adding workers when the real bottleneck is a shared database or third-party API.
+
+Scaling workers purely on queue depth while the age of the oldest message keeps climbing.
+
+Leaving a dead-letter queue unwatched, so failures accumulate invisibly until messages expire.
+
+Putting the video or large file in the message instead of a reference to object storage.
+
+Relying on order in a standard queue with many competing consumers, or using one global FIFO group that serializes everything.

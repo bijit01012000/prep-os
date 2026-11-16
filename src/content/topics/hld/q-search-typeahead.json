@@ -1,0 +1,504 @@
+{
+  "id": "hld.questions.q-search-typeahead",
+  "subject": "hld",
+  "slug": "q-search-typeahead",
+  "title": "Search and Typeahead",
+  "summary": "Keep the transactional database as the source of truth, build a sharded inverted index for ranked search, and serve typeahead from cached prefix top-k with debouncing and a separate latency budget.",
+  "group": "HLD Questions",
+  "order": 2040,
+  "difficulty": "intermediate",
+  "estMinutes": {
+    "learn": 9,
+    "revise": 2
+  },
+  "origin": "source",
+  "tags": [
+    "hld",
+    "questions",
+    "search",
+    "typeahead"
+  ],
+  "sources": [
+    {
+      "id": "site:hld/interview-course/questions/search-typeahead.html",
+      "title": "Search and Typeahead — Interview Answer",
+      "url": "https://bijit01012000.github.io/java-full-course-notes/hld/interview-course/questions/search-typeahead.html"
+    }
+  ],
+  "related": [],
+  "learn": [
+    {
+      "type": "callout",
+      "variant": "note",
+      "title": "One-line answer",
+      "md": "Keep the transactional database as the source of truth, build a sharded inverted index for ranked search, and serve typeahead from cached prefix top-k with debouncing and a separate latency budget.",
+      "sources": [
+        "site:hld/interview-course/questions/search-typeahead.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Requirements",
+      "id": "requirements",
+      "sources": [
+        "site:hld/interview-course/questions/search-typeahead.html"
+      ]
+    },
+    {
+      "type": "compare",
+      "items": [
+        {
+          "label": "Functional",
+          "md": "- Full-text search over documents with ranked results, highlighting, filters, and facets.\n- Prefix suggestions for typeahead, ranked by popularity, recency, and context.\n- Near-real-time indexing of creates, updates, deletes, and permission changes.\n- Tolerate typos and synonyms without silently rewriting high-confidence queries.\n- Rebuild the index from the source of truth and swap it atomically.\n- Degrade to partial results or a safe fallback when a shard or the cluster is unhealthy."
+        },
+        {
+          "label": "Non-functional",
+          "md": "- Search p95 target around 200 ms and typeahead p99 under 100 ms, measured as separate budgets.\n- Typeahead absorbs a much higher query rate than full search and must never block the search box.\n- Index lag is bounded and monitored; discovery tolerates seconds of staleness, permission changes do not.\n- Relevance is evaluated offline with NDCG and online with click-through and zero-result rate.\n- A failed shard returns partial results with a degraded signal rather than a 500 for the whole query.\n- The index is a derived view that can be rebuilt without losing source data."
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/questions/search-typeahead.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Assume 50M documents at 2 KB each: 100 GB of raw text before index overhead, positions, doc values, and replicas.\n- Assume 5k search QPS and 50k typeahead QPS at peak, so typeahead is ten times the traffic and needs its own capacity.\n- Twenty document shards with two replicas means 40 index copies to store, operate, and reindex.\n- A query fans out to all 20 shards, so p99 is set by the slowest shard unless requests are hedged or timed out.\n- Cache the top 100k prefixes; the head of the query distribution is small and highly repetitive.\n- Assume 500 document writes/s; a ten-second visibility target sets the indexing pipeline's throughput and queue-depth budget.",
+      "sources": [
+        "site:hld/interview-course/questions/search-typeahead.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Key entities",
+      "id": "entities",
+      "sources": [
+        "site:hld/interview-course/questions/search-typeahead.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- **Document**: doc_id, tenant_id, title, body, tags, updated_at, version, acl\n- **Posting**: term, doc_id, frequency, positions\n- **Suggestion**: prefix, top_queries, top_docs, score, refreshed_at\n- **IndexShard**: shard_id, doc_range, replica_of, segment_count, lag_ms\n- **QueryLog**: query_id, user_id, normalized_query, filters, clicked_doc, latency_ms\n- **SynonymRule**: term, synonyms, locale, status",
+      "sources": [
+        "site:hld/interview-course/questions/search-typeahead.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "API design",
+      "id": "api",
+      "sources": [
+        "site:hld/interview-course/questions/search-typeahead.html"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Method",
+        "Path",
+        "Purpose"
+      ],
+      "rows": [
+        [
+          "`GET`",
+          "`/v1/search?q=...&filter=...&cursor=...`",
+          "Return ranked results, facets, and a cursor for the next page."
+        ],
+        [
+          "`GET`",
+          "`/v1/suggest?prefix=...&limit=8`",
+          "Return typeahead suggestions within a strict low-latency budget."
+        ],
+        [
+          "`GET`",
+          "`/v1/documents/{id}`",
+          "Fetch the source-of-truth document for detail or a read-time permission check."
+        ],
+        [
+          "`POST`",
+          "`/internal/v1/index/events`",
+          "Apply idempotent, versioned index updates from the change stream."
+        ],
+        [
+          "`POST`",
+          "`/internal/v1/index/rebuild`",
+          "Build a new index from the source of truth and swap an alias."
+        ],
+        [
+          "`GET`",
+          "`/internal/v1/index/health`",
+          "Report shard lag, merge pressure, and document-count drift."
+        ]
+      ],
+      "sources": [
+        "site:hld/interview-course/questions/search-typeahead.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Data modelling",
+      "id": "model",
+      "sources": [
+        "site:hld/interview-course/questions/search-typeahead.html"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Decision",
+        "Choice",
+        "Why"
+      ],
+      "rows": [
+        [
+          "Core index structure",
+          "An inverted index mapping each analyzed term to posting lists with document IDs, frequencies, and positions",
+          "Queries look up only their terms and intersect posting lists instead of scanning every document, and positions enable phrase queries and highlighting."
+        ],
+        [
+          "Text analysis",
+          "Unicode normalization, lowercasing, stemming, and curated synonyms, with the same analyzer at index and query time",
+          "Matching depends on both sides producing the same normalized terms, and richer analysis trades precision and CPU for recall."
+        ],
+        [
+          "Index sharding",
+          "Partition by document ID; each query fans out to all shards and merges top-k results",
+          "Multi-term queries stay local to a shard, and scoring is comparable across shards, at the cost of tail latency from the slowest shard."
+        ],
+        [
+          "Typeahead storage",
+          "Precomputed top-k suggestions per prefix in a KV cache, with a trie or finite-state transducer fallback for long-tail prefixes",
+          "Most suggestions are served without traversing an index, and the fallback keeps rare prefixes useful without precomputing every string."
+        ],
+        [
+          "Ingestion path",
+          "Database plus outbox or change stream feeding idempotent, versioned indexing workers; full rebuild behind an alias swap",
+          "The transactional store remains the source of truth, retries cannot duplicate documents, and a bad mapping can be replaced without downtime."
+        ],
+        [
+          "Ranking",
+          "Retrieve candidates with the inverted index, score with BM25 and field boosts, then rerank the top candidates with popularity, recency, and business signals",
+          "Cheap lexical retrieval keeps recall high, while expensive signals only run on a small candidate set."
+        ]
+      ],
+      "sources": [
+        "site:hld/interview-course/questions/search-typeahead.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Architecture",
+      "id": "architecture",
+      "sources": [
+        "site:hld/interview-course/questions/search-typeahead.html"
+      ]
+    },
+    {
+      "type": "code",
+      "lang": "mermaid",
+      "code": "flowchart LR\n  U[📱 User] --> CDN[🌐 Edge Cache]\n  CDN --> API[🛡️ Search API]\n  API --> S[🔎 Search Service]\n  API --> T[⚡ Typeahead Service]\n  S --> SH[📚 Index Shards]\n  T --> P[🌲 Prefix Cache]\n  P --> SH\n  DB[(🗄️ Source DB)] --> O[📬 Outbox and CDC]\n  O --> W[👷 Index Worker]\n  W --> SH\n  W --> P\n  L[📊 Query Logs] --> T\n  classDef client fill:#e8efff,stroke:#4d74dc,color:#17211f;\n  classDef edge fill:#e2f4ef,stroke:#0f766e,color:#17211f;\n  classDef service fill:#f0e9ff,stroke:#7c55c9,color:#17211f;\n  classDef data fill:#fff2d6,stroke:#c07a12,color:#17211f;\n  classDef ops fill:#ffe8ec,stroke:#c23a57,color:#17211f;\n  class U client;\n  class CDN,API,P edge;\n  class S,T,W service;\n  class SH,DB data;\n  class O,L ops;",
+      "caption": "Search and typeahead have separate services and budgets but share derived indexes, which are fed from the source database through an outbox and idempotent indexing workers.",
+      "sources": [
+        "site:hld/interview-course/questions/search-typeahead.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Search is a derived read model: the transactional database owns truth, and the index can be rebuilt from it.\n- Analyzer choice is part of the contract; index-time and query-time analysis must match or terms will not line up.\n- Typeahead is a separate service with its own cluster, cache, and latency budget so a search outage does not break the search box.\n- Deletes and permission changes propagate at higher priority than creates, because a stale index can leak content.\n- Use aliases for blue-green reindexing and verify document counts and relevance before switching traffic.",
+      "sources": [
+        "site:hld/interview-course/questions/search-typeahead.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Optimisation & trade-offs",
+      "id": "tradeoffs",
+      "sources": [
+        "site:hld/interview-course/questions/search-typeahead.html"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Decision",
+        "Gain",
+        "Cost / risk"
+      ],
+      "rows": [
+        [
+          "Dedicated search index instead of database queries",
+          "Relevance ranking, tokenization, facets, and fast free-text matching.",
+          "A second data store to operate and keep in sync with the source of truth."
+        ],
+        [
+          "Near-real-time indexing",
+          "New and updated documents become searchable within seconds.",
+          "More segment merges, lower indexing throughput, and visible index lag."
+        ],
+        [
+          "More shards",
+          "More parallelism and isolation for large corpora.",
+          "Higher fan-out, worse tail latency, and expensive resharding later."
+        ],
+        [
+          "More replicas",
+          "More query throughput and availability during a node loss.",
+          "More storage and multiplied indexing work."
+        ],
+        [
+          "Precomputed typeahead lists",
+          "Very low latency for the hot prefix head.",
+          "Memory footprint and staleness as query popularity shifts."
+        ],
+        [
+          "Fuzzy matching and synonyms",
+          "Higher recall for typos and alternate wording.",
+          "Lower precision, more candidate work, and surprising matches if not curated."
+        ],
+        [
+          "Partial results on shard failure",
+          "The query still returns something instead of failing entirely.",
+          "Relevant documents can be silently missing, so the degraded state must be signalled."
+        ],
+        [
+          "Aggressive result caching",
+          "Protects the cluster from repeated head queries.",
+          "Stale results and invalidation bugs when filters, permissions, or inventory change."
+        ]
+      ],
+      "sources": [
+        "site:hld/interview-course/questions/search-typeahead.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Cache the head of the query distribution at the edge with normalized keys and short TTLs for volatile results.\n- Precompute top-k suggestions per prefix and refresh them on a schedule, falling back to lexical completion for rare prefixes.\n- Debounce on the client, require a minimum prefix length, and cancel stale in-flight requests.\n- Fetch limit plus one candidate per shard, merge top-k, and hedge or time out slow shards.\n- Bulk-index in batches and throttle segment merges so indexing does not destroy search latency.\n- Use request coalescing and circuit breakers so a hot cache miss or retry storm does not stampede the cluster.\n- Return partial results with a degraded flag when a shard is unavailable.\n- Monitor zero-result rate and first-click rank, not just latency.",
+      "sources": [
+        "site:hld/interview-course/questions/search-typeahead.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Follow-ups — one-line answers",
+      "id": "followups",
+      "sources": [
+        "site:hld/interview-course/questions/search-typeahead.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**Why not just use a SQL LIKE query for search?** A leading-wildcard LIKE cannot use a normal index and cannot rank by relevance, and it lacks tokenization, synonyms, phrase proximity, and facet aggregation.",
+      "sources": [
+        "site:hld/interview-course/questions/search-typeahead.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**What is an inverted index and why is it fast?** It maps each analyzed term to a posting list of documents and positions, so a query intersects only the terms it contains instead of scanning every document.",
+      "sources": [
+        "site:hld/interview-course/questions/search-typeahead.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**How do you keep the search index in sync with the database?** Write to the database as the source of truth, publish changes through an outbox or change stream, and apply idempotent versioned updates with a rebuild and reconcile path.",
+      "sources": [
+        "site:hld/interview-course/questions/search-typeahead.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**How do you handle a document update arriving out of order?** Attach a monotonically increasing version or timestamp and reject older writes so retries stay idempotent and stale updates cannot overwrite newer ones.",
+      "sources": [
+        "site:hld/interview-course/questions/search-typeahead.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**How does ranking work?** Retrieve candidates with the inverted index, score them with BM25 and field boosts, then rerank the top candidates with popularity, recency, and business rules.",
+      "sources": [
+        "site:hld/interview-course/questions/search-typeahead.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**Why is search eventually consistent, and is that acceptable?** Indexing is asynchronous and search engines refresh in batches, which discovery tolerates, but a user's own new listing or a permission revocation needs a source-of-truth read.",
+      "sources": [
+        "site:hld/interview-course/questions/search-typeahead.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**How would you design typeahead?** Precompute or cache top-k completions per prefix, rank and filter them, debounce on the client, and run the service separately from full search.",
+      "sources": [
+        "site:hld/interview-course/questions/search-typeahead.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**How do you scale a search index?** Partition documents across shards, add replicas for query throughput, fan out each query, merge top results, and plan shard count for future growth.",
+      "sources": [
+        "site:hld/interview-course/questions/search-typeahead.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**What is the tail-latency problem in search?** Every query waits for every shard, so the slowest shard sets latency; hedge, time out, or return partial results to bound it.",
+      "sources": [
+        "site:hld/interview-course/questions/search-typeahead.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**How do you deploy a new analyzer or schema?** Build a new index with the new mapping, backfill from the source of truth, verify counts and relevance, then switch an alias atomically.",
+      "sources": [
+        "site:hld/interview-course/questions/search-typeahead.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**How do you prevent a stale index from leaking deleted content?** Propagate deletes and permission changes at high priority, keep tombstones until physical removal, and enforce authorization at read time.",
+      "sources": [
+        "site:hld/interview-course/questions/search-typeahead.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**When would you not use a dedicated search engine?** When the corpus is small, queries are exact or simple prefix matches, and the database can meet the latency budget without a second store to synchronize.",
+      "sources": [
+        "site:hld/interview-course/questions/search-typeahead.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Traps",
+      "id": "traps",
+      "sources": [
+        "site:hld/interview-course/questions/search-typeahead.html"
+      ]
+    },
+    {
+      "type": "callout",
+      "variant": "mistake",
+      "title": "Traps",
+      "md": "- Treating the search index as the source of truth and losing data when it is rebuilt.\n- Using LIKE with a leading wildcard and calling it search.\n- Mismatching the analyzer at index time and query time so terms never line up.\n- Ignoring index lag and then wondering why newly created records are missing.\n- Putting typeahead on the full search path with no cache, debounce, or separate budget.\n- Letting one slow shard determine the latency of every query through unbounded scatter-gather.",
+      "sources": [
+        "site:hld/interview-course/questions/search-typeahead.html"
+      ]
+    }
+  ],
+  "questions": [],
+  "revise": {
+    "mustKnow": [
+      "The transactional DB stays the source of truth; search is a derived read model (sharded inverted index) that can be rebuilt from it.",
+      "Inverted index maps each analyzed term to posting lists (doc id, frequency, positions); queries intersect only their terms instead of scanning documents.",
+      "Use the same analyzer (normalize, lowercase, stem, synonyms) at index and query time, or terms will not line up.",
+      "Scale: 50M docs x 2 KB = 100 GB raw; 5k search QPS vs 50k typeahead QPS; 20 shards x 2 replicas = 40 index copies.",
+      "Shard by document ID; every query fans out to all 20 shards, so p99 is set by the slowest shard unless hedged, timed out, or returned partial with a degraded flag.",
+      "Ranking: retrieve with the inverted index, score with BM25 and field boosts, then rerank the top candidates with popularity, recency, business signals.",
+      "Typeahead is a separate service/cluster/cache: precomputed top-k per prefix in a KV cache (top 100k prefixes), trie or FST fallback for rare prefixes.",
+      "Budgets: search p95 ~200 ms, typeahead p99 under 100 ms; debounce on the client, minimum prefix length, cancel stale requests.",
+      "Ingest via outbox/change stream into idempotent, versioned indexing workers (reject older versions); 500 writes/s with a 10 s visibility target.",
+      "Deletes and permission changes propagate at higher priority than creates, with read-time authorization, so a stale index cannot leak content.",
+      "Reindex by building a new index from source, verifying counts and relevance, then atomically swapping an alias."
+    ],
+    "traps": [
+      "Treating the index as source of truth.",
+      "Leading-wildcard LIKE called search.",
+      "Analyzer mismatch between index time and query time.",
+      "Typeahead on the full search path with no cache, debounce or separate budget.",
+      "Unbounded scatter-gather so one slow shard sets every query's latency."
+    ],
+    "compare": [
+      {
+        "title": "Search trade-offs",
+        "headers": [
+          "Decision",
+          "Gain",
+          "Cost"
+        ],
+        "rows": [
+          [
+            "More shards",
+            "Parallelism",
+            "Fan-out, tail latency"
+          ],
+          [
+            "More replicas",
+            "Throughput, availability",
+            "Storage, indexing work"
+          ],
+          [
+            "Precomputed typeahead",
+            "Very low latency",
+            "Memory, staleness"
+          ],
+          [
+            "Fuzzy/synonyms",
+            "Recall",
+            "Lower precision"
+          ],
+          [
+            "Partial results",
+            "Still answers",
+            "Silent misses; signal it"
+          ]
+        ]
+      }
+    ],
+    "complexity": [
+      {
+        "op": "Corpus",
+        "value": "50M docs, 100 GB raw",
+        "note": "2 KB each before index overhead"
+      },
+      {
+        "op": "Peak QPS",
+        "value": "5k search / 50k typeahead",
+        "note": "typeahead 10x, own capacity"
+      },
+      {
+        "op": "Index copies",
+        "value": "40",
+        "note": "20 shards x 2 replicas"
+      }
+    ],
+    "topQuestions": [
+      {
+        "q": "Why not SQL LIKE?",
+        "a": "Leading wildcard cannot use an index or rank, and lacks tokenization, synonyms, phrase proximity, facets."
+      },
+      {
+        "q": "How do you keep index in sync with DB?",
+        "a": "DB is truth; publish via outbox/change stream; idempotent versioned updates plus rebuild and reconcile."
+      },
+      {
+        "q": "How would you design typeahead?",
+        "a": "Cached top-k completions per prefix, ranked and filtered, client debounce, separate service from full search."
+      },
+      {
+        "q": "What is the tail-latency problem?",
+        "a": "Each query waits on every shard; hedge, time out, or return partial results."
+      },
+      {
+        "q": "How do you deploy a new analyzer?",
+        "a": "Build new index, backfill from source, verify counts and relevance, swap alias atomically."
+      }
+    ],
+    "memoryCue": "Library card catalogue: DB is the books, inverted index the catalogue, typeahead a sticky-note shortlist of top completions per prefix.",
+    "sheet": [
+      "DB = truth; inverted index = rebuildable read model; BM25 then rerank.",
+      "Shard by doc id, fan out to all, merge top-k; hedge slow shards, partial + degraded flag.",
+      "Typeahead: separate service, cached top-k per prefix, debounce.",
+      "Outbox + versioned idempotent indexing; deletes first; alias-swap reindex."
+    ]
+  },
+  "subgroup": "Real-Time, Search & Delivery"
+}

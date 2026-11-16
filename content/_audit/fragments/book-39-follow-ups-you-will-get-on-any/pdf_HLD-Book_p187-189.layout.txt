@@ -1,0 +1,133 @@
+PA R T 3 · C H A P T E R 3 9
+
+
+Follow-ups you will get on any design
+   The generic probes interviewers use after your design is on the board, with answers you can adapt to any system.
+   Prepare these once; reuse them in every interview.
+
+
+1. The map
+Probe                          Structure of a strong answer
+
+“Traffic grows 10×”            Redo the numbers → find the first bottleneck → scale it (stateless out, cache/replicas for reads,
+                               shard/queue for writes) → next bottleneck
+
+“This node / service           Who notices (health checks) → what takes over (replica, failover) → what’s lost (RPO) → how long
+dies”                          (RTO) → how clients recover (retries, idempotency)
+
+“A region goes down”           Active-passive vs active-active; data replication mode; DNS/GSLB failover; drills
+
+“Hot key / hot partition”      Detect → reads: cache, replicate key; writes: split key, batch, queue; revisit shard key
+
+“How is this                   Name the model per data type; the mechanism (transaction, conditional write, quorum, outbox); what
+consistent?”                   a user can observe
+
+“Duplicates / retries”         Idempotency keys, dedupe tables, at-least-once + idempotent consumers
+
+“How do you monitor            Golden signals per service, the 2–3 business metrics, SLO alerts, tracing
+it?”
+
+“How do you deploy/            Canary/blue-green; expand-migrate-contract schema changes; dual writes + backfill + verify
+migrate?”
+
+“How would you reduce          Find the dominant cost (egress, storage, compute) → CDN/compression, tiering/retention, right-
+cost?”                         sizing/spot
+
+“Security?”                    AuthN/AuthZ at the gateway and services, encryption in transit/at rest, rate limits/abuse, PII handling
+
+
+
+2. Spoken answers
+
+   INTERVIEWER      Your design works. Now traffic grows 10×. What breaks first and what do you change?
+
+   YO U
+
+   Let me redo the numbers: reads go from 50K to 500K per second, writes from 2K to 20K. The stateless app tier
+   just scales out behind the load balancer with autoscaling. For reads, the cache cluster needs more shards and
+   replicas, and I’d push more to the CDN; the database only sees misses, so I’d check the miss rate stays
+   manageable. 20K writes per second exceeds a single relational primary, so I’d shard by the natural key — user id
+   here — or move the append-heavy data to Cassandra, and push non-critical work like counters and notifications
+   behind Kafka. Then I’d look at second-order limits: connection pools, Kafka partitions, hot keys, third-party rate
+   limits — and load-test before the traffic arrives.
+INTERVIEWER   What happens if your primary database fails?
+
+YO U
+
+Health checks or the orchestrator detect it within seconds; a synchronous or semi-synchronous replica in another
+availability zone is promoted, so no committed data is lost; the service discovery endpoint switches to the new
+primary and the old one is fenced so it can’t accept writes. During the 10–30 seconds of failover, writes fail and
+clients retry with backoff — safe because writes are idempotent — while reads continue from replicas and caches.
+Afterwards a new replica is rebuilt.
+
+
+
+INTERVIEWER   How would you make this system multi-region?
+
+YO U
+
+First decide what each data type needs. Read-heavy, globally shared data — catalogue, media — is replicated
+everywhere and served locally through CDNs. User data gets a home region: each user’s writes go to their home
+region and replicate asynchronously to others, so there are no write conflicts, and reads of others’ data may be
+slightly stale. Strongly consistent global data — inventory for a global sale, payments — either lives in one region
+with others calling it, or in a globally consistent database like Spanner at a latency cost. Global DNS routes users
+to the nearest healthy region, and we rehearse regional failover.
+
+
+
+INTERVIEWER   One customer is 100× bigger than the rest and their data overloads one shard. What do you do?
+
+YO U
+
+That’s a hot tenant. In the short term, cache their hot reads and rate-limit their heaviest operations. Structurally, I’d
+give large tenants their own dedicated shard, or sub-partition their data by a secondary key — for example tenant
+plus a hash of the entity id — so their load spreads across several shards, with a directory service mapping
+tenants to shard layouts. Routing then consults the directory first.
+
+
+
+INTERVIEWER   How do you migrate from one database to another with zero downtime?
+
+YO U
+
+Expand, migrate, contract. First, start dual-writing: the application writes to both the old and new stores, or I
+stream changes from the old one with CDC. Then backfill historical data in batches into the new store. Then verify
+with shadow reads — read from both and compare results, logging mismatches. When mismatches are zero,
+gradually switch reads to the new store behind a feature flag, then make it the primary for writes, keep the old one
+in sync briefly as a rollback path, and finally decommission it.
+
+
+
+INTERVIEWER   How would you monitor this system? What would you alert on?
+
+YO U
+
+Every service exports the golden signals — request rate, error rate, latency percentiles and saturation like CPU,
+queue depth and pool usage — plus the business metrics that define success here, such as successful bookings
+per minute and payment success rate. I’d define SLOs, for example 99.9% of checkout requests succeed under
+500 ms, and alert on error-budget burn rate rather than single spikes. Queue lag, cache hit ratio and replication
+lag get warning alerts. Traces with a correlation id let me find which hop is slow, and structured logs give the
+detail.
+INTERVIEWER   Where is the single point of failure in your design?
+
+YO U
+
+Let me walk the request path: DNS and the CDN are redundant managed services; load balancers run in pairs
+across zones; app services are stateless with multiple instances per zone; Redis has replicas with automatic
+failover; the database has a synchronous standby in another zone; Kafka replicates partitions three ways. The
+remaining risks are shared dependencies like the coordination service — which runs as a 3- or 5-node quorum —
+and the whole region, which is covered by the multi-region plan. The most likely outage is actually a bad deploy,
+so canary releases and fast rollback matter as much as redundancy.
+
+
+
+INTERVIEWER   Strong or eventual consistency — how did you decide for each part?
+
+YO U
+
+I asked what goes wrong if a read is stale. If a stale read could cause money loss, overselling, double booking or a
+security hole, that path is strongly consistent: transactions, conditional writes, leader reads. If staleness only
+means a count or a feed is a few seconds behind, eventual consistency buys lower latency and higher availability
+through caches and async replication. I also add read-your-writes for the user who made a change, because
+that’s the staleness people actually notice.
+

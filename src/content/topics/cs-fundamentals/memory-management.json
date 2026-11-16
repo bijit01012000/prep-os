@@ -1,0 +1,611 @@
+{
+  "id": "cs-fundamentals.os.memory-management",
+  "subject": "cs-fundamentals",
+  "slug": "memory-management",
+  "title": "Memory Management: Paging, Segmentation, Virtual Memory & Page Replacement",
+  "summary": "How logical addresses become physical ones (paging, TLB, segmentation), what virtual memory and a page fault really are, FIFO / LRU / Optimal with worked counts and Belady's anomaly, and thrashing — with the JVM/container angle.",
+  "difficulty": "intermediate",
+  "estMinutes": {
+    "learn": 25,
+    "revise": 2
+  },
+  "origin": "authored",
+  "group": "Operating Systems",
+  "order": 3,
+  "tags": [
+    "os",
+    "memory",
+    "paging",
+    "virtual-memory",
+    "lru",
+    "thrashing",
+    "tlb"
+  ],
+  "sources": [
+    {
+      "id": "site:lecture-45.html",
+      "title": "See also: Lecture 45 · Java Memory Management (JVM runtime data areas — JVM view, not OS paging) (linked, not copied)",
+      "url": "https://bijit01012000.github.io/java-full-course-notes/lecture-45.html"
+    }
+  ],
+  "related": [
+    "cs-fundamentals.os.processes-threads",
+    "docker-k8s.k8s.scaling-resources-hpa"
+  ],
+  "learn": [
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Overview",
+      "id": "overview",
+      "origin": "authored"
+    },
+    {
+      "type": "markdown",
+      "md": "Every process sees its own **logical (virtual) address space** starting at 0. The **MMU** (memory-management unit) translates each logical address to a **physical** one on every access. That indirection gives three things: **isolation** (a process can't touch another's memory), **relocation** (code runs wherever it is loaded) and **virtual memory** (only the parts in use need to be in RAM).\n\nEarly systems allocated each process one **contiguous** block → **external fragmentation** (enough free memory in total, but in holes too small to use). Paging and segmentation are the two ways to break that contiguity.",
+      "origin": "authored"
+    },
+    {
+      "type": "compare",
+      "items": [
+        {
+          "label": "Internal fragmentation",
+          "md": "Wasted space **inside** an allocated unit — e.g. a 4 KB page holding 1 KB of data. Caused by **fixed-size** units (paging)."
+        },
+        {
+          "label": "External fragmentation",
+          "md": "Free memory **between** allocations, too scattered to satisfy a request. Caused by **variable-size** units (segmentation, contiguous allocation). Fixed by compaction or paging."
+        }
+      ],
+      "origin": "authored"
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Paging",
+      "id": "paging",
+      "origin": "authored"
+    },
+    {
+      "type": "markdown",
+      "md": "Split logical memory into fixed-size **pages** and physical memory into same-size **frames** (typically **4 KB**). A per-process **page table** maps page → frame. A logical address = **page number | offset**; the offset is copied unchanged.\n\n*Example:* 32-bit addresses, 4 KB pages → offset = 12 bits (2¹² = 4096), page number = 20 bits → up to 2²⁰ ≈ 1 M page-table entries per process. Each entry also carries **valid/present, dirty, referenced (accessed), protection (R/W/X)** bits.",
+      "origin": "authored"
+    },
+    {
+      "type": "steps",
+      "items": [
+        {
+          "title": "Split the address",
+          "md": "page number p = high bits, offset d = low 12 bits."
+        },
+        {
+          "title": "Check the TLB",
+          "md": "The **Translation Look-aside Buffer** is a small, fast cache of recent page → frame mappings. Hit → frame in ~1 cycle."
+        },
+        {
+          "title": "TLB miss → walk the page table",
+          "md": "Extra memory access(es) to read the entry; then cache it in the TLB."
+        },
+        {
+          "title": "Present bit = 0 → page fault",
+          "md": "The page is not in RAM (see Virtual memory below)."
+        },
+        {
+          "title": "Physical address = frame × page size + d",
+          "md": ""
+        }
+      ],
+      "origin": "authored",
+      "title": "Address translation"
+    },
+    {
+      "type": "callout",
+      "variant": "note",
+      "title": "Effective access time (EAT)",
+      "md": "With TLB lookup t, memory access m and TLB hit ratio h (single-level table):\n`EAT = h·(t + m) + (1 − h)·(t + 2m)`\ne.g. t = 20 ns, m = 100 ns, h = 0.8 → 0.8·120 + 0.2·220 = **140 ns** (vs 200 ns with no TLB). Real TLB hit rates are > 99%, which is why paging is affordable.",
+      "origin": "authored"
+    },
+    {
+      "type": "markdown",
+      "md": "**Page-table size problem:** a flat table for a 64-bit space is impossible, so CPUs use **multi-level (hierarchical) page tables** — x86-64 uses 4 levels (5 with LA57) — where unused regions need no lower-level tables. Alternatives: **inverted page table** (one entry per physical frame, searched by hash). **Huge pages** (2 MB / 1 GB) cover more memory per TLB entry → fewer TLB misses for big heaps (JVM `-XX:+UseLargePages`, or transparent huge pages).",
+      "origin": "authored"
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Segmentation",
+      "id": "segmentation",
+      "origin": "authored"
+    },
+    {
+      "type": "markdown",
+      "md": "Divide the program into **variable-size logical segments** — code, data, heap, stack — matching the programmer's view. A logical address is **(segment, offset)**; the **segment table** holds **base and limit** for each; offset ≥ limit → segmentation fault (trap). Segments make sharing and protection natural (share the code segment read-only) but cause **external fragmentation**. Real systems combined both (**segmented paging**: each segment is paged); x86-64 essentially uses a flat model, so modern OSes rely on **paging** — \"segmentation fault\" today usually means an invalid page access.",
+      "origin": "authored"
+    },
+    {
+      "type": "table",
+      "headers": [
+        "",
+        "Paging",
+        "Segmentation"
+      ],
+      "rows": [
+        [
+          "Unit size",
+          "Fixed (pages/frames)",
+          "Variable (logical segments)"
+        ],
+        [
+          "Visible to programmer",
+          "No",
+          "Yes (code, data, stack)"
+        ],
+        [
+          "Fragmentation",
+          "Internal (last page)",
+          "External"
+        ],
+        [
+          "Address",
+          "page # + offset",
+          "segment # + offset (base + limit check)"
+        ],
+        [
+          "Sharing / protection",
+          "Per page",
+          "Per logical unit — more natural"
+        ],
+        [
+          "Used today",
+          "Yes — everywhere",
+          "Mostly legacy; combined with paging"
+        ]
+      ],
+      "origin": "authored"
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Virtual memory and demand paging",
+      "id": "virtual-memory",
+      "origin": "authored"
+    },
+    {
+      "type": "markdown",
+      "md": "**Virtual memory** lets a process's address space be larger than physical RAM: pages are loaded **on demand**, rarely used pages live on disk (swap / the file they were mapped from). Benefits: programs bigger than RAM, more processes in memory (higher multiprogramming), fast `fork` (copy-on-write), memory-mapped files, shared libraries mapped once.",
+      "origin": "authored"
+    },
+    {
+      "type": "steps",
+      "items": [
+        {
+          "title": "Access a page whose present bit is 0",
+          "md": "MMU raises a **page fault** trap."
+        },
+        {
+          "title": "Kernel checks validity",
+          "md": "Illegal address → kill the process (SIGSEGV). Legal but not resident → continue."
+        },
+        {
+          "title": "Find a free frame",
+          "md": "None free → run the **page-replacement** algorithm; if the victim is **dirty**, write it back first."
+        },
+        {
+          "title": "Read the page from disk/swap",
+          "md": "The process is blocked (context switch) during the I/O."
+        },
+        {
+          "title": "Update the page table (present = 1), restart the instruction",
+          "md": "The process never notices — except for the latency."
+        }
+      ],
+      "origin": "authored",
+      "title": "Handling a page fault"
+    },
+    {
+      "type": "callout",
+      "variant": "tip",
+      "title": "Minor vs major faults",
+      "md": "A **minor** fault is satisfied without disk I/O (page already in the page cache, or a fresh zero page). A **major** fault needs disk I/O — milliseconds instead of nanoseconds. That 10⁴–10⁵× gap is why a few major faults per second already hurt latency.",
+      "origin": "authored"
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Page-replacement algorithms",
+      "id": "page-replacement",
+      "origin": "authored"
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Algorithm",
+        "Evict…",
+        "Notes"
+      ],
+      "rows": [
+        [
+          "**FIFO**",
+          "the page loaded earliest",
+          "Simple queue; ignores usage; suffers **Belady's anomaly**"
+        ],
+        [
+          "**Optimal (OPT / Belady's MIN)**",
+          "the page not needed for the **longest time in the future**",
+          "Fewest faults possible; needs the future → only a benchmark"
+        ],
+        [
+          "**LRU**",
+          "the page **least recently used**",
+          "Uses the past to predict the future; close to OPT; exact LRU is costly in hardware"
+        ],
+        [
+          "**Clock / second chance**",
+          "first page with reference bit 0 (clear bits as the hand passes)",
+          "Cheap LRU approximation used by real OSes"
+        ],
+        [
+          "LFU / MFU",
+          "least / most frequently used",
+          "Rarely used alone; old hot pages linger"
+        ]
+      ],
+      "origin": "authored"
+    },
+    {
+      "type": "code",
+      "lang": "text",
+      "code": "Reference string: 7 0 1 2 0 3 0 4 2 3 0 3 2 1 2 0 1 7 0 1     frames = 3\nFIFO    -> 15 page faults\nLRU     -> 12 page faults\nOptimal ->  9 page faults        (OPT <= LRU <= FIFO, typically)\n\nBelady's anomaly (FIFO): 1 2 3 4 1 2 5 1 2 3 4 5\n  3 frames -> 9 faults,  4 frames -> 10 faults   (more memory, MORE faults!)\n  LRU on the same string: 3 frames -> 10, 4 frames -> 8   (stack algorithm: never worse)",
+      "origin": "authored",
+      "caption": "Classic counts — know the method: a fault whenever the page is not in a frame"
+    },
+    {
+      "type": "callout",
+      "variant": "note",
+      "title": "Why LRU and OPT never show Belady's anomaly",
+      "md": "They are **stack algorithms**: the set of pages in memory with *n* frames is always a subset of the set with *n + 1* frames, so adding a frame can never add a fault. FIFO doesn't have that inclusion property.",
+      "origin": "authored"
+    },
+    {
+      "type": "code",
+      "lang": "java",
+      "code": "// LRU cache in 10 lines: LinkedHashMap in access order + eviction hook\nclass LruCache<K, V> extends LinkedHashMap<K, V> {\n    private final int capacity;\n    LruCache(int capacity) {\n        super(16, 0.75f, true);           // accessOrder = true: get() moves entry to the tail\n        this.capacity = capacity;\n    }\n    @Override protected boolean removeEldestEntry(Map.Entry<K, V> eldest) {\n        return size() > capacity;          // evict the head = least recently used\n    }\n}\n// O(1) get/put. Not thread-safe: wrap with Collections.synchronizedMap or use Caffeine in production.",
+      "origin": "authored",
+      "caption": "LRU is also the classic interview coding question (HashMap + doubly linked list)"
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Thrashing",
+      "id": "thrashing",
+      "origin": "authored"
+    },
+    {
+      "type": "markdown",
+      "md": "**Thrashing** = the system spends more time paging than executing. Cause: the sum of the processes' **working sets** (pages each actively uses) exceeds physical memory, so every fault evicts a page that is needed again almost immediately. Classic spiral: CPU utilisation drops → the scheduler admits more processes to \"use the idle CPU\" → even fewer frames each → more faults.\n\n**Fixes:** reduce the degree of multiprogramming (suspend/swap out whole processes), the **working-set model** (only run a process if its working set fits), **page-fault-frequency** control (give frames to processes faulting too often, take from those faulting rarely), better locality in code, or simply more RAM.",
+      "origin": "authored"
+    },
+    {
+      "type": "callout",
+      "variant": "realworld",
+      "title": "JVM and containers",
+      "md": "- A JVM heap that is partly **swapped out** turns GC into a disaster: a full GC touches every live page → thousands of major faults → multi-second pauses. Servers running JVMs usually disable swap or keep `vm.swappiness` low.\n- Kubernetes historically requires swap off on nodes; a container that exceeds its memory **limit** isn't paged — it is **OOMKilled** (exit code 137).\n- Size the heap below the container limit (`-XX:MaxRAMPercentage=75`) to leave room for Metaspace, thread stacks, direct buffers and code cache.",
+      "origin": "authored"
+    },
+    {
+      "type": "code",
+      "lang": "bash",
+      "code": "free -h                         # RAM, swap used\nvmstat 1                        # si/so = swap-in/out per second (should be ~0)\nsar -B 1                        # majflt/s = major page faults\ngrep -E 'VmRSS|VmSwap' /proc/<pid>/status\ngetconf PAGESIZE                # 4096",
+      "origin": "authored",
+      "caption": "Spotting paging problems"
+    },
+    {
+      "type": "callout",
+      "variant": "mistake",
+      "title": "Common mistakes",
+      "md": "- Saying paging causes external fragmentation — it causes only **internal** fragmentation.\n- Thinking Optimal is implementable — it needs future references; it is the yardstick.\n- Forgetting that a page fault is not an error; a **segfault** (invalid access) is.\n- Confusing the JVM heap (managed by GC inside the process) with OS paging (the kernel managing the process's pages).",
+      "origin": "authored"
+    },
+    {
+      "type": "markdown",
+      "md": "See also: **Java notes — [Lecture 45 · Java Memory Management](https://bijit01012000.github.io/java-full-course-notes/lecture-45.html)** for the JVM runtime areas (heap, stacks, Metaspace) that sit *on top of* OS virtual memory.",
+      "origin": "authored"
+    }
+  ],
+  "questions": [
+    {
+      "id": "q-paging-vs-seg",
+      "q": "What is the difference between paging and segmentation?",
+      "a": "Paging divides memory into **fixed-size** pages/frames that are invisible to the programmer; it eliminates external fragmentation but has **internal fragmentation** in the last page. Segmentation divides a program into **variable-size** logical units (code, data, stack) with base + limit; it matches the programmer's view and makes sharing/protection natural, but suffers **external fragmentation**. Modern OSes rely on paging (x86-64 is essentially flat), historically combined as segmented paging.",
+      "followUps": [
+        "What does \"segmentation fault\" mean on a paging-only system?"
+      ],
+      "difficulty": "core",
+      "origin": "authored",
+      "cue": {
+        "keywords": [
+          "fixed-size",
+          "internal fragmentation",
+          "variable-size",
+          "external fragmentation"
+        ],
+        "hook": "Paging = fixed, internal waste; segments = variable, external holes",
+        "icon": "compare",
+        "origin": "authored"
+      }
+    },
+    {
+      "id": "q-address-translation",
+      "q": "How is a logical address translated, and what does the TLB do?",
+      "a": "The address is split into **page number and offset** (4 KB pages → 12-bit offset). The MMU first checks the **TLB**, a small cache of recent page → frame mappings. On a hit the frame is known immediately; on a miss it **walks the page table** in memory, then caches the entry. If the entry's present bit is 0 a page fault is raised. Physical address = frame × page size + offset. With TLB 20 ns, memory 100 ns and 80% hits, effective access time = 0.8·120 + 0.2·220 = **140 ns**.",
+      "followUps": [
+        "Why do multi-level page tables save memory?",
+        "What are huge pages good for?"
+      ],
+      "difficulty": "intermediate",
+      "origin": "authored",
+      "cue": {
+        "keywords": [
+          "page number and offset",
+          "TLB",
+          "walks the page table",
+          "140 ns"
+        ],
+        "hook": "Split → TLB → walk → frame + offset",
+        "icon": "flow",
+        "origin": "authored"
+      }
+    },
+    {
+      "id": "q-virtual-memory",
+      "q": "What is virtual memory and why is it useful?",
+      "a": "Virtual memory gives each process its own large address space that is mapped to physical RAM **page by page, on demand**; pages not in use can stay on disk. Benefits: **isolation** between processes, programs **larger than RAM**, more processes resident at once, cheap `fork` via copy-on-write, memory-mapped files and shared libraries loaded once.",
+      "followUps": [],
+      "difficulty": "core",
+      "origin": "authored",
+      "cue": {
+        "keywords": [
+          "page by page, on demand",
+          "isolation",
+          "larger than RAM"
+        ],
+        "hook": "Each process: own big map, loaded on demand",
+        "icon": "list",
+        "origin": "authored"
+      }
+    },
+    {
+      "id": "q-page-fault",
+      "q": "What happens on a page fault?",
+      "a": "The MMU traps to the kernel. The kernel checks the address is **valid** (invalid → SIGSEGV), finds a free frame or **evicts a victim** via the replacement algorithm (writing it back if **dirty**), reads the page from disk or swap while the process is blocked, sets the **present bit** in the page table and **restarts the instruction**. A minor fault needs no disk I/O; a major fault does and costs milliseconds.",
+      "followUps": [
+        "Minor vs major page fault?"
+      ],
+      "difficulty": "intermediate",
+      "origin": "authored",
+      "cue": {
+        "keywords": [
+          "valid",
+          "evicts a victim",
+          "dirty",
+          "present bit",
+          "restarts the instruction"
+        ],
+        "hook": "Trap → validate → frame → load → map → retry",
+        "icon": "flow",
+        "origin": "authored"
+      }
+    },
+    {
+      "id": "q-replacement",
+      "q": "Compare FIFO, LRU and Optimal page replacement.",
+      "a": "**FIFO** evicts the oldest-loaded page — simple but ignores usage and can show Belady's anomaly. **Optimal** evicts the page used farthest in the future — the minimum possible faults, but needs future knowledge so it is only a benchmark. **LRU** evicts the least recently used page — uses recent past as a predictor and comes close to Optimal; real OSes approximate it with the **Clock (second-chance)** algorithm using reference bits. For 7 0 1 2 0 3 0 4 2 3 0 3 2 1 2 0 1 7 0 1 with 3 frames: FIFO 15, LRU 12, Optimal 9 faults.",
+      "followUps": [
+        "How does the Clock algorithm work?"
+      ],
+      "difficulty": "core",
+      "origin": "authored",
+      "cue": {
+        "keywords": [
+          "FIFO",
+          "Optimal",
+          "LRU",
+          "Clock (second-chance)",
+          "FIFO 15, LRU 12, Optimal 9"
+        ],
+        "hook": "OPT 9 < LRU 12 < FIFO 15",
+        "icon": "compare",
+        "origin": "authored"
+      }
+    },
+    {
+      "id": "q-belady",
+      "q": "What is Belady's anomaly?",
+      "a": "With **FIFO**, giving a process **more frames can increase the number of page faults**. Example: 1 2 3 4 1 2 5 1 2 3 4 5 → 9 faults with 3 frames, 10 with 4. LRU and Optimal are **stack algorithms** — pages held with n frames are always a subset of those held with n + 1 — so they never show it.",
+      "followUps": [],
+      "difficulty": "intermediate",
+      "origin": "authored",
+      "cue": {
+        "keywords": [
+          "FIFO",
+          "more frames can increase the number of page faults",
+          "stack algorithms"
+        ],
+        "hook": "FIFO: more frames, more faults",
+        "icon": "warn",
+        "origin": "authored"
+      }
+    },
+    {
+      "id": "q-lru-cache",
+      "q": "Implement an LRU cache with O(1) get and put.",
+      "a": "Combine a **HashMap** (key → node, O(1) lookup) with a **doubly linked list** ordered by recency: `get` moves the node to the head; `put` inserts at the head and, when over capacity, removes the **tail** (least recently used). In Java the shortcut is `LinkedHashMap` with `accessOrder = true` and `removeEldestEntry` returning `size() > capacity`. For concurrent production use, Caffeine (Window-TinyLFU) beats plain LRU.",
+      "followUps": [
+        "How would you make it thread-safe?",
+        "Why does Caffeine use TinyLFU instead of LRU?"
+      ],
+      "difficulty": "intermediate",
+      "origin": "authored",
+      "cue": {
+        "keywords": [
+          "HashMap",
+          "doubly linked list",
+          "tail",
+          "accessOrder = true",
+          "removeEldestEntry"
+        ],
+        "hook": "HashMap + doubly linked list; evict tail",
+        "icon": "list",
+        "origin": "authored"
+      },
+      "code": [
+        {
+          "lang": "java",
+          "code": "class LruCache<K, V> extends LinkedHashMap<K, V> {\n    private final int cap;\n    LruCache(int cap) { super(16, 0.75f, true); this.cap = cap; }\n    @Override protected boolean removeEldestEntry(Map.Entry<K, V> e) { return size() > cap; }\n}"
+        }
+      ]
+    },
+    {
+      "id": "q-thrashing",
+      "q": "What is thrashing, how do you detect it and how do you fix it?",
+      "a": "Thrashing is when the system spends most of its time **paging instead of executing**, because the combined **working sets** of running processes exceed physical memory. Signs: CPU utilisation collapses while disk/swap I/O and **major page faults** soar (`vmstat` si/so, `sar -B`). Fixes: **reduce the degree of multiprogramming** (suspend processes), working-set or page-fault-frequency allocation, improve locality, or add RAM. For JVMs: avoid swap and size heap below the container limit.",
+      "followUps": [
+        "Why does adding processes make thrashing worse?"
+      ],
+      "difficulty": "intermediate",
+      "origin": "authored",
+      "cue": {
+        "keywords": [
+          "paging instead of executing",
+          "working sets",
+          "major page faults",
+          "reduce the degree of multiprogramming"
+        ],
+        "hook": "Working sets > RAM → fault storm",
+        "icon": "warn",
+        "origin": "authored"
+      }
+    },
+    {
+      "id": "q-fragmentation",
+      "q": "Internal vs external fragmentation — which does paging have?",
+      "a": "**Internal** fragmentation is unused space inside an allocated unit (a 4 KB page holding 1 KB). **External** fragmentation is free memory split into holes too small to use between allocations. **Paging has only internal fragmentation** (on average half a page per region), because any free frame can hold any page. Segmentation and contiguous allocation suffer external fragmentation, fixed by compaction.",
+      "followUps": [],
+      "difficulty": "core",
+      "origin": "authored",
+      "cue": {
+        "keywords": [
+          "Internal",
+          "External",
+          "Paging has only internal fragmentation"
+        ],
+        "hook": "Inside the box vs between the boxes",
+        "icon": "compare",
+        "origin": "authored"
+      }
+    },
+    {
+      "id": "q-jvm-swap",
+      "q": "Why are swap and JVMs a bad mix, and what happens in Kubernetes instead?",
+      "a": "A garbage collector touches large parts of the heap; if those pages are swapped out, every touch is a **major page fault**, so GC pauses grow from milliseconds to seconds. So JVM servers run with swap off or low `vm.swappiness`. In Kubernetes, a container exceeding its memory limit isn't paged out but **OOMKilled** (exit code 137) — set `-XX:MaxRAMPercentage` (e.g. 75) so heap + non-heap fit under the limit.",
+      "followUps": [
+        "What else besides heap counts towards a container's memory?"
+      ],
+      "difficulty": "advanced",
+      "origin": "authored",
+      "cue": {
+        "keywords": [
+          "major page fault",
+          "OOMKilled",
+          "MaxRAMPercentage"
+        ],
+        "hook": "GC + swap = fault storm; K8s kills instead",
+        "icon": "warn",
+        "origin": "authored"
+      }
+    }
+  ],
+  "revise": {
+    "mustKnow": [
+      "MMU translates logical → physical on every access; gives isolation, relocation, virtual memory.",
+      "Paging: fixed pages ↔ frames; address = page # + offset (4 KB → 12-bit offset); internal fragmentation only.",
+      "TLB caches translations; EAT = h(t+m) + (1−h)(t+2m). Multi-level tables & huge pages handle big spaces.",
+      "Segmentation: variable logical segments with base+limit; external fragmentation; mostly legacy.",
+      "Virtual memory = demand paging; page fault → validate → frame (evict, write if dirty) → load → restart.",
+      "FIFO (simple, Belady), OPT (future, benchmark), LRU (past, near-OPT), Clock (real-world LRU approx).",
+      "3 frames, classic string: FIFO 15, LRU 12, OPT 9. Belady: FIFO 3→9, 4→10 faults.",
+      "LRU cache = HashMap + doubly linked list; Java: LinkedHashMap(accessOrder=true) + removeEldestEntry.",
+      "Thrashing: working sets > RAM; fix by lowering multiprogramming, working-set / PFF, more RAM.",
+      "JVM: no swap; container over limit → OOMKilled (137); MaxRAMPercentage ~75."
+    ],
+    "traps": [
+      "Paging ≠ external fragmentation.",
+      "Page fault is normal; segfault is the error.",
+      "Only FIFO shows Belady's anomaly (not LRU/OPT)."
+    ],
+    "compare": [
+      {
+        "title": "Paging vs segmentation",
+        "headers": [
+          "",
+          "Paging",
+          "Segmentation"
+        ],
+        "rows": [
+          [
+            "Size",
+            "Fixed",
+            "Variable"
+          ],
+          [
+            "Fragmentation",
+            "Internal",
+            "External"
+          ],
+          [
+            "Programmer-visible",
+            "No",
+            "Yes"
+          ]
+        ]
+      }
+    ],
+    "complexity": [
+      {
+        "op": "LRU cache get/put",
+        "value": "O(1)",
+        "note": "HashMap + doubly linked list"
+      }
+    ],
+    "codePatterns": [
+      {
+        "lang": "java",
+        "caption": "LRU via LinkedHashMap",
+        "code": "new LinkedHashMap<>(16, 0.75f, true) {\n  protected boolean removeEldestEntry(Map.Entry e) { return size() > cap; }\n};"
+      }
+    ],
+    "topQuestions": [
+      {
+        "q": "Paging vs segmentation?",
+        "a": "Fixed invisible pages (internal frag) vs variable logical segments (external frag).",
+        "followUps": []
+      },
+      {
+        "q": "What is thrashing?",
+        "a": "Working sets exceed RAM → more time paging than running.",
+        "followUps": [
+          "How to fix?"
+        ]
+      }
+    ],
+    "memoryCue": "Library desk: RAM is your desk, disk is the stacks. Paging = same-size folders; LRU = return the folder you haven't opened longest; thrashing = desk too small, you spend all day walking to the stacks.",
+    "sheet": [
+      "Address = page # + offset; TLB hit avoids the page-table walk.",
+      "Paging → internal frag; segmentation → external frag.",
+      "Faults (3 frames, classic string): OPT 9 < LRU 12 < FIFO 15; Belady only in FIFO.",
+      "Thrashing = Σ working sets > RAM; reduce multiprogramming.",
+      "LRU cache = HashMap + DLL (LinkedHashMap accessOrder)."
+    ],
+    "origin": "authored"
+  }
+}

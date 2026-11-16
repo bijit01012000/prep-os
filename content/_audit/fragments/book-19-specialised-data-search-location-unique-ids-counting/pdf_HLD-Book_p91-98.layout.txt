@@ -1,0 +1,446 @@
+PA R T 2 · C H A P T E R 1 9
+
+
+Specialised data — search, location, unique IDs,
+counting
+   Four kinds of data that ordinary databases handle badly at scale. Each needs a specific structure — an inverted
+   index, a spatial index, an ID generator, a probabilistic counter — and interviewers expect you to know which and
+   why.
+
+
+1. Search and typeahead
+
+   WHEN IT SHOWS UP
+
+   “Search posts / products / restaurants”, “full-text search”, “filter by price and rating”, “autocomplete as you type”,
+   “Google search”.
+
+
+The core problem. WHERE text LIKE '%pizza%' scans every row. Search needs an inverted index (term → list of
+documents), relevance ranking, and an answer in tens of milliseconds over billions of documents. Typeahead
+needs results for a prefix in under ~50–100 ms per keystroke.
+
+Full-text search.
+
+Piece               What it does
+
+Analysis            Tokenise, lowercase, remove stop words, stem (“running” → “run”), synonyms
+
+Inverted index term → postings list (doc ids, positions, frequencies)
+
+Ranking             BM25 (term frequency × inverse document frequency) + business signals (popularity, recency, distance,
+                    personalisation)
+
+Sharding            Documents split across shards; a query fans out to all shards (scatter), each returns its top-K, coordinator
+                    merges (gather)
+
+Replicas            Each shard replicated for read throughput and failover
+
+Filters +           Structured filters (price, category, geo) applied with the text query; aggregations for counts per facet
+facets
+
+
+Keeping the index fresh. The database is the source of truth; changes flow to Elasticsearch/OpenSearch through
+CDC → Kafka → indexer (Ch 17). Expect about a second of lag. Never dual-write from the app.
+
+Typeahead.
+
+Approach                       How                                                               Notes
+
+Trie with top-K at             Each prefix node stores its 5–10 most popular completions         O(prefix length) lookup; rebuilt offline
+each node                                                                                        from query logs
+
+Prefix → top-K table           Precompute prefix → [completions] for all prefixes up to          Simplest to serve and shard; storage
+                               ~20 chars, store in Redis/KV                                      is fine
+
+Search engine edge             Index prefixes of terms in Elasticsearch (completion suggester)   Good for product/entity names, filters
+n-grams
+                                               Client (debounce
+                                                   ~100 ms)
+
+                                                            GET /suggest?q=piz
+
+
+                                              CDN / edge cache
+                                                for popular
+                                                  prefixes
+
+                                                           miss
+
+
+
+                                               Suggest service
+
+
+                                                                       log queries
+
+
+                                                                   Query log stream
+                                                                       (Kafka)
+
+
+
+
+                                                                       Aggregator:
+                                                                        counts per
+                                                                          query,
+                                                                      time-decayed
+
+
+
+
+                                                                   Builder: compute
+                                                                    top-K per prefix
+
+                                                                         publish new tables
+                                                                               (hourly)
+
+
+                                                Prefix → top-K
+                                                 (Redis / KV,
+                                                  sharded by
+                                                    prefix)
+
+               Typeahead: an offline pipeline builds prefix → top-K tables from query logs; serving is a cached key lookup.
+
+
+
+The details interviewers probe
+
+ • Client-side tricks. Debounce keystrokes (~100 ms), cache results per prefix in the browser, cancel in-flight
+   requests.
+ • Freshness of trends. Rebuild hourly or daily from logs; for breaking trends add a small real-time layer from the
+   stream (counts in the last 10 minutes) merged at serve time.
+ • Personalisation. Merge global top-K with the user’s own recent queries client-side or in the service.
+ • Filtering. Remove offensive or legally blocked completions in the builder.
+ • Search sharding choice. By document (each shard holds full index for a subset of docs — common, queries
+    scatter to all shards) vs by term (each shard holds some terms — fewer shards per query but hot terms are hot
+    shards).
+
+   S AY T H I S O U T L O U D
+
+   “Search runs on Elasticsearch, kept in sync from the database through CDC and Kafka, so the app only writes to
+   the database. The index is sharded by document and replicated; a query scatters to all shards, each returns its top
+   results by BM25 plus popularity, and the coordinator merges them. For autocomplete I precompute the top ten
+   completions for every prefix from the query logs every hour and store them in a sharded key-value store; a request
+   is one key lookup, popular prefixes are cached at the edge, and the client debounces keystrokes.”
+
+
+
+   INTERVIEWER        Why not use the database’s full-text search?
+
+   YO U
+
+   For small scale, Postgres full-text search with a GIN index is fine and avoids a second system. At large scale,
+   dedicated search engines give better relevance tuning, analyzers per language, typo tolerance, facets, horizontal
+   sharding of the index, and they keep heavy search traffic off the transactional database. The cost is a second
+   store to keep in sync and eventual consistency between them.
+
+
+
+2. Finding and tracking locations
+
+   WHEN IT SHOWS UP
+
+   Uber/Lyft drivers, food delivery riders, Yelp “near me”, Tinder distance, Find My Friends, Google Maps, geofencing
+   (“notify when the courier is 1 km away”).
+
+
+The core problem. “Find drivers within 2 km of this point” with a normal index on lat and lng becomes a scan of a
+whole latitude band. And moving objects send location updates every few seconds — 1M drivers × every 4 s =
+250K writes per second. You need a spatial index that’s cheap to update.
+
+Index                    Idea                             Strengths                       Weaknesses
+
+Geohash                  Interleave lat/lng bits into a Works in any KV/DB as a string Neighbours across a cell edge have different
+                         base-32 string; shared prefix prefix; easy sharding           prefixes → always query the cell + 8
+                         ≈ nearby                                                      neighbours; cells aren’t equal-area
+
+Quadtree                 Recursively split a region       Adapts to density (dense cities In-memory structure; rebuilds when points
+                         into 4 until each leaf has ≤ N   get small cells)                move a lot
+                         points
+
+H3 (hexagons) /          Hierarchical grid of             Uniform neighbours              Library dependency
+S2 (cells)               hexagons / spherical cells       (hexagons), good for
+                                                          aggregation and surge pricing
+
+R-tree / PostGIS / Bounding-box tree /                    Exact radius queries off the    Write throughput limits at very high update
+Redis GEO          geohash-scored sorted set              shelf                           rates
+
+
+Static vs moving data.
+
+ • Static places (restaurants, hotels): store in Postgres + PostGIS or Elasticsearch geo; precompute geohash;
+    heavy caching. Writes are rare.
+ • Moving objects (drivers): keep current positions in an in-memory index (Redis GEO or a custom geohash/H3
+    → set map) sharded by region/city; write the location history to a log (Kafka → Cassandra/S3) separately.
+    Driver app                       Location service                                     Geo index (Redis)                      Kafka                    Rider app                                      Dispatch
+
+
+                 1. lat, lng (every 4 s)
+
+                                                    2. move driver from old cell to new cell
+
+                                                                        3. append to history stream
+
+                                                                                                                                                                         4. request ride at (lat, lng)
+
+                                                                                                                                     5. drivers in cell + ring of neighbours
+
+                                                                                                                                            6. 40 candidate drivers
+
+
+
+                                                                                                                                                                                                                    7. filter available, rank by ETA
+                                                                                       8. offer ride (claim driver atomically)
+
+
+
+
+                                                   Driver location updates and a nearby search using H3 cells (cell + neighbours).
+
+
+
+The details interviewers probe
+
+ • Choosing the cell size. Pick a resolution where a cell plus its neighbours covers the search radius; expand
+   rings if too few results.
+ • Write volume. Only update the index when the driver changes cell, or accept overwrite of the same key; batch
+   history writes. Clients send less often when stationary.
+ • Distance vs ETA. Straight-line distance is a filter; ranking uses road-network ETA from a routing service.
+ • Hot cells. Airports and stadiums concentrate drivers and riders — use finer resolution there (quadtrees adapt
+   automatically) or shard the hot cell.
+ • Assigning a driver. Avoid offering the same driver to two riders: claim the driver with an atomic conditional
+   update (double-booking pattern, Ch 17).
+ • Geofencing. Precompute which cells a fence covers; when an object enters one of those cells, check the exact
+   polygon.
+
+  S AY T H I S O U T L O U D
+
+  “Drivers send their location every four seconds — around 250K updates per second — so current positions live in
+  memory, not in a database. I map each location to an H3 cell and keep a cell-to-drivers index in Redis, sharded by
+  city; an update only moves the driver if they changed cell. Location history goes separately into Kafka and on to
+  cold storage. To find nearby drivers I look up the rider’s cell and its neighbouring ring, filter available drivers, rank
+  by ETA from the routing service, and claim the chosen driver atomically so two riders can’t get the same one.”
+
+
+
+  INTERVIEWER                Geohash or quadtree — which would you use for Yelp, and which for Uber?
+
+  YO U
+
+  For Yelp, places rarely move and density varies hugely between cities and countryside, so a quadtree built offline
+  adapts nicely — or simply geohash columns in a database with a search index, since writes are rare and caching
+  does the rest. For Uber, positions change every few seconds, so I want a fixed grid where an update is just moving
+  an id between two cells: geohash or H3 in an in-memory store. A quadtree would need constant rebalancing as
+  drivers move. H3 is attractive for Uber because hexagons have uniform neighbours, which also helps for surge
+  pricing per area.
+
+
+
+3. Generating unique IDs
+
+  WHEN IT SHOWS UP
+
+  Short URL codes, message ids, order ids, tweet ids, file ids, any table sharded across many databases, “ids must
+  be sortable by time”, “ids must not be guessable”.
+The core problem. A single auto-increment column is a bottleneck and a single point of failure, and doesn’t work
+across shards. You need ids generated on many machines without coordination per id — and often unique,
+roughly time-ordered, compact (64-bit) and sometimes unguessable.
+
+                                                                          Sorted by
+Scheme               How                                           Size               Coordination      Notes
+                                                                          time
+
+DB auto-             Sequence per table                            64-    Yes         Every insert      Fine for one DB; bottleneck
+increment                                                          bit                                  beyond
+
+Multi-master         Server k uses k, k+N, k+2N…                   64-    Roughly     None              Hard to add servers
+step                                                               bit
+
+Range / ticket       Service hands each app server a block of      64-    Roughly     One call per      Simple; ids lost on crash
+allocation           1,000–100,000 ids; server allocates locally   bit                block             (gaps fine)
+
+UUID v4              122 random bits                               128-   No          None              Easy; poor B-tree locality,
+                                                                   bit                                  big
+
+UUID v7 / ULID       48-bit ms timestamp + random                  128-   Yes         None              Sortable UUIDs; good
+                                                                   bit                                  default when 128 bits is
+                                                                                                        fine
+
+Snowflake            41-bit ms timestamp · 10-bit machine id ·     64-    Yes (k-     Machine id      4,096 ids/ms per machine;
+                     12-bit sequence                               bit    sorted)     assignment once ~69 years from a custom
+                                                                                                      epoch
+
+Hash of              e.g. first 7 chars of base62(SHA-256(url))    Short No           Collision check   Dedupes identical inputs
+content
+
+
+Snowflake layout. [1 sign bit][41 bits ms since custom epoch][10 bits machine id][12 bits sequence] .
+Within one millisecond, the sequence counts up; if it overflows, wait for the next millisecond.
+
+Short codes (URL shortener). 7 base62 characters give 62⁷ ≈ 3.5 trillion codes. Options: encode a unique counter
+from range allocation in base62 (no collisions, but sequential codes are guessable — shuffle with a bijective
+permutation), or random codes with an insert-if-absent check (collisions rare while the space is mostly empty).
+
+The details interviewers probe
+
+ • Clock going backwards (NTP adjustment) breaks Snowflake ordering and can cause duplicates: refuse to
+   generate (or wait) until the clock passes the last timestamp used.
+ • Machine id assignment. From ZooKeeper/etcd at startup, or from the pod ordinal; must be unique among live
+   generators.
+ • Guessability. Sequential ids leak business volume and allow enumeration — use random or encrypted ids for
+   public URLs.
+ • Index locality. Random UUID v4 keys scatter inserts across a B-tree, causing page splits; time-ordered ids
+   append at the right edge.
+
+  S AY T H I S O U T L O U D
+
+  “I need ids that are unique across many servers, fit in 64 bits and sort by time so recent items index well, so I’d use
+  Snowflake-style ids: a 41-bit millisecond timestamp, a 10-bit worker id assigned at startup from etcd, and a 12-bit
+  per-millisecond sequence. Each server generates ids locally with no network call — up to 4,096 per millisecond per
+  worker. If the clock moves backwards, the generator waits until it catches up. For public URLs, where I don’t want
+  guessable ids, I’d use random base62 codes with an insert-if-absent check instead.”
+   INTERVIEWER   For a URL shortener, would you hash the long URL or use a counter?
+
+   YO U
+
+   Hashing gives the same code for the same URL, which dedupes, but truncating a hash to 7 characters makes
+   collisions possible, so I’d still need a check-and-retry with a salt. A counter from range allocation never collides
+   and needs no check: each app server takes a block of a million ids from a coordinator and encodes them in
+   base62. The downside is that sequential codes are guessable, which I’d fix by passing the counter through a
+   reversible permutation before encoding. At very high scale I’d pick the counter approach because it avoids a read-
+   before-write on every create.
+
+
+
+4. Counting at scale
+
+   WHEN IT SHOWS UP
+
+   Likes, views, retweets, unread counts, “people currently watching”, unique visitors (DAU), trending topics / top K,
+   ad clicks for billing, rate limiter counters, leaderboards.
+
+
+The core problem. A single counter row updated by every event is a hot key and a lock bottleneck. Many counts
+don’t need to be exact; some (ad billing) must be exact and deduplicated. Distinct counts (unique users) need
+memory proportional to the number of distinct items — unless you approximate.
+
+First question to ask: does it need to be exact, and how fresh?
+
+Need                    Technique                  How                                            Trade-off
+
+Low-volume exact        Atomic increment            UPDATE … SET n = n + 1 / Redis INCR           Hot row under load
+
+High-volume,            Sharded counters           N sub-counters, random one per increment,      Reads cost N; cache the
+approximate is fine                                sum on read                                    sum
+
+High-volume,            Batch / stream             Events → Kafka → Flink aggregates per key      Lag; needs exactly-once or
+seconds of lag OK       aggregation                per window → periodic upsert                   dedupe for billing
+
+Unique counts (DAU,     HyperLogLog                ~12 KB per counter, ~0.8% error, mergeable     Approximate; can’t list
+unique viewers)                                    (Redis PFADD/PFCOUNT )                         members
+
+Top-K heavy hitters     Count-Min Sketch + min- Fixed memory frequency estimates; heap            Overestimates, never
+                        heap                    keeps top K                                       underestimates
+
+Membership (“has        Bloom filter               Bit array + k hashes                           False positives, no false
+user seen this?”)                                                                                 negatives
+
+Exact billing counts    Dedupe + exactly-once      Dedupe by event id in window; Flink            Cost and complexity
+                        stream + reconciliation    checkpoints with transactional sink; nightly
+                                                   batch recount from raw logs
+
+Leaderboards            Redis sorted set            ZINCRBY , ZREVRANGE , ZREVRANK                One set per board; shard
+                                                                                                  huge boards by score range
+                                    Clicks (with
+                                     click_id)
+
+
+
+
+                                    Click ingest
+                                  (redirect + log)
+
+
+
+
+                                   Kafka: clicks
+                                   (key = ad_id)
+
+
+
+
+                                                         S3 raw click log
+
+
+                        Flink: dedupe
+                        click_id, 1-min
+                            windows
+
+
+                             per ad per minute
+                                                              Daily batch                         Query API /
+                                                            recount (Spark)                       dashboards
+
+                                                                         corrected billing
+                                                                              counts
+
+
+
+                                                              OLAP store
+                                                                 (Druid /
+                                                              ClickHouse /
+                                                                  Pinot)
+
+
+         Ad click counting: fast approximate counts from the stream, exact billing counts reconciled from raw logs (lambda-style).
+
+
+
+The details interviewers probe
+
+ • Windows. Tumbling (fixed 1-minute buckets), sliding (last 5 minutes updated every 10 s) and session windows.
+   Late events: watermark plus allowed lateness, then correct in batch.
+ • Rolling up. Store per-minute counts for a day, per-hour for a month, per-day forever — queries for long ranges
+   read few rows.
+ • Like counts and unlikes. Store the like edge (post, user) as the truth (it prevents double likes via a unique
+   key); the count is a derived, eventually consistent cache.
+ • Read path. Counts on popular content are cached and refreshed every few seconds — users can’t tell
+   1,204,551 from 1,204,560.
+• Top K at scale. Each partition computes a local top-K with a Count-Min Sketch; a merger combines local top-
+ Ks every window. Exact top-K over all time comes from the batch layer.
+
+S AY T H I S O U T L O U D
+
+“Likes are a heavy write on hot keys and nobody needs an exact real-time number, so the truth is the set of like
+records — one per user and post, with a unique key so you can’t like twice — and the displayed count is derived.
+Like events go through Kafka, a stream job aggregates them per post every few seconds and adds the batch to a
+counter in Redis, which the read path serves from cache. For unique viewers I’d use HyperLogLog per post per day,
+and trending uses Count-Min Sketch plus a heap per window. Ad clicks are different: they’re billed, so I dedupe by
+click id in the stream and reconcile with a daily batch recount from the raw log.”
+
+
+
+INTERVIEWER        How would you count unique visitors per page per day for a billion page views?
+
+YO U
+
+An exact set of visitor ids per page per day would take enormous memory. I’d use a HyperLogLog per page per
+day: about 12 KB each, around 1% error, and you add visitor ids with PFADD. HLLs are mergeable, so weekly or
+site-wide uniques are a union of daily sketches without double counting. If a product requirement needs exact
+numbers — say for billing — I’d compute them in a batch job over the raw logs with a distinct count, accepting
+hours of latency.
+
+
+
+INTERVIEWER        Why does a Count-Min Sketch overestimate but never underestimate?
+
+YO U
+
+Each item increments one counter in each of several rows, chosen by different hash functions. Other items can
+hash into the same counters and add to them, but nothing ever subtracts from an item’s counters. So every
+counter for an item is at least its true count, and taking the minimum across rows gives the tightest estimate —
+possibly too high because of collisions, but never too low. More width reduces the error; more rows reduce the
+probability of a large error.
+

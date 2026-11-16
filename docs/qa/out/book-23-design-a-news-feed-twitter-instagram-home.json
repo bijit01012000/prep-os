@@ -1,0 +1,39 @@
+{
+"mustKnow":[
+"Requirements: post text + up to 4 images/video, follow/unfollow, paged reverse-chronological home feed, like/comment counts; 300M DAU, ~200 followees avg, some accounts with 100M followers.",
+"NFRs: feed load p99 under 200 ms, new posts visible to followers in ~5 s, availability over consistency (eventual), read-heavy, durable posts.",
+"Numbers: ~1.7K posts/s (peak ~5K), ~70K feed reads/s (peak ~200K), 150 GB/day posts (~55 TB/year), ~65 TB/day media, timeline cache ~2 TB (~600 GB for active users only).",
+"Pure push fan-out is 150M posts x 200 followers = 30B timeline inserts/day (~350K writes/s): fine for normal users, impossible for a 100M-follower account (one post = 100M writes).",
+"Choice is hybrid fan-out: push post IDs to followers' timelines for normal accounts; skip celebrities (threshold ~10K-100K followers) and pull their posts from user_posts at read time and merge.",
+"Skip inactive users (over 30 days) in fan-out; build their timeline on demand when they return.",
+"Home timeline is a Redis sorted set per user (timeline:{user_id}), score = post_id (Snowflake, time-ordered), IDs only, trimmed to ~800 entries, rebuilt lazily from follow graph + user_posts if lost.",
+"Read path: ZREVRANGE cached IDs + recent celebrity posts, merge by post_id, take 20, batch MGET posts and authors (hydrate), filter deleted/blocked at read time.",
+"Pagination uses an opaque cursor = last post_id seen (ZREVRANGEBYSCORE ... LIMIT 0 20), stable under new inserts.",
+"Write path: POST /posts with Idempotency-Key does one DB write, emits post.created to Kafka, returns 201; fan-out workers page through followers and ZADD asynchronously; Kafka buffers spikes.",
+"Media: pre-signed upload to S3, event triggers resize/transcode workers, variants stored, clients load from CDN.",
+"Counters: INCR in Redis, record the like row idempotently, flush every few seconds; shard viral counters (likes:{postId}:#0..#15) and sum on read; approximate display is fine."
+],
+"traps":[
+"Pushing a celebrity post to 100M timelines.",
+"Storing full posts in timelines instead of IDs only.",
+"Not giving the author read-your-writes while fan-out lags.",
+"Pulling thousands of celebrities at read time for a heavy follower.",
+"Leaving unfollowed or deleted posts in the feed without hydration-time filtering."
+],
+"compare":[{"title":"Fan-out strategy","headers":["","Push","Pull","Hybrid"],"rows":[["Post cost","O(followers)","O(1)","Push for normal only"],["Read cost","O(1) cache","O(followees) merge","Cache + few celeb queries"],["Celebrity","100M writes","Fine","Pulled at read"],["Inactive users","Wasted writes","None","Skip >30 days"]]}],
+"complexity":[{"op":"Feed reads","value":"~70K/s (peak ~200K)","note":"300M DAU x 20 loads/day"},{"op":"Push fan-out","value":"~350K writes/s","note":"30B timeline inserts/day"},{"op":"Timeline cache","value":"~2 TB (~600 GB active)","note":"800 ids x 8 B x 300M"},{"op":"Media","value":"~65 TB/day","note":"object storage + CDN"}],
+"topQuestions":[
+{"q":"Celebrity threshold; user follows 2,000 celebrities?","a":"Tune ~10K-100K followers; cap the pull to most-engaged/recent celebrities, cache their recent posts, precompute a merged celebrity segment."},
+{"q":"User unfollows someone?","a":"Follow graph updates now; old pushed posts filtered at hydration by current follow set and cleaned async."},
+{"q":"How soon visible; author sees instantly?","a":"Kafka fan-out in a few seconds (SLO); author's own posts merged from user_posts for read-your-writes."},
+{"q":"Why IDs only in timelines?","a":"Post stored once, edits/deletes apply once, 8 bytes per entry."},
+{"q":"Ranking?","a":"Candidates -> features -> scoring model -> diversity re-rank, features precomputed offline."}
+],
+"memoryCue":"Post once -> Kafka -> push IDs to followers (skip celebrities) -> read = cached IDs + pulled celebrities -> hydrate -> page by post_id.",
+"sheet":[
+"Hybrid fan-out: push IDs for normal users, pull celebrities (>~100K followers) at read.",
+"Redis sorted set per user, ~800 post IDs, score = Snowflake id; cursor = last post_id.",
+"Hydrate in batch; filter deleted/blocked at read; author gets read-your-writes.",
+"Eventual consistency of a few seconds; Kafka absorbs spikes."
+]
+}

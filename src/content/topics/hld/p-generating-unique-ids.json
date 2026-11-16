@@ -1,0 +1,853 @@
+{
+  "id": "hld.patterns.p-generating-unique-ids",
+  "subject": "hld",
+  "slug": "p-generating-unique-ids",
+  "title": "Generating Unique IDs",
+  "summary": "A single database sequence is easy, but it is a bottleneck and a single point of failure. Distributed ID generation trades coordination for uniqueness, and the right design depends on whether you need **sortability**, compactness, unpredictability, or offline generation.",
+  "group": "HLD Interview Patterns",
+  "order": 1022,
+  "difficulty": "intermediate",
+  "estMinutes": {
+    "learn": 16,
+    "revise": 2
+  },
+  "origin": "source",
+  "tags": [
+    "hld",
+    "patterns",
+    "generating",
+    "unique",
+    "ids"
+  ],
+  "sources": [
+    {
+      "id": "site:hld/interview-course/patterns/generating-unique-ids.html",
+      "title": "Generating Unique IDs — System Design Interviews",
+      "url": "https://bijit01012000.github.io/java-full-course-notes/hld/interview-course/patterns/generating-unique-ids.html"
+    }
+  ],
+  "related": [],
+  "learn": [
+    {
+      "type": "callout",
+      "variant": "note",
+      "title": "In one line",
+      "md": "A single database sequence is easy, but it is a bottleneck and a single point of failure. Distributed ID generation trades coordination for uniqueness, and the right design depends on whether you need **sortability**, compactness, unpredictability, or offline generation.",
+      "sources": [
+        "site:hld/interview-course/patterns/generating-unique-ids.html"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Term",
+        "Meaning"
+      ],
+      "rows": [
+        [
+          "Auto-increment",
+          "A database-managed counter that produces the next integer for each insert; simple and compact but tied to one writer."
+        ],
+        [
+          "UUID",
+          "A 128-bit identifier, commonly random (v4) or time-based (v1/v7), that can be generated without contacting a central service."
+        ],
+        [
+          "Snowflake ID",
+          "A 64-bit ID composed of a timestamp, a worker or machine identifier, and a per-millisecond sequence."
+        ],
+        [
+          "Worker ID",
+          "The unique identifier assigned to each ID-generating node so two nodes cannot produce the same timestamp-and-sequence pair."
+        ],
+        [
+          "Epoch",
+          "The fixed starting time subtracted from the current time when encoding a timestamp, which extends the usable lifetime of the ID."
+        ],
+        [
+          "Sequence",
+          "A small counter that distinguishes multiple IDs generated within the same timestamp tick."
+        ],
+        [
+          "Ticket / segment allocation",
+          "A central service hands out blocks of IDs so each node can generate locally without asking for every ID."
+        ],
+        [
+          "ULID",
+          "A 128-bit, lexicographically sortable identifier combining a timestamp with random bits, usually rendered in base32."
+        ],
+        [
+          "Clock skew",
+          "A difference between node clocks; it can make time-based IDs non-monotonic or cause collisions if not handled."
+        ],
+        [
+          "IDOR",
+          "Insecure Direct Object Reference: exposing guessable IDs lets a user access another user's records by changing the identifier."
+        ]
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/generating-unique-ids.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "The problem",
+      "id": "s1",
+      "sources": [
+        "site:hld/interview-course/patterns/generating-unique-ids.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "Every order, message, user, and event needs an identifier. With one database, an auto-incrementing column solves it. Once multiple services and databases create records concurrently, each generator must produce a unique value without a round trip to a central authority on every write.",
+      "sources": [
+        "site:hld/interview-course/patterns/generating-unique-ids.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Two servers generating IDs independently must never choose the same value.\n- The generator should stay available even when another service or region is unreachable.\n- IDs often appear in URLs, logs, and APIs, so size and readability matter.\n- Some systems need IDs that sort by creation time; others only need uniqueness.\n- A poor ID choice leaks into database layout, sharding, pagination, and security for years.\n- The design must survive restarts, clock changes, network partitions, and scale-out.",
+      "sources": [
+        "site:hld/interview-course/patterns/generating-unique-ids.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Where this pattern shows up",
+      "id": "s2",
+      "sources": [
+        "site:hld/interview-course/patterns/generating-unique-ids.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Orders, payments, and ledger entries, where duplicate IDs mean double charging or lost money.\n- Messages, posts, and comments, where IDs are exposed in APIs, links, and pagination cursors.\n- User and tenant records, where identifiers appear in URLs and must not be trivially enumerable.\n- Event and log pipelines, where every event needs an ID for deduplication and replay.\n- File and object storage, where content hashes or generated keys identify blobs.\n- Multi-region and active-active systems, where independent writers must not collide.\n- Any interview problem that creates records concurrently or asks how to scale a database writer.",
+      "sources": [
+        "site:hld/interview-course/patterns/generating-unique-ids.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Requirements to pin down first",
+      "id": "s3",
+      "sources": [
+        "site:hld/interview-course/patterns/generating-unique-ids.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- **Uniqueness:** globally unique across services, regions, and retries, or only unique within a table.\n- **Ordering:** must IDs sort by creation time, or is random order acceptable?\n- **Compactness:** 64-bit integers are cheaper to store and index than 128-bit strings.\n- **Availability:** can generation depend on a central service, or must it work offline?\n- **Throughput:** how many IDs per second per node and in total, including bursts?\n- **Unpredictability:** can an attacker enumerate IDs, and does that expose data?\n- **Operability:** can you assign and recycle worker identities safely, and can you migrate existing IDs?",
+      "sources": [
+        "site:hld/interview-course/patterns/generating-unique-ids.html"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Requirement",
+        "Pushes toward",
+        "Pushes away from"
+      ],
+      "rows": [
+        [
+          "Strict global uniqueness",
+          "Coordination or enough random bits",
+          "Naive per-node counters"
+        ],
+        [
+          "Time ordering",
+          "Snowflake, ULID, UUID v7",
+          "Random UUID v4"
+        ],
+        [
+          "Small index footprint",
+          "64-bit integer IDs",
+          "Long string UUIDs as primary keys"
+        ],
+        [
+          "Offline generation",
+          "UUID, ULID, local Snowflake",
+          "Central ticket service"
+        ],
+        [
+          "Unguessable public IDs",
+          "Random UUID or signed token",
+          "Sequential integers"
+        ],
+        [
+          "Simple operations",
+          "Database sequence",
+          "Many worker IDs and clock rules"
+        ]
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/generating-unique-ids.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Auto-increment and why it breaks",
+      "id": "s4",
+      "sources": [
+        "site:hld/interview-course/patterns/generating-unique-ids.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- The database maintains a counter and returns the next value inside the insert transaction.\n- It is compact, monotonic, and easy to index, which is why it is the default for a single database.\n- Every write depends on one primary, so the sequence becomes a throughput bottleneck and a single point of failure.\n- Separate databases each start their own sequence, so IDs collide across shards unless ranges or offsets are assigned.\n- Sequential IDs are trivially enumerable, which is dangerous when they are exposed in URLs or APIs.\n- Creating a record before its ID is known complicates application flows and distributed transactions.\n- A sequence is still a good choice for internal, single-writer tables where none of these constraints apply.",
+      "sources": [
+        "site:hld/interview-course/patterns/generating-unique-ids.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "UUIDs",
+      "id": "s5",
+      "sources": [
+        "site:hld/interview-course/patterns/generating-unique-ids.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- A UUID is 128 bits, so it can be generated locally without coordination and with negligible collision probability when enough random bits are used.\n- **Version 4** is essentially random; it is simple and safe to generate anywhere, but it has no order.\n- **Version 1** combines time and a node identifier, which can leak MAC address and creation time.\n- **Version 7** puts a timestamp first and randomness after it, giving time-ordered UUIDs that still fit the UUID format.\n- Random UUIDs scatter B-tree inserts across the index, causing page splits, write amplification, and larger indexes.\n- The textual form is long, so storing it as a string is more expensive than storing the 16 raw bytes.\n- UUIDs are a strong default when coordination-free generation matters more than compactness or scan locality.",
+      "sources": [
+        "site:hld/interview-course/patterns/generating-unique-ids.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Ticket and segment allocation",
+      "id": "s6",
+      "sources": [
+        "site:hld/interview-course/patterns/generating-unique-ids.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "A central service can hand out a block of IDs rather than one ID at a time. Each node then serves its own traffic locally from the reserved block.",
+      "sources": [
+        "site:hld/interview-course/patterns/generating-unique-ids.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- The allocator reserves a range, for example a start and a step, and gives each node a disjoint block.\n- Nodes generate IDs in memory until the block is exhausted, then request another block.\n- This drastically reduces round trips and central load while keeping IDs compact and roughly ordered.\n- If a node crashes, the unused tail of its block is lost; that is usually acceptable because gaps do not break uniqueness.\n- A single allocator is still a failure domain, so use replication, multiple allocators with disjoint ranges, or a consensus-backed store.\n- Range size trades allocation frequency against the size of gaps after crashes and the risk of exhausting a range.\n- The allocator must persist the high-water mark durably before returning a block, or a restart can reissue IDs.",
+      "sources": [
+        "site:hld/interview-course/patterns/generating-unique-ids.html"
+      ]
+    },
+    {
+      "type": "steps",
+      "items": [
+        {
+          "title": "Node requests a block"
+        },
+        {
+          "title": "Allocator reserves and persists range"
+        },
+        {
+          "title": "Node caches range"
+        },
+        {
+          "title": "Node issues IDs locally"
+        },
+        {
+          "title": "Range exhausted"
+        },
+        {
+          "title": "Request next block"
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/generating-unique-ids.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Snowflake-style IDs",
+      "id": "s7",
+      "sources": [
+        "site:hld/interview-course/patterns/generating-unique-ids.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "Snowflake IDs pack a timestamp, a worker identifier, and a sequence into a 64-bit integer. The timestamp leads, so IDs generated later generally sort later, and each node can generate without coordination.",
+      "sources": [
+        "site:hld/interview-course/patterns/generating-unique-ids.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- The **timestamp** uses a custom epoch and gives coarse time ordering and a bounded lifetime.\n- The **worker ID** separates nodes so identical timestamps do not collide.\n- The **sequence** distinguishes multiple IDs generated by the same worker in the same time unit.\n- When the sequence overflows, the generator waits for the next timestamp tick rather than reusing values.\n- IDs are compact integers, which keeps primary keys and indexes small.\n- Correctness depends on synchronized clocks and on every worker having a distinct ID.\n- A clock that moves backwards can produce duplicate or out-of-order IDs, so the generator must wait, refuse, or use a logical clock.",
+      "sources": [
+        "site:hld/interview-course/patterns/generating-unique-ids.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 3,
+      "text": "Handling a clock rollback",
+      "id": "s7",
+      "sources": [
+        "site:hld/interview-course/patterns/generating-unique-ids.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Detect that the current time is behind the last issued timestamp.\n- Wait until the clock catches up if the drift is small.\n- Refuse to issue IDs and alert if the drift is large.\n- Never blindly reuse the previous timestamp with a reset sequence, because that repeats IDs.",
+      "sources": [
+        "site:hld/interview-course/patterns/generating-unique-ids.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Assigning and protecting worker identities",
+      "id": "s8",
+      "sources": [
+        "site:hld/interview-course/patterns/generating-unique-ids.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Worker IDs must be unique across all live generators, including autoscaled and restarted instances.\n- Static configuration is simple but breaks when instances are cloned or replaced.\n- A registry backed by ZooKeeper, etcd, or a database can lease an ID to a node and reclaim it after the lease expires.\n- A restart must not reuse an ID until the previous lease has definitively expired and its clock state is gone.\n- Fencing tokens or generation numbers prevent an old node from continuing to write after losing its lease.\n- Running out of worker IDs is a real capacity limit; plan the ID space and reuse policy before scale-out.\n- Container orchestration can supply stable ordinals, but they are not automatically a safe global ID without a range check.",
+      "sources": [
+        "site:hld/interview-course/patterns/generating-unique-ids.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Time-sortable alternatives: ULID, KSUID, and friends",
+      "id": "s9",
+      "sources": [
+        "site:hld/interview-course/patterns/generating-unique-ids.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- **ULID** uses a timestamp plus random bits and encodes the result in a lexicographically sortable base32 string.\n- Sortable string IDs work well in logs and APIs, but their text form is larger than a 64-bit integer.\n- Monotonic variants increment the random portion when two IDs are generated in the same millisecond.\n- KSUID and similar formats make a different timestamp/randomness trade-off while keeping lexical order.\n- Time sortability helps keyset pagination and recent-first queries, but it also reveals approximate creation time.\n- These formats need the same clock-rollback thinking as Snowflake, even if collisions remain unlikely.",
+      "sources": [
+        "site:hld/interview-course/patterns/generating-unique-ids.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Hash-based, composite, and custom IDs",
+      "id": "s10",
+      "sources": [
+        "site:hld/interview-course/patterns/generating-unique-ids.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- A content hash gives natural deduplication for immutable blobs, but it is not a good primary key for mutable records.\n- Hash collisions must be handled explicitly, and the ID reveals information about the content if the hash is unsalted.\n- A composite ID such as shard plus local sequence keeps IDs compact and makes routing explicit.\n- Embedding a tenant or region in the ID can simplify sharding, but it makes the ID harder to change later.\n- Client-supplied idempotency keys are not record IDs; they should be stored separately to deduplicate retries.\n- A random public token can sit alongside an internal integer ID, keeping storage compact while hiding enumerable keys.\n- Never encode secrets, personal data, or authorization claims in an ID that clients can read.",
+      "sources": [
+        "site:hld/interview-course/patterns/generating-unique-ids.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Consequences for storage, sharding, and APIs",
+      "id": "s11",
+      "sources": [
+        "site:hld/interview-course/patterns/generating-unique-ids.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Random IDs hurt B-tree locality: inserts land on many pages, causing splits and more I/O than append-only keys.\n- Time-ordered IDs make inserts roughly sequential and improve range scans and recent-first queries.\n- A 128-bit ID stored as text can be several times larger than a 64-bit integer, and every secondary index pays that cost.\n- Keyset pagination needs a stable, unique sort key; a time-ordered ID is convenient but duplicate timestamps need a tiebreaker.\n- If IDs encode the shard, moving data later requires rewriting IDs or maintaining a mapping.\n- Exposing sequential IDs invites enumeration; use random public IDs, signed URLs, or authorization checks on every read.\n- Changing an ID scheme after launch is a migration across primary keys, foreign keys, caches, and external references, so choose deliberately.",
+      "sources": [
+        "site:hld/interview-course/patterns/generating-unique-ids.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Failure modes and security",
+      "id": "s12",
+      "sources": [
+        "site:hld/interview-course/patterns/generating-unique-ids.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Clock skew or rollback produces duplicate or non-monotonic IDs; monitor drift and enforce a rollback policy.\n- Worker ID collision happens when an instance is cloned, a lease is reclaimed too early, or configuration is copied.\n- A restarted node that reuses its previous sequence state can reissue IDs if the timestamp has not advanced.\n- An allocator outage blocks new blocks; nodes should have enough reserve to survive a short outage.\n- A sequence or worker-ID space that is too small overflows under burst load.\n- Retries can create duplicate records if the ID is generated per attempt instead of once per logical operation.\n- Guessable IDs enable IDOR and scraping; enforce authorization independent of ID secrecy.\n- Monitoring must cover generation rate, clock offset, worker-ID leaks, allocator latency, and duplicate-key errors.",
+      "sources": [
+        "site:hld/interview-course/patterns/generating-unique-ids.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Choosing an approach",
+      "id": "s13",
+      "sources": [
+        "site:hld/interview-course/patterns/generating-unique-ids.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Single database and simple internal records: auto-increment is still the cheapest correct option.\n- Coordination-free public identifiers: UUID v4 or a random token, accepting index locality costs.\n- Compact, time-ordered IDs at high throughput: Snowflake or a segment allocator with durable ranges.\n- Sortable IDs with simple local generation: ULID or UUID v7, accepting a larger text representation.\n- Multi-region active-active: avoid a single global sequence; combine region/worker identity with local generation.\n- Legacy systems: add a new ID column, backfill, dual-write, then switch reads and writes rather than rewriting in place.\n- Whichever you choose, document the clock, worker-ID, and migration assumptions; they are part of the contract.",
+      "sources": [
+        "site:hld/interview-course/patterns/generating-unique-ids.html"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Approach",
+        "Coordination",
+        "Sortable",
+        "Size",
+        "Main risk"
+      ],
+      "rows": [
+        [
+          "Auto-increment",
+          "Central database",
+          "Yes",
+          "Small",
+          "Bottleneck and single point of failure"
+        ],
+        [
+          "UUID v4",
+          "None",
+          "No",
+          "Large",
+          "Index locality and unreadable keys"
+        ],
+        [
+          "UUID v7 / ULID",
+          "None",
+          "Approximately",
+          "Large",
+          "Clock assumptions and text size"
+        ],
+        [
+          "Ticket / segment",
+          "Periodic allocator call",
+          "Roughly",
+          "Small",
+          "Allocator availability and gaps"
+        ],
+        [
+          "Snowflake",
+          "Worker ID assignment",
+          "Yes",
+          "Small",
+          "Clock skew and worker collision"
+        ]
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/generating-unique-ids.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "How to approach it in an interview",
+      "id": "s14",
+      "sources": [
+        "site:hld/interview-course/patterns/generating-unique-ids.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Ask whether IDs must be globally unique, time-sortable, compact, or unguessable before proposing a scheme.\n- State the failure model: what happens on clock rollback, allocator outage, and worker restart?\n- Explain how worker identities are assigned and reclaimed, not just how bits are packed.\n- Call out the storage and index consequences of 64-bit versus 128-bit IDs.\n- Separate internal database IDs from public API identifiers when enumeration is a risk.\n- Describe a migration path for an existing table rather than assuming a greenfield system.\n- Finish with monitoring for duplicates, clock drift, and generation latency.",
+      "sources": [
+        "site:hld/interview-course/patterns/generating-unique-ids.html"
+      ]
+    },
+    {
+      "type": "callout",
+      "variant": "note",
+      "md": "The strongest answers connect the ID format to the database's write pattern and to the system's security model, not just to uniqueness.",
+      "sources": [
+        "site:hld/interview-course/patterns/generating-unique-ids.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Trade-offs to say out loud",
+      "id": "tradeoffs",
+      "sources": [
+        "site:hld/interview-course/patterns/generating-unique-ids.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- **Auto-increment** is compact and ordered but centralizes writes and fails across independent databases.\n- **Random UUIDs** remove coordination but hurt B-tree locality and consume more index space.\n- **Time-ordered IDs** improve insert locality and pagination but depend on clock behavior and reveal creation time.\n- **Segment allocation** reduces central load but creates gaps and requires durable allocator state.\n- **Snowflake IDs** are compact and sortable but require unique worker IDs and clock discipline.\n- **Longer random IDs** resist enumeration better but cost storage in every index and foreign key.\n- **Embedding shard or tenant in the ID** simplifies routing but makes IDs hard to change and can leak structure.\n- **Client-supplied idempotency keys** simplify retry deduplication but are not a substitute for a record identifier.\n- **Multiple active generators** improve availability but increase the coordination needed to avoid collisions.",
+      "sources": [
+        "site:hld/interview-course/patterns/generating-unique-ids.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Interview questions",
+      "id": "questions",
+      "sources": [
+        "site:hld/interview-course/patterns/generating-unique-ids.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "1. Why is auto-increment hard in a distributed system?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "It depends on one database writer, so it becomes a throughput bottleneck and a single point of failure. Independent databases each have their own counter and will collide. Sequential values are also easy to enumerate.",
+          "sources": [
+            "site:hld/interview-course/patterns/generating-unique-ids.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/generating-unique-ids.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "2. How do UUIDs guarantee uniqueness without coordination?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "They use a very large random or time-plus-random space, making collisions negligibly unlikely. Version 4 is effectively random; version 7 puts a timestamp first for sortability. No central service is needed.",
+          "sources": [
+            "site:hld/interview-course/patterns/generating-unique-ids.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/generating-unique-ids.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "3. What is the downside of random UUID primary keys?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "Random inserts scatter across the B-tree, causing page splits, cache misses, and write amplification. The 128-bit width also makes every index larger than with a 64-bit integer.",
+          "sources": [
+            "site:hld/interview-course/patterns/generating-unique-ids.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/generating-unique-ids.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "4. Explain a Snowflake ID.",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "It packs a timestamp, a worker identifier, and a per-tick sequence into a 64-bit integer. Each worker generates locally, the timestamp gives rough ordering, and the worker ID prevents collisions between nodes.",
+          "sources": [
+            "site:hld/interview-course/patterns/generating-unique-ids.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/generating-unique-ids.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "5. What happens if the clock moves backwards on a Snowflake generator?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "The node may reissue timestamps it already used. It should wait for the clock to catch up if the drift is small, or refuse to issue and alert if the drift is large. It must never reset the sequence and reuse an old timestamp.",
+          "sources": [
+            "site:hld/interview-course/patterns/generating-unique-ids.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/generating-unique-ids.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "6. How do you assign worker IDs?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "Use a registry or lease service such as etcd or ZooKeeper, assign a unique ID per live generator, and reclaim it only after the lease expires. Static configuration is fragile under cloning and autoscaling.",
+          "sources": [
+            "site:hld/interview-course/patterns/generating-unique-ids.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/generating-unique-ids.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "7. How does a ticket or segment allocator work?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "A central service reserves a disjoint block of IDs for a node and persists the high-water mark. The node issues IDs locally until the block runs out, then requests another. It reduces round trips at the cost of gaps and allocator dependency.",
+          "sources": [
+            "site:hld/interview-course/patterns/generating-unique-ids.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/generating-unique-ids.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "8. When would you choose ULID over UUID v4?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "When you want local generation plus lexical time ordering for pagination, logs, or recent-first queries. The cost is a larger text representation and the same clock considerations as other time-based schemes.",
+          "sources": [
+            "site:hld/interview-course/patterns/generating-unique-ids.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/generating-unique-ids.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "9. Can you use a hash as a primary key?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "It works for immutable content-addressed data and deduplication, but mutable records need a stable identity independent of content. Hashes also collide in theory and can leak information about the input.",
+          "sources": [
+            "site:hld/interview-course/patterns/generating-unique-ids.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/generating-unique-ids.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "10. How do IDs affect sharding?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "An ID can embed a shard or region to make routing explicit, or it can be independent and mapped through a directory. Embedding simplifies routing but makes rebalancing and ID changes harder.",
+          "sources": [
+            "site:hld/interview-course/patterns/generating-unique-ids.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/generating-unique-ids.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "11. How do you expose IDs safely in a public API?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "Use random or signed public identifiers and enforce authorization on every request. Never rely on an ID being hard to guess as the only access control; that is an IDOR vulnerability.",
+          "sources": [
+            "site:hld/interview-course/patterns/generating-unique-ids.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/generating-unique-ids.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "12. How would you migrate from integer IDs to UUIDs?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "Add a new column, backfill in batches, dual-write both IDs, update foreign keys and caches, switch reads, then retire the old column. Plan for external references and rollback during the transition.",
+          "sources": [
+            "site:hld/interview-course/patterns/generating-unique-ids.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/generating-unique-ids.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "13. What would you monitor for an ID service?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "Generation rate and latency, duplicate-key errors, clock offset and rollback events, worker-ID lease conflicts, allocator availability, and range exhaustion. Alert on any duplicate detection immediately.",
+          "sources": [
+            "site:hld/interview-course/patterns/generating-unique-ids.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/generating-unique-ids.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Traps",
+      "id": "traps",
+      "sources": [
+        "site:hld/interview-course/patterns/generating-unique-ids.html"
+      ]
+    },
+    {
+      "type": "callout",
+      "variant": "mistake",
+      "title": "Traps",
+      "md": "- Assuming a UUID is automatically a good database primary key without considering index locality.\n- Letting two nodes share a worker ID after cloning or autoscaling.\n- Ignoring clock rollback and reusing a timestamp with a reset sequence.\n- Using sequential IDs in public URLs and treating secrecy as authorization.\n- Making every ID a string because it is convenient, then paying for it in every index.\n- Forgetting that retries can generate a second ID for the same logical operation.\n- Choosing a scheme without a migration plan for existing primary and foreign keys.\n- Believing a central ticket service is highly available just because it is simple.",
+      "sources": [
+        "site:hld/interview-course/patterns/generating-unique-ids.html"
+      ]
+    }
+  ],
+  "questions": [],
+  "revise": {
+    "mustKnow": [
+      "A single database sequence is a bottleneck and single point of failure; first pin down uniqueness scope, ordering, size, offline generation, enumeration risk and operability.",
+      "Auto-increment is compact and ordered and fine for single-writer internal tables, but separate databases collide, every write depends on one primary, and sequential IDs are trivially enumerable.",
+      "UUID v4 is 128-bit random, needs no coordination, and has negligible collision odds, but random inserts scatter across the B-tree causing page splits and larger indexes; store as 16 raw bytes, not text.",
+      "UUID v7 and ULID lead with a timestamp so they are time-sortable and keep insert locality, at the cost of a larger text form, clock assumptions, and revealing creation time; UUID v1 can leak MAC address.",
+      "Ticket or segment allocation: a central allocator persists a high-water mark and hands each node a disjoint block to issue locally; crashes leave gaps (harmless), but the allocator needs replication or consensus.",
+      "Snowflake packs a 64-bit ID of timestamp (custom epoch), worker ID and per-tick sequence; compact and sortable, generated locally, with sequence overflow waiting for the next tick.",
+      "Snowflake needs a unique worker ID per live generator (lease from etcd/ZooKeeper/DB, reclaim only after expiry, fencing tokens) and clock discipline.",
+      "On clock rollback wait if drift is small, refuse and alert if large, and never reuse the previous timestamp with a reset sequence, since that repeats IDs.",
+      "Content hashes suit immutable blobs only; composite shard-plus-local-sequence IDs make routing explicit but are hard to change; never encode secrets or authorization in a readable ID.",
+      "Keep client idempotency keys separate from record IDs, generate the ID once per logical operation (not per retry), and use a random public token beside an internal integer ID to avoid IDOR enumeration.",
+      "Storage consequences: 64-bit integers keep every index and foreign key small, time-ordered IDs make inserts near-sequential, and keyset pagination needs a tiebreaker for equal timestamps.",
+      "Change ID schemes by adding a column, backfilling, dual-writing, then switching reads; monitor generation rate, clock offset, lease conflicts, allocator latency and duplicate-key errors."
+    ],
+    "traps": [
+      "Assuming a UUID is automatically a good primary key without considering index locality.",
+      "Two nodes sharing a worker ID after cloning or autoscaling.",
+      "Ignoring clock rollback and reusing a timestamp with a reset sequence.",
+      "Sequential IDs in public URLs treated as if secrecy were authorization.",
+      "A new ID per retry for the same logical operation.",
+      "Believing a central ticket service is highly available just because it is simple."
+    ],
+    "compare": [
+      {
+        "title": "ID schemes",
+        "headers": [
+          "Approach",
+          "Coordination",
+          "Sortable",
+          "Size",
+          "Main risk"
+        ],
+        "rows": [
+          [
+            "Auto-increment",
+            "Central DB",
+            "Yes",
+            "Small",
+            "Bottleneck, SPOF"
+          ],
+          [
+            "UUID v4",
+            "None",
+            "No",
+            "Large",
+            "Index locality"
+          ],
+          [
+            "UUID v7 / ULID",
+            "None",
+            "Approx.",
+            "Large",
+            "Clock assumptions"
+          ],
+          [
+            "Ticket / segment",
+            "Allocator calls",
+            "Roughly",
+            "Small",
+            "Allocator uptime, gaps"
+          ],
+          [
+            "Snowflake",
+            "Worker ID lease",
+            "Yes",
+            "Small",
+            "Clock skew, worker collision"
+          ]
+        ]
+      }
+    ],
+    "complexity": [
+      {
+        "op": "Snowflake ID",
+        "value": "64 bits",
+        "note": "timestamp + worker ID + sequence"
+      },
+      {
+        "op": "UUID",
+        "value": "128 bits",
+        "note": "16 raw bytes versus 36-char text"
+      }
+    ],
+    "topQuestions": [
+      {
+        "q": "Why is auto-increment hard when distributed?",
+        "a": "One writer is a bottleneck and single point of failure, independent databases collide, and sequential IDs are enumerable."
+      },
+      {
+        "q": "Downside of random UUID primary keys?",
+        "a": "Random inserts split B-tree pages and 128-bit keys inflate every index."
+      },
+      {
+        "q": "Explain a Snowflake ID.",
+        "a": "64 bits of timestamp, worker ID and per-tick sequence, generated locally with rough time order."
+      },
+      {
+        "q": "What if the clock goes backwards?",
+        "a": "Wait for small drift, refuse and alert for large; never reuse a timestamp with a reset sequence."
+      },
+      {
+        "q": "How does a segment allocator work?",
+        "a": "It persists a high-water mark and hands disjoint blocks to nodes that issue locally, leaving gaps after crashes."
+      },
+      {
+        "q": "How do you expose IDs safely?",
+        "a": "Random or signed public identifiers plus authorization on every read, since guessable IDs enable IDOR."
+      }
+    ],
+    "memoryCue": "Snowflake = timestamp | worker ID | sequence in 64 bits; segment allocator = node asks for a block, caches it, issues locally, asks again when exhausted.",
+    "sheet": [
+      "Ask first: unique where, sortable?, compact?, offline?, guessable?",
+      "Auto-increment for single-writer internal tables; UUID v4 for coordination-free; v7/ULID/Snowflake for sortable.",
+      "Snowflake needs unique leased worker IDs and a clock-rollback policy.",
+      "Random keys hurt B-tree locality; 64-bit ints keep indexes small.",
+      "Public IDs: random or signed, with authorization; migrate via add, backfill, dual-write, switch."
+    ]
+  },
+  "subgroup": "Specialised Data Problems"
+}

@@ -1,0 +1,268 @@
+PA R T 2 · C H A P T E R 1 8
+
+
+Running background work — long tasks, delayed
+and recurring jobs
+   How to move slow work out of the request path and how to run work at a future time — reliably, exactly when due,
+   and without running anything twice.
+
+
+1. Handling long-running tasks
+
+   WHEN IT SHOWS UP
+
+   Video transcoding, report and export generation, bulk imports, ML inference on large inputs, sending a campaign to
+   10M users, code execution (LeetCode), PDF generation, AI agents — anything taking more than a few seconds.
+
+
+The core problem. HTTP requests should finish in well under a second or two. Holding a connection for minutes
+ties up servers, breaks on any network blip, hits gateway timeouts, and gives the user no progress. Work this long
+must run asynchronously, survive worker crashes, and report progress.
+
+The standard shape.
+
+ 1. API validates the request, stores a job row ( QUEUED ) and enqueues a message — atomically, via the outbox.
+ 2. API returns 202 Accepted with jobId immediately.
+ 3. Workers pull from the queue, mark the job RUNNING , process, write results to storage, mark SUCCEEDED or
+     FAILED .
+
+ 4. The client learns the result by polling GET /jobs/{id} , via push (WebSocket/SSE/webhook/email), or both.
+               Client
+
+
+    POST /reports →
+                             GET /jobs/{id}
+      202 {jobId}
+
+
+
+             Jobs API
+
+
+                                    enqueue (outbox)
+
+
+                                      Queue (SQS /
+                                        Kafka /
+                                       RabbitMQ)
+
+                    QUEUED
+
+
+                                                  Worker pool
+                                                 (autoscaled on
+                                                  queue depth)
+
+                               RUNNING, progress
+                                                           output           after N failures              done
+                                %, SUCCEEDED
+
+
+
+            Jobs table
+                                                                                                                   Notifier
+              (status,                                                          Dead-letter
+                                               Results (S3)                                                     (WebSocket /
+          progress, result                                                        queue
+                                                                                                               webhook / email)
+               URL)
+
+
+          Async job pattern: the API only records and enqueues; workers do the work and update status that clients poll or are pushed.
+
+
+
+Concern                       Mechanism
+
+Worker crashes mid-           Visibility timeout (SQS) / unacked message is redelivered; job has a heartbeat — if it stops, the job is
+task                          re-queued
+
+Duplicates from               Tasks idempotent: deterministic output path, check status before doing work, conditional status
+redelivery                    updates
+
+Very long tasks (hours)       Checkpoint progress (e.g. rows processed); resume from the checkpoint on retry
+
+Huge tasks                    Split into chunks processed in parallel (map), then combine (reduce) — a DAG of tasks
+
+Poison messages               Retry with backoff N times, then move to a DLQ for inspection; don’t block the queue
+
+Priorities and fairness       Separate queues per priority/tenant; per-tenant concurrency limits
+
+Scaling                       Autoscale workers on queue depth and age of oldest message
+
+Cancellation                  Job has CANCEL_REQUESTED ; workers check between chunks
+
+Multi-step workflows          Workflow engine (Temporal, Step Functions, Airflow) keeps durable state, retries, timeouts
+The details interviewers probe
+
+ • Why a queue and not threads in the API server? A deploy or crash would lose in-flight work; the queue makes
+   work durable, lets workers scale separately, and smooths bursts.
+ • Visibility timeout tuning. Longer than the normal task time; for long tasks extend it with heartbeats, or a slow
+   task is redelivered and runs twice.
+ • Untrusted code (LeetCode). Workers run code in sandboxes — containers or microVMs (Firecracker) with no
+   network, CPU/memory/time limits, and a fresh environment per submission.
+ • Results retention. Store outputs in S3 with expiry; return a pre-signed download URL.
+
+  S AY T H I S O U T L O U D
+
+  “Generating the export can take several minutes, so the API doesn’t do it inline. It writes a job row as queued and
+  enqueues a message through the outbox, then returns 202 with the job id. Workers pull jobs, mark them running,
+  write progress as they go and checkpoint so a retry resumes rather than restarting. If a worker dies, the visibility
+  timeout expires and another worker picks the job up; because the task writes to a deterministic output path and
+  checks status first, running twice is harmless. After three failures it goes to a dead-letter queue. The client polls the
+  job endpoint, and we also push a notification with a download link when it’s done.”
+
+
+
+  INTERVIEWER        Polling or push — how should the client learn the job finished?
+
+  YO U
+
+  Both, for different reasons. Polling GET /jobs/{id} with backoff is simple, works everywhere and survives
+  disconnects, so it’s the baseline. If the user is waiting on screen, push via WebSocket or SSE gives an instant
+  update and lets us stream progress. For server-to-server clients, a webhook callback with retries and a signature
+  avoids polling entirely. For very long jobs, an email or push notification with the result link. The job status endpoint
+  stays the source of truth regardless of channel.
+
+
+
+  INTERVIEWER        How do you process a 10 GB CSV import that might take an hour?
+
+  YO U
+
+  Upload goes directly to S3 with a pre-signed URL. A coordinator job then splits the file into byte ranges aligned to
+  line boundaries — say 1,000 chunks — and enqueues one task per chunk. Workers process chunks in parallel,
+  writing rows with idempotent upserts keyed by a row id, and record each chunk as done. Progress is chunks done
+  over total. A failed chunk is retried on its own; bad rows are collected into an error file rather than failing the job.
+  When all chunks finish, a final step marks the import complete and notifies the user.
+
+
+
+2. Scheduling delayed and recurring jobs
+
+  WHEN IT SHOWS UP
+
+  “Remind me in 2 hours”, “release the seat hold after 10 minutes”, “send the email at 9 am in the user’s time zone”,
+  “charge subscriptions monthly”, “close the auction at 18:00”, “retry in 5 minutes”, cron at scale, a distributed job
+  scheduler.
+
+
+The core problem. Millions of jobs are due at different future times. You need each to run close to its due time, at
+least once and effectively once, survive scheduler crashes, and not run on every scheduler node at once.
+
+Approach             How                                              Scale             Precision     Notes
+
+Cron on one           crontab                                         Tiny              1 min         Single point of failure —
+machine                                                                                               never the interview
+                                                                                                      answer
+Approach           How                                                           Scale               Precision      Notes
+
+DB table +          jobs(due_at, status) indexed by due_at ;                     Up to               Poll interval Simple, durable, default
+pollers            pollers claim due jobs with SELECT … FOR UPDATE               ~thousands/s        (1–5 s)       answer
+                   SKIP LOCKED
+
+Redis sorted        ZADD due score=timestamp ; poll ZRANGEBYSCORE                High                Sub-           Persist elsewhere too;
+set                0 now , claim atomically with Lua                                                 second         Redis is the index
+
+Queue with         SQS delay (≤ 15 min), RabbitMQ delayed exchange,              High                Seconds        Short delays only
+delay              Kafka per-delay topics
+
+Time-              Store jobs by (minute bucket, shard) ; each                   Very high           ~1 min         Large-scale scheduler
+bucketed           minute, workers load that bucket and enqueue to an            (millions/min)                     design
+partitions         execution queue
+
+Timing wheel       Hierarchical wheel per node, loaded from durable              Very high           ms             Inside a scheduler node
+in memory          store
+
+Workflow           Temporal durable timers                                       High                Seconds        When the delay is a step
+engine timers                                                                                                       in a workflow
+
+
+Recurring jobs. Store the schedule (cron expression + time zone), not every occurrence. When an occurrence
+runs (or is enqueued), compute and insert the next occurrence. That keeps the store small and makes schedule
+edits easy.
+
+
+
+                                                               Pollers (one
+                                                             owner per shard,
+                                                                via lease)
+
+                                                                                          enqueue
+
+
+                         Clients (create                                            Execution queue
+                         / cancel jobs)                                              (Kafka / SQS)
+
+                                                                        claim due jobs
+                                                                       (SKIP LOCKED /
+                                                                            lease)
+
+
+                                                                                         Executors (run
+                         Scheduler API                                                      job, call
+                                                                                             target)
+
+                                                                                   insert next
+                                         insert job
+                                                                                   occurrence           record outcome
+                                     (due_at, schedule)
+                                                                                   (recurring)
+
+
+
+                                                           Job store:
+                                                                                              Run history +
+                                                         (due_bucket,
+                                                                                                 status
+                                                         shard) → jobs
+
+
+             A distributed scheduler: durable job store, pollers that claim due work, and a separate execution queue and worker pool.
+The details interviewers probe
+
+ • No double execution. Claim jobs atomically: UPDATE jobs SET status='CLAIMED', owner=?, lease_until=now()
+   +60s WHERE id=? AND status='PENDING' , or SKIP LOCKED . Shards are owned by one poller at a time via leases.
+   Executors are still idempotent because a claimed job may be retried after a crash.
+ • Missed runs. If the scheduler was down at the due time, on recovery it finds jobs with due_at in the past.
+   Policy per job: run once now (catch up), run all missed, or skip.
+ • Thundering herd at :00. Many jobs scheduled at exactly midnight — add jitter where exact time doesn’t matter;
+   partition and scale executors.
+ • Time zones and DST. Store recurrence in the user’s time zone; compute the next UTC fire time each time. “9
+   am local” moves in UTC across DST changes.
+ • Cancellation and updates. Mark cancelled in the store; executors check status before running.
+ • Simple delays inside another system often need no scheduler: a seat hold stores expires_at and queries
+   ignore expired holds; a sweeper cleans up lazily.
+
+  S AY T H I S O U T L O U D
+
+  “Jobs are stored durably with their next due time, partitioned into minute buckets and shards. Each shard has
+  exactly one active poller, enforced with a lease, which every second claims due jobs with a conditional update and
+  pushes them to an execution queue. Executors run the job — usually an HTTP call or a message to the owning
+  service — with retries and backoff, record the result, and for recurring jobs compute the next fire time from the cron
+  expression in the user’s time zone and insert it. Claiming plus idempotent executors means a job runs effectively
+  once even if a poller or executor crashes.”
+
+
+
+  INTERVIEWER        How would you schedule 100 million reminders per day, many at exactly 9:00?
+
+  YO U
+
+  That’s about 1,200 per second on average, but with heavy peaks on the hour. I’d store jobs keyed by due minute
+  and a shard number — hash of job id modulo, say, 256 — so one minute’s jobs are spread over many partitions. A
+  minute or so before each bucket is due, pollers that own the shards load the bucket and enqueue jobs into Kafka
+  with their exact due time; executors scale out to drain the peak. For reminders where a minute of spread is
+  acceptable, adding a little jitter flattens the 9:00 spike. Job status updates make retries safe.
+
+
+
+  INTERVIEWER        Why not just put a 24-hour delayed message on the queue?
+
+  YO U
+
+  Most queues cap delays — SQS at 15 minutes — and messages sitting in a queue for a day can’t easily be listed,
+  cancelled or rescheduled. If the user changes the reminder time, you can’t edit a queued message. A durable job
+  store indexed by due time supports queries, cancellation, updates and recovery after outages, and the queue is
+  then used only for the short hop from “due now” to execution.
+

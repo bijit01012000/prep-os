@@ -1,0 +1,203 @@
+CHAPTER 28       P0                                                                                            P R OBL E M S · 3 5 M IN
+
+
+
+Rate Limiter
+  Signature moves: one interface with algorithm strategies (token bucket, sliding window log), per-client state in a
+  ConcurrentHashMap, an injected time source, and the algorithm trade-off table.
+
+
+1. Clarify
+Ask                                   Assume
+
+Limit by?                             Client id (user, API key, IP)
+
+Rule?                                 N requests per window; bursts allowed up to capacity (token bucket)
+
+Response?                             allow true/false (HTTP 429 at the edge)
+
+Single node or distributed?           Single node in code; distributed in follow-up
+
+
+
+2. Algorithms
+Algorithm             How                                                 Pros                     Cons
+
+Fixed window          Count per clock window                              Tiny memory              Burst of 2N at window
+counter                                                                                            boundary
+
+Sliding window log    Timestamps of recent requests                       Exact                    Memory O(N) per client
+
+Sliding window        Weighted current + previous window                  Good approximation,      Approximate
+counter                                                                   small
+
+Token bucket          Tokens refill at rate r up to capacity b; request   Allows bursts, smooth,   Two parameters to tune
+                      takes one                                           O(1)
+
+Leaky bucket          Queue drained at constant rate                      Smooth output            Adds latency, drops on full
+
+
+
+3. Code
+  RateLimiters.java   lld.problems.ratelimit
+
+
+  import java.util.ArrayDeque;
+  import java.util.Deque;
+  import java.util.Map;
+  import java.util.concurrent.ConcurrentHashMap;
+  import java.util.function.LongSupplier;
+
+  interface RateLimiter {
+      boolean allow(String clientId);
+  }
+
+  class TokenBucketLimiter implements RateLimiter {
+      private static final class Bucket {
+          double tokens;
+          long lastRefillMs;
+          Bucket(double tokens, long now) { this.tokens = tokens; this.lastRefillMs = now; }
+      }
+
+        private final int capacity;
+        private final double tokensPerMs;
+        private final LongSupplier clockMs;
+        private final Map<String, Bucket> buckets = new ConcurrentHashMap<>();
+
+        TokenBucketLimiter(int capacity, double tokensPerSecond, LongSupplier clockMs) {
+         this.capacity = capacity;
+         this.tokensPerMs = tokensPerSecond / 1000.0;
+         this.clockMs = clockMs;
+     }
+
+     public boolean allow(String clientId) {
+         long now = clockMs.getAsLong();
+         Bucket bucket = buckets.computeIfAbsent(clientId, id -> new Bucket(capacity, now));
+         synchronized (bucket) {                                         // per-client lock: clients don't
+ contend
+             bucket.tokens = Math.min(capacity, bucket.tokens + (now - bucket.lastRefillMs) * tokensPerMs);
+             bucket.lastRefillMs = now;
+             if (bucket.tokens < 1) return false;
+             bucket.tokens -= 1;
+             return true;
+         }
+     }
+ }
+
+ class SlidingWindowLogLimiter implements RateLimiter {
+     private final int limit;
+     private final long windowMs;
+     private final LongSupplier clockMs;
+     private final Map<String, Deque<Long>> logs = new ConcurrentHashMap<>();
+
+     SlidingWindowLogLimiter(int limit, long windowMs, LongSupplier clockMs) {
+         this.limit = limit;
+         this.windowMs = windowMs;
+         this.clockMs = clockMs;
+     }
+
+     public boolean allow(String clientId) {
+         long now = clockMs.getAsLong();
+         Deque<Long> log = logs.computeIfAbsent(clientId, id -> new ArrayDeque<>());
+         synchronized (log) {
+             while (!log.isEmpty() && log.peekFirst() <= now - windowMs) log.pollFirst();      // drop old
+             if (log.size() >= limit) return false;
+             log.addLast(now);
+             return true;
+         }
+     }
+ }
+
+
+
+
+4. Tests
+ RateLimiterTest.java   lld.problems.ratelimit                                                               J UNIT 5
+
+
+ import static org.junit.jupiter.api.Assertions.*;
+
+ import java.util.concurrent.atomic.AtomicLong;
+ import org.junit.jupiter.api.Test;
+
+ class RateLimiterTest {
+     private final AtomicLong now = new AtomicLong(0);
+
+     @Test
+     void tokenBucketAllowsBurstThenRefills() {
+         RateLimiter limiter = new TokenBucketLimiter(3, 1.0, now::get);    // burst 3, 1 per second
+         assertTrue(limiter.allow("u"));
+         assertTrue(limiter.allow("u"));
+         assertTrue(limiter.allow("u"));
+         assertFalse(limiter.allow("u"));
+         now.addAndGet(1_000);
+         assertTrue(limiter.allow("u"));
+         assertFalse(limiter.allow("u"));
+         assertTrue(limiter.allow("other"));                                    // clients are independent
+     }
+     @Test
+     void slidingWindowHasNoBoundaryBurst() {
+         RateLimiter limiter = new SlidingWindowLogLimiter(2, 1_000, now::get);
+         now.set(900);
+         assertTrue(limiter.allow("u"));
+         assertTrue(limiter.allow("u"));
+         now.set(1_100);                                                     // new fixed window, same sliding
+ window
+         assertFalse(limiter.allow("u"));
+         now.set(1_901);
+         assertTrue(limiter.allow("u"));
+     }
+ }
+
+
+
+
+5. Follow-ups
+
+  Q28.1     Make it work across 20 API servers.
+   P0     · A DVA N CE D
+
+
+  W H AT ' S G O I N G O N   Per-server counters drift apart; the state must be shared.
+
+  MODEL ANSWER
+
+  Per-node limits drift, so state moves to a shared store: Redis keyed by client. Token bucket = a Lua script (atomic
+  read-refill-decrement-write) or INCR + EXPIRE for fixed windows; sliding log = a sorted set of timestamps with
+   ZREMRANGEBYSCORE + ZCARD . Trade-off: a network hop per request; mitigate with local pre-checks or giving each
+  node a share of the quota.
+
+  T R I C K TO R E M E M B E R   Shared counter in Redis, updated atomically (Lua script).
+
+
+
+  Q28.2     Token bucket vs sliding window — which do you pick?
+   P0     · IN TE R M E DIATE
+
+
+  W H AT ' S G O I N G O N   An algorithm trade-off question; know one sentence for each.
+
+  MODEL ANSWER
+
+  Token bucket for API rate limiting: O(1) memory per client, allows controlled bursts up to the bucket size, smooth
+  average rate. Sliding window log when the limit must be exact (e.g. “max 5 OTPs per hour”) and N is small, since it
+  stores every timestamp. Fixed window only when simplicity matters more than boundary bursts.
+
+  T R I C K TO R E M E M B E R   Bucket = bursts OK, O(1) memory. Log = exact, more memory.
+
+
+
+  Q28.3     Different limits per plan (free vs premium) and per endpoint?
+   P1     · A DVA N CE D
+
+
+  W H AT ' S G O I N G O N   Configuration that varies by customer type → rules provider + keyed buckets.
+
+  MODEL ANSWER
+
+  A RateLimitRuleProvider returns (capacity, rate) for (client plan, endpoint); the limiter keys buckets by
+   clientId + endpoint and builds buckets with the rule’s parameters. Algorithm choice stays a Strategy; a factory
+  picks the algorithm per rule. Rules can be reloaded without restarting.
+
+  T R I C K TO R E M E M B E R   Key = client + endpoint; rule from a provider.
+

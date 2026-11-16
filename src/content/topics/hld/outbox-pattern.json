@@ -1,0 +1,768 @@
+{
+  "id": "hld.fundamentals.outbox-pattern",
+  "subject": "hld",
+  "slug": "outbox-pattern",
+  "title": "Outbox Pattern",
+  "summary": "The transactional outbox writes the business row and the event to publish in *one* local transaction, then a relay publishes the event — so no committed change is ever left without its message.",
+  "group": "HLD Fundamentals",
+  "order": 204,
+  "difficulty": "core",
+  "estMinutes": {
+    "learn": 14,
+    "revise": 2
+  },
+  "origin": "source",
+  "tags": [
+    "hld",
+    "fundamentals",
+    "outbox",
+    "pattern"
+  ],
+  "sources": [
+    {
+      "id": "site:hld/fundamentals/outbox-pattern.html",
+      "title": "Outbox Pattern — System Design Fundamentals",
+      "url": "https://bijit01012000.github.io/java-full-course-notes/hld/fundamentals/outbox-pattern.html"
+    }
+  ],
+  "related": [],
+  "learn": [
+    {
+      "type": "callout",
+      "variant": "note",
+      "title": "In one line",
+      "md": "The transactional outbox writes the business row and the event to publish in *one* local transaction, then a relay publishes the event — so no committed change is ever left without its message.",
+      "sources": [
+        "site:hld/fundamentals/outbox-pattern.html"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Term",
+        "Meaning"
+      ],
+      "rows": [
+        [
+          "Dual-write problem",
+          "The impossibility of atomically committing a database change and a message publish as one transaction."
+        ],
+        [
+          "Outbox table",
+          "A table in the same database that stores events in the same transaction as the business change."
+        ],
+        [
+          "Relay",
+          "The component that reads unpublished outbox rows and forwards them to the broker."
+        ],
+        [
+          "Polling publisher",
+          "A relay that periodically queries the outbox for unsent rows and publishes them."
+        ],
+        [
+          "Transaction log tailing",
+          "A relay that reads the database's write-ahead log or binlog and emits changes as events (CDC)."
+        ],
+        [
+          "At-least-once delivery",
+          "A guarantee that every event is delivered, possibly more than once, so consumers must deduplicate."
+        ],
+        [
+          "Idempotent consumer",
+          "A consumer that can process the same event twice without changing the outcome."
+        ],
+        [
+          "Aggregate ID",
+          "The entity identifier used as the partition key so all events for one entity stay ordered."
+        ],
+        [
+          "Poison message",
+          "An event that always fails processing and would block the relay or partition forever."
+        ],
+        [
+          "Change data capture",
+          "Reading a database's change log to stream committed rows as events without polling."
+        ]
+      ],
+      "sources": [
+        "site:hld/fundamentals/outbox-pattern.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "The dual-write problem",
+      "id": "s1",
+      "sources": [
+        "site:hld/fundamentals/outbox-pattern.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "An order service must save the order and announce it. Those are two systems, and nothing makes them commit together.",
+      "sources": [
+        "site:hld/fundamentals/outbox-pattern.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Placing an order writes a row to the orders database and publishes an `OrderCreated` event to a broker.\n- Downstream services depend on that event: inventory reserves stock, email confirms the purchase, analytics records the sale.\n- A normal database transaction cannot span the database and the broker, so there is always a window where one succeeds and the other fails.\n- If the commit succeeds and the publish fails, the order exists but inventory never reserves — a silent inconsistency.\n- If the publish succeeds and the commit fails, consumers act on an order that does not exist.\n- Retrying the failed half does not fix it: the two operations are not atomic and cannot be made so by the application.\n- This is the **dual-write problem**, and it appears in every service that both stores state and emits events.",
+      "sources": [
+        "site:hld/fundamentals/outbox-pattern.html"
+      ]
+    },
+    {
+      "type": "steps",
+      "items": [
+        {
+          "title": "Begin database transaction"
+        },
+        {
+          "title": "Insert order row"
+        },
+        {
+          "title": "Commit"
+        },
+        {
+          "title": "Publish event"
+        },
+        {
+          "title": "Publish fails → order exists, no event"
+        }
+      ],
+      "sources": [
+        "site:hld/fundamentals/outbox-pattern.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Why one transaction cannot cover both",
+      "id": "s2",
+      "sources": [
+        "site:hld/fundamentals/outbox-pattern.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- The database and the broker are separate systems with separate commit protocols and failure modes.\n- Distributed transactions across them require two-phase commit, which most brokers and cloud services do not support well.\n- Even with XA, the coordinator becomes a single point of failure and participants hold locks while waiting.\n- A broker acknowledgement is not a durable commit from the database's point of view; it can be lost after the fact.\n- Network timeouts leave the application unable to tell whether the publish happened.\n- The outbox pattern sidesteps this by making only one system part of the critical transaction: the database.",
+      "sources": [
+        "site:hld/fundamentals/outbox-pattern.html"
+      ]
+    },
+    {
+      "type": "callout",
+      "variant": "note",
+      "md": "The key move is to stop treating the broker as a participant and start treating the event as data.",
+      "sources": [
+        "site:hld/fundamentals/outbox-pattern.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "The outbox table",
+      "id": "s3",
+      "sources": [
+        "site:hld/fundamentals/outbox-pattern.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- An `outbox` table lives in the **same database** as the business data.\n- The business insert and the outbox insert happen in one local ACID transaction, so both commit or neither does.\n- Each row carries an event ID, type, aggregate ID, payload, creation time, and a delivery status or sequence.\n- The event ID is generated at write time so consumers can deduplicate later.\n- The payload should be a stable contract, not a serialised internal row that changes with schema refactors.\n- A monotonically increasing sequence column gives the relay an order and a resume point.\n- Because the event is just a row, it inherits the durability, backup, and replication of the database.",
+      "sources": [
+        "site:hld/fundamentals/outbox-pattern.html"
+      ]
+    },
+    {
+      "type": "code",
+      "lang": "java",
+      "code": "BEGIN;\nINSERT INTO orders (id, customer_id, total) VALUES (:id, :customer, :total);\nINSERT INTO outbox (id, aggregate_id, type, payload, created_at)\nVALUES (:event_id, :id, 'OrderCreated', :json, now());\nCOMMIT;",
+      "sources": [
+        "site:hld/fundamentals/outbox-pattern.html"
+      ]
+    },
+    {
+      "type": "callout",
+      "variant": "note",
+      "md": "One transaction, one commit point, two rows — the event cannot be lost independently of the order.",
+      "sources": [
+        "site:hld/fundamentals/outbox-pattern.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "The relay: polling publisher",
+      "id": "s4",
+      "sources": [
+        "site:hld/fundamentals/outbox-pattern.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- A separate relay process polls for rows that have not yet been published.\n- It publishes each row to the broker, waits for acknowledgement, then marks the row as sent or deletes it.\n- Batching and `FOR UPDATE SKIP LOCKED` let several relay instances share the work without contention.\n- Polling introduces latency equal to the poll interval, which is fine for most business events.\n- The relay must be idempotent on restart: publishing before marking sent can produce duplicates, which consumers must tolerate.\n- Ordering is preserved if a single relay processes rows by sequence and publishes to one partition.\n- Polling is simple, portable, and easy to reason about, which is why it is the default choice.",
+      "sources": [
+        "site:hld/fundamentals/outbox-pattern.html"
+      ]
+    },
+    {
+      "type": "steps",
+      "items": [
+        {
+          "title": "Select unsent rows ordered by sequence"
+        },
+        {
+          "title": "Publish to the broker"
+        },
+        {
+          "title": "Await broker acknowledgement"
+        },
+        {
+          "title": "Mark rows sent or delete them"
+        },
+        {
+          "title": "Repeat on the next interval"
+        }
+      ],
+      "sources": [
+        "site:hld/fundamentals/outbox-pattern.html"
+      ]
+    },
+    {
+      "type": "interactive",
+      "component": "OutboxAnimation",
+      "props": {},
+      "caption": "Step through the outbox: business row + outbox row in one transaction, the polling relay publishes, the consumer de-duplicates.",
+      "origin": "authored"
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "The relay: transaction log tailing",
+      "id": "s5",
+      "sources": [
+        "site:hld/fundamentals/outbox-pattern.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Instead of polling, a connector tails the database's write-ahead log or binlog and emits row changes as events.\n- This is change data capture, and it avoids poll queries and their load on the primary.\n- Latency is much lower because events stream as transactions commit.\n- The connector must understand the table schema and map rows to event contracts.\n- Log retention matters: if the connector falls too far behind, the database may discard the log it needs.\n- It couples the event stream to physical schema changes, so column renames leak into events unless you project a stable view.\n- Log tailing is operationally heavier but scales better than polling on high-write databases.",
+      "sources": [
+        "site:hld/fundamentals/outbox-pattern.html"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "",
+        "Polling publisher",
+        "Log tailing (CDC)"
+      ],
+      "rows": [
+        [
+          "Latency",
+          "Poll interval",
+          "Near real time"
+        ],
+        [
+          "Database load",
+          "Periodic queries",
+          "Reads the log stream"
+        ],
+        [
+          "Complexity",
+          "Low",
+          "Higher, schema-aware"
+        ],
+        [
+          "Coupling",
+          "Explicit outbox table",
+          "Physical table changes"
+        ]
+      ],
+      "sources": [
+        "site:hld/fundamentals/outbox-pattern.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Delivery guarantees and duplicates",
+      "id": "s6",
+      "sources": [
+        "site:hld/fundamentals/outbox-pattern.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- The outbox gives **at-least-once** delivery: an event is published one or more times, never silently dropped.\n- A crash between publish and mark-sent causes a duplicate, which is the normal case rather than a bug.\n- Exactly-once delivery end to end is not achievable across a database and a broker without cooperation.\n- The practical target is **effectively once**: at-least-once delivery plus idempotent consumers.\n- Consumers deduplicate on the event ID, often with a unique constraint in a processed-events table.\n- Deduplication must be part of the same transaction as the consumer's own write, or it just moves the dual-write problem.\n- Broker-side deduplication helps but does not cover the database write, so it is not sufficient alone.",
+      "sources": [
+        "site:hld/fundamentals/outbox-pattern.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Ordering",
+      "id": "s7",
+      "sources": [
+        "site:hld/fundamentals/outbox-pattern.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- The outbox sequence gives a total order of commits, but the broker only preserves order within a partition.\n- Publish with the **aggregate ID as the partition key** so all events for one entity land on one partition in order.\n- Global ordering across all entities requires a single partition, which caps throughput.\n- Multiple relay instances must not publish the same aggregate concurrently, or order is lost.\n- Consumers must not process a partition's events in parallel without preserving per-key order.\n- Out-of-order delivery is a correctness bug for state-machine consumers; design for per-key ordering rather than hoping.\n- If events carry a version number per aggregate, consumers can reject stale updates and stay correct under reordering.",
+      "sources": [
+        "site:hld/fundamentals/outbox-pattern.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Retries, failures, and poison messages",
+      "id": "s8",
+      "sources": [
+        "site:hld/fundamentals/outbox-pattern.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- The relay must retry transient broker failures with backoff and jitter.\n- A permanently failing event must not block the entire outbox behind it.\n- After a bounded number of attempts, move the event to a dead-letter queue and alert.\n- Track attempt counts and last error on the outbox row so operators can diagnose a stuck event.\n- A relay that dies mid-batch should resume from the last acknowledged sequence, not from scratch.\n- Broker outages should back-pressure the relay, not cause it to drop rows.\n- Alert on outbox lag, not just on relay uptime; a running relay that publishes nothing is still an outage.",
+      "sources": [
+        "site:hld/fundamentals/outbox-pattern.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Cleanup and retention",
+      "id": "s9",
+      "sources": [
+        "site:hld/fundamentals/outbox-pattern.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Published rows must be deleted or archived, or the table grows without bound.\n- Deleting in small batches avoids long locks and heavy vacuum work on the primary.\n- Partition the outbox by time so old partitions can be dropped instead of deleted row by row.\n- Keep a retention window long enough to debug incidents, but reconcile it with storage cost.\n- An index on the unpublished status keeps relay queries cheap as the table grows.\n- Beware of bloat: frequent delete/insert cycles on a small table still generate dead tuples in MVCC databases.\n- Archive to object storage if events are needed for audit or replay.",
+      "sources": [
+        "site:hld/fundamentals/outbox-pattern.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Event contracts and schema evolution",
+      "id": "s10",
+      "sources": [
+        "site:hld/fundamentals/outbox-pattern.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- The event payload is a public contract consumed by other teams, so it must be versioned.\n- Do not serialise an internal table row directly; project an explicit schema that you control.\n- Additive changes are safe; removals and type changes break consumers and need a new version.\n- Include an event ID, type, aggregate ID, occurred-at timestamp, and aggregate version in every message.\n- Validate the payload at write time so malformed events never enter the outbox.\n- Keep the payload small; large blobs belong in object storage with a reference in the event.\n- Document the compatibility rule and enforce it in CI rather than in review comments.",
+      "sources": [
+        "site:hld/fundamentals/outbox-pattern.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Alternatives and how they compare",
+      "id": "s11",
+      "sources": [
+        "site:hld/fundamentals/outbox-pattern.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- **Two-phase commit / XA** is atomic but blocking, poorly supported by brokers, and operationally fragile.\n- **Listen to yourself** (publish after commit, then consume your own event) still leaves a window where the publish is lost.\n- **Event sourcing** makes the event log the source of truth, removing the dual write entirely but changing the data model deeply.\n- **Sagas** coordinate multi-service transactions with compensations; they solve a different problem and often use an outbox to publish their steps.\n- **Broker transactions** make broker-side writes atomic but cannot include the database commit.\n- The outbox is the smallest change that fixes the dual write while keeping the existing database and broker.\n- Choose log tailing over polling when write volume is high or latency matters; otherwise polling is simpler.",
+      "sources": [
+        "site:hld/fundamentals/outbox-pattern.html"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Approach",
+        "Atomicity",
+        "Main cost"
+      ],
+      "rows": [
+        [
+          "Outbox",
+          "Database commit is the single point",
+          "Relay, duplicates, cleanup"
+        ],
+        [
+          "2PC / XA",
+          "True distributed commit",
+          "Blocking, weak broker support"
+        ],
+        [
+          "Event sourcing",
+          "Log is the truth",
+          "Full data model change"
+        ],
+        [
+          "Saga",
+          "Compensating actions",
+          "No isolation, complex recovery"
+        ]
+      ],
+      "sources": [
+        "site:hld/fundamentals/outbox-pattern.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Monitoring and common failure modes",
+      "id": "s12",
+      "sources": [
+        "site:hld/fundamentals/outbox-pattern.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Monitor **outbox lag** — the age of the oldest unpublished row — rather than relay heartbeats.\n- A relay that runs but publishes nothing usually means a publish error being swallowed.\n- Watch duplicate rates at consumers; a spike means the relay is crashing between publish and mark.\n- Track dead-letter growth and the age of the oldest dead-lettered event.\n- Table growth is a leading indicator of a broken cleanup job.\n- The most dangerous failure is silent: the order commits, the relay is down, and only outbox lag reveals it.\n- Run the relay as a separately scaled deployment so a busy API does not starve publishing.",
+      "sources": [
+        "site:hld/fundamentals/outbox-pattern.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "When to use it",
+      "id": "s13",
+      "sources": [
+        "site:hld/fundamentals/outbox-pattern.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Use an outbox whenever a service must both change its own state and announce that change.\n- It is not needed for pure read models or for events that are merely telemetry and can be dropped.\n- It is the right tool when the database is the source of truth and the broker is a downstream transport.\n- It does not replace idempotency: consumers still need deduplication to reach effectively-once.\n- It does not provide ordering across aggregates, and it does not roll back the database if a consumer fails.\n- Combine it with a saga when a business process spans services and needs compensation.\n- Start with polling, an indexed status column, and a cleanup job; move to log tailing only when the load justifies it.",
+      "sources": [
+        "site:hld/fundamentals/outbox-pattern.html"
+      ]
+    },
+    {
+      "type": "steps",
+      "items": [
+        {
+          "title": "Write business row and event in one transaction"
+        },
+        {
+          "title": "Commit locally"
+        },
+        {
+          "title": "Relay publishes with broker acknowledgement"
+        },
+        {
+          "title": "Mark or delete the outbox row"
+        },
+        {
+          "title": "Consumer deduplicates by event ID"
+        },
+        {
+          "title": "Cleanup removes old rows"
+        }
+      ],
+      "sources": [
+        "site:hld/fundamentals/outbox-pattern.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Trade-offs to say out loud",
+      "id": "tradeoffs",
+      "sources": [
+        "site:hld/fundamentals/outbox-pattern.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- **One local transaction** removes the dual write but makes the database the bottleneck for event publication.\n- **Polling relays** are simple and portable but add latency and repeated query load.\n- **Log tailing** is fast and low-impact but couples events to physical schema and adds operational complexity.\n- **At-least-once delivery** guarantees no lost events but forces every consumer to deduplicate.\n- **Per-aggregate ordering** keeps state machines correct but limits parallelism to one consumer per key.\n- **Long retention** aids debugging and replay but grows the table and vacuum cost.\n- **Small batches** avoid lock contention but reduce throughput and increase relay overhead.\n- **Outbox instead of 2PC** avoids blocking coordination but accepts asynchronous, eventually consistent consumers.",
+      "sources": [
+        "site:hld/fundamentals/outbox-pattern.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Interview questions",
+      "id": "questions",
+      "sources": [
+        "site:hld/fundamentals/outbox-pattern.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "1. What is the dual-write problem?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "It is the impossibility of atomically committing a database change and publishing a message to a broker. One can succeed while the other fails, leaving either a committed change with no event or an event describing a change that never happened.",
+          "sources": [
+            "site:hld/fundamentals/outbox-pattern.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/fundamentals/outbox-pattern.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "2. How does the outbox pattern solve it?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "The event is written as a row in an outbox table inside the same local transaction as the business change. Both commit or neither does. A separate relay then publishes outbox rows to the broker, so publication becomes retryable without risking the database state.",
+          "sources": [
+            "site:hld/fundamentals/outbox-pattern.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/fundamentals/outbox-pattern.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "3. Polling publisher or transaction log tailing?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "Polling is simple, portable, and easy to operate, but adds poll-interval latency and query load. Log tailing streams changes as they commit with low latency and little database load, but is more complex and couples events to physical schema changes.",
+          "sources": [
+            "site:hld/fundamentals/outbox-pattern.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/fundamentals/outbox-pattern.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "4. Does the outbox give exactly-once delivery?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "No. A crash between publishing and marking the row sent produces a duplicate, so the guarantee is at-least-once. You reach effectively-once by making consumers idempotent and deduplicating on the event ID.",
+          "sources": [
+            "site:hld/fundamentals/outbox-pattern.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/fundamentals/outbox-pattern.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "5. How should consumers deduplicate?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "Record processed event IDs in a table with a unique constraint, and commit that insert in the same transaction as the consumer's own state change. Broker-level deduplication alone does not cover the database write.",
+          "sources": [
+            "site:hld/fundamentals/outbox-pattern.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/fundamentals/outbox-pattern.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "6. How do you preserve event ordering?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "Use the aggregate ID as the partition key so all events for one entity go to one partition, and have a single relay publish each aggregate in sequence. Global ordering requires a single partition and sacrifices throughput.",
+          "sources": [
+            "site:hld/fundamentals/outbox-pattern.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/fundamentals/outbox-pattern.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "7. What happens when the broker is down?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "The relay retries with backoff and the outbox rows accumulate. Publication resumes from the last acknowledged sequence when the broker returns, so no events are lost, but outbox lag grows and consumers fall behind.",
+          "sources": [
+            "site:hld/fundamentals/outbox-pattern.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/fundamentals/outbox-pattern.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "8. How do you handle a poison message?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "Bound the retries, then move the event to a dead-letter queue and alert. It must not block the rest of the outbox behind it, or one bad event stalls every downstream consumer.",
+          "sources": [
+            "site:hld/fundamentals/outbox-pattern.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/fundamentals/outbox-pattern.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "9. Why does the outbox table need cleanup?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "Published rows accumulate forever otherwise, bloating the table, indexes, and vacuum work. Delete in small batches, or partition by time and drop old partitions, keeping a retention window for debugging.",
+          "sources": [
+            "site:hld/fundamentals/outbox-pattern.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/fundamentals/outbox-pattern.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "10. What should an outbox event contain?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "At minimum an event ID, type, aggregate ID, aggregate version, occurred-at timestamp, and a stable payload. The payload should be an explicit contract rather than a serialised internal row.",
+          "sources": [
+            "site:hld/fundamentals/outbox-pattern.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/fundamentals/outbox-pattern.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "11. Is the outbox a replacement for 2PC?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "It replaces 2PC for the specific case of publishing an event alongside a local write. It does not provide atomicity across multiple services databases; that needs a saga with compensations, often built on top of an outbox.",
+          "sources": [
+            "site:hld/fundamentals/outbox-pattern.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/fundamentals/outbox-pattern.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "12. How do you monitor an outbox deployment?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "Track the age of the oldest unpublished row, duplicate rates at consumers, dead-letter growth, and table size. Relay uptime alone is misleading because a running relay can be silently failing to publish.",
+          "sources": [
+            "site:hld/fundamentals/outbox-pattern.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/fundamentals/outbox-pattern.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Traps",
+      "id": "traps",
+      "sources": [
+        "site:hld/fundamentals/outbox-pattern.html"
+      ]
+    },
+    {
+      "type": "callout",
+      "variant": "mistake",
+      "title": "Traps",
+      "md": "- Publishing to the broker inside the same try block as the commit and assuming they are atomic.\n- Marking an outbox row sent before the broker acknowledges the publish.\n- Assuming at-least-once delivery means consumers need no deduplication.\n- Deduplicating in memory or in a separate transaction, which recreates the dual-write problem.\n- Letting one poison message block the entire outbox behind it.\n- Never cleaning up published rows until the table dominates the database.\n- Publishing with a random partition key and then expecting per-entity ordering.",
+      "sources": [
+        "site:hld/fundamentals/outbox-pattern.html"
+      ]
+    }
+  ],
+  "questions": [],
+  "revise": {
+    "mustKnow": [
+      "The dual-write problem: a database change and a broker publish can't commit atomically, so one can succeed while the other fails, leaving a committed order with no event or an event for an order that doesn't exist.",
+      "The transactional outbox writes the business row and an event row in an outbox table in the same local transaction; a separate relay then publishes outbox rows to the broker, making publication retryable.",
+      "A polling publisher is simple and portable but adds poll latency and query load; transaction log tailing (CDC) streams changes with low latency but is more complex and couples events to physical schema.",
+      "The outbox gives at-least-once delivery, not exactly-once: a crash between publishing and marking the row sent produces a duplicate, so consumers must be idempotent.",
+      "Consumers deduplicate by inserting the processed event ID with a unique constraint in the same transaction as their own state change; in-memory or separate-transaction dedup recreates the dual-write problem.",
+      "Preserve ordering by using the aggregate ID as the partition key; global ordering needs a single partition and sacrifices throughput.",
+      "Mark an outbox row sent only after the broker acknowledges the publish.",
+      "If the broker is down the relay retries with backoff and rows accumulate; bound retries for a poison message and move it to a dead-letter queue so it doesn't block the outbox.",
+      "Clean up published rows in small batches or by dropping old time partitions, keeping a retention window for debugging.",
+      "The outbox replaces 2PC only for write-plus-publish; cross-service atomicity still needs a saga, and you monitor the age of the oldest unpublished row, not just relay uptime."
+    ],
+    "traps": [
+      "Publishing to the broker in the same try block as the commit and assuming they are atomic.",
+      "Marking an outbox row sent before the broker acknowledges the publish.",
+      "Assuming at-least-once delivery means consumers need no deduplication.",
+      "Letting one poison message block the entire outbox behind it.",
+      "Publishing with a random partition key and expecting per-entity ordering."
+    ],
+    "topQuestions": [
+      {
+        "q": "What is the dual-write problem?",
+        "a": "A DB change and a broker publish can't be atomic, so one can succeed without the other."
+      },
+      {
+        "q": "How does the outbox solve it?",
+        "a": "Event row written in the same local transaction as the business change; a relay publishes it later with retries."
+      },
+      {
+        "q": "Polling vs log tailing?",
+        "a": "Polling is simple but adds latency and load; log tailing is low-latency but more complex and schema-coupled."
+      },
+      {
+        "q": "Does it give exactly-once?",
+        "a": "No, at-least-once; make consumers idempotent and dedupe on event ID."
+      },
+      {
+        "q": "How preserve ordering?",
+        "a": "Aggregate ID as the partition key with one relay publishing each aggregate in sequence."
+      },
+      {
+        "q": "How monitor it?",
+        "a": "Age of the oldest unpublished row, consumer duplicate rate, dead-letter growth, table size."
+      }
+    ],
+    "memoryCue": "Write the letter and the 'to-mail' note in the same drawer in one motion; a mail carrier (relay) empties the drawer later and may deliver twice, so recipients check the note ID.",
+    "sheet": [
+      "Business row + outbox row in one local transaction.",
+      "Relay publishes: polling or log tailing (CDC); mark sent after broker ack.",
+      "At-least-once delivery means idempotent consumers.",
+      "Aggregate ID as partition key for ordering.",
+      "Dead-letter poison messages; clean up the table; monitor oldest unpublished age."
+    ]
+  },
+  "subgroup": "Distributed Systems & Consistency"
+}

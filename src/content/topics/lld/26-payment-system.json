@@ -1,0 +1,251 @@
+{
+  "id": "lld.book.26-payment-system",
+  "subject": "lld",
+  "slug": "26-payment-system",
+  "title": "Payment System",
+  "summary": "Signature moves: idempotency keys, a payment state machine, gateways per method behind one interface, and refunds that can’t exceed what was paid.",
+  "group": "LLD Interview Book",
+  "order": 350,
+  "difficulty": "intermediate",
+  "estMinutes": {
+    "learn": 45,
+    "revise": 2
+  },
+  "origin": "source",
+  "tags": [
+    "lld",
+    "book"
+  ],
+  "sources": [
+    {
+      "id": "pdf:LLD-Book#p169-172",
+      "title": "LLD Interview Book — Chapter 26 Payment System (pp.169–172)"
+    }
+  ],
+  "related": [],
+  "learn": [
+    {
+      "type": "callout",
+      "variant": "note",
+      "title": "Chapter 26 · P1 · Problems · 45 min",
+      "md": "Signature moves: idempotency keys, a payment state machine, gateways per method behind one interface, and refunds that can’t exceed what was paid.",
+      "sources": [
+        "pdf:LLD-Book#p169"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "1. Clarify",
+      "id": "1-clarify",
+      "sources": [
+        "pdf:LLD-Book#p169"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Ask",
+        "Assume"
+      ],
+      "rows": [
+        [
+          "Methods?",
+          "Card, UPI, wallet; each through a gateway"
+        ],
+        [
+          "Retries / double clicks?",
+          "Same idempotency key must never charge twice"
+        ],
+        [
+          "States?",
+          "CREATED → SUCCESS / FAILED; SUCCESS → (PARTIALLY\\_)REFUNDED"
+        ],
+        [
+          "Refunds?",
+          "Partial allowed, total ≤ paid"
+        ],
+        [
+          "Out of scope",
+          "Settlement, fraud, currency conversion"
+        ]
+      ],
+      "sources": [
+        "pdf:LLD-Book#p169"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "2. Entities and patterns",
+      "id": "2-entities-and-patterns",
+      "sources": [
+        "pdf:LLD-Book#p169"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Class",
+        "Responsibility",
+        "Pattern"
+      ],
+      "rows": [
+        [
+          "`PaymentGateway`",
+          "Charge / refund with one provider",
+          "**Strategy / Adapter**"
+        ],
+        [
+          "`Payment`",
+          "Amount, method, status, refunded total",
+          "entity + state machine"
+        ],
+        [
+          "`PaymentService`",
+          "Idempotent pay, refund",
+          "Service"
+        ],
+        [
+          "idempotency map",
+          "key → payment, `putIfAbsent`",
+          "Idempotency"
+        ]
+      ],
+      "sources": [
+        "pdf:LLD-Book#p169"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "3. Code",
+      "id": "3-code",
+      "sources": [
+        "pdf:LLD-Book#p169"
+      ]
+    },
+    {
+      "type": "code",
+      "lang": "java",
+      "caption": "Payments.java — lld.problems.payment",
+      "code": "import java.util.EnumMap;\nimport java.util.Map;\nimport java.util.concurrent.ConcurrentHashMap;\nimport java.util.concurrent.ConcurrentMap;\nimport java.util.concurrent.atomic.AtomicLong;\n\nenum Method { CARD, UPI, WALLET }\nenum PaymentStatus { CREATED, SUCCESS, FAILED, PARTIALLY_REFUNDED, REFUNDED }\n\ninterface PaymentGateway {\n    boolean charge(String paymentId, long amountPaise);\n    boolean refund(String paymentId, long amountPaise);\n}\n\nclass Payment {\n    final String id, orderId;\n    final long amountPaise;\n    final Method method;\n    private PaymentStatus status = PaymentStatus.CREATED;\n    private long refundedPaise;\n\n    Payment(String id, String orderId, long amountPaise, Method method) {\n        if (amountPaise <= 0) throw new IllegalArgumentException(\"amount must be positive\");\n        this.id = id; this.orderId = orderId; this.amountPaise = amountPaise; this.method = method;\n    }\n    synchronized void markResult(boolean ok) {\n        if (status != PaymentStatus.CREATED) throw new IllegalStateException(\"already \" + status);\n        status = ok ? PaymentStatus.SUCCESS : PaymentStatus.FAILED;\n    }\n\n    synchronized void checkRefundable(long paise) {\n        if (status != PaymentStatus.SUCCESS && status != PaymentStatus.PARTIALLY_REFUNDED) {\n            throw new IllegalStateException(\"cannot refund a \" + status + \" payment\");\n        }\n        if (paise <= 0 || refundedPaise + paise > amountPaise) throw new IllegalArgumentException(\"refund exceeds paid amount\");\n    }\n\n    synchronized void recordRefund(long paise) {\n        refundedPaise += paise;\n        status = refundedPaise == amountPaise ? PaymentStatus.REFUNDED : PaymentStatus.PARTIALLY_REFUNDED;\n    }\n\n    synchronized PaymentStatus status() { return status; }\n}\n\nclass PaymentService {\n    private final Map<Method, PaymentGateway> gateways;\n    private final ConcurrentMap<String, Payment> byIdempotencyKey = new ConcurrentHashMap<>();\n    private final AtomicLong seq = new AtomicLong();\n\n    PaymentService(Map<Method, PaymentGateway> gateways) { this.gateways = new EnumMap<>(gateways); }\n\n    Payment pay(String idempotencyKey, String orderId, long amountPaise, Method method) {\n        PaymentGateway gateway = gateways.get(method);\n        if (gateway == null) throw new IllegalArgumentException(\"unsupported method \" + method);\n        Payment fresh = new Payment(\"P-\" + seq.incrementAndGet(), orderId, amountPaise, method);\n        Payment existing = byIdempotencyKey.putIfAbsent(idempotencyKey, fresh);    // atomic: first caller wins\n        if (existing != null) {\n            if (existing.amountPaise != amountPaise || !existing.orderId.equals(orderId)) {\n                throw new IllegalArgumentException(\"idempotency key reused for a different payment\");\n            }\n            return existing;                                                       // repeat: same result, no charge\n        }\n        fresh.markResult(gateway.charge(fresh.id, amountPaise));\n        return fresh;\n    }\n\n    void refund(Payment payment, long paise) {\n        synchronized (payment) {                                                   // serialise refunds per payment\n            payment.checkRefundable(paise);\n            if (!gateways.get(payment.method).refund(payment.id, paise)) {\n                throw new IllegalStateException(\"gateway refused refund\");\n            }\n            payment.recordRefund(paise);\n        }\n    }\n}",
+      "sources": [
+        "pdf:LLD-Book#p169"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "4. Tests",
+      "id": "4-tests",
+      "sources": [
+        "pdf:LLD-Book#p170"
+      ]
+    },
+    {
+      "type": "code",
+      "lang": "java",
+      "caption": "PaymentServiceTest.java — lld.problems.payment — JUnit 5",
+      "code": "import static org.junit.jupiter.api.Assertions.*;\n\nimport java.util.Map;\nimport java.util.concurrent.CountDownLatch;\nimport java.util.concurrent.ExecutorService;\nimport java.util.concurrent.Executors;\nimport java.util.concurrent.TimeUnit;\nimport java.util.concurrent.atomic.AtomicInteger;\nimport org.junit.jupiter.api.Test;\n\nclass PaymentServiceTest {\n    static class CountingGateway implements PaymentGateway {\n        final AtomicInteger charges = new AtomicInteger();\n        boolean approve = true;\n        public boolean charge(String id, long amount) { charges.incrementAndGet(); return approve; }\n        public boolean refund(String id, long amount) { return true; }\n    }\n\n    @Test\n    void concurrentRetriesWithSameKeyChargeOnce() throws InterruptedException {\n        CountingGateway upi = new CountingGateway();\n        PaymentService service = new PaymentService(Map.of(Method.UPI, upi));\n        ExecutorService pool = Executors.newFixedThreadPool(8);\n        CountDownLatch done = new CountDownLatch(20);\n        for (int i = 0; i < 20; i++) {\n            pool.execute(() -> { service.pay(\"key-1\", \"ORD-1\", 500_00, Method.UPI); done.countDown(); });\n        }\n        assertTrue(done.await(5, TimeUnit.SECONDS));\n        pool.shutdown();\n        assertEquals(1, upi.charges.get());\n    }\n\n    @Test\n    void refundsCannotExceedPaidAmount() {\n        PaymentService service = new PaymentService(Map.of(Method.CARD, new CountingGateway()));\n        Payment p = service.pay(\"k\", \"ORD-2\", 1_000_00, Method.CARD);\n        service.refund(p, 400_00);\n        assertEquals(PaymentStatus.PARTIALLY_REFUNDED, p.status());\n        assertThrows(IllegalArgumentException.class, () -> service.refund(p, 700_00));\n        service.refund(p, 600_00);\n        assertEquals(PaymentStatus.REFUNDED, p.status());\n    }\n\n    @Test\n    void failedPaymentCannotBeRefunded() {\n        CountingGateway card = new CountingGateway();\n        card.approve = false;\n        PaymentService service = new PaymentService(Map.of(Method.CARD, card));\n        Payment p = service.pay(\"k2\", \"ORD-3\", 100_00, Method.CARD);\n        assertEquals(PaymentStatus.FAILED, p.status());\n        assertThrows(IllegalStateException.class, () -> service.refund(p, 100_00));\n    }\n}",
+      "sources": [
+        "pdf:LLD-Book#p170"
+      ]
+    }
+  ],
+  "questions": [
+    {
+      "id": "q-26-payment-system-q26-1",
+      "number": "Q26.1",
+      "q": "The gateway call times out — did the charge happen?",
+      "a": "**What's going on:** A real-world payments trap: a timeout does NOT mean the payment failed.\n\n**Model answer:** Unknown, so don’t guess: mark the payment PENDING, not FAILED. Reconcile by querying the gateway with our payment id (gateways accept a merchant reference and are idempotent on it), via a scheduled job or the gateway’s webhook. Only then move to SUCCESS or FAILED. Never retry a charge with a new reference.\n\n**Trick to remember:** **Timeout = unknown, not failed.** Mark PENDING and reconcile by your own reference.",
+      "difficulty": "advanced",
+      "priority": "P1",
+      "sources": [
+        "pdf:LLD-Book#Q26.1",
+        "pdf:LLD-Book#p171"
+      ],
+      "origin": "source"
+    },
+    {
+      "id": "q-26-payment-system-q26-2",
+      "number": "Q26.2",
+      "q": "Add a new provider and route by cost or success rate.",
+      "a": "**What's going on:** Providers vary and routing rules vary → Adapter per provider, Strategy for routing.\n\n**Model answer:** New `PaymentGateway` adapter for the provider. Replace the fixed `Map<Method, Gateway>` with a `RoutingStrategy` that picks among gateways supporting the method (cheapest, highest recent success rate, or failover order). Wrap gateways with retry and circuit-breaker decorators so a failing provider is skipped quickly.\n\n**Trick to remember:** **Adapter per provider, Strategy to route, Decorators for retry/circuit breaker.**",
+      "difficulty": "advanced",
+      "priority": "P1",
+      "sources": [
+        "pdf:LLD-Book#Q26.2",
+        "pdf:LLD-Book#p172"
+      ],
+      "origin": "source"
+    },
+    {
+      "id": "q-26-payment-system-q26-3",
+      "number": "Q26.3",
+      "q": "Why store idempotency keys, and what does “same key, different amount” mean?",
+      "a": "**What's going on:** They want the reason for idempotency and a sign you’ve thought about misuse.\n\n**Model answer:** Clients retry on timeouts and users double-click; the key identifies one logical payment so repeats return the stored result instead of charging again. The atomic insert ( `putIfAbsent` / unique DB constraint) makes concurrent repeats safe. A reused key with a different amount or order is a client bug — reject it rather than silently returning the old payment. Keys expire after a retention window.\n\n**Trick to remember:** **Same key, same answer.** Same key + different amount = client bug → reject.",
+      "difficulty": "intermediate",
+      "priority": "P1",
+      "sources": [
+        "pdf:LLD-Book#Q26.3",
+        "pdf:LLD-Book#p172"
+      ],
+      "origin": "source"
+    }
+  ],
+  "revise": {
+    "mustKnow": [
+      "Clarify: methods card, UPI, wallet each through a gateway; the same idempotency key must never charge twice.",
+      "Refunds can be partial but the total must not exceed what was paid; settlement, fraud and currency conversion are out of scope.",
+      "States: CREATED -> SUCCESS or FAILED; SUCCESS -> PARTIALLY_REFUNDED -> REFUNDED (enum PaymentStatus); enum Method {CARD, UPI, WALLET}.",
+      "PaymentGateway is the Strategy/Adapter interface per provider: charge(paymentId, amountPaise) and refund(paymentId, amountPaise), both returning boolean; PaymentService holds Map<Method, PaymentGateway>.",
+      "Payment entity: id, orderId, amountPaise (must be positive), method, status, refundedPaise; markResult(ok) is synchronized and only allowed from CREATED (else IllegalStateException 'already ...').",
+      "checkRefundable(paise) is synchronized and requires a successful payment and refundedPaise + paise <= amountPaise; refunds can never exceed what was paid.",
+      "PaymentService API: pay(idempotencyKey, orderId, amountPaise, method) returns the Payment, and refund(paymentId, paise).",
+      "Idempotency map: a ConcurrentMap key -> payment with an atomic putIfAbsent (or a unique DB constraint), so concurrent retries with the same key (20 threads) charge the gateway exactly once.",
+      "Same key plus a different amount or order is a client bug: reject it rather than silently returning the old payment; keys expire after a retention window.",
+      "A gateway timeout means unknown, not failed: mark the payment PENDING, reconcile by querying the gateway with your own payment id (scheduled job or webhook), and only then move to SUCCESS or FAILED.",
+      "Never retry a charge with a new reference; gateways are idempotent on the merchant reference.",
+      "Extension (new provider and routing): a new PaymentGateway adapter, and a RoutingStrategy replacing the fixed map to pick the cheapest, highest recent success rate, or failover order among gateways supporting the method."
+    ],
+    "traps": [
+      "Treating a gateway timeout as FAILED: the charge may have happened, so mark PENDING and reconcile.",
+      "Retrying a charge with a new reference or without an idempotency key, which double-charges.",
+      "Check-then-insert on the idempotency map instead of an atomic putIfAbsent.",
+      "Allowing refunds beyond the paid amount or on a payment that did not succeed.",
+      "Silently returning the old payment when the same key arrives with a different amount."
+    ],
+    "topQuestions": [
+      {
+        "q": "The gateway call times out; did the charge happen?",
+        "a": "Unknown: mark PENDING and reconcile via the gateway with your own payment id (job or webhook); never retry with a new reference."
+      },
+      {
+        "q": "Why store idempotency keys, and what does same key with a different amount mean?",
+        "a": "The key identifies one logical payment so repeats return the stored result; atomic putIfAbsent makes concurrent repeats safe; different amount is a client bug, reject."
+      },
+      {
+        "q": "Add a new provider and route by cost or success rate.",
+        "a": "New gateway adapter plus a RoutingStrategy (cheapest, success rate, failover), with retry and circuit-breaker decorators."
+      },
+      {
+        "q": "How do refunds stay safe?",
+        "a": "Synchronized checkRefundable: payment must be SUCCESS and total refunded <= amount; status becomes PARTIALLY_REFUNDED or REFUNDED."
+      },
+      {
+        "q": "Which patterns?",
+        "a": "Strategy/Adapter (gateways), state machine (Payment), idempotency, retry/circuit-breaker decorators, Factory/registry."
+      }
+    ],
+    "memoryCue": "Same key, same answer: putIfAbsent the key, charge via the gateway for the method, CREATED -> SUCCESS/FAILED, refund up to the paid amount; timeout = PENDING, reconcile.",
+    "sheet": [
+      "Idempotency key -> payment via atomic putIfAbsent; concurrent retries charge once; same key + different amount = reject.",
+      "State machine: CREATED -> SUCCESS/FAILED -> PARTIALLY_REFUNDED -> REFUNDED; markResult only from CREATED.",
+      "One PaymentGateway interface (charge, refund) per provider; route with a RoutingStrategy.",
+      "Refund total must not exceed amount paid; checkRefundable is synchronized.",
+      "Timeout = unknown, not failed: PENDING then reconcile by your own reference."
+    ]
+  },
+  "subgroup": "Machine-Coding Problems"
+}

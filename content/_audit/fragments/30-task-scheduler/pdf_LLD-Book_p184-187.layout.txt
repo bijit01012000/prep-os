@@ -1,0 +1,239 @@
+CHAPTER 30      P1                                                                                               P R OBL E M S · 40 M IN
+
+
+
+Task Scheduler
+  Signature moves: jobs as Command objects, a priority queue ordered by next run time, one-off and repeating jobs,
+  cancellation, and a worker thread that waits efficiently.
+
+
+1. Clarify
+Ask                                   Assume
+
+Job types?                            Run once after a delay; repeat at a fixed rate
+
+Cancel?                               Yes, by job id
+
+Execution?                            Due jobs handed to a worker pool; a slow job must not delay others
+
+Persistence / distributed?            Out of scope; follow-up
+
+
+
+2. Entities and patterns
+Class                                          Responsibility                                         Pattern
+
+ScheduledJob                                   Task + next run time + period                          Command
+
+PriorityQueue<ScheduledJob>                    Earliest job first                                     heap
+
+Scheduler                                      schedule / cancel / run due jobs; worker loop          Producer-consumer
+
+Executor                                       Runs the job body                                      injected
+
+
+
+3. Code
+  Scheduler.java     lld.problems.scheduler
+
+
+  import java.time.Clock;
+  import java.util.Comparator;
+  import java.util.Map;
+  import java.util.PriorityQueue;
+  import java.util.concurrent.ConcurrentHashMap;
+  import java.util.concurrent.Executor;
+  import java.util.concurrent.atomic.AtomicLong;
+
+  class ScheduledJob {
+      final long id;
+      final Runnable task;
+      final long periodMs;                                                     // 0 = run once
+      long nextRunMs;
+      volatile boolean cancelled;
+
+        ScheduledJob(long id, Runnable task, long nextRunMs, long periodMs) {
+            this.id = id; this.task = task; this.nextRunMs = nextRunMs; this.periodMs = periodMs;
+        }
+  }
+
+  class Scheduler {
+      private final PriorityQueue<ScheduledJob> queue =
+              new PriorityQueue<>(Comparator.comparingLong((ScheduledJob j) -> j.nextRunMs).thenComparingLong(j -
+  > j.id));
+      private final Map<Long, ScheduledJob> jobs = new ConcurrentHashMap<>();
+      private final AtomicLong ids = new AtomicLong();
+      private final Clock clock;
+      private final Executor workers;
+    Scheduler(Clock clock, Executor workers) { this.clock = clock; this.workers = workers; }
+
+    long schedule(Runnable task, long delayMs) { return add(task, delayMs, 0); }
+
+    long scheduleAtFixedRate(Runnable task, long initialDelayMs, long periodMs) {
+        if (periodMs <= 0) throw new IllegalArgumentException("period must be positive");
+        return add(task, initialDelayMs, periodMs);
+    }
+
+    boolean cancel(long jobId) {
+        ScheduledJob job = jobs.remove(jobId);
+        if (job == null) return false;
+        job.cancelled = true;                                     // lazily skipped when it reaches the head
+        return true;
+    }
+
+    synchronized int runDueJobs() {                               // called by the worker loop (or a test)
+        long now = clock.millis();
+        int started = 0;
+        while (!queue.isEmpty() && queue.peek().nextRunMs <= now) {
+            ScheduledJob job = queue.poll();
+            if (job.cancelled) continue;
+            workers.execute(job.task);
+            started++;
+            if (job.periodMs > 0) {
+                job.nextRunMs += job.periodMs;                    // fixed rate, not fixed delay
+                queue.add(job);
+            } else {
+                jobs.remove(job.id);
+            }
+        }
+        return started;
+    }
+
+    synchronized long millisUntilNext() {
+        return queue.isEmpty() ? Long.MAX_VALUE : Math.max(0, queue.peek().nextRunMs - clock.millis());
+    }
+
+    void startWorkerLoop() {                                       // one dispatcher thread
+        Thread loop = new Thread(() -> {
+            while (!Thread.currentThread().isInterrupted()) {
+                runDueJobs();
+                synchronized (this) {
+                    try {
+                         long wait = millisUntilNext();
+                         wait(wait == Long.MAX_VALUE ? 0 : Math.max(1, wait));    // woken early by add()
+                    } catch (InterruptedException e) {
+                         Thread.currentThread().interrupt();
+                    }
+                }
+            }
+        }, "scheduler");
+        loop.setDaemon(true);
+        loop.start();
+    }
+
+    private synchronized long add(Runnable task, long delayMs, long periodMs) {
+        if (delayMs < 0) throw new IllegalArgumentException("delay must be >= 0");
+        ScheduledJob job = new ScheduledJob(ids.incrementAndGet(), task, clock.millis() + delayMs, periodMs);
+        jobs.put(job.id, job);
+        queue.add(job);
+        notifyAll();                                              // a new earlier job may need the loop
+        return job.id;
+    }
+}
+4. Tests
+ SchedulerTest.java   lld.problems.scheduler                                                          J UNIT 5
+
+
+ import static org.junit.jupiter.api.Assertions.*;
+
+ import java.time.Duration;
+ import java.time.Instant;
+ import java.util.ArrayList;
+ import java.util.List;
+ import lld.problems.common.ManualClock;
+ import org.junit.jupiter.api.BeforeEach;
+ import org.junit.jupiter.api.Test;
+
+ class SchedulerTest {
+     private ManualClock clock;
+     private Scheduler scheduler;
+     private final List<String> ran = new ArrayList<>();
+
+     @BeforeEach
+     void setUp() {
+         clock = new ManualClock(Instant.EPOCH);
+         scheduler = new Scheduler(clock, Runnable::run);              // run inline: deterministic
+     }
+
+     @Test
+     void runsJobsInTimeOrderOnlyWhenDue() {
+         scheduler.schedule(() -> ran.add("b"), 200);
+         scheduler.schedule(() -> ran.add("a"), 100);
+         assertEquals(0, scheduler.runDueJobs());
+         clock.advance(Duration.ofMillis(250));
+         assertEquals(2, scheduler.runDueJobs());
+         assertEquals(List.of("a", "b"), ran);
+     }
+
+     @Test
+     void repeatingJobRunsEachPeriodUntilCancelled() {
+         long id = scheduler.scheduleAtFixedRate(() -> ran.add("tick"), 0, 100);
+         for (int i = 0; i < 3; i++) {
+             scheduler.runDueJobs();
+             clock.advance(Duration.ofMillis(100));
+         }
+         assertTrue(scheduler.cancel(id));
+         scheduler.runDueJobs();
+         assertEquals(List.of("tick", "tick", "tick"), ran);
+     }
+
+     @Test
+     void cancelledOneOffNeverRuns() {
+         long id = scheduler.schedule(() -> ran.add("x"), 10);
+         scheduler.cancel(id);
+         clock.advance(Duration.ofMillis(20));
+         scheduler.runDueJobs();
+         assertTrue(ran.isEmpty());
+     }
+ }
+5. Follow-ups
+
+  Q30.1    Why a priority queue, and why does the loop use wait/notify?
+   P1    · IN TE R M E DIATE
+
+
+  W H AT ' S G O I N G O N   Checks the two key choices: the right data structure and not wasting CPU while waiting.
+
+  MODEL ANSWER
+
+  The dispatcher only ever needs the earliest job: a min-heap gives it in O(1) peek and O(log n) insert/remove. The
+  loop sleeps exactly until the next due time instead of polling every millisecond; scheduling an earlier job calls
+   notifyAll() so the loop wakes and recomputes. java.util.concurrent.DelayQueue packages the same idea.
+
+
+  T R I C K TO R E M E M B E R   Min-heap gives the next job; sleep until it’s due, wake early on new jobs.
+
+
+
+  Q30.2     Fixed rate vs fixed delay? What if a job throws or runs long?
+   P1    · A DVA N CE D
+
+
+  W H AT ' S G O I N G O N   Timing semantics plus failure handling for jobs.
+
+  MODEL ANSWER
+
+  Fixed rate schedules the next run at previousStart + period (stays on a grid; may bunch up after a delay); fixed
+  delay schedules at end + delay (never overlaps). Jobs run on a worker pool so a slow job doesn’t block
+  dispatch; wrap tasks to catch exceptions so one failure doesn’t kill the worker, and apply a retry policy (Strategy)
+  with backoff for failed one-off jobs.
+
+  T R I C K TO R E M E M B E R   Rate = start + period. Delay = end + delay. Run on a pool; catch per job.
+
+
+
+  Q30.3     Make it survive restarts and run on several machines.
+   P1    · A DVA N CE D
+
+
+  W H AT ' S G O I N G O N   Persistence + multiple machines → claim jobs atomically in the database.
+
+  MODEL ANSWER
+
+  Persist jobs (id, payload, next_run_at, status) in a DB. Each node polls for due jobs and claims them atomically
+  ( UPDATE … SET owner=?, status='RUNNING' WHERE id=? AND status='PENDING' or SELECT … FOR UPDATE SKIP
+  LOCKED ), so each job runs once. Leases with timeouts let another node pick up jobs from a crashed worker; jobs
+  should be idempotent because at-least-once is the realistic guarantee.
+
+  T R I C K TO R E M E M B E R   Jobs in DB; claim with a conditional update; leases for crashed workers; jobs must be idempotent.
+

@@ -1,0 +1,510 @@
+{
+  "id": "hld.questions.q-counting-at-scale",
+  "subject": "hld",
+  "slug": "q-counting-at-scale",
+  "title": "Counting at Scale",
+  "summary": "Split hot counters into shards or aggregate a durable event stream, keep the display path cached and approximate, and reserve exact counts for money.",
+  "group": "HLD Questions",
+  "order": 2035,
+  "difficulty": "intermediate",
+  "estMinutes": {
+    "learn": 8,
+    "revise": 2
+  },
+  "origin": "source",
+  "tags": [
+    "hld",
+    "questions",
+    "counting",
+    "scale"
+  ],
+  "sources": [
+    {
+      "id": "site:hld/interview-course/questions/counting-at-scale.html",
+      "title": "Counting at Scale — Interview Answer",
+      "url": "https://bijit01012000.github.io/java-full-course-notes/hld/interview-course/questions/counting-at-scale.html"
+    }
+  ],
+  "related": [],
+  "learn": [
+    {
+      "type": "callout",
+      "variant": "note",
+      "title": "One-line answer",
+      "md": "Split hot counters into shards or aggregate a durable event stream, keep the display path cached and approximate, and reserve exact counts for money.",
+      "sources": [
+        "site:hld/interview-course/questions/counting-at-scale.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Requirements",
+      "id": "requirements",
+      "sources": [
+        "site:hld/interview-course/questions/counting-at-scale.html"
+      ]
+    },
+    {
+      "type": "compare",
+      "items": [
+        {
+          "label": "Functional",
+          "md": "- Increment and decrement a counter for an entity and metric.\n- Return the current total quickly.\n- Count distinct users for a time window.\n- Expose counts over time for charts and ranking.\n- Accept batched increments from edge or mobile clients.\n- Recompute counts from raw events for correction."
+        },
+        {
+          "label": "Non-functional",
+          "md": "- Absorb 500k increments/s at peak without a single hot row.\n- Read p99 under about 50 ms from cache or a serving table.\n- Exact and auditable for billing and votes; approximate is acceptable for views.\n- Idempotent per logical event, so retries never double count.\n- Lose no billable event; display counts may lag seconds.\n- Survive a region failure without corrupting totals."
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/questions/counting-at-scale.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Assume 200k events/s average and 500k/s peak across all counters.\n- 1M active counters, with the top 100 receiving most of the traffic.\n- An event at about 100 B is roughly 20 MB/s, around 1.7 TB/day before compression.\n- 30-day hot retention is roughly 50 TB; older events move to cold storage.\n- A counter with 64 shards turns one hot row into 64 rows; reads sum 64 values or a cached snapshot.\n- A HyperLogLog sketch of about 12 KB estimates millions of distinct users within a few percent.",
+      "sources": [
+        "site:hld/interview-course/questions/counting-at-scale.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Key entities",
+      "id": "entities",
+      "sources": [
+        "site:hld/interview-course/questions/counting-at-scale.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- **Counter**: counter_id, entity_id, metric, base_value, shard_count, version, updated_at\n- **CounterShard**: entity_id, metric, shard_id, delta, updated_at\n- **CountEvent**: event_id, entity_id, metric, user_id, occurred_at, idempotency_key, source\n- **WindowAggregate**: entity_id, metric, window_start, window_end, value, watermark, updated_at\n- **DedupeRecord**: idempotency_key, event_id, seen_at, expires_at",
+      "sources": [
+        "site:hld/interview-course/questions/counting-at-scale.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "API design",
+      "id": "api",
+      "sources": [
+        "site:hld/interview-course/questions/counting-at-scale.html"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Method",
+        "Path",
+        "Purpose"
+      ],
+      "rows": [
+        [
+          "`POST`",
+          "`/v1/counters/{entityId}/{metric}/increment`",
+          "Apply one event with an Idempotency-Key; duplicates are rejected or no-op."
+        ],
+        [
+          "`POST`",
+          "`/v1/counters/increments`",
+          "Batch increments from edge or mobile with a per-item result."
+        ],
+        [
+          "`GET`",
+          "`/v1/counters/{entityId}/{metric}`",
+          "Return the total plus a freshness timestamp; never run COUNT over events."
+        ],
+        [
+          "`GET`",
+          "`/v1/counters/{entityId}/{metric}/series`",
+          "Return a windowed series for charts with an explicit window and step."
+        ],
+        [
+          "`GET`",
+          "`/v1/counters/{entityId}/{metric}/unique`",
+          "Return an approximate distinct count for a window from a sketch."
+        ],
+        [
+          "`GET`",
+          "`/v1/rankings`",
+          "Return top entities for a metric and window from a precomputed pipeline."
+        ]
+      ],
+      "sources": [
+        "site:hld/interview-course/questions/counting-at-scale.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Data modelling",
+      "id": "model",
+      "sources": [
+        "site:hld/interview-course/questions/counting-at-scale.html"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Decision",
+        "Choice",
+        "Why"
+      ],
+      "rows": [
+        [
+          "Hot counter",
+          "64 shards per logical counter, with writes to a random or hash-of-user shard",
+          "Spreads lock contention; reads pay a 64-way sum that can be cached."
+        ],
+        [
+          "Durability",
+          "Append every event to a partitioned log and treat Redis as a buffer, not the source of truth",
+          "The log can rebuild counters after a crash, a bad deploy, or a logic bug."
+        ],
+        [
+          "Write-behind",
+          "Flush aggregated deltas every few seconds into counter rows",
+          "Fewer database writes while keeping the loss window bounded and recoverable from the log."
+        ],
+        [
+          "Read model",
+          "Cache the total for 5 to 10 s, with a base snapshot plus live deltas",
+          "Fast reads without summing 64 shards on every request."
+        ],
+        [
+          "Unique counts",
+          "One HyperLogLog per window, merging sketches for unions",
+          "Adding daily uniques overcounts users who appear on multiple days."
+        ],
+        [
+          "Idempotency",
+          "Unique event_id at the sink plus a dedupe table with a 24 to 72 h TTL",
+          "Covers retries and consumer rebalances without unbounded storage."
+        ]
+      ],
+      "sources": [
+        "site:hld/interview-course/questions/counting-at-scale.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Architecture",
+      "id": "architecture",
+      "sources": [
+        "site:hld/interview-course/questions/counting-at-scale.html"
+      ]
+    },
+    {
+      "type": "code",
+      "lang": "mermaid",
+      "code": "flowchart LR\n  C[📱 Client] --> G[🛡️ API]\n  G --> S[⚙️ Counter service]\n  S --> R[⚡ Sharded counters]\n  S --> E[📬 Event log]\n  E --> A[📊 Window aggregator]\n  A --> V[(🗄️ Serving store)]\n  A --> H[🧮 HyperLogLog]\n  R --> F[🔁 Delta flusher]\n  F --> D[(🗄️ Counter table)]\n  V --> G\n  D --> G\n  classDef client fill:#e8efff,stroke:#4d74dc,color:#17211f;\n  classDef service fill:#e2f4ef,stroke:#0f766e,color:#17211f;\n  classDef store fill:#f0e9ff,stroke:#7c55c9,color:#17211f;\n  classDef hot fill:#fff2d6,stroke:#c07a12,color:#17211f;\n  class C client;\n  class G,S,A service;\n  class V,D store;\n  class R,E,H,F hot;",
+      "caption": "Writes increment sharded counters and append to a durable log; the aggregator maintains serving totals, windowed series, and sketches, while reads come from the serving side.",
+      "sources": [
+        "site:hld/interview-course/questions/counting-at-scale.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- The write path is append plus increment; the read path is a cached snapshot, never a live COUNT over events.\n- Billing, votes, and quotas read from the exact event-derived store; view counts read the approximate serving store.\n- Partition the event log by entity_id so all events for one counter stay ordered.\n- Windows close on a watermark; a late event either updates an open window or emits an explicit correction.\n- A batch job recomputes from the raw log to repair drift, duplicates, and logic bugs.\n- Hot entities get more shards or edge pre-aggregation, and the read path must not loop over shards synchronously.\n- Regional counters can accept local writes and merge later, but a global hard cap needs coordination.\n- Keep the raw events; without them a wrong number can only be guessed at, not repaired.",
+      "sources": [
+        "site:hld/interview-course/questions/counting-at-scale.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Optimisation & trade-offs",
+      "id": "tradeoffs",
+      "sources": [
+        "site:hld/interview-course/questions/counting-at-scale.html"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Decision",
+        "Gain",
+        "Cost / risk"
+      ],
+      "rows": [
+        [
+          "Sharded exact counter",
+          "Scales writes and stays exact",
+          "Reads sum many shards and resizing is awkward"
+        ],
+        [
+          "Single counter row",
+          "Trivial reads and exact semantics",
+          "Serializes all writes on one hot row"
+        ],
+        [
+          "Redis buffer with write-behind",
+          "Very fast increments and fewer database writes",
+          "A crash can lose the last flush window unless the log is replayed"
+        ],
+        [
+          "Stream aggregation",
+          "Fresh windowed results without request-path counting",
+          "Watermarks, late events, and idempotent sinks add complexity"
+        ],
+        [
+          "Batch recomputation",
+          "Authoritative and repairable",
+          "Slow and expensive over long histories"
+        ],
+        [
+          "HyperLogLog",
+          "Cheap, mergeable distinct counts",
+          "Approximate and cannot answer which users were counted"
+        ],
+        [
+          "CRDT counters",
+          "Local writes and convergence across regions",
+          "Metadata per replica and no global hard limit"
+        ],
+        [
+          "Long dedupe window",
+          "Catches late retries and replays",
+          "More storage and operational cost"
+        ]
+      ],
+      "sources": [
+        "site:hld/interview-course/questions/counting-at-scale.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Pre-aggregate at the edge for a few seconds before sending deltas.\n- Pipeline Redis increments and flush them as batched deltas.\n- Compact shards into a base value so the live shard count stays bounded.\n- Cache the displayed total with a short TTL and serve stale on failure.\n- Read rankings from a precomputed table instead of sorting live counts.\n- Filter bots and duplicate events before they reach the counter.\n- Use 64 shards for top counters and 8 to 16 for the long tail.\n- Compress and tier the event log, keeping only the window needed for replay.",
+      "sources": [
+        "site:hld/interview-course/questions/counting-at-scale.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Follow-ups — one-line answers",
+      "id": "followups",
+      "sources": [
+        "site:hld/interview-course/questions/counting-at-scale.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**Why is incrementing a counter hard at scale?** All writers target the same row, so row locks serialize updates; the arithmetic is cheap but the coordination is not.",
+      "sources": [
+        "site:hld/interview-course/questions/counting-at-scale.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**How does a sharded counter work?** The logical counter is split into physical shards, each write increments one shard, and a read sums the shards or a base snapshot plus deltas.",
+      "sources": [
+        "site:hld/interview-course/questions/counting-at-scale.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**How many shards do you use?** Size from peak write rate with headroom, because more shards improve writes but increase read amplification and make resizing harder.",
+      "sources": [
+        "site:hld/interview-course/questions/counting-at-scale.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**Can you just use Redis INCR?** It is fast and atomic, but it is memory-bound, a hot key still lands on one node, and persistence can lose recent increments, so use it in front of a durable log.",
+      "sources": [
+        "site:hld/interview-course/questions/counting-at-scale.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**How do you count unique viewers?** Store distinct IDs per window at small scale, and use one HyperLogLog per window at large scale, merging sketches instead of adding daily counts.",
+      "sources": [
+        "site:hld/interview-course/questions/counting-at-scale.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**How do you handle duplicate events?** Attach a stable event ID, enforce it with a unique constraint or dedupe table at the sink, and size the dedupe window to cover retries and reprocessing.",
+      "sources": [
+        "site:hld/interview-course/questions/counting-at-scale.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**What is a watermark in stream aggregation?** It is the processor's estimate that all events up to a time have arrived, which decides when a window closes and how late events are handled.",
+      "sources": [
+        "site:hld/interview-course/questions/counting-at-scale.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**How do you correct a wrong count?** Recompute from the immutable event log for the affected key and window, then overwrite the serving value; without raw events you can only guess.",
+      "sources": [
+        "site:hld/interview-course/questions/counting-at-scale.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**Why use batch processing if streaming is available?** Batch recomputation is authoritative and repairs drift across long histories, while streaming supplies freshness; many systems run both.",
+      "sources": [
+        "site:hld/interview-course/questions/counting-at-scale.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**How do you count a celebrity post without a hot key?** Pre-aggregate at the edge, split the counter into more shards, cache the displayed total, and keep ranking on a separate pipeline.",
+      "sources": [
+        "site:hld/interview-course/questions/counting-at-scale.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**How do multi-region counters converge?** Use a CRDT such as a G-counter or PN-counter, where each region tracks its own contribution and replicas merge by combining state.",
+      "sources": [
+        "site:hld/interview-course/questions/counting-at-scale.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**When is approximate counting unacceptable?** For billing, quotas, rate limits, and votes, or any number a user can audit against their own actions.",
+      "sources": [
+        "site:hld/interview-course/questions/counting-at-scale.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Traps",
+      "id": "traps",
+      "sources": [
+        "site:hld/interview-course/questions/counting-at-scale.html"
+      ]
+    },
+    {
+      "type": "callout",
+      "variant": "mistake",
+      "title": "Traps",
+      "md": "- Running a live COUNT over a large event table on every page view.\n- Sharding a counter but then reading it with one query per shard on the hot path.\n- Treating Redis as durable when persistence can lose recent increments.\n- Adding daily unique counts to compute a weekly unique count.\n- Assuming exactly-once delivery without making the sink idempotent.\n- Letting a billing or ranking path depend on a stale display cache.",
+      "sources": [
+        "site:hld/interview-course/questions/counting-at-scale.html"
+      ]
+    }
+  ],
+  "questions": [],
+  "revise": {
+    "mustKnow": [
+      "Hot counters are hard because all writers hit one row and row locks serialize updates; fix by sharding the counter (64 shards for top counters, 8-16 for the long tail).",
+      "Sharded counter: each write increments one random/hash shard, a read sums shards or base snapshot plus deltas, cached 5-10 s; more shards help writes but add read amplification.",
+      "Append every event to a partitioned log (partition by entity_id) and treat Redis as a buffer, not the source of truth; the log rebuilds counters after a crash or bug.",
+      "Write-behind: flush aggregated deltas every few seconds; pre-aggregate at the edge and pipeline Redis increments to cut DB writes.",
+      "Scale: 200k events/s average, 500k/s peak, 1M counters with the top 100 taking most traffic; ~100 B events is ~1.7 TB/day, ~50 TB for 30-day hot retention.",
+      "Reads never run COUNT over events: serve a cached snapshot with a freshness timestamp, p99 under ~50 ms.",
+      "Exact counts only for money (billing, votes, quotas, rate limits); view counts can be approximate and lag seconds.",
+      "Idempotency: stable event_id with a unique constraint or dedupe table (24-72 h TTL) so retries never double count.",
+      "Unique counts: one HyperLogLog (~12 KB) per window estimates millions of users within a few percent; merge sketches, never add daily uniques for a weekly count.",
+      "Windows close on a watermark; late events update an open window or emit a correction; a batch job recomputes from raw events to repair drift.",
+      "Multi-region: CRDT G/PN-counters merge local writes, but a global hard cap needs coordination."
+    ],
+    "traps": [
+      "Live COUNT over a large event table on every page view.",
+      "Sharding a counter then reading one query per shard on the hot path.",
+      "Treating Redis as durable.",
+      "Adding daily uniques to get weekly uniques.",
+      "Assuming exactly-once delivery without an idempotent sink.",
+      "Billing or ranking depending on a stale display cache."
+    ],
+    "compare": [
+      {
+        "title": "Counting options",
+        "headers": [
+          "Option",
+          "Gain",
+          "Cost"
+        ],
+        "rows": [
+          [
+            "Sharded exact",
+            "Scales writes, exact",
+            "Read sums, hard resize"
+          ],
+          [
+            "Single row",
+            "Simple reads",
+            "Hot-row serialization"
+          ],
+          [
+            "Redis + write-behind",
+            "Fast",
+            "Lose last flush w/o log"
+          ],
+          [
+            "HyperLogLog",
+            "Cheap distinct",
+            "Approximate"
+          ],
+          [
+            "CRDT counters",
+            "Multi-region writes",
+            "No hard global limit"
+          ]
+        ]
+      }
+    ],
+    "complexity": [
+      {
+        "op": "Event rate",
+        "value": "200k/s avg, 500k/s peak",
+        "note": "1M counters, top 100 hot"
+      },
+      {
+        "op": "Log volume",
+        "value": "~1.7 TB/day",
+        "note": "100 B events; ~50 TB per 30 days"
+      },
+      {
+        "op": "HyperLogLog",
+        "value": "~12 KB",
+        "note": "millions of uniques, few percent error"
+      },
+      {
+        "op": "Read",
+        "value": "p99 under ~50 ms",
+        "note": "from cache or serving table"
+      }
+    ],
+    "topQuestions": [
+      {
+        "q": "How does a sharded counter work?",
+        "a": "Logical counter split into physical shards; each write hits one; read sums shards or base plus deltas."
+      },
+      {
+        "q": "Can you just use Redis INCR?",
+        "a": "Fast and atomic, but memory-bound, hot key on one node, may lose increments; front a durable log."
+      },
+      {
+        "q": "How count unique viewers?",
+        "a": "Exact set at small scale; HyperLogLog per window at large scale, merged by union."
+      },
+      {
+        "q": "Handle duplicates?",
+        "a": "Stable event ID with unique constraint/dedupe table sized to cover retries."
+      },
+      {
+        "q": "Correct a wrong count?",
+        "a": "Recompute from the immutable event log for the key and window, then overwrite serving value."
+      }
+    ],
+    "memoryCue": "Many tills, one tally board: shoppers pay at 64 tills (shards), the manager sums receipts every few seconds onto a cached board, and the receipt roll (event log) can recount everything.",
+    "sheet": [
+      "Shard hot counters (64 top, 8-16 tail); cache the sum 5-10 s.",
+      "Event log is truth, Redis is buffer, write-behind flush.",
+      "Idempotent event_id dedupe; exact for money, approximate for views.",
+      "HyperLogLog ~12 KB; merge sketches, never add daily uniques."
+    ]
+  },
+  "subgroup": "Data, Consistency & IDs"
+}

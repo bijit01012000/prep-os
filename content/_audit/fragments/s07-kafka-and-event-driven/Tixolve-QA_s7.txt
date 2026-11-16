@@ -1,0 +1,31 @@
+7. Kafka & Event-Driven
+Q: What are your topics, producers, and consumers?
+• ticket.created — produced by ticket-service; consumed by notification-service and chat-service.
+• ticket.status-changed — ticket-service → notification-service.
+• document.ingested — knowledge-service → chat-service.
+• chat.escalated — chat-service → ticket-service (creates the human ticket). One consumer group per consuming service.
+Q: How do you handle duplicate messages? Idempotent consumers. Kafka is at-least-once, so I dedupe. Two approaches in the
+codebase: notification-service keeps a processed_events table keyed by eventId — check before processing, record after, in the
+
+
+
+same transaction as the effect. ticket-service's escalation handler uses a business idempotency key instead: it short-circuits if a ticket already
+exists for that conversationId , because "one ticket per conversation" is the natural invariant. Both give effectively-once.
+Q: Business idempotency key vs. a generic dedup table — why choose one? A generic processed_events table is universal but
+adds a row and a lookup per event. When there's a natural unique invariant — one ticket per conversation — using it as the idempotency key
+is cleaner and self-documenting: the dedup is enforced by domain meaning, not bookkeeping. I use the generic table where no such invariant
+exists (notifications).
+Q: How is ordering handled? I key events by aggregate ID (e.g. ticketId/conversationId), so all events for one aggregate land on the same
+partition and are consumed in order. Cross-aggregate ordering isn't guaranteed, which is fine — there's no business rule that requires ticket
+A's events to be ordered relative to ticket B's.
+Q: What about poison messages / a message that always fails? Right now a failing consumer logs and moves on (the
+@KafkaListener catches and logs). The production answer is a dead-letter topic with a retry/backoff policy (Spring Kafka's
+DefaultErrorHandler + DeadLetterPublishingRecoverer ) so a poison message doesn't block the partition. I'll flag that as a
+
+documented next step rather than claiming it's done.
+Q: Why does notification-service expose no inbound REST? To enforce the event-driven boundary. If it had REST endpoints, services
+would call it directly and couple to it. With Kafka as the only input, producers don't know it exists — adding a notification trigger means adding
+a consumer, not discovering and calling an endpoint. It also keeps the service single-purpose: consume events, push notifications.
+Q: Exactly-once — could you get it? True exactly-once needs Kafka transactions (transactional producer + read_process_write with
+consumer offsets committed in the same transaction). I deliberately chose at-least-once + idempotent consumers because it's simpler, more
+robust to consumer restarts, and the standard industry pattern. Exactly-once is the noted upgrade path.

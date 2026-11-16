@@ -1,0 +1,1193 @@
+{
+  "id": "hld.patterns.p-scaling-write-traffic",
+  "subject": "hld",
+  "slug": "p-scaling-write-traffic",
+  "title": "Scaling Write Traffic",
+  "summary": "Writes are harder to scale than reads because every write must be durably stored, applied to indexes, and replayed to replicas — so the fix is to make each write cheaper, write fewer of them, absorb bursts, and eventually spread them across shards.",
+  "group": "HLD Interview Patterns",
+  "order": 1005,
+  "difficulty": "intermediate",
+  "estMinutes": {
+    "learn": 20,
+    "revise": 2
+  },
+  "origin": "source",
+  "tags": [
+    "hld",
+    "patterns",
+    "scaling",
+    "write",
+    "traffic"
+  ],
+  "sources": [
+    {
+      "id": "site:hld/interview-course/patterns/scaling-write-traffic.html",
+      "title": "Scaling Write Traffic — System Design Interviews",
+      "url": "https://bijit01012000.github.io/java-full-course-notes/hld/interview-course/patterns/scaling-write-traffic.html"
+    }
+  ],
+  "related": [],
+  "learn": [
+    {
+      "type": "callout",
+      "variant": "note",
+      "title": "In one line",
+      "md": "Writes are harder to scale than reads because every write must be durably stored, applied to indexes, and replayed to replicas — so the fix is to make each write cheaper, write fewer of them, absorb bursts, and eventually spread them across shards.",
+      "sources": [
+        "site:hld/interview-course/patterns/scaling-write-traffic.html"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Term",
+        "Meaning"
+      ],
+      "rows": [
+        [
+          "Write amplification",
+          "The extra work one logical write causes: the log record, the table update, every index update, and replication."
+        ],
+        [
+          "B-tree",
+          "A storage structure used by databases like PostgreSQL and MySQL that updates pages in place, giving fast reads but scattered writes."
+        ],
+        [
+          "LSM tree",
+          "A log-structured merge tree that appends writes to memory and a log, then flushes sorted files sequentially, favoring write throughput."
+        ],
+        [
+          "Batching",
+          "Grouping many rows or events into one round trip and one commit instead of paying the fixed cost per row."
+        ],
+        [
+          "Consumer lag",
+          "The number of messages produced but not yet processed; a rising value means consumers cannot keep up with producers."
+        ],
+        [
+          "Backpressure",
+          "A bounded buffer or signal that tells producers to slow down or retry later instead of accepting unbounded work."
+        ],
+        [
+          "Sharding",
+          "Partitioning data across multiple databases so each shard stores and writes only part of the dataset."
+        ],
+        [
+          "Shard key",
+          "The value whose hash or range decides which shard owns a record; it controls write spread and query locality."
+        ],
+        [
+          "Consistent hashing",
+          "A ring-based assignment where adding a shard moves only roughly 1/N of keys instead of remapping almost everything."
+        ],
+        [
+          "Idempotency",
+          "Making the same write safe to apply twice, usually with a unique event ID, so at-least-once delivery causes no double effect."
+        ]
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/scaling-write-traffic.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Where this pattern shows up",
+      "id": "s1",
+      "sources": [
+        "site:hld/interview-course/patterns/scaling-write-traffic.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "Some systems generate new data continuously at a very high rate. Every update becomes a write, and the database must keep up with all of it.",
+      "sources": [
+        "site:hld/interview-course/patterns/scaling-write-traffic.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- **Uber**: every active driver's phone sends a location update every few seconds.\n- **WhatsApp**: every message is a new write, adding up to billions of messages per day.\n- **YouTube**: every view increments a count and every like updates a like count.\n- **Ad click tracking**: every click must be recorded because advertisers are billed from it.\n- **Metrics and logging**: thousands of servers emit new data points every few seconds.\n- In all of these, new data keeps arriving and the database has to keep up.\n- The common interview signal is a write rate that exceeds what one well-tuned database can absorb.",
+      "sources": [
+        "site:hld/interview-course/patterns/scaling-write-traffic.html"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Problem",
+        "What gets written"
+      ],
+      "rows": [
+        [
+          "Design Uber",
+          "Every active driver's location every few seconds"
+        ],
+        [
+          "Design WhatsApp",
+          "Every message, billions per day"
+        ],
+        [
+          "Design YouTube",
+          "View counts and like counts on every interaction"
+        ],
+        [
+          "Ad click tracking",
+          "Every click, because advertisers are billed per click"
+        ],
+        [
+          "Metrics or logging",
+          "Data points from thousands of servers every few seconds"
+        ]
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/scaling-write-traffic.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Why writes are harder to scale than reads",
+      "id": "s2",
+      "sources": [
+        "site:hld/interview-course/patterns/scaling-write-traffic.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "Reads had many escape routes: cache results, add replicas, push content to a CDN. Those tools do not reduce the work of storing new data.",
+      "sources": [
+        "site:hld/interview-course/patterns/scaling-write-traffic.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- A cache can serve the same result to many readers, but **every write carries new data** that must be stored.\n- Read replicas do not help: every write still goes to the primary and then must be applied by every replica.\n- Each write does more work than it appears: append to a log on disk, update the table, update **every index**, and sometimes lock rows.\n- That hidden work is **write amplification**, and it grows with every index and every replica.\n- Relational databases handle writes in place, which becomes scattered disk I/O as data grows.\n- A write also has to be durable, so it must survive a crash before you can confirm it.\n- Losing an acknowledged write is a correctness failure, while losing a cache entry is only a performance failure.",
+      "sources": [
+        "site:hld/interview-course/patterns/scaling-write-traffic.html"
+      ]
+    },
+    {
+      "type": "steps",
+      "items": [
+        {
+          "title": "One INSERT"
+        },
+        {
+          "title": "Append to log on disk"
+        },
+        {
+          "title": "Update the table"
+        },
+        {
+          "title": "Update every index"
+        },
+        {
+          "title": "Lock rows if needed"
+        },
+        {
+          "title": "Replicate to replicas"
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/scaling-write-traffic.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Start with the database itself",
+      "id": "s3",
+      "sources": [
+        "site:hld/interview-course/patterns/scaling-write-traffic.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "The first step is to make each write cheaper before spreading writes across more machines.",
+      "sources": [
+        "site:hld/interview-course/patterns/scaling-write-traffic.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Every index on a table must be updated on every insert, so five indexes cost far more per write than one.\n- In a read-heavy system extra indexes are worth it; in a write-heavy system keep only the indexes the queries use.\n- Choose a storage engine that fits the write pattern rather than forcing a B-tree database to absorb append-only volume.\n- Match the data model to the access pattern so common writes touch a single row and a single shard.\n- Avoid unnecessary uniqueness constraints, triggers, and synchronous secondary work in the hot write path.\n- Measure writes per second achievable with your indexes and durability settings before assuming one database is enough.",
+      "sources": [
+        "site:hld/interview-course/patterns/scaling-write-traffic.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 3,
+      "text": "Keep only the indexes you need",
+      "id": "s3",
+      "sources": [
+        "site:hld/interview-course/patterns/scaling-write-traffic.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Audit which indexes are actually used by queries; unused indexes are pure write overhead.\n- Composite indexes multiply the cost of each insert, not just the number of indexes.\n- Removing an index can improve write throughput while degrading a read path, so check both sides.",
+      "sources": [
+        "site:hld/interview-course/patterns/scaling-write-traffic.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 3,
+      "text": "Choose a write-friendly database",
+      "id": "s3",
+      "sources": [
+        "site:hld/interview-course/patterns/scaling-write-traffic.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- **B-tree** databases update pages in place, giving fast point and range reads but scattered writes.\n- **LSM-tree** databases append to memory and a log, then flush sorted files sequentially, which is much faster for high write volume.\n- LSM reads can be slower because a value may live in several files; Bloom filters and compaction reduce that cost.\n- Compaction uses disk and CPU in the background, so it is a real operational cost rather than free throughput.",
+      "sources": [
+        "site:hld/interview-course/patterns/scaling-write-traffic.html"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Aspect",
+        "B-Tree (PostgreSQL, MySQL)",
+        "LSM Tree (Cassandra, ScyllaDB, RocksDB)"
+      ],
+      "rows": [
+        [
+          "Write path",
+          "Updates pages in place, scattered on disk",
+          "Appends to memory and a log, flushes sorted files sequentially"
+        ],
+        [
+          "Read path",
+          "Fast point and range reads",
+          "May check several files to find a value"
+        ],
+        [
+          "Background work",
+          "Little",
+          "Compaction merges files over time"
+        ],
+        [
+          "Good fit",
+          "Mixed workloads, transactions",
+          "High volumes of append-only data"
+        ]
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/scaling-write-traffic.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Batching writes",
+      "id": "s4",
+      "sources": [
+        "site:hld/interview-course/patterns/scaling-write-traffic.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "Each write to a database has a fixed cost: a network round trip, a transaction, and a log write. Batching pays that cost once for many rows.",
+      "sources": [
+        "site:hld/interview-course/patterns/scaling-write-traffic.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Inserting 1,000 rows one at a time pays the fixed cost 1,000 times; one multi-row insert pays it once.\n- A batch buffer flushes on whichever comes first: the batch reaching a **size limit** or a **time limit** passing.\n- The size limit keeps batches efficient under heavy traffic; the time limit stops data sitting in the buffer when traffic is light.\n- Typical tools are a multi-row `INSERT ... VALUES (...), (...)`, PostgreSQL's `COPY`, or a Cassandra batch statement.\n- Batching adds delay because data waits in the buffer before it is written.\n- Buffered data can be lost if the process crashes before the flush, so batching suits metrics and logs more than payments.\n- Batching is also useful on the consumer side, where one database write can represent many queued events.",
+      "sources": [
+        "site:hld/interview-course/patterns/scaling-write-traffic.html"
+      ]
+    },
+    {
+      "type": "steps",
+      "items": [
+        {
+          "title": "Collect events in memory"
+        },
+        {
+          "title": "Flush on size limit or time limit"
+        },
+        {
+          "title": "One round trip, one commit"
+        },
+        {
+          "title": "Repeat"
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/scaling-write-traffic.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Using a queue to absorb writes",
+      "id": "s5",
+      "sources": [
+        "site:hld/interview-course/patterns/scaling-write-traffic.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "Write traffic is rarely steady. A flash sale, a big match, or a viral post can multiply traffic for a short period, and sending all of it straight to the database overloads it.",
+      "sources": [
+        "site:hld/interview-course/patterns/scaling-write-traffic.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Put a message queue such as **Kafka** between the application and the database.\n- The application appends the write to the queue and can respond to the client immediately.\n- A group of **consumers** reads from the queue and writes to the database at a rate it can sustain.\n- During a spike the queue grows, and consumers catch up once traffic falls.\n- Kafka suits this because it appends messages to logs on disk and handles very high write rates.\n- A topic is split into **partitions**, and messages with the same key go to the same partition, preserving per-key order.\n- Multiple independent consumer groups can read the same topic for different purposes without affecting each other.",
+      "sources": [
+        "site:hld/interview-course/patterns/scaling-write-traffic.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 3,
+      "text": "How the buffer works",
+      "id": "s5",
+      "sources": [
+        "site:hld/interview-course/patterns/scaling-write-traffic.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- The producer appends an event and receives an acknowledgement from the broker, not from the database.\n- Consumers pull at their own pace, so a short spike becomes a backlog rather than a database outage.\n- Ordering is preserved only within a partition, which is why the partition key matters.",
+      "sources": [
+        "site:hld/interview-course/patterns/scaling-write-traffic.html"
+      ]
+    },
+    {
+      "type": "steps",
+      "items": [
+        {
+          "title": "Client write"
+        },
+        {
+          "title": "API server appends to queue"
+        },
+        {
+          "title": "Respond immediately"
+        },
+        {
+          "title": "Consumers read at a steady pace"
+        },
+        {
+          "title": "Database"
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/scaling-write-traffic.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 3,
+      "text": "Trade-offs",
+      "id": "s5",
+      "sources": [
+        "site:hld/interview-course/patterns/scaling-write-traffic.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- **Delayed visibility**: the data is not in the database when the client gets a response.\n- **Duplicates**: most queues deliver at least once, so a worker may process the same message twice.\n- Writes should be **idempotent**; a unique event ID lets the database ignore an event it has already stored.\n- **Backlog growth**: a queue absorbs a short spike, but a permanently slow consumer group falls further behind.\n- Watch **consumer lag**; if it keeps rising, add consumers up to the partition count or increase batch size.\n- If that is not enough, apply **backpressure** with a bounded buffer that makes producers slow down or retry later.",
+      "sources": [
+        "site:hld/interview-course/patterns/scaling-write-traffic.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Sharding",
+      "id": "s6",
+      "sources": [
+        "site:hld/interview-course/patterns/scaling-write-traffic.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "Batching and queues reduce and smooth the load, but at some point one database still cannot keep up. Then the data must be split across multiple databases.",
+      "sources": [
+        "site:hld/interview-course/patterns/scaling-write-traffic.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Each database is a **shard** that stores only part of the data and handles only the writes for that part.\n- In the Uber example, location data can be sharded by **driver ID**, with a hash deciding the shard.\n- If one shard handles 50,000 writes per second, 1.25 million writes per second needs at least **25 shards**, and in practice more for growth and spikes.\n- Sharding adds routing, rebalancing, and operational complexity, so use it after cheaper techniques.\n- A write that must update two shards, such as moving money between accounts, needs coordination like a saga or two-phase commit.\n- Model data so the common write touches one shard; cross-shard writes are the exception, not the design.",
+      "sources": [
+        "site:hld/interview-course/patterns/scaling-write-traffic.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 3,
+      "text": "Choosing the shard key",
+      "id": "s6",
+      "sources": [
+        "site:hld/interview-course/patterns/scaling-write-traffic.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- A good shard key spreads writes evenly across all shards.\n- It should also keep data that is read together on the same shard, so most queries touch one shard.\n- Driver ID works because writes spread across millions of drivers and one driver's history stays together.\n- Timestamp ranges send every new write to the newest shard, leaving older shards idle.\n- A random ID spreads writes evenly but scatters related data, so queries fan out to every shard.",
+      "sources": [
+        "site:hld/interview-course/patterns/scaling-write-traffic.html"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Shard key",
+        "Write spread",
+        "Data read together",
+        "Verdict"
+      ],
+      "rows": [
+        [
+          "Driver ID (hashed)",
+          "Even across millions of drivers",
+          "A driver's history is on one shard",
+          "Good"
+        ],
+        [
+          "Timestamp (ranges)",
+          "All new writes hit the newest shard",
+          "Time ranges are easy to scan",
+          "Poor for writes"
+        ],
+        [
+          "Random ID",
+          "Even",
+          "Related data is scattered",
+          "Even, but queries touch every shard"
+        ]
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/scaling-write-traffic.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 3,
+      "text": "Adding shards later",
+      "id": "s6",
+      "sources": [
+        "site:hld/interview-course/patterns/scaling-write-traffic.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- With `hash(key) % N`, changing the number of shards moves almost every key.\n- **Consistent hashing** places shards on a ring and assigns each key to the next shard around it.\n- Adding a shard then moves only the keys in its new range, roughly **1/N** of the data.\n- Resharding still needs a plan for dual reads or writes during the move.",
+      "sources": [
+        "site:hld/interview-course/patterns/scaling-write-traffic.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Hot shards and hot keys",
+      "id": "s7",
+      "sources": [
+        "site:hld/interview-course/patterns/scaling-write-traffic.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "Even with sharding, writes can concentrate on one place. The cause is either a bad shard key or a single record that receives enormous traffic.",
+      "sources": [
+        "site:hld/interview-course/patterns/scaling-write-traffic.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- A hot shard receives most writes while other shards sit idle, so adding shards does not help.\n- Monotonically increasing values such as timestamps or auto-incrementing IDs are poor range shard keys.\n- A single very popular record becomes a bottleneck because updates to one row cannot run in parallel.\n- Sharding spreads data across machines, but it does not split one row.\n- You need a different fix for each case: change the key for skew, split the record for a single hot item.\n- Detect both by tracking per-shard and per-key write rates rather than only overall throughput.",
+      "sources": [
+        "site:hld/interview-course/patterns/scaling-write-traffic.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 3,
+      "text": "A bad shard key",
+      "id": "s7",
+      "sources": [
+        "site:hld/interview-course/patterns/scaling-write-traffic.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Sharding events by timestamp means every new event has the latest timestamp and hits the newest shard.\n- For time-series data, a composite key such as `(device_id, day)` spreads writes by device and keeps each device's data grouped for range scans.\n- Check that the key's distribution matches the actual write pattern, not just the data volume.",
+      "sources": [
+        "site:hld/interview-course/patterns/scaling-write-traffic.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 3,
+      "text": "A single popular record",
+      "id": "s7",
+      "sources": [
+        "site:hld/interview-course/patterns/scaling-write-traffic.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Suppose a celebrity video receives 100,000 likes per second; every like updates the same counter row on one shard.\n- Split the counter into several smaller counters and have each like update one at random.\n- The total is the sum of the counters, which spreads writes across rows that can live on different shards.\n- The read becomes slightly more expensive, but popular counts are usually cached anyway.",
+      "sources": [
+        "site:hld/interview-course/patterns/scaling-write-traffic.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Reducing the number of writes",
+      "id": "s8",
+      "sources": [
+        "site:hld/interview-course/patterns/scaling-write-traffic.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "So far the techniques make writes cheaper and spread them out. Often the best option is to write less data in the first place.",
+      "sources": [
+        "site:hld/interview-course/patterns/scaling-write-traffic.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- **Aggregate before writing**: count views in memory or a stream processor for a few seconds, then write one update such as \"views += 500\" instead of 500 updates.\n- Metrics agents like StatsD collect counters in memory and write one summary per interval.\n- Time-series databases keep recent data at full detail and roll older data into larger buckets.\n- **Overwrite instead of adding rows**: keep only a driver's latest location in Redis, replacing the previous value.\n- Send only a sampled or batched version of history to the permanent database.\n- **Sample** high-volume streams, for example storing one in every ten location pings for trip history.\n- Ask in the interview whether every write truly needs to be stored, or only the latest value.",
+      "sources": [
+        "site:hld/interview-course/patterns/scaling-write-traffic.html"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Technique",
+        "Example",
+        "What you give up"
+      ],
+      "rows": [
+        [
+          "Aggregate",
+          "Write \"views += 500\" every few seconds",
+          "A few seconds of counts if the aggregator crashes"
+        ],
+        [
+          "Overwrite",
+          "Keep only each driver's latest location in Redis",
+          "The full history, unless stored elsewhere"
+        ],
+        [
+          "Sample",
+          "Store one in every ten location pings",
+          "Detail between the stored points"
+        ]
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/scaling-write-traffic.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Deciding which writes can be lost",
+      "id": "s9",
+      "sources": [
+        "site:hld/interview-course/patterns/scaling-write-traffic.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "Many write-scaling techniques are fast because they accept some risk. The design decision is which writes may take that risk.",
+      "sources": [
+        "site:hld/interview-course/patterns/scaling-write-traffic.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Batching in memory can lose buffered data if the server crashes.\n- Aggregating view counts in memory can lose a few seconds of counts.\n- **Write-behind** acknowledges a write after it reaches a fast buffer such as Redis and persists it later, so a buffer failure can lose acknowledged writes.\n- Even a queue has a durability setting: Kafka can wait for several brokers (`acks=all`) or just one (`acks=1`).\n- Writes that must never be lost, such as payments, orders, and chat messages, should be durable and ideally replicated before confirmation.\n- Writes where small loss is acceptable, such as view counts, analytics events, and replaceable location pings, can use faster techniques.\n- State which group each write belongs to in the interview; it determines which techniques are allowed.",
+      "sources": [
+        "site:hld/interview-course/patterns/scaling-write-traffic.html"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Group",
+        "Examples",
+        "Confirm when",
+        "Techniques that fit"
+      ],
+      "rows": [
+        [
+          "Must never be lost",
+          "Payments, orders, chat messages",
+          "The write is durable and replicated",
+          "Replicated database, queue with acks=all, idempotent retries"
+        ],
+        [
+          "Small loss is acceptable",
+          "View counts, analytics events, location pings",
+          "As soon as it is accepted",
+          "In-memory batching, aggregation, overwriting, sampling"
+        ]
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/scaling-write-traffic.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Putting it all together",
+      "id": "s10",
+      "sources": [
+        "site:hld/interview-course/patterns/scaling-write-traffic.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "The Uber location pipeline combines the techniques, with each component solving one specific problem.",
+      "sources": [
+        "site:hld/interview-course/patterns/scaling-write-traffic.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Each driver's phone sends a location update every 4 seconds.\n- An API server appends the update to a Kafka topic partitioned by **driver ID**.\n- One consumer group overwrites each driver's latest location in **Redis**.\n- The matching service reads Redis when it needs nearby drivers.\n- Another consumer group batches updates and writes them to a sharded **Cassandra** cluster for history and analytics.\n- Because both groups read the same topic, each can fall behind or restart without affecting the other.\n- Because Kafka is partitioned by driver ID, each driver's updates are processed in order.",
+      "sources": [
+        "site:hld/interview-course/patterns/scaling-write-traffic.html"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Component",
+        "Problem it solves"
+      ],
+      "rows": [
+        [
+          "Kafka",
+          "Absorbs spikes"
+        ],
+        [
+          "Redis",
+          "Keeps only current state, so 1.25 million updates per second overwrite 5 million entries instead of adding rows"
+        ],
+        [
+          "Batching consumers",
+          "Reduce the number of database writes"
+        ],
+        [
+          "Sharded Cassandra",
+          "Spreads remaining writes across machines with an LSM storage engine"
+        ]
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/scaling-write-traffic.html"
+      ]
+    },
+    {
+      "type": "steps",
+      "items": [
+        {
+          "title": "Driver phones (every 4 s)"
+        },
+        {
+          "title": "API servers"
+        },
+        {
+          "title": "Kafka partitioned by driver ID"
+        },
+        {
+          "title": "Consumers: latest location → Redis"
+        },
+        {
+          "title": "Consumers: history → sharded Cassandra"
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/scaling-write-traffic.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Discussing high write traffic in an interview",
+      "id": "s11",
+      "sources": [
+        "site:hld/interview-course/patterns/scaling-write-traffic.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "Follow a fixed order so every component is tied to a number or requirement established earlier.",
+      "sources": [
+        "site:hld/interview-course/patterns/scaling-write-traffic.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- **Clarify requirements**: peak writes per second, how spiky traffic is, and whether writes can be delayed or lost.\n- **Estimate peak write load** to decide whether one database is enough.\n- **Reduce the number of writes** with aggregation, overwriting, or batching.\n- **Choose a database** that fits the write pattern, such as an LSM-based store for append-only volume.\n- **Add a queue** if traffic is spiky or the client does not need immediate persistence.\n- **Shard the data**, justify the shard key, and describe how you would handle hot keys.\n- **Separate durability classes**: say which writes need strong guarantees and which can trade safety for speed.",
+      "sources": [
+        "site:hld/interview-course/patterns/scaling-write-traffic.html"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Question",
+        "Why it matters"
+      ],
+      "rows": [
+        [
+          "How many writes per second at peak?",
+          "Tells you whether one database is enough"
+        ],
+        [
+          "Is traffic steady or spiky?",
+          "Tells you whether you need a queue for bursts"
+        ],
+        [
+          "Can any writes be delayed or lost?",
+          "Decides whether batching, aggregation, and async writes are allowed"
+        ],
+        [
+          "Does every write need storing, or only the latest value?",
+          "Tells you whether overwriting or aggregation is possible"
+        ],
+        [
+          "How will the data be read?",
+          "Affects the shard key and the database choice"
+        ]
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/scaling-write-traffic.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Key takeaways",
+      "id": "s12",
+      "sources": [
+        "site:hld/interview-course/patterns/scaling-write-traffic.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Writes do not scale like reads: caches and replicas do not reduce the work of storing new data.\n- Make each write cheaper by keeping only necessary indexes and choosing a write-friendly, often LSM-based, database.\n- Reduce the number of writes with batching, aggregation, and overwriting the latest value instead of appending rows.\n- Use a queue to absorb spikes, and make consumers idempotent because messages can be delivered more than once.\n- Use sharding to spread writes, with a key that distributes writes evenly and keeps related data together.\n- Watch for hot spots: avoid increasing values as range shard keys, and split counters for a single popular record.\n- Decide which writes can tolerate delay or loss; that decision unlocks or forbids most of the fast techniques.",
+      "sources": [
+        "site:hld/interview-course/patterns/scaling-write-traffic.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Trade-offs to say out loud",
+      "id": "tradeoffs",
+      "sources": [
+        "site:hld/interview-course/patterns/scaling-write-traffic.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- **Removing indexes** speeds up writes but can make read queries fall back to scans, so the trade depends on the read path.\n- **LSM-tree databases** handle high write throughput but can serve slower reads and spend background CPU and disk on compaction.\n- **Batching** amortizes fixed write cost but adds latency and can lose the buffered batch on a crash.\n- **Queues** absorb spikes and decouple producers but introduce delayed visibility, duplicate delivery, and a new system to operate.\n- **Idempotent consumers** make retries safe but require event IDs and deduplication state that must itself be stored and cleaned up.\n- **Sharding** spreads writes but makes cross-shard queries, transactions, and resharding substantially harder.\n- **Consistent hashing** limits key movement when adding shards but adds ring management and still requires moving data for the new range.\n- **Aggregation and sampling** cut write volume but lose fine-grained detail and can lose recent data if the aggregator fails.\n- **Overwriting current state** is extremely cheap but discards history that analytics or auditing may later need.\n- **Weaker durability settings** increase throughput but can lose acknowledged writes when a broker or node fails.",
+      "sources": [
+        "site:hld/interview-course/patterns/scaling-write-traffic.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Interview questions",
+      "id": "questions",
+      "sources": [
+        "site:hld/interview-course/patterns/scaling-write-traffic.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "1. Why are writes harder to scale than reads?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "Reads can be duplicated: a cache or replica can serve the same result many times. A write carries new data that must be stored durably, applied to the table, applied to every index, and replayed to every replica, so more machines do not remove the work.",
+          "sources": [
+            "site:hld/interview-course/patterns/scaling-write-traffic.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/scaling-write-traffic.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "2. What does one insert actually cost?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "A log write on disk, a table update, updates to every index on that table, row locks where needed, and replication to each replica. That amplification is why write throughput is often much lower than expected.",
+          "sources": [
+            "site:hld/interview-course/patterns/scaling-write-traffic.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/scaling-write-traffic.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "3. How do indexes affect write throughput?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "Every index must be updated on every insert, so a table with five indexes does much more work per write than one with a single index. In a write-heavy system, keep only the indexes the queries actually use.",
+          "sources": [
+            "site:hld/interview-course/patterns/scaling-write-traffic.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/scaling-write-traffic.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "4. B-tree or LSM tree for a write-heavy workload?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "LSM trees append to memory and a log and flush sorted files sequentially, which suits high-volume append-only data. B-trees update pages in place and are better for mixed workloads and transactions. The LSM trade-off is slower reads and background compaction cost.",
+          "sources": [
+            "site:hld/interview-course/patterns/scaling-write-traffic.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/scaling-write-traffic.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "5. When is batching appropriate?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "When a short delay and the risk of losing the buffer are acceptable, such as metrics, logs, and analytics. It is not appropriate for a payment, where the write must be durable before you confirm it to the user.",
+          "sources": [
+            "site:hld/interview-course/patterns/scaling-write-traffic.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/scaling-write-traffic.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "6. How does a queue help with writes?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "It decouples acceptance from persistence. Producers append to the queue and respond quickly, while consumers write to the database at a sustainable rate. During a spike the backlog grows and then drains.",
+          "sources": [
+            "site:hld/interview-course/patterns/scaling-write-traffic.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/scaling-write-traffic.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "7. Why must queue consumers be idempotent?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "Most queues deliver at least once. A worker can write to the database and crash before acknowledging, so the message is delivered again. A unique event ID lets the database ignore the duplicate.",
+          "sources": [
+            "site:hld/interview-course/patterns/scaling-write-traffic.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/scaling-write-traffic.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "8. What do you monitor on a queue-based pipeline?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "Consumer lag, produce and consume rates, partition skew, retry and dead-letter counts, and database write latency. If lag rises monotonically, consumers are slower than producers and the queue is only hiding the problem.",
+          "sources": [
+            "site:hld/interview-course/patterns/scaling-write-traffic.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/scaling-write-traffic.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "9. What is backpressure and when do you need it?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "A bounded buffer that makes producers slow down or retry later instead of accepting work until memory runs out. It is needed when consumers cannot keep up for a sustained period, not just during a short spike.",
+          "sources": [
+            "site:hld/interview-course/patterns/scaling-write-traffic.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/scaling-write-traffic.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "10. How do you choose a shard key?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "It should spread writes evenly and keep data that is read together on the same shard. Driver ID works for location data because it distributes across millions of drivers while keeping one driver's history together. Timestamps are poor because all new writes hit the newest shard.",
+          "sources": [
+            "site:hld/interview-course/patterns/scaling-write-traffic.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/scaling-write-traffic.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "11. What breaks when you add shards later?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "With hash modulo N, almost every key moves when N changes. Consistent hashing limits movement to roughly 1/N of the data, but you still need dual reads or writes and a migration plan during the move.",
+          "sources": [
+            "site:hld/interview-course/patterns/scaling-write-traffic.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/scaling-write-traffic.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "12. How do you handle a single record that gets enormous write traffic?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "Split the record. For a like counter, keep several counters and have each write update one at random, then sum them on read. This trades a slightly more expensive read for parallel writes.",
+          "sources": [
+            "site:hld/interview-course/patterns/scaling-write-traffic.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/scaling-write-traffic.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "13. Which writes can you make asynchronous?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "Only those where a small delay or loss is acceptable, such as view counts, analytics, and replaceable location pings. Payments, orders, and chat messages must be durable and ideally replicated before you confirm them.",
+          "sources": [
+            "site:hld/interview-course/patterns/scaling-write-traffic.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/scaling-write-traffic.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "14. Walk through a high-write architecture end to end.",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "API servers append events to a partitioned log, one consumer group overwrites the latest state in an in-memory store, and another batches events into a sharded LSM database for history. The log absorbs spikes, each consumer group scales independently, and per-key ordering is preserved by the partition key.",
+          "sources": [
+            "site:hld/interview-course/patterns/scaling-write-traffic.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/scaling-write-traffic.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Traps",
+      "id": "traps",
+      "sources": [
+        "site:hld/interview-course/patterns/scaling-write-traffic.html"
+      ]
+    },
+    {
+      "type": "callout",
+      "variant": "mistake",
+      "title": "Traps",
+      "md": "- Trying to fix write throughput by adding read replicas or caches.\n- Keeping many unused indexes on a write-heavy table.\n- Claiming a queue solves sustained overload rather than only smoothing a burst.\n- Building consumers that are not idempotent, then being surprised by duplicates.\n- Choosing a timestamp or auto-increment column as a range shard key.\n- Sharding a single hot counter instead of splitting the counter.\n- Acknowledging a write after placing it in a volatile buffer and calling it durable.\n- Ignoring consumer lag until the backlog is hours deep.",
+      "sources": [
+        "site:hld/interview-course/patterns/scaling-write-traffic.html"
+      ]
+    }
+  ],
+  "questions": [],
+  "revise": {
+    "mustKnow": [
+      "Writes are harder than reads: caches and replicas do not cut the work of storing new data, and each write has amplification (log, table, every index, replication).",
+      "Cheapen each write first: keep only indexes the queries use (each index is updated on every insert) and pick a write-friendly store, e.g. LSM-tree (Cassandra, ScyllaDB, RocksDB) over in-place B-tree.",
+      "LSM trees append to memory and a log and flush sorted files sequentially; the cost is slower reads over several files and background compaction.",
+      "Batch writes to pay the round trip, transaction and log cost once; flush on a size limit or a time limit, whichever comes first, but a crash can lose the buffer.",
+      "Put a queue like Kafka between API and database to absorb spikes; consumers write at a sustainable rate, partition key preserves per-key order, and watch consumer lag.",
+      "Queue consumers must be idempotent (unique event ID) because delivery is at least once; use backpressure with a bounded buffer if lag keeps rising.",
+      "Shard when one DB cannot keep up: 50,000 writes/s per shard means 1.25M writes/s needs at least 25 shards, ideally more for growth.",
+      "Pick a shard key that spreads writes and keeps co-read data together (hashed driver ID); timestamp ranges send all writes to the newest shard, random IDs scatter queries.",
+      "Use consistent hashing so adding a shard moves only about 1/N of keys, versus hash % N which remaps almost everything.",
+      "A single hot record (100,000 likes/s on one counter) is not fixed by sharding; split the counter into several and sum on read.",
+      "Write less: aggregate in memory ('views += 500'), overwrite latest state (driver location in Redis), or sample (one in ten pings).",
+      "Classify writes: payments, orders and chat messages must be durable and replicated (acks=all); view counts, analytics and location pings may use fast lossy techniques."
+    ],
+    "traps": [
+      "Trying to fix write throughput with read replicas or caches.",
+      "Claiming a queue fixes sustained overload; it only smooths a burst while lag grows.",
+      "Non-idempotent consumers causing duplicates.",
+      "Timestamp or auto-increment as a range shard key; sharding a hot counter instead of splitting it.",
+      "Acknowledging a write after a volatile buffer and calling it durable."
+    ],
+    "compare": [
+      {
+        "title": "B-tree vs LSM tree",
+        "headers": [
+          "Aspect",
+          "B-tree (Postgres, MySQL)",
+          "LSM (Cassandra, RocksDB)"
+        ],
+        "rows": [
+          [
+            "Write path",
+            "In-place, scattered",
+            "Append, sequential flush"
+          ],
+          [
+            "Read path",
+            "Fast point/range",
+            "May check several files"
+          ],
+          [
+            "Background",
+            "Little",
+            "Compaction"
+          ],
+          [
+            "Fit",
+            "Mixed, transactions",
+            "High append-only volume"
+          ]
+        ]
+      },
+      {
+        "title": "Shard keys",
+        "headers": [
+          "Key",
+          "Write spread",
+          "Verdict"
+        ],
+        "rows": [
+          [
+            "Driver ID (hashed)",
+            "Even, history together",
+            "Good"
+          ],
+          [
+            "Timestamp range",
+            "All hit newest shard",
+            "Poor"
+          ],
+          [
+            "Random ID",
+            "Even, related data scattered",
+            "Queries touch every shard"
+          ]
+        ]
+      }
+    ],
+    "complexity": [
+      {
+        "op": "Shards needed",
+        "value": "25+",
+        "note": "1.25M writes/s at 50,000 writes/s per shard"
+      },
+      {
+        "op": "Keys moved on adding a shard",
+        "value": "~1/N",
+        "note": "consistent hashing"
+      },
+      {
+        "op": "Driver location rate",
+        "value": "every 4 s",
+        "note": "per phone, 1.25M updates/s into 5M-entry Redis"
+      }
+    ],
+    "topQuestions": [
+      {
+        "q": "Why are writes harder to scale than reads?",
+        "a": "Reads can be served from copies; a write carries new data that must be durably stored, indexed and replicated."
+      },
+      {
+        "q": "B-tree or LSM for heavy writes?",
+        "a": "LSM for append-heavy volume; B-tree for mixed workloads and transactions. LSM costs slower reads and compaction."
+      },
+      {
+        "q": "How does a queue help and what must you add?",
+        "a": "It decouples accept from persist and drains a spike; make consumers idempotent and monitor consumer lag."
+      },
+      {
+        "q": "How do you pick a shard key?",
+        "a": "Even write spread plus related data on one shard; hashed driver ID yes, timestamp no."
+      },
+      {
+        "q": "How do you handle one record with huge write traffic?",
+        "a": "Split it into several counters, update one at random, sum on read."
+      },
+      {
+        "q": "Which writes may be async or lossy?",
+        "a": "View counts, analytics, replaceable location pings; never payments, orders or chat messages."
+      }
+    ],
+    "memoryCue": "Uber pipeline: phone every 4 s -> API -> Kafka (by driver ID) -> consumers: latest to Redis, batched history to sharded Cassandra.",
+    "sheet": [
+      "Order: cheaper writes (fewer indexes, LSM), fewer writes (batch, aggregate, overwrite), queue, shard.",
+      "Queue consumers are idempotent via event ID; watch consumer lag.",
+      "Shard key: even spread plus co-read data; consistent hashing moves ~1/N on adding a shard.",
+      "Hot counter: split into several and sum on read.",
+      "Say which writes may be lost; it unlocks batching and aggregation."
+    ]
+  },
+  "subgroup": "Scaling Under Load"
+}

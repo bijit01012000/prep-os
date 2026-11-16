@@ -1,0 +1,278 @@
+Appendix J · Five Java implementations
+The five coding exercises in Module 27, implemented in Java 17 with only the standard library. The full
+file is code/java/JavaSolutions.java ; the test harness is code/java/TestJavaSolutions.java .
+1 import java.util.*;
+2 import java.util.concurrent.*;
+3 import java.util.function.*;
+4 import java.util.regex.*;
+5 import java.util.stream.*;
+7 /** Tested Java 17+ implementations for the 15 coding exercises. */
+8 public class JavaSolutions {
+J.1 Exercise 0 · Top-k cosine
+public record Hit(int index, double score) {}
+public static List<Hit> topKCosine(double[] query, double[][] vectors, int k) {
+if (k <= 0 || vectors.length == 0) return List.of();
+double qn = norm(query);
+if (qn == 0) throw new IllegalArgumentException("query vector has zero norm");
+record Scored(int i, double s) {}
+PriorityQueue<Scored> heap = new PriorityQueue<>(Comparator.comparingDouble(Scored::s));
+for (int i = 0; i < vectors.length; i++) {
+double denom = qn * norm(vectors[i]);
+double sim = denom == 0 ? 0 : dot(query, vectors[i]) / denom;
+heap.offer(new Scored(i, sim));
+if (heap.size() > k) heap.poll();
+}
+return heap.stream()
+.sorted(Comparator.comparingDouble(Scored::s).reversed())
+.map(x -> new Hit(x.i(), x.s()))
+.toList();
+}
+private static double dot(double[] a, double[] b) {
+double s = 0;
+for (int i = 0; i < Math.min(a.length, b.length); i++) s += a[i] * b[i];
+return s;
+}
+private static double norm(double[] a) {
+double s = 0;
+for (double x : a) s += x * x;
+return Math.sqrt(s);
+}
+J.2 Exercise 1 · Recursive chunker
+public static List<String> chunkText(String text, int maxChars, int overlap) {
+if (maxChars <= 0) throw new IllegalArgumentException("maxChars must be positive");
+if (text == null || text.isBlank()) return List.of();
+int ov = Math.max(0, Math.min(overlap, maxChars / 2));
+List<String> raw = splitBlock(text, maxChars,
+List.of("\n\n", "\n", ". ", " "), 0);
+List<String> out = new ArrayList<>();
+for (int i = 0; i < raw.size(); i++) {
+String c = raw.get(i).strip();
+if (i > 0 && ov > 0) {
+String tail = raw.get(i - 1).substring(Math.max(0, raw.get(i - 1).length() - ov));
+if (!c.startsWith(tail)) c = tail + c;
+
+}
+if (!c.isBlank()) out.add(c);
+}
+return out;
+}
+private static List<String> splitBlock(String block, int max, List<String> seps, int depth) {
+if (block.length() <= max) return List.of(block);
+if (depth >= seps.size()) {
+List<String> hard = new ArrayList<>();
+for (int i = 0; i < block.length(); i += max)
+hard.add(block.substring(i, Math.min(block.length(), i + max)));
+return hard;
+}
+String sep = seps.get(depth);
+List<String> parts = new ArrayList<>(Arrays.asList(block.split(Pattern.quote(sep), -1)));
+List<String> out = new ArrayList<>();
+StringBuilder cur = new StringBuilder();
+for (String part : parts) {
+String candidate = cur.isEmpty() ? part : cur + sep + part;
+if (candidate.length() <= max) {
+cur.setLength(0);
+cur.append(candidate);
+continue;
+}
+if (!cur.isEmpty()) out.add(cur.toString());
+cur.setLength(0);
+if (part.length() > max) {
+out.addAll(splitBlock(part, max, seps, depth + 1));
+} else {
+cur.append(part);
+}
+}
+if (!cur.isEmpty()) out.add(cur.toString());
+return out;
+}
+J.3 Exercise 2 · Hybrid retrieval + RRF
+public record Doc(String id, String text, String tenant, double[] embedding) {}
+public record SearchHit(String id, double score, String text) {}
+private static final Pattern TOKEN = Pattern.compile("[a-z0-9]+(?:[-_./][a-z0-9]+)*");
+private static List<String> tokens(String text) {
+Matcher m = TOKEN.matcher(text.toLowerCase(Locale.ROOT));
+List<String> out = new ArrayList<>();
+while (m.find()) out.add(m.group());
+return out;
+}
+public static Map<String, Double> bm25(String query, List<Doc> docs) {
+List<String> q = tokens(query);
+if (q.isEmpty() || docs.isEmpty()) return Map.of();
+Map<String, List<String>> toks = new HashMap<>();
+for (Doc d : docs) toks.put(d.id(), tokens(d.text()));
+int n = docs.size();
+double avgdl = docs.stream().mapToInt(d -> toks.get(d.id()).size()).average().orElse(1);
+Map<String, Integer> df = new HashMap<>();
+for (List<String> t : toks.values())
+for (String term : new HashSet<>(t)) df.merge(term, 1, Integer::sum);
+Map<String, Double> scores = new HashMap<>();
+for (Doc d : docs) {
+List<String> t = toks.get(d.id());
+Map<String, Integer> tf = new HashMap<>();
+for (String term : t) tf.merge(term, 1, Integer::sum);
+double score = 0;
+
+for (String term : q) {
+Integer f = tf.get(term);
+if (f == null) continue;
+int dfi = df.getOrDefault(term, 0);
+double idf = Math.log(1 + (n - dfi + 0.5) / (dfi + 0.5));
+double denom = f + 1.5 * (1 - 0.75 + 0.75 * t.size() / Math.max(avgdl, 1e-9));
+score += idf * f * 2.5 / denom;
+}
+scores.put(d.id(), score);
+}
+return scores;
+}
+public static Map<String, Double> dense(double[] q, List<Doc> docs) {
+double qn = Math.max(norm(q), 1e-12);
+Map<String, Double> out = new HashMap<>();
+for (Doc d : docs) {
+double dn = Math.max(norm(d.embedding()), 1e-12);
+out.put(d.id(), dot(q, d.embedding()) / (qn * dn));
+}
+return out;
+}
+public static List<SearchHit> hybridSearch(String query, double[] queryVec,
+List<Doc> docs, String tenant,
+int k, int rrfK) {
+List<Doc> scoped = docs.stream().filter(d -> tenant.equals(d.tenant())).toList();
+if (scoped.isEmpty()) return List.of();
+Map<String, Double> bm = bm25(query, scoped);
+Map<String, Double> dn = dense(queryVec, scoped);
+List<Doc> bmRank = scoped.stream().sorted(Comparator.comparingDouble(
+(Doc d) -> bm.getOrDefault(d.id(), 0.0)).reversed()).toList();
+List<Doc> dnRank = scoped.stream().sorted(Comparator.comparingDouble(
+(Doc d) -> dn.getOrDefault(d.id(), 0.0)).reversed()).toList();
+Map<String, Double> fused = new HashMap<>();
+for (List<Doc> ranked : List.of(bmRank, dnRank))
+for (int i = 0; i < ranked.size(); i++)
+fused.merge(ranked.get(i).id(), 1.0 / (rrfK + i + 1.0), Double::sum);
+Map<String, Doc> byId = scoped.stream().collect(Collectors.toMap(Doc::id, d -> d));
+return fused.entrySet().stream()
+.sorted(Map.Entry.<String, Double>comparingByValue().reversed())
+.limit(k)
+.map(e -> new SearchHit(e.getKey(), e.getValue(), byId.get(e.getKey()).text()))
+.toList();
+}
+J.5 Exercise 4 · Structured output + repair
+ 1    public record RepairResult(Map<String, Object> value, int attempts, String error) {}
+ 3    @FunctionalInterface public interface Llm { String call(String prompt); }
+ 4    @FunctionalInterface public interface Validator { void validate(Map<String, Object> data); }
+ 6    public static RepairResult callWithRepair(String prompt, Llm llm, Validator validate,
+ 7                                              int maxAttempts, Consumer<Long> sleeper) {
+ 8        String current = prompt, lastError = null;
+ 9        for (int attempt = 1; attempt <= maxAttempts; attempt++) {
+10            String raw = llm.call(current);
+11            try {
+12                String text = raw.strip().replaceAll("(?is)^```(?:json)?\\s*|\\s*```$", "");
+13                Map<String, Object> data = MiniJson.parseObject(text);
+14                validate.validate(data);
+15                return new RepairResult(data, attempt, null);
+16            } catch (Exception e) {
+17                lastError = e.getClass().getSimpleName() + ": " + e.getMessage();
+18                current = prompt + "\n\nYour previous output was invalid: " + lastError
+19                        + "\nReturn ONLY valid JSON matching the schema.";
+
+20                if (attempt < maxAttempts) sleeper.accept(200L * (1L << (attempt - 1)));
+21            }
+22        }
+23        return new RepairResult(null, maxAttempts, lastError);
+24    }
+26    /** Minimal flat JSON object parser for the exercise (use Jackson in production). */
+27    static final class MiniJson {
+28        private final String s; private int i;
+29        private MiniJson(String s) { this.s = s; }
+30        static Map<String, Object> parseObject(String text) {
+31            MiniJson p = new MiniJson(text); p.ws();
+32            Map<String, Object> m = p.object(); p.ws();
+33            if (p.i != p.s.length()) throw new IllegalArgumentException("trailing content");
+34            return m;
+35        }
+36        private void ws() { while (i < s.length() && Character.isWhitespace(s.charAt(i))) i++; }
+37        private char peek() { if (i >= s.length()) throw new IllegalArgumentException("eof"); return 
+s.charAt(i); }
+38        private void expect(char c) { if (peek() != c) throw new IllegalArgumentException("expected 
+" + c); i++; }
+39        private Map<String, Object> object() {
+40            expect('{'); Map<String, Object> m = new LinkedHashMap<>(); ws();
+41            if (peek() == '}') { i++; return m; }
+42            while (true) {
+43                ws(); String k = str(); ws(); expect(':'); ws(); m.put(k, value()); ws();
+44                if (peek() == ',') { i++; continue; }
+45                expect('}'); return m;
+46            }
+47        }
+48        private Object value() {
+49            char c = peek();
+50            if (c == '"') return str();
+51            if (c == 't') { i += 4; return true; }
+52            if (c == 'f') { i += 5; return false; }
+53            if (c == 'n') { i += 4; return null; }
+54            int start = i;
+55            while (i < s.length() && "-+.eE0123456789".indexOf(s.charAt(i)) >= 0) i++;
+56            String num = s.substring(start, i);
+57            if (num.contains(".") || num.contains("e") || num.contains("E"))
+58                return Double.parseDouble(num);
+59            return Long.parseLong(num);
+60        }
+61        private String str() {
+62            expect('"'); StringBuilder b = new StringBuilder();
+63            while (i < s.length()) {
+64                char c = s.charAt(i++);
+65                if (c == '"') return b.toString();
+66                if (c == '\\') {
+67                    char e = s.charAt(i++);
+68                    b.append(switch (e) {
+69                        case 'n' -> '\n'; case 't' -> '\t'; case 'r' -> '\r';
+70                        case '"' -> '"'; case '\\' -> '\\'; default -> e;
+71                    });
+72                } else b.append(c);
+73            }
+74            throw new IllegalArgumentException("unterminated string");
+75        }
+76    }
+J.6 Exercise 5 · Guarded agent loop
+ 1    public record Tool(String name, Function<Map<String, Object>, Object> fn, boolean sideEffect) {}
+ 2    public record Decision(String action, String tool, Map<String, Object> args, String answer) {}
+ 3    public record AgentResult(String status, String answer, int steps, double cost, String error) {}
+ 4    @FunctionalInterface public interface AgentLlm { Decision decide(List<String> state); }
+
+ 6    public static AgentResult runAgent(String goal, AgentLlm llm, Map<String, Tool> tools,
+ 7                                       int maxSteps, double maxCost, double costPerStep,
+ 8                                       BiPredicate<String, Map<String, Object>> approve) {
+ 9        List<String> state = new ArrayList<>(); state.add("user: " + goal);
+10        Map<String, Integer> seen = new HashMap<>();
+11        double cost = 0;
+12        for (int step = 1; step <= maxSteps; step++) {
+13            if (cost + costPerStep > maxCost)
+14                return new AgentResult("budget_exceeded", null, step - 1, cost, null);
+15            Decision d = llm.decide(state);
+16            cost += costPerStep;
+17            if ("final".equals(d.action()))
+18                return new AgentResult("ok", d.answer(), step, cost, null);
+19            if (!"tool".equals(d.action()))
+20                return new AgentResult("bad_action", null, step, cost, "unknown action");
+21            Tool tool = tools.get(d.tool());
+22            if (tool == null) { state.add("tool: unknown " + d.tool()); continue; }
+23            String key = d.tool() + "|" + new TreeMap<>(d.args());
+24            seen.merge(key, 1, Integer::sum);
+25            if (seen.get(key) >= 3)
+26                return new AgentResult("loop_detected", null, step, cost, "repeated call");
+27            if (tool.sideEffect() && !approve.test(d.tool(), d.args())) {
+28                state.add("tool: " + d.tool() + " not approved"); continue;
+29            }
+30            try {
+31                Object observation = tool.fn().apply(d.args());
+32                String text = String.valueOf(observation);
+33                state.add("tool: " + text.substring(0, Math.min(2000, text.length())));
+34            } catch (Exception e) {
+35                state.add("tool: " + d.tool() + " failed: " + e.getMessage());
+36            }
+37        }
+38        return new AgentResult("max_steps", null, maxSteps, cost, null);
+39    }
+COMPILE AND TEST
+cd code/java && javac --release 17 JavaSolutions.java TestJavaSolutions.java && java -ea
+TestJavaSolutions

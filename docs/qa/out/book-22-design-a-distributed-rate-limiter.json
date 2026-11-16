@@ -1,0 +1,128 @@
+{
+ "mustKnow": [
+  "Requirements: server-side limits per API key or user (IP if anonymous), per plan and endpoint (free 100/min on /search); hard limit, small inaccuracy OK; under 5 ms p99; limiter outage must not kill the API.",
+  "Scale: 1M requests/s across 100 gateway instances and 50M clients; per-client state ~64 B, so 50M x 2 rules x 64 B = ~6.4 GB; at ~100K ops per shard that is ~10-20 Redis shards.",
+  "Run it at the API gateway as an in-process library, before any backend work; services may also limit their own expensive dependencies.",
+  "Pick token bucket (tokens + timestamp, O(1), bursts up to capacity); fixed window allows 2x boundary bursts; sliding log is exact but O(limit) memory; sliding window counter (2 counters, ~99%) is the alternative.",
+  "Token bucket logic: tokens = min(capacity, tokens + (now - ts) x rate); if tokens >= 1 decrement and allow; write back tokens+now with PEXPIRE.",
+  "Atomicity: many gateways doing read-modify-write race (both see 1 token, both allow), so run refill+check+decrement as one Lua script (EVALSHA) on the client's Redis shard; use Redis TIME to avoid clock skew.",
+  "Key rl:{clientId}:{endpointClass} with hash tags to keep a client on one Redis Cluster slot; TTL ~ time to refill fully; rules in SQL with a local cache refreshed every 30 s.",
+  "Per-gateway in-memory counters fail because the LB spreads a client over 100 gateways (up to 100x its limit); keep them only as fallback and pre-filter.",
+  "Contract: allow(clientId, endpointClass) returns allowed/remaining/resetAt; send X-RateLimit-Limit/Remaining/Reset headers, deny with 429 + Retry-After.",
+  "Latency at extreme QPS: one Redis round trip (~0.3-1 ms), pipelining and pooling, local token leasing (batch ~10% of a client's limit), and a local pre-filter that denies for a second when far over limit.",
+  "Redis failure: fail-open with a local approximate limiter for most read APIs; fail-closed for OTP/SMS, password attempts, payment creation; replicas with failover, lost counters acceptable.",
+  "Multi-region: per-region buckets (limit divided or full per region) is simplest; truly global needs async count replication (approximate) or a home region per client."
+ ],
+ "traps": [
+  "Counting in each gateway's memory so a client gets up to 100x the limit.",
+  "Non-atomic read-modify-write across gateways.",
+  "Fixed window letting 2x bursts at the boundary.",
+  "Failing closed on everything (outage takes API down) or open on OTP/payment endpoints.",
+  "Trusting gateway clocks instead of Redis TIME."
+ ],
+ "compare": [
+  {
+   "title": "Algorithms",
+   "headers": [
+    "Algorithm",
+    "State",
+    "Accuracy",
+    "Verdict"
+   ],
+   "rows": [
+    [
+     "Fixed window",
+     "1 counter",
+     "Low, 2x burst",
+     "Too coarse"
+    ],
+    [
+     "Sliding log",
+     "All timestamps",
+     "Exact",
+     "Only small limits"
+    ],
+    [
+     "Sliding window counter",
+     "2 counters",
+     "~99%",
+     "Good alt"
+    ],
+    [
+     "Token bucket",
+     "tokens + ts",
+     "Exact avg",
+     "Choice"
+    ]
+   ]
+  },
+  {
+   "title": "Redis failure",
+   "headers": [
+    "Mode",
+    "Use for"
+   ],
+   "rows": [
+    [
+     "Fail-open + local limiter",
+     "Most read APIs"
+    ],
+    [
+     "Fail-closed",
+     "OTP/SMS, passwords, payments"
+    ]
+   ]
+  }
+ ],
+ "complexity": [
+  {
+   "op": "Checks",
+   "value": "1M/s",
+   "note": "100 gateways, 50M clients"
+  },
+  {
+   "op": "Memory",
+   "value": "~6.4 GB",
+   "note": "50M x 2 rules x 64 B"
+  },
+  {
+   "op": "Redis shards",
+   "value": "~10-20",
+   "note": "~100K ops/s per shard"
+  },
+  {
+   "op": "Latency",
+   "value": "< 5 ms p99",
+   "note": "one ~0.3-1 ms Redis round trip"
+  }
+ ],
+ "topQuestions": [
+  {
+   "q": "Why not gateway-local counters?",
+   "a": "LB spreads a client over 100 gateways so each sees a fraction; sticky routing creates hotspots; use a shared store."
+  },
+  {
+   "q": "Implement a sliding window?",
+   "a": "Two counters: current + previous x (1 - elapsed fraction); or a sorted set of timestamps in Lua for small exact limits."
+  },
+  {
+   "q": "Customer limited below quota - debug?",
+   "a": "Check matched rule, per-region buckets, Redis failover resets, local leasing inaccuracy; log remaining tokens on denials."
+  },
+  {
+   "q": "Redis fails?",
+   "a": "Fail open with local limiter, except sensitive endpoints which fail closed."
+  },
+  {
+   "q": "Very high QPS?",
+   "a": "Local token leasing in batches plus local pre-filter for abusers."
+  }
+ ],
+ "memoryCue": "Identify -> match rule -> one atomic Lua bucket in Redis -> pass or 429; Redis down -> open, except OTP.",
+ "sheet": [
+  "Token bucket per client+endpoint in sharded Redis; one atomic Lua script (refill, check, decrement).",
+  "1M rps, ~6.4 GB, ~10-20 shards, < 5 ms p99.",
+  "429 + Retry-After + X-RateLimit-* headers.",
+  "Fail-open by default, fail-closed for OTP/payments; per-region buckets."
+ ]
+}

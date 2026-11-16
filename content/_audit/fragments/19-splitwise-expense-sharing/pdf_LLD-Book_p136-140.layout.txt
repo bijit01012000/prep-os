@@ -1,0 +1,277 @@
+CHAPTER 19        P0                                                                                            P R OBL E M S · 45 M IN
+
+
+
+Splitwise (expense sharing)
+  Signature moves: split types as strategies with validation, money in paise with fair remainder handling, a pairwise
+  ledger, and greedy debt simplification.
+
+
+1. Clarify
+Ask                                Assume
+
+Split types?                       EQUAL, EXACT, PERCENT; more later
+
+Rounding?                          Paise; remainder paise go to the first participants
+
+Show balances?                     Who owes whom, per pair; per-user net
+
+Simplify debts?                    Yes: minimise number of transfers
+
+Groups, settle-up, currency?       Groups = a list of users; settle-up = a negative expense; single currency
+
+
+
+2. Entities and patterns
+Class                                                 Responsibility                                                     Pattern
+
+SplitStrategy ( Equal , Exact , Percent )             Turn total + inputs into per-user shares; validate                 Strategy
+
+ExpenseManager                                        Record expenses, keep ledger, report balances, simplify            Service
+
+Transfer                                              from pays to an amount                                             record
+
+
+
+
+                                                  ExpenseManager
+
+                                + addExpense(paidBy, total, users, values, strategy)
+                                + owes(from, to): long
+                                + simplify(): List
+
+
+
+
+                                                         «interface»
+                                                     SplitStrategy
+
+                                            + shares(total, users, values): Map
+
+
+
+
+                           EqualSplit                   ExactSplit                        PercentSplit
+
+
+                                              Each split type validates its own inputs.
+3. Code
+ Splitwise.java   lld.problems.splitwise
+
+
+ import java.util.ArrayList;
+ import java.util.HashMap;
+ import java.util.LinkedHashMap;
+ import java.util.List;
+ import java.util.Map;
+ import java.util.PriorityQueue;
+
+ record Transfer(String from, String to, long amount) {}
+
+ interface SplitStrategy {
+     Map<String, Long> shares(long total, List<String> users, List<Long> values);
+ }
+
+ class EqualSplit implements SplitStrategy {
+     public Map<String, Long> shares(long total, List<String> users, List<Long> ignored) {
+         Map<String, Long> out = new LinkedHashMap<>();
+         long base = total / users.size(), remainder = total % users.size();
+         for (int i = 0; i < users.size(); i++) out.put(users.get(i), base + (i < remainder ? 1 : 0));
+         return out;
+     }
+ }
+
+ class ExactSplit implements SplitStrategy {
+     public Map<String, Long> shares(long total, List<String> users, List<Long> amounts) {
+         if (amounts.size() != users.size()) throw new IllegalArgumentException("one amount per user");
+         if (amounts.stream().mapToLong(Long::longValue).sum() != total) {
+             throw new IllegalArgumentException("exact amounts must add up to " + total);
+         }
+         Map<String, Long> out = new LinkedHashMap<>();
+         for (int i = 0; i < users.size(); i++) out.put(users.get(i), amounts.get(i));
+         return out;
+     }
+ }
+
+ class PercentSplit implements SplitStrategy {
+     public Map<String, Long> shares(long total, List<String> users, List<Long> percents) {
+         if (percents.size() != users.size() || percents.stream().mapToLong(Long::longValue).sum() != 100) {
+             throw new IllegalArgumentException("percentages must be one per user and add up to 100");
+         }
+         Map<String, Long> out = new LinkedHashMap<>();
+         long assigned = 0;
+         for (int i = 0; i < users.size(); i++) {
+             long share = total * percents.get(i) / 100;
+             out.put(users.get(i), share);
+             assigned += share;
+         }
+         out.merge(users.get(0), total - assigned, Long::sum);      // rounding remainder to the first user
+         return out;
+     }
+ }
+
+ class ExpenseManager {
+     private final Map<String, Map<String, Long>> owes = new HashMap<>();   // owes[a][b] = a owes b
+
+     synchronized void addExpense(String paidBy, long total, List<String> users, List<Long> values,
+                                  SplitStrategy strategy) {
+         if (total <= 0) throw new IllegalArgumentException("amount must be positive");
+         strategy.shares(total, users, values).forEach((user, share) -> {
+             if (!user.equals(paidBy)) record(user, paidBy, share);
+         });
+     }
+
+     private void record(String debtor, String creditor, long amount) {
+         long reverse = get(creditor, debtor);                     // net against any opposite debt
+         if (reverse >= amount) {
+             put(creditor, debtor, reverse - amount);
+         } else {
+             put(creditor, debtor, 0);
+             put(debtor, creditor, get(debtor, creditor) + amount - reverse);
+         }
+     }
+
+     synchronized long owes(String from, String to) { return get(from, to); }
+
+     synchronized Map<String, Long> netBalances() {               // + is owed money, - owes money
+         Map<String, Long> net = new HashMap<>();
+         owes.forEach((debtor, row) -> row.forEach((creditor, amount) -> {
+              net.merge(debtor, -amount, Long::sum);
+              net.merge(creditor, amount, Long::sum);
+         }));
+         return net;
+     }
+
+     synchronized List<Transfer> simplify() {                       // greedy: biggest debtor pays biggest
+ creditor
+          PriorityQueue<Map.Entry<String, Long>> creditors = new PriorityQueue<>((a, b) -> Long.compare(b.getVal
+ ue(), a.getValue()));
+          PriorityQueue<Map.Entry<String, Long>> debtors = new PriorityQueue<>((a, b) -> Long.compare(a.getValue(
+ ), b.getValue()));
+          netBalances().entrySet().forEach(e -> {
+              if (e.getValue() > 0) creditors.add(Map.entry(e.getKey(), e.getValue()));
+              if (e.getValue() < 0) debtors.add(Map.entry(e.getKey(), e.getValue()));
+          });
+          List<Transfer> transfers = new ArrayList<>();
+          while (!creditors.isEmpty() && !debtors.isEmpty()) {
+              var credit = creditors.poll();
+              var debt = debtors.poll();
+              long amount = Math.min(credit.getValue(), -debt.getValue());
+              transfers.add(new Transfer(debt.getKey(), credit.getKey(), amount));
+              if (credit.getValue() > amount) creditors.add(Map.entry(credit.getKey(), credit.getValue() -
+ amount));
+              if (-debt.getValue() > amount) debtors.add(Map.entry(debt.getKey(), debt.getValue() + amount));
+          }
+          return transfers;
+     }
+
+     private long get(String a, String b) { return owes.getOrDefault(a, Map.of()).getOrDefault(b, 0L); }
+     private void put(String a, String b, long v) { owes.computeIfAbsent(a, k -> new HashMap<>()).put(b, v); }
+ }
+
+
+
+
+4. Tests
+ SplitwiseTest.java   lld.problems.splitwise                                                               J UNIT 5
+
+
+ import static org.junit.jupiter.api.Assertions.*;
+
+ import java.util.List;
+ import org.junit.jupiter.api.Test;
+
+ class SplitwiseTest {
+     @Test
+     void equalSplitGivesRemainderPaiseToFirstUsers() {
+         assertEquals(List.of(34L, 33L, 33L),
+                 List.copyOf(new EqualSplit().shares(100, List.of("a", "b", "c"), List.of()).values()));
+     }
+
+     @Test
+     void oppositeDebtsNetOff() {
+         ExpenseManager m = new ExpenseManager();
+         m.addExpense("A", 300, List.of("A", "B", "C"), List.of(), new EqualSplit());           // B,C owe A 100
+         m.addExpense("B", 300, List.of("A", "B"), List.of(250L, 50L), new ExactSplit());        // A owes B 250
+         assertEquals(150, m.owes("A", "B"));
+                  assertEquals(0, m.owes("B", "A"));
+                  assertEquals(100, m.owes("C", "A"));
+          }
+
+          @Test
+          void simplifyMinimisesTransfers() {
+              ExpenseManager m = new ExpenseManager();
+              m.addExpense("A", 100, List.of("B"), List.of(), new EqualSplit());                    // B owes A 100
+              m.addExpense("B", 100, List.of("C"), List.of(), new EqualSplit());                    // C owes B 100
+              assertEquals(List.of(new Transfer("C", "A", 100)), m.simplify());                     // B is a pass-through
+          }
+
+          @Test
+          void invalidSplitsAreRejected() {
+              ExpenseManager m = new ExpenseManager();
+              assertThrows(IllegalArgumentException.class,
+                      () -> m.addExpense("A", 100, List.of("A", "B"), List.of(60L, 30L), new ExactSplit()));
+              assertThrows(IllegalArgumentException.class,
+                      () -> m.addExpense("A", 100, List.of("A", "B"), List.of(60L, 30L), new PercentSplit()));
+          }
+ }
+
+
+
+
+5. Edge cases
+ • Shares that do not add up → rejected by the strategy before any balance changes.
+ • Rounding: integers in paise; remainder distributed deterministically.
+ • Payer included or not in participants → both work.
+ • Concurrency: one synchronized manager per group; scale by locking per group.
+
+
+6. Follow-ups
+
+  Q19.1        Add a SHARES split (“A:2, B:1, C:1”).
+     P0       · IN TE R M E DIATE
+
+
+  W H AT ' S G O I N G O N     The extension test for Splitwise: adding a split type should be one new class.
+
+  MODEL ANSWER
+
+  A new SharesSplit strategy computes total × weight / sumOfWeights with the same remainder handling as
+     PercentSplit . Nothing else changes — ExpenseManager depends on the interface. A Map<SplitType,
+  SplitStrategy> registry maps the API’s split type to the strategy.
+
+
+  T R I C K TO R E M E M B E R      New split type = new SplitStrategy. Nothing else changes.
+
+
+
+  Q19.2        How does debt simplification work? Is it optimal?
+     P0       · A DVA N CE D
+
+
+  W H AT ' S G O I N G O N     An algorithm question inside LLD: they want the greedy approach and to know it isn’t always the
+  theoretical minimum.
+
+  MODEL ANSWER
+
+  Compute each user’s net balance (owed minus owing). Repeatedly match the largest creditor with the largest
+  debtor, transfer the smaller of the two amounts, and re-queue the remainder. This needs at most n−1 transfers.
+  Finding the true minimum number of transfers is NP-hard (it is a subset-partition problem), so greedy is the
+  standard, explainable answer.
+
+  T R I C K TO R E M E M B E R      Net everyone, then biggest debtor pays biggest creditor. At most n−1 transfers; true minimum is NP-
+  hard.
+Q19.3    How would you support groups, expense edits and an activity feed?
+ P1    · A DVA N CE D
+
+
+W H AT ' S G O I N G O N   Tests whether your design can grow: groups, editable history, and a feed of activity.
+
+MODEL ANSWER
+
+ Group holds members and its own ExpenseManager (balances are per group). Store Expense entities (id, payer,
+shares) in a repository; editing = reverse the old expense’s ledger entries and apply the new ones. Each change
+publishes an event (Observer) consumed by the activity feed and notifications.
+
+T R I C K TO R E M E M B E R   Group owns its ledger; edit = reverse + reapply; feed = Observer.
+

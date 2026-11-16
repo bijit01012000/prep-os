@@ -1,0 +1,283 @@
+CHAPTER 17     P0                                                                                                      P R OBL E M S · 40 M IN
+
+
+
+Vending Machine
+  The State pattern problem. Signature moves: one class per state, the machine delegating every action, refunds on
+  cancel, greedy change.
+
+
+1. Clarify
+Ask                     Assume
+
+Payment?                Coins/notes of fixed denominations; one product per transaction
+
+Change?                 Returned greedily; assume enough coins (follow-up: limited coins)
+
+Cancel?                 Refunds everything inserted
+
+Admin?                  Restock products (method), no UI
+
+Concurrency?            One customer at a time: machine methods synchronized
+
+
+
+2. Entities and patterns
+Class                                                   Responsibility                                                        Pattern
+
+Coin                                                    Denominations                                                         enum
+
+Product , Dispense                                      Values                                                                records
+
+Inventory                                               Stock per product code                                                —
+
+VendingState ( Idle , HasMoney )                        Behaviour per state                                                   State
+
+VendingMachine                                          Context: balance, inventory, current state                            Facade
+
+
+
+                                                                                                         insert coin
+
+
+
+                                                                   insert coin
+                                                           select (dispense + change)
+                                       Idle                                                          HasMoney
+                                                                 cancel (refund)
+
+
+                                 Selecting a product returns to Idle after dispensing; cancel refunds.
+
+
+
+
+3. Code
+  VendingMachine.java   lld.problems.vending
+
+
+  import java.util.ArrayList;
+  import java.util.HashMap;
+  import java.util.List;
+  import java.util.Map;
+
+  enum Coin {
+      ONE(1), TWO(2), FIVE(5), TEN(10), TWENTY(20);
+      final int value;
+      Coin(int value) { this.value = value; }
+  }
+
+  record Product(String code, String name, int price) {}
+record Dispense(Product product, List<Coin> change) {}
+
+class Inventory {
+    private final Map<String, Product> products = new HashMap<>();
+    private final Map<String, Integer> stock = new HashMap<>();
+
+    void restock(Product product, int count) {
+        products.put(product.code(), product);
+        stock.merge(product.code(), count, Integer::sum);
+    }
+
+    Product get(String code) {
+        Product product = products.get(code);
+        if (product == null) throw new IllegalArgumentException("unknown product " + code);
+        return product;
+    }
+
+    boolean inStock(String code) { return stock.getOrDefault(code, 0) > 0; }
+    void takeOne(String code) { stock.merge(code, -1, Integer::sum); }
+}
+
+interface VendingState {
+    VendingState insert(VendingMachine machine, Coin coin);
+    VendingState select(VendingMachine machine, String code);
+    VendingState cancel(VendingMachine machine);
+    String name();
+}
+
+class IdleState implements VendingState {
+    public VendingState insert(VendingMachine m, Coin coin) { m.addToBalance(coin); return VendingMachine.HAS_
+MONEY; }
+    public VendingState select(VendingMachine m, String code) { throw new IllegalStateException("insert money
+first"); }
+    public VendingState cancel(VendingMachine m) { return this; }
+    public String name() { return "IDLE"; }
+}
+
+class HasMoneyState implements VendingState {
+    public VendingState insert(VendingMachine m, Coin coin) { m.addToBalance(coin); return this; }
+
+    public VendingState select(VendingMachine m, String code) {
+        Product product = m.inventory().get(code);
+        if (!m.inventory().inStock(code)) throw new IllegalStateException(product.name() + " is sold out");
+        if (m.balance() < product.price()) {
+            throw new IllegalStateException("insert " + (product.price() - m.balance()) + " more");
+        }
+        m.inventory().takeOne(code);
+        m.complete(new Dispense(product, VendingMachine.change(m.balance() - product.price())));
+        return VendingMachine.IDLE;
+    }
+
+    public VendingState cancel(VendingMachine m) {
+        m.complete(new Dispense(null, VendingMachine.change(m.balance())));
+        return VendingMachine.IDLE;
+    }
+
+    public String name() { return "HAS_MONEY"; }
+}
+
+class VendingMachine {
+    static final VendingState IDLE = new IdleState();                // states are stateless: share one each
+    static final VendingState HAS_MONEY = new HasMoneyState();
+
+    private final Inventory inventory = new Inventory();
+    private VendingState state = IDLE;
+    private int balance;
+    private Dispense lastOutput;
+
+    synchronized void insert(Coin coin) { state = state.insert(this, coin); }
+     synchronized Dispense select(String code) {
+         state = state.select(this, code);                          // throws: state and balance unchanged
+         return lastOutput;
+     }
+
+     synchronized List<Coin> cancel() {
+         lastOutput = new Dispense(null, List.of());
+         state = state.cancel(this);
+         return lastOutput.change();
+     }
+
+     synchronized String state() { return state.name(); }
+     synchronized int balance() { return balance; }
+     Inventory inventory() { return inventory; }
+
+     void addToBalance(Coin coin) { balance += coin.value; }
+     void complete(Dispense output) { lastOutput = output; balance = 0; }
+
+     static List<Coin> change(int amount) {                         // greedy, largest coin first
+         List<Coin> coins = new ArrayList<>();
+         Coin[] all = Coin.values();
+         for (int i = all.length - 1; i >= 0; i--) {
+             while (amount >= all[i].value) { coins.add(all[i]); amount -= all[i].value; }
+         }
+         return coins;
+     }
+ }
+
+
+
+
+4. Tests
+ VendingMachineTest.java   lld.problems.vending                                                              J UNIT 5
+
+
+ import static org.junit.jupiter.api.Assertions.*;
+
+ import java.util.List;
+ import org.junit.jupiter.api.BeforeEach;
+ import org.junit.jupiter.api.Test;
+
+ class VendingMachineTest {
+     private VendingMachine machine;
+
+     @BeforeEach
+     void setUp() {
+         machine = new VendingMachine();
+         machine.inventory().restock(new Product("A1", "Cola", 25), 1);
+     }
+
+     @Test
+     void dispensesWithChange() {
+         machine.insert(Coin.TWENTY);
+         machine.insert(Coin.TEN);
+         Dispense out = machine.select("A1");
+         assertEquals("Cola", out.product().name());
+         assertEquals(List.of(Coin.FIVE), out.change());
+         assertEquals("IDLE", machine.state());
+     }
+
+     @Test
+     void insufficientMoneyKeepsBalanceAndState() {
+         machine.insert(Coin.TEN);
+         assertThrows(IllegalStateException.class, () -> machine.select("A1"));
+         assertEquals(10, machine.balance());
+         assertEquals("HAS_MONEY", machine.state());
+     }
+
+     @Test
+          void cancelRefundsAndSoldOutIsRejected() {
+              machine.insert(Coin.TWENTY);
+              machine.insert(Coin.FIVE);
+              assertEquals(List.of(Coin.TWENTY, Coin.FIVE), machine.cancel());
+              machine.insert(Coin.TWENTY);
+              machine.insert(Coin.FIVE);
+              machine.select("A1");
+              machine.insert(Coin.TWENTY);
+              machine.insert(Coin.FIVE);
+              assertThrows(IllegalStateException.class, () -> machine.select("A1"));
+          }
+
+          @Test
+          void selectingBeforePayingIsRejected() {
+              assertThrows(IllegalStateException.class, () -> machine.select("A1"));
+          }
+ }
+
+
+
+
+5. Edge cases
+ • Sold out / unknown code / insufficient money → exception; balance and state unchanged (validate before
+     mutating).
+ • Cancel in Idle → nothing to refund.
+ • Greedy change is optimal for canonical coin systems (1, 2, 5, 10, 20); for arbitrary denominations use DP.
+
+
+6. Follow-ups
+
+  Q17.1    Why State pattern here instead of if/else on a status field?
+     P0    · IN TE R M E DIATE
+
+
+  W H AT ' S G O I N G O N   They want to know you understand the problem State solves, not just that you used it.
+
+  MODEL ANSWER
+
+  Every operation (insert, select, cancel) behaves differently per state. With a status field each method grows an if/
+  else ladder, and adding a state (e.g. Dispensing , OutOfService ) edits all of them. With State classes, rules for
+  one state live in one class and the machine just delegates; a new state is a new class.
+
+  T R I C K TO R E M E M B E R   if/else in every method vs one class per mode. New state = new class.
+
+
+
+  Q17.2     The machine has a limited number of each coin. How does change-making change?
+     P1   · A DVA N CE D
+
+
+  W H AT ' S G O I N G O N   A correctness follow-up: what if greedy change-making can’t succeed? Shows whether you plan
+  before committing.
+
+  MODEL ANSWER
+
+  Keep a coin inventory ( EnumMap<Coin, Integer> ). Before dispensing, compute change from available coins —
+  greedy with counts, or DP when greedy fails. If exact change is impossible, reject the sale with “exact change
+  only” and stay in HasMoney; on success decrement coin counts and add inserted coins. Planning before
+  committing keeps the machine consistent.
+
+  T R I C K TO R E M E M B E R   Plan change first, then commit. Can’t make change → refuse the sale.
+Q17.3     Add card/UPI payment and an OutOfService state.
+ P1     · A DVA N CE D
+
+
+W H AT ' S G O I N G O N   Two extensions at once: a varying payment method (Strategy) and a new mode (State).
+
+MODEL ANSWER
+
+Payment becomes a PaymentMethod strategy ( CoinPayment , CardPayment ), with card payments authorising the
+exact price, so no change. OutOfServiceState rejects every action; admin operations move the machine in and
+out of it. Existing states are untouched.
+
+T R I C K TO R E M E M B E R   Payment varies → Strategy. New mode → one more State class.
+

@@ -1,0 +1,39 @@
+{
+"mustKnow":[
+"Requirements: top 10 completions per prefix ranked by popularity with recency decay, blocklist filtering; 100M DAU x 10 searches x ~4 keystrokes; p99 under 50 ms server-side (under 100 ms end to end), slightly stale OK.",
+"Numbers: 4B suggest requests/day is ~46K/s (peak ~150K); ~100M distinct queries; trie is tens of GB so it fits in memory; search logs ~50 GB/day.",
+"Core idea: do the work offline - a trie where every node already stores its precomputed top-10 (query, score), so a lookup is O(prefix length) with no subtree scan.",
+"Without precomputed top-K, the prefix 'a' would scan millions of descendants per keystroke - impossible in 50 ms.",
+"Offline pipeline: search logs -> Kafka -> data lake (S3) -> daily Spark job: normalize, drop blocked/PII terms, count with time decay (score = sum count x 0.9^daysAgo), drop rare queries.",
+"Build the trie bottom-up: each node's top-10 = merge of children's top-10 plus queries ending there; publish a versioned snapshot; servers hot-swap atomically and keep the previous version for rollback.",
+"Memory tricks: compressed (radix) trie, store query ids instead of strings, cap depth (prefixes over ~20 chars are rare, fall back to search).",
+"Serving: shard by prefix range or first-2-char hash with skew-aware ranges (many queries start with 'how', 'what'); skip sharding if one server fits it; replicate each shard.",
+"Caching: short prefixes (1-3 chars) are few and hot - CDN with 5-minute TTL (Cache-Control max-age=300); Redis for hot longer prefixes; client debounces 100-150 ms, cancels in-flight requests, caches per prefix.",
+"Trending/freshness: Flink counts queries over the last hour into top-K per prefix in Redis; servers merge with the daily list using a boost; the next daily build absorbs the trend.",
+"Apply the blocklist at serve time too so an offensive suggestion is removed instantly, not only in the batch.",
+"Personalisation: blend the user's recent matching queries from a small per-user store at the server; typos via misspelling aliases from reformulation logs, fuzzy edit-distance fallback."
+],
+"traps":[
+"Searching the subtree at request time instead of precomputing top-K per node.",
+"Waiting for the daily rebuild to remove an offensive term.",
+"Firing a request on every keystroke with no debounce or cancellation.",
+"Deploying a new trie snapshot without canary and rollback.",
+"Using Elasticsearch scoring at 150K QPS for the suggest box."
+],
+"compare":[{"title":"Serving choices","headers":["Option","Gain","Cost"],"rows":[["Trie w/ top-K per node","Microsecond lookup, no scoring","Memory, offline build"],["KV prefix->top10 table","Easy to shard","More storage"],["Elasticsearch prefix","Moderate-scale easy","Costly at 150K QPS"],["Trending layer","Reacts within an hour","Extra Flink + Redis"]]}],
+"complexity":[{"op":"Suggest requests","value":"~46K/s (peak ~150K)","note":"4B/day"},{"op":"Prefix lookup","value":"O(prefix length)","note":"top-10 precomputed at each node"},{"op":"Trie size","value":"tens of GB","note":"100M queries, in memory"},{"op":"Logs","value":"~50 GB/day","note":"1B searches x 50 B"}],
+"topQuestions":[
+{"q":"Real-time update for breaking news?","a":"Streaming job counts last-hour queries, per-prefix top-K in Redis, merged with a boost; absorbed by next daily build."},
+{"q":"Why not Elasticsearch prefix queries?","a":"Fine at moderate scale; at 150K QPS sub-50 ms a precomputed in-memory structure is cheaper and more predictable."},
+{"q":"Handle typos?","a":"Misspelling aliases from reformulation logs; fuzzy edit-distance over a small set or search spelling suggestion if empty."},
+{"q":"How is the trie built?","a":"Daily Spark: normalize, filter, decayed counts, bottom-up top-10 merge, versioned snapshot, hot-swap."},
+{"q":"How shard it?","a":"By prefix range with skew-aware ranges; replicate; or just replicate if it fits one box."}
+],
+"memoryCue":"Log searches -> daily count with decay -> trie with top-10 at every node -> snapshot -> in-memory walk -> CDN caches short prefixes -> trending layer merged.",
+"sheet":[
+"Precomputed top-10 at every trie node; lookup O(prefix); in memory, tens of GB.",
+"Daily Spark with decay 0.9^days -> versioned snapshot -> hot-swap with rollback.",
+"CDN for 1-3 char prefixes (5 min TTL), Redis hot prefixes, client debounce 100-150 ms.",
+"Flink last-hour trending merged; serve-time blocklist."
+]
+}

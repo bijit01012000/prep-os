@@ -1,0 +1,313 @@
+M O D U L E 3 · 
+P0
+API · 55 MIN
+Calling an LLM from code: APIs, streaming, errors,
+retries
+After this module you can write a reliable LLM call: correct message roles, streaming, timeouts, retries, error
+handling, cost logging and secret management.
+YOU WILL BE ABLE TO
+✓Call an API with timeouts/retries
+✓Stream output
+✓Handle errors and secrets
+PREREQUISITES
+Modules 1–2. You should know what a token, context window and TTFT are. You should also know basic HTTP
+and JSON.
+1. Why this module exists
+A demo calls the model once and prints the answer. A production system calls it thousands of times,
+with timeouts, rate limits, provider errors, streaming, partial output and a budget. The difference
+between a demo and a product is mostly in this module.
+2. The anatomy of a request
+Most chat APIs look like this, even when the field names differ:
+ 1 {
+"model": "<model-id>",
+"messages": [
+{"role": "system", "content": "You are a support assistant. Answer only from the policy."},
+{"role": "user", "content": "Can I return opened headphones after 20 days?"}
+],
+"max_tokens": 400,
+"temperature": 0.2,
+"stream": true
+10 }
+The pieces:
+Field
+What it means
+model
+Which model to call. Pin a version in production; do not rely on a floating alias.
+messages
+The conversation, as a list of role/content objects.
+role: system
+Global instructions and policy. It applies to the whole request.
+role: user
+The user’s input or question.
+role: assistant
+A previous model reply, included when resending history.
+max_tokens
+A hard cap on output length.
+
+Field
+What it means
+temperature
+Sampling randomness.
+stream
+Ask for tokens as they are generated instead of one final response.
+THE MODEL IS STATELESS
+Each request is independent. The model does not remember the previous call. To have a conversation, the
+application resends the relevant messages every time. That is why context management from Module 2 is part
+of the API design, not a UI detail.
+3. What comes back
+A non-streaming response contains the generated message, a stop reason, and usage information.
+The exact shape varies, but the concepts are stable:
+1 {
+"id": "req_123",
+"choices": [{"message": {"role": "assistant", "content": "..."},
+"finish_reason": "stop"}],
+"usage": {"input_tokens": 2900, "output_tokens": 120}
+6 }
+finish_reason (or stop_reason) tells you why generation ended. stop is normal; length /
+max_tokens means the answer was cut.
+usage gives token counts. Log them; they are your cost and latency evidence.
+id is useful for tracing a request through logs and provider support.
+Always log the stop reason and token usage. A response that looks fine but hit the token limit is a
+quality bug waiting to happen.
+4. Streaming
+Streaming sends the answer in small pieces as the model generates them. The user sees the first
+words sooner, even though the total generation time is unchanged.
+Most providers use Server-Sent Events (SSE): a one-way HTTP stream where the server sends
+events such as “new text delta” and “done.” The client appends the deltas to the UI.
+Event
+What it carries
+What the client does
+delta / token
+A small piece of text
+Append to the current message; keep a buffer for partial words.
+sources (if used)
+Metadata about evidence
+Render citations before the full answer is done (later modules).
+done
+Final usage and stop reason
+Finalize the message, log cost, enable follow-up actions.
+error
+A failure after the stream
+started
+Show a retry path; do not leave a half-written answer without
+explanation.
+• 
+• 
+• 
+
+Streaming is a product decision and an engineering one. It improves perceived latency, but it
+makes output validation harder: you may have already shown text before you discover it violates a
+rule. For high-risk outputs, buffer and validate before display, or stream with a clear “review” state.
+5. Errors, retries and timeouts
+Situation
+What it means
+What to do
+Bad request: malformed
+JSON, invalid parameter,
+context too long.
+Fix the request. Do not retry blindly.
+401 / 403
+Missing or invalid credentials,
+or no access to the model.
+Fix configuration/permissions. Do not retry.
+Rate limit or quota exceeded.
+Respect Retry-After , back off with jitter, and reduce concurrency.
+5xx
+Provider-side failure.
+Retry with exponential backoff and jitter, within a deadline.
+Timeout
+No response within your limit.
+Cancel, retry only if safe, and surface a fallback.
+Stream
+interruption
+The connection dropped mid-
+answer.
+Offer retry or resume; log the partial output.
+Exponential backoff with jitter means waiting longer after each failure, plus a random amount so
+many clients do not retry at the same instant. Example delays: 0.5 s, 1 s, 2 s, 4 s, with randomness.
+Cap the number of attempts and the total deadline.
+Timeouts are not optional. An LLM call can hang; without a timeout, your worker, thread or connec‐
+tion pool fills up. Set a per-call timeout and an overall request deadline. When the deadline hits, cancel
+the call and return a controlled error.
+DO NOT RETRY EVERYTHING
+Retrying a 400 or 401 wastes time and money. Retrying a write or an action can duplicate a side effect. In this
+module we only read from the model; later, when we add tools with side effects, retries need an idempotency
+key and a reconciliation step.
+6. A reliable wrapper
+A production wrapper does five things: validates input, enforces a timeout, retries transient failures,
+logs usage/cost, and returns a typed result.
+ 1 import time, random
+ 3 def call_llm(client, messages, model, max_tokens=400, attempts=3, timeout=30):
+last_error = None
+for attempt in range(attempts):
+try:
+response = client.chat(
+model=model,
+messages=messages,
+max_tokens=max_tokens,
+timeout=timeout,
+)
+
+return {
+"text": response.text,
+"stop_reason": response.stop_reason,
+"usage": response.usage,
+}
+except TransientError as e:
+# 429, 5xx, timeout
+last_error = e
+if attempt == attempts - 1:
+break
+delay = min(8, 0.5 * 2 ** attempt) + random.uniform(0, 0.25)
+time.sleep(delay)
+except PermanentError as e:
+# 400, 401, 403
+raise
+raise last_error
+This is deliberately small. In production you would add structured logging, a circuit breaker, a provider
+fallback, and a queue for non-interactive work. Those are in the production part of the book; the
+important habit starts here: never call a model with a bare request and no timeout.
+7. Secrets and cost
+Never put API keys in client-side code. The browser, mobile app or desktop app is not a secret
+store.
+Use environment variables or a secret manager. Rotate keys; scope them to the environment.
+Log tokens and cost per request. A request ID plus input/output tokens is enough to debug most
+cost spikes.
+Set a per-tenant or per-user quota. One runaway integration should not consume the whole
+budget.
+8. Production consequences
+Decision
+Effect
+No timeout
+Workers hang; queues fill; one slow provider becomes an outage.
+Retry all errors
+Wasted spend; duplicated side effects later.
+No stop-reason check
+Truncated answers and invalid JSON reach users.
+No cost log
+You cannot explain a bill or find a runaway feature.
+Streaming without buffering
+high-risk output
+Unsafe or invalid text is already on screen before validation.
+Floating model alias
+Behavior changes without a deploy.
+9. Common misunderstandings
+Wrong idea
+Correct mental model
+“The API remembers the last call.”
+It is stateless; resend what the model needs.
+“Streaming makes generation faster.”
+It improves perceived latency; total time is unchanged.
+“Retry until it works.”
+Only retry transient errors, with a deadline and jitter.
+• 
+• 
+• 
+• 
+
+Wrong idea
+Correct mental model
+“The key is safe in the frontend if the app is
+private.”
+Anything shipped to a client can be extracted. Use a backend proxy.
+“The response looked complete.”
+Check the stop reason; it may have been cut at the token limit.
+10. Jargon decoder
+Term
+Plain definition
+Endpoint
+The URL and method you call to use a service.
+SDK
+A provider’s client library that wraps the HTTP API.
+Role
+Who produced a message: system, user or assistant.
+System prompt
+Instructions that apply to the whole request.
+Streaming
+Receiving output in pieces as it is generated.
+SSE
+Server-Sent Events; a one-way HTTP stream.
+Delta
+A small piece of new text in a stream.
+Stop reason
+Why generation ended: natural stop, length, content filter, etc.
+Too many requests; a rate limit or quota error.
+Backoff
+Waiting longer between retries.
+Jitter
+Random variation added to retry delays.
+Timeout
+A maximum time to wait before cancelling.
+11. Check your understanding
+Question
+Answer
+What does the system message do?
+Sets global instructions and policy for the request.
+Why is the API stateless?
+Each call is independent; the app resends history.
+What does a stop reason of “length” mean?
+The output hit the max-token limit and was cut.
+Which errors should be retried?
+Transient ones: 429, 5xx, timeouts. Not 400/401/403.
+Why add jitter to backoff?
+To prevent many clients retrying at the same moment.
+Why can’t the API key live in the frontend?
+Clients can be inspected; use a backend proxy and a secret manager.
+12. Interview drills
+M3.1 Walk me through a reliable LLM API call.
+P0
+· BASIC · §2–§6
+Validate and size the input, build the messages with a clear system instruction, set a model
+version, max output and timeout, and call through an SDK or HTTP client. On success, check
+the stop reason and log usage. On transient failure, retry with exponential backoff and jitter
+
+under an overall deadline. On permanent failure, return a typed error. Never log secrets or raw
+sensitive content.
+FOLLOW-UP “What would you add for production?” → metrics, a circuit breaker, a fallback model, and per-tenant
+quotas.
+M3.2 Why is streaming useful, and what does it complicate?
+P1
+· INTERMEDIATE · §4
+It reduces perceived latency because the first words appear after TTFT instead of waiting for the
+whole answer. It complicates validation: you may show text before you know it is complete or
+safe. It also requires handling partial words, disconnects and a final “done” event with usage. For
+high-risk output I buffer or mark the stream as provisional until validation passes.
+FOLLOW-UP “Does streaming reduce total latency?” → no; it changes when the user sees the first token.
+M3.3 How do you handle a 429?
+P1
+· INTERMEDIATE · §5
+Respect Retry-After if present, then retry with exponential backoff and jitter under a deadline.
+At the same time, reduce concurrency and check whether one tenant is consuming the quota. If
+the limit persists, queue the work, use a smaller model, or fail over to another provider through a
+gateway. I would alert on the 429 rate before users see failures.
+FOLLOW-UP “How do you prevent 429s?” → token-bucket limits per tenant, concurrency caps, and quotas sized
+below the provider limit.
+M3.4 A response is cut off mid-sentence. What do you check?
+P1
+· INTERMEDIATE · §3, §8
+The stop reason first. If it is length or max tokens, the output hit the cap. Then I check whether
+the prompt encouraged verbosity, whether max_tokens is too low for the format, and whether the
+schema or stop sequence is causing an early cut. I fix the cap or format and add a regression
+case so it does not recur silently.
+FOLLOW-UP “How would you handle a very long report?” → chunk the task, generate sections, and assemble; do not
+rely on one unbounded completion.
+
+M3.5 How do you keep API keys and customer data safe in an LLM integration?
+P2
+· ADVANCED · §7
+Keys live in a secret manager or environment variables on the server, never in client code. The
+client talks to my backend, which authenticates and authorizes the request. I minimise the data
+sent to the provider, redact PII where possible, and use a provider or region that meets the
+contract. Logs store metadata and redacted text, not raw secrets or sensitive payloads. Keys are
+rotated and scoped per environment.
+FOLLOW-UP “What about a desktop app?” → still proxy through a backend; an embedded key is extractable.
+M3.6 How would you test this client wrapper?
+P1
+· INTERMEDIATE · §6
+Unit-test the deterministic parts: message construction, token-budget checks, retry classifica‐
+tion, backoff bounds and error mapping. Use a fake client for success, 429, 5xx, timeout and
+malformed response. Keep a small integration test against the real provider behind a flag, not on
+every commit. Assert properties — stop reason, usage present, typed error — rather than exact
+generated text.
+FOLLOW-UP “How do you test streaming?” → feed the parser arbitrary chunk boundaries, including split UTF-8 and
+split event delimiters.

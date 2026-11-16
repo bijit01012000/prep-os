@@ -1,0 +1,1313 @@
+{
+  "id": "java.course.lecture-55",
+  "subject": "java",
+  "slug": "lecture-55-cas-retry-aba",
+  "title": "Lock-Free Concurrency in Java - 2 | CAS Retry, Compare-and-Swap & ABA Problem",
+  "summary": "CAS makes a conditional single-value update atomic, the read → compute → CAS retry loop turns that into lock-free progress, and versioning, atomic arrays, and striped adders handle the cases where the simple value alone is not enough.",
+  "difficulty": "core",
+  "group": "Java Full Course",
+  "order": 55,
+  "estMinutes": {
+    "learn": 21,
+    "revise": 2
+  },
+  "origin": "source",
+  "tags": [
+    "cas",
+    "retry",
+    "aba"
+  ],
+  "sources": [
+    {
+      "id": "site:lecture-55.html",
+      "title": "Lecture 55 · Lock-Free Concurrency in Java - 2 | CAS Retry, Compare-and-Swap & ABA Problem",
+      "url": "https://bijit01012000.github.io/java-full-course-notes/lecture-55.html"
+    }
+  ],
+  "related": [],
+  "learn": [
+    {
+      "type": "callout",
+      "variant": "note",
+      "md": "Scope evidence: \"Lock-Free Concurrency in Java - 2 | CAS Retry, Compare-and-Swap & ABA Problem\" plus the lecture's own repo notes (CAS retry, contention, atomic arrays, ABA, high-contention counters), playlist map, verified. Repo evidence: code/Demo.java.",
+      "sources": [
+        "site:lecture-55.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "Lecture 54 introduced atomic variables and the idea of updating a single value without a traditional lock. This lecture opens the mechanism that makes those updates possible: Compare-And-Set. It covers the CAS retry loop that every lock-free algorithm is built on, what happens under contention, atomic arrays for independently updated slots, the memory-visibility role of atomic classes, the ABA problem and its fixes, and high-contention counters. The central recipe is simple: read the current state, calculate the desired state, and update it only if no other thread changed it in the meantime.",
+      "sources": [
+        "site:lecture-55.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "1. Compare-And-Set (CAS): One Atomic Step",
+      "id": "1-compare-and-set-cas-one-atomic-step",
+      "sources": [
+        "site:lecture-55.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "CAS stands for **Compare-And-Set** or **Compare-And-Swap**. The Java method is named:",
+      "sources": [
+        "site:lecture-55.html"
+      ]
+    },
+    {
+      "type": "code",
+      "lang": "text",
+      "code": "compareAndSet(expectedValue, newValue)",
+      "sources": [
+        "site:lecture-55.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "Its meaning is exact:",
+      "sources": [
+        "site:lecture-55.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- If the current value equals the expected value: replace it with the new value and return `true`.\n- Otherwise: leave the value unchanged and return `false`.",
+      "sources": [
+        "site:lecture-55.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "CAS combines the comparison and the update into **one atomic operation**. No thread can observe or interleave a half-finished compare-and-set, which is precisely what makes it usable as the primitive for lock-free code.",
+      "sources": [
+        "site:lecture-55.html"
+      ]
+    },
+    {
+      "type": "code",
+      "lang": "java",
+      "code": "// Demo.java — the CAS contract: success and failure\nimport java.util.concurrent.atomic.AtomicInteger;\n\npublic class CasBasics {\n    public static void main(String[] args) {\n        AtomicInteger number = new AtomicInteger(10);\n        boolean changed = number.compareAndSet(10, 20);\n        System.out.println(changed);      // true\n        System.out.println(number.get()); // 20\n\n        AtomicInteger other = new AtomicInteger(30);\n        boolean failed = other.compareAndSet(10, 20);\n        System.out.println(failed);       // false\n        System.out.println(other.get());  // 30\n    }\n}",
+      "sources": [
+        "site:lecture-55.html"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Situation",
+        "Current value",
+        "Expected value",
+        "Result",
+        "Return value"
+      ],
+      "rows": [
+        [
+          "Match",
+          "10",
+          "10",
+          "replaced with 20",
+          "`true`"
+        ],
+        [
+          "Mismatch",
+          "30",
+          "10",
+          "left at 30",
+          "`false`"
+        ]
+      ],
+      "sources": [
+        "site:lecture-55.html"
+      ]
+    },
+    {
+      "type": "callout",
+      "variant": "warn",
+      "title": "Important",
+      "md": "CAS cannot \"force\" a write. It is a conditional update: it succeeds only when the value is still exactly what the caller assumed, which is why a failed CAS always means \"someone else got there first, reread and try again\".",
+      "sources": [
+        "site:lecture-55.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "2. CAS as Optimistic Concurrency — The Lock-Free Recipe",
+      "id": "2-cas-as-optimistic-concurrency-the-lock-free-recipe",
+      "sources": [
+        "site:lecture-55.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "CAS uses an **optimistic** strategy: assume nothing will change, and detect the violation at update time rather than preventing it up front.",
+      "sources": [
+        "site:lecture-55.html"
+      ]
+    },
+    {
+      "type": "code",
+      "lang": "java",
+      "code": "I read state X\n   →\nI calculate a new state Y\n   →\nI assume nobody changed X\n   →\nI attempt CAS(X, Y)\n   |-- assumption correct  → update succeeds\n   `-- someone changed X   → update fails → reread and retry",
+      "sources": [
+        "site:lecture-55.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "This is the opposite of **pessimistic locking**, which prevents interference before it can happen:",
+      "sources": [
+        "site:lecture-55.html"
+      ]
+    },
+    {
+      "type": "code",
+      "lang": "text",
+      "code": "Lock first → prevent others from entering → read and update → unlock",
+      "sources": [
+        "site:lecture-55.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "The lock-free recipe in three words: **read → compute → CAS**. If the assumption behind the computed value is still true, the update lands; if not, the thread discards its stale calculation and starts over. That retry capability is what allows a lock-free algorithm to keep making progress without any thread ever owning a lock.",
+      "sources": [
+        "site:lecture-55.html"
+      ]
+    },
+    {
+      "type": "callout",
+      "variant": "note",
+      "title": "Memory aid",
+      "md": "CAS is a friendly transaction: \"I believe the value is X; here is the Y I computed from X.\" If the clerk says the value is still X, the trade goes through; if the value moved, the whole computation is thrown away and recomputed.",
+      "sources": [
+        "site:lecture-55.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "3. Lock vs CAS",
+      "id": "3-lock-vs-cas",
+      "sources": [
+        "site:lecture-55.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "Both approaches can be correct. The difference is *where* the coordination happens.",
+      "sources": [
+        "site:lecture-55.html"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Aspect",
+        "Lock-based update",
+        "CAS-based update"
+      ],
+      "rows": [
+        [
+          "Coordination point",
+          "Before the critical section (acquire lock)",
+          "At the update itself (conditional replacement)"
+        ],
+        [
+          "Strategy",
+          "Pessimistic: prevent interference",
+          "Optimistic: detect interference"
+        ],
+        [
+          "Flow",
+          "Acquire lock → read → modify → release",
+          "Read → compute → CAS → success or retry"
+        ],
+        [
+          "Other threads",
+          "May block while waiting",
+          "May proceed and simply fail their CAS"
+        ],
+        [
+          "Progress guarantee",
+          "Blocking: a stalled owner stalls others",
+          "System-wide progress without ownership"
+        ],
+        [
+          "Best for",
+          "Multi-variable invariants, awaited conditions",
+          "Small, single-value atomic transitions"
+        ],
+        [
+          "Failure mode",
+          "Deadlock, long blocking, convoying",
+          "Retry storms, starvation, wasted CPU"
+        ]
+      ],
+      "sources": [
+        "site:lecture-55.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "Several threads may race, but only an update based on the current expected value succeeds. CAS avoids lock ownership, but it does **not** eliminate contention (Section 7).",
+      "sources": [
+        "site:lecture-55.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "4. How CAS Is Implemented",
+      "id": "4-how-cas-is-implemented",
+      "sources": [
+        "site:lecture-55.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "At the Java level, atomic classes expose operations such as `compareAndSet()`, `getAndAdd()`, and `getAndSet()`. The JVM usually maps these operations to platform-specific atomic instructions, or intrinsics. On modern x86 processors a CAS operation may use an instruction such as `locked CMPXCHG`.",
+      "sources": [
+        "site:lecture-55.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "The important points are:",
+      "sources": [
+        "site:lecture-55.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- comparison and update are performed **atomically**;\n- the operation participates in the processor's **cache-coherence protocol**;\n- competing cores cannot both successfully update the same memory location from the same expected state;\n- the JVM provides the Java Memory Model guarantees required by the atomic API.",
+      "sources": [
+        "site:lecture-55.html"
+      ]
+    },
+    {
+      "type": "callout",
+      "variant": "warn",
+      "title": "Important",
+      "md": "It is usually inaccurate to imagine that every CAS locks the entire system bus. Modern processors commonly coordinate atomic updates at the cache-line and coherence-protocol level. Application code should rely on Java's documented atomicity and memory-ordering guarantees, never on one specific CPU implementation.",
+      "sources": [
+        "site:lecture-55.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "5. The CAS Retry Loop",
+      "id": "5-the-cas-retry-loop",
+      "sources": [
+        "site:lecture-55.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "A CAS can fail when another thread changes the value after it was read. The retry loop handles exactly that situation:",
+      "sources": [
+        "site:lecture-55.html"
+      ]
+    },
+    {
+      "type": "code",
+      "lang": "java",
+      "code": "while (true) {\n    int current = value.get();\n    int updated = calculate(current);\n    if (value.compareAndSet(current, updated)) {\n        break;\n    }\n}",
+      "sources": [
+        "site:lecture-55.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "On failure the flow is always the same:",
+      "sources": [
+        "site:lecture-55.html"
+      ]
+    },
+    {
+      "type": "code",
+      "lang": "text",
+      "code": "previously read state is stale\n   →\nread the latest state\n   →\nrecalculate the update\n   →\ntry again",
+      "sources": [
+        "site:lecture-55.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "This pattern is the foundation of many lock-free algorithms. It terminates because every failed attempt re-reads a **fresh** state and recomputes against it. If interference stops, the next CAS compares against an unchanged value and succeeds. Only continuous interference from other threads keeps a particular thread looping.",
+      "sources": [
+        "site:lecture-55.html"
+      ]
+    },
+    {
+      "type": "code",
+      "lang": "java",
+      "code": "// Demo.java — a counter built from a manual CAS loop\nimport java.util.concurrent.atomic.AtomicInteger;\n\nclass LikeCounter {\n    private final AtomicInteger totalLikes = new AtomicInteger(0);\n\n    public void like() {\n        while (true) {\n            int current = totalLikes.get();\n            int updated = current + 1;\n            if (totalLikes.compareAndSet(current, updated)) {\n                return;\n            }\n        }\n    }\n\n    public int getTotalLikes() {\n        return totalLikes.get();\n    }\n}\n\npublic class LikeCounterDemo {\n    public static void main(String[] args) throws InterruptedException {\n        LikeCounter counter = new LikeCounter();\n        Thread[] threads = new Thread[7];\n        for (int i = 0; i < threads.length; i++) {\n            threads[i] = new Thread(counter::like);\n            threads[i].start();\n        }\n        for (Thread thread : threads) {\n            thread.join();\n        }\n        System.out.println(\"Total likes: \" + counter.getTotalLikes()); // 7\n    }\n}",
+      "sources": [
+        "site:lecture-55.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "For this exact operation, prefer `totalLikes.incrementAndGet()`: it is clearer and lets the JVM choose the most efficient supported atomic operation. The manual loop is shown because it exposes the algorithm.",
+      "sources": [
+        "site:lecture-55.html"
+      ]
+    },
+    {
+      "type": "callout",
+      "variant": "tip",
+      "title": "Golden rule",
+      "md": "A CAS loop is safe only when the whole operation can be recomputed from the freshly read state. If the computation has side effects, the side effect may run more than once across retries.",
+      "sources": [
+        "site:lecture-55.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "6. Coordination: Why Not Thread.sleep()",
+      "id": "6-coordination-why-not-threadsleep",
+      "sources": [
+        "site:lecture-55.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "Using `Thread.sleep()` to sequence threads is unreliable:",
+      "sources": [
+        "site:lecture-55.html"
+      ]
+    },
+    {
+      "type": "code",
+      "lang": "java",
+      "code": "firstThread.start();\nThread.sleep(3000);   // three seconds may be enough ... or not\nsecondThread.start();\nSystem.out.println(counter.get());",
+      "sources": [
+        "site:lecture-55.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "Three seconds may be more than necessary, less than necessary, and is affected by machine load and scheduling. It is a guess, not coordination.",
+      "sources": [
+        "site:lecture-55.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "Use `join()` when waiting for threads:",
+      "sources": [
+        "site:lecture-55.html"
+      ]
+    },
+    {
+      "type": "code",
+      "lang": "text",
+      "code": "firstThread.join();\nsecondThread.join();",
+      "sources": [
+        "site:lecture-55.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "For executor tasks, prefer:",
+      "sources": [
+        "site:lecture-55.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- `Future.get()`\n- `CompletableFuture.join()`\n- `ExecutorService.awaitTermination()`\n- coordination utilities such as `CountDownLatch`",
+      "sources": [
+        "site:lecture-55.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "7. CAS Contention, Spinning and Starvation",
+      "id": "7-cas-contention-spinning-and-starvation",
+      "sources": [
+        "site:lecture-55.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "Under **low contention** a CAS update can complete quickly. Under **high contention** the picture changes:",
+      "sources": [
+        "site:lecture-55.html"
+      ]
+    },
+    {
+      "type": "code",
+      "lang": "text",
+      "code": "many threads read the same old state\n   →\none update succeeds, many updates fail\n   →\nlosers retry\n   →\nCPU time is spent recalculating and retrying",
+      "sources": [
+        "site:lecture-55.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "Lock-free code removes lock ownership, but contention remains. Possible effects include:",
+      "sources": [
+        "site:lecture-55.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- wasted CPU cycles;\n- cache-line bouncing between cores;\n- increased latency;\n- starvation of unlucky threads;\n- reduced throughput under extreme contention.",
+      "sources": [
+        "site:lecture-55.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "Lock-free is **not automatically faster** than a well-designed lock.",
+      "sources": [
+        "site:lecture-55.html"
+      ]
+    },
+    {
+      "type": "callout",
+      "variant": "warn",
+      "title": "Important",
+      "md": "A lock-free algorithm guarantees **system-wide progress**, not progress for every thread. Thread A may succeed repeatedly while Thread B repeatedly loses its CAS and retries many times. This is why lock-free does **not** mean wait-free. When fairness is a requirement, an explicit fair lock or another coordination mechanism may be more suitable.",
+      "sources": [
+        "site:lecture-55.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "8. Backoff in Retry Loops",
+      "id": "8-backoff-in-retry-loops",
+      "sources": [
+        "site:lecture-55.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "A tight retry loop can consume significant CPU during contention. A common mitigation is to hint the CPU that the thread is spinning:",
+      "sources": [
+        "site:lecture-55.html"
+      ]
+    },
+    {
+      "type": "code",
+      "lang": "java",
+      "code": "while (true) {\n    State current = state.get();\n    State updated = calculate(current);\n    if (state.compareAndSet(current, updated)) {\n        return;\n    }\n    Thread.onSpinWait();   // \"I am spinning\", not \"sleep\"\n}",
+      "sources": [
+        "site:lecture-55.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "For custom low-level algorithms, techniques include:",
+      "sources": [
+        "site:lecture-55.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- rereading the latest value;\n- `Thread.onSpinWait()`;\n- bounded spinning;\n- yielding (for example `Thread.yield()`);\n- exponential backoff;\n- eventually falling back to a lock.",
+      "sources": [
+        "site:lecture-55.html"
+      ]
+    },
+    {
+      "type": "callout",
+      "variant": "warn",
+      "title": "Important",
+      "md": "Do not add spinning mechanically. Backoff must be justified by measurement and by the expected contention duration; otherwise it adds latency without removing work.",
+      "sources": [
+        "site:lecture-55.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "9. Atomic Arrays",
+      "id": "9-atomic-arrays",
+      "sources": [
+        "site:lecture-55.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "A normal array does **not** make updates to its elements safely composable across threads:",
+      "sources": [
+        "site:lecture-55.html"
+      ]
+    },
+    {
+      "type": "code",
+      "lang": "java",
+      "code": "int[] counters = new int[10];\ncounters[0]++;   // still a non-atomic read-modify-write",
+      "sources": [
+        "site:lecture-55.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "Java therefore provides:",
+      "sources": [
+        "site:lecture-55.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- `AtomicIntegerArray`\n- `AtomicLongArray`\n- `AtomicReferenceArray<E>`",
+      "sources": [
+        "site:lecture-55.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "Each element can be accessed and updated atomically, and **each index behaves like an independent atomic value**.",
+      "sources": [
+        "site:lecture-55.html"
+      ]
+    },
+    {
+      "type": "code",
+      "lang": "java",
+      "code": "// Demo.java — per-index atomic integer operations\nimport java.util.concurrent.atomic.AtomicIntegerArray;\n\npublic class AtomicArrayDemo {\n    public static void main(String[] args) {\n        AtomicIntegerArray counters = new AtomicIntegerArray(3);\n        counters.incrementAndGet(0);\n        counters.addAndGet(1, 5);\n        System.out.println(counters.get(0)); // 1\n        System.out.println(counters.get(1)); // 5\n    }\n}",
+      "sources": [
+        "site:lecture-55.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "For references, `AtomicReferenceArray<E>` adds conditional replacement by index:",
+      "sources": [
+        "site:lecture-55.html"
+      ]
+    },
+    {
+      "type": "code",
+      "lang": "text",
+      "code": "boolean changed = values.compareAndSet(1, \"B\", \"X\");\n// if index 1 currently contains the expected reference,\n// replace it with X",
+      "sources": [
+        "site:lecture-55.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "As with `AtomicReference`, expected object values are matched by **reference identity**.",
+      "sources": [
+        "site:lecture-55.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "The theatre-seat example shows the pattern in use — each seat is updated independently:",
+      "sources": [
+        "site:lecture-55.html"
+      ]
+    },
+    {
+      "type": "code",
+      "lang": "java",
+      "code": "// Demo.java — independently bookable seats\nimport java.util.concurrent.atomic.AtomicReferenceArray;\n\nclass MovieTheatre {\n    private final AtomicReferenceArray<String> seats;\n\n    MovieTheatre(int totalSeats) {\n        seats = new AtomicReferenceArray<>(totalSeats);\n    }\n\n    public boolean bookSeat(int seatNumber, String userName) {\n        validateSeatNumber(seatNumber);\n        return seats.compareAndSet(seatNumber, null, userName);\n    }\n\n    public String getBookedBy(int seatNumber) {\n        validateSeatNumber(seatNumber);\n        return seats.get(seatNumber);\n    }\n\n    private void validateSeatNumber(int seatNumber) {\n        if (seatNumber < 0 || seatNumber >= seats.length()) {\n            throw new IllegalArgumentException(\"Invalid seat number: \" + seatNumber);\n        }\n    }\n}",
+      "sources": [
+        "site:lecture-55.html"
+      ]
+    },
+    {
+      "type": "callout",
+      "variant": "warn",
+      "title": "Important",
+      "md": "Each seat can be updated independently. Booking **several** seats as one indivisible transaction would require a broader coordination strategy — an array of atomics gives atomicity per slot, not across slots.",
+      "sources": [
+        "site:lecture-55.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "10. volatile vs Atomic Variables",
+      "id": "10-volatile-vs-atomic-variables",
+      "sources": [
+        "site:lecture-55.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "A `volatile` field provides **visibility** and **ordering** guarantees:",
+      "sources": [
+        "site:lecture-55.html"
+      ]
+    },
+    {
+      "type": "code",
+      "lang": "java",
+      "code": "private volatile boolean running = true;",
+      "sources": [
+        "site:lecture-55.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "When one thread writes `running = false`, other threads reading the field are guaranteed to observe that update according to the Java Memory Model. A volatile read and write of the field itself is atomic for supported field types.",
+      "sources": [
+        "site:lecture-55.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "What `volatile` does **not** provide is atomicity for a compound read-modify-write:",
+      "sources": [
+        "site:lecture-55.html"
+      ]
+    },
+    {
+      "type": "code",
+      "lang": "java",
+      "code": "private volatile int count = 0;\npublic void increment() {\n    count++;   // read → modify → write, still non-atomic\n}",
+      "sources": [
+        "site:lecture-55.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "Two threads can still lose an update, because `count++` is conceptually read, modify, write.",
+      "sources": [
+        "site:lecture-55.html"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Requirement",
+        "volatile",
+        "Atomic class"
+      ],
+      "rows": [
+        [
+          "Latest value is visible across threads",
+          "Yes",
+          "Yes"
+        ],
+        [
+          "Atomic plain read/write",
+          "Yes",
+          "Yes"
+        ],
+        [
+          "Atomic increment",
+          "No",
+          "Yes"
+        ],
+        [
+          "Atomic compare-and-set",
+          "No",
+          "Yes"
+        ],
+        [
+          "Atomic functional update",
+          "No",
+          "Yes"
+        ],
+        [
+          "Supports compound state transition",
+          "No",
+          "For one atomic value"
+        ]
+      ],
+      "sources": [
+        "site:lecture-55.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "Use `volatile` for a visibility-based state flag when no compound atomic transition is required. Use an atomic class for operations such as `increment`, `decrement`, `get-and-set`, `compare-and-set`, and `update based on the current value`.",
+      "sources": [
+        "site:lecture-55.html"
+      ]
+    },
+    {
+      "type": "callout",
+      "variant": "note",
+      "title": "Memory aid",
+      "md": "`volatile` is a **window** — everyone sees the latest value. An atomic class is a **turnstile** — one thread passes through a read-modify-write at a time, atomically.",
+      "sources": [
+        "site:lecture-55.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "11. Memory Visibility, Happens-Before and the Atomic Barrier",
+      "id": "11-memory-visibility-happens-before-and-the-atomic-barrier",
+      "sources": [
+        "site:lecture-55.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "Atomic variables provide more than indivisible updates: their reads and writes have **volatile-like memory effects**. A write to a volatile or atomic variable *happens-before* a subsequent read of that same variable. A successful CAS therefore acts as a barrier: state written before the update is safely published to any thread that later reads the updated value, provided the design follows the Java Memory Model correctly.",
+      "sources": [
+        "site:lecture-55.html"
+      ]
+    },
+    {
+      "type": "code",
+      "lang": "java",
+      "code": "// Demo.java — an atomic flag publishes the configuration set before it\nimport java.util.concurrent.atomic.AtomicBoolean;\n\nclass ConfigurationHolder {\n    private String configuration;\n    private final AtomicBoolean ready = new AtomicBoolean(false);\n\n    public void initialize() {\n        configuration = \"production\";   // ordinary write\n        ready.set(true);                // atomic write publishes it\n    }\n\n    public String getConfiguration() {\n        if (!ready.get()) {             // atomic read acquires it\n            throw new IllegalStateException(\"Not ready\");\n        }\n        return configuration;\n    }\n}",
+      "sources": [
+        "site:lecture-55.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "The atomic flag supplies visibility, but this design still needs careful lifecycle control to ensure initialization happens only once (for example, a `compareAndSet(false, true)` guard, as seen in Lecture 54).",
+      "sources": [
+        "site:lecture-55.html"
+      ]
+    },
+    {
+      "type": "callout",
+      "variant": "interview",
+      "title": "Interviewer's perspective",
+      "md": "\"Does an atomic variable only give atomicity?\" No — it also supplies the memory-ordering effects of `volatile`. That is why publishing immutable state through an atomic reference is a common safe-publication idiom.",
+      "sources": [
+        "site:lecture-55.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "12. The ABA Problem",
+      "id": "12-the-aba-problem",
+      "sources": [
+        "site:lecture-55.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "CAS asks only one question:",
+      "sources": [
+        "site:lecture-55.html"
+      ]
+    },
+    {
+      "type": "code",
+      "lang": "text",
+      "code": "Is the current value equal to my expected value now?",
+      "sources": [
+        "site:lecture-55.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "It does **not** automatically record whether the value changed earlier, how many times it changed, or which intermediate values existed. That omission creates the **ABA problem**.",
+      "sources": [
+        "site:lecture-55.html"
+      ]
+    },
+    {
+      "type": "code",
+      "lang": "text",
+      "code": "Initial state:                        A\nThread A reads:                       A\nBefore Thread A updates, Thread B changes:   A → B → A\nThread A performs:                    CAS(A → X)\nResult:                               succeeds, because the current value is again A",
+      "sources": [
+        "site:lecture-55.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "Thread A cannot tell that the state changed temporarily. In a simple counter, 10 → 11 → 10 may not matter. In a **lock-free data structure**, the intermediate changes may represent important history. Consider a stack:",
+      "sources": [
+        "site:lecture-55.html"
+      ]
+    },
+    {
+      "type": "code",
+      "lang": "text",
+      "code": "Node A is at the top of the stack\n   →\nNode A is removed\n   →\nthe node or its memory is reused\n   →\na reference resembling the old state appears again",
+      "sources": [
+        "site:lecture-55.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "A thread may then incorrectly assume the structure is unchanged because the reference looks identical, and its CAS corrupts the structure.",
+      "sources": [
+        "site:lecture-55.html"
+      ]
+    },
+    {
+      "type": "callout",
+      "variant": "warn",
+      "title": "Important",
+      "md": "ABA is about **identity versus history**. CAS compares the current appearance; it does not know what happened in between. A reused node can make a changed structure look unchanged.",
+      "sources": [
+        "site:lecture-55.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "13. ABA Solutions: AtomicStampedReference and AtomicMarkableReference",
+      "id": "13-aba-solutions-atomicstampedreference-and-atomicmarkablereference",
+      "sources": [
+        "site:lecture-55.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "The classic fix is **versioning**: store the value together with a version (a stamp), and increment the version on every change.",
+      "sources": [
+        "site:lecture-55.html"
+      ]
+    },
+    {
+      "type": "code",
+      "lang": "text",
+      "code": "(A, 1)  →  (B, 2)  →  (A, 3)\n\nThread A expects:  (A, 1)\nCurrent state is:  (A, 3)\nCAS fails even though the visible value is again A.",
+      "sources": [
+        "site:lecture-55.html"
+      ]
+    },
+    {
+      "type": "code",
+      "lang": "java",
+      "code": "// Demo.java — an ABA sequence, then the AtomicStampedReference fix\nimport java.util.concurrent.atomic.AtomicStampedReference;\n\npublic class AbaDemo {\n    public static void main(String[] args) {\n        AtomicStampedReference<String> ref =\n                new AtomicStampedReference<>(\"A\", 0);\n\n        int[] stampHolder = new int[1];\n        String expected = ref.get(stampHolder);\n        int expectedStamp = stampHolder[0];\n\n        // Thread B performs A -> B -> A, bumping the stamp each time.\n        ref.compareAndSet(\"A\", \"B\", expectedStamp, expectedStamp + 1);\n        ref.compareAndSet(\"B\", \"A\", expectedStamp + 1, expectedStamp + 2);\n\n        // Thread A's stale snapshot expects (A, 0), but the stamp is now 2.\n        boolean changed =\n                ref.compareAndSet(expected, \"X\", expectedStamp, expectedStamp + 1);\n\n        System.out.println(\"Value: \" + ref.getReference() + \", stamp: \" + ref.getStamp());\n        System.out.println(\"Changed from stale snapshot? \" + changed); // false\n    }\n}",
+      "sources": [
+        "site:lecture-55.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "`AtomicMarkableReference` is the lighter variant: it pairs the reference with a single `boolean` mark instead of an integer version, useful when the only question is \"has this been touched\".",
+      "sources": [
+        "site:lecture-55.html"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Problem",
+        "Tool",
+        "What it adds",
+        "Use when"
+      ],
+      "rows": [
+        [
+          "Plain CAS",
+          "`AtomicReference`",
+          "reference only, no history",
+          "the referenced object is never reused or mutated"
+        ],
+        [
+          "ABA risk",
+          "`AtomicStampedReference`",
+          "reference + integer version",
+          "the full change history must be detected"
+        ],
+        [
+          "ABA (lighter)",
+          "`AtomicMarkableReference`",
+          "reference + boolean mark",
+          "only a touched/untouched flag is needed"
+        ]
+      ],
+      "sources": [
+        "site:lecture-55.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "14. High-Contention Counters: LongAdder, DoubleAdder, LongAccumulator",
+      "id": "14-high-contention-counters-longadder-doubleadder-longaccumulator",
+      "sources": [
+        "site:lecture-55.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "When many threads increment a single `AtomicLong`, every increment CASes the **same** cell. Under heavy contention most attempts fail and retry, and throughput collapses. `LongAdder` solves this by keeping **one or more cells** and letting threads update different cells, then combining them on `sum()`.",
+      "sources": [
+        "site:lecture-55.html"
+      ]
+    },
+    {
+      "type": "code",
+      "lang": "java",
+      "code": "// Demo.java — a striped adder under many threads\nimport java.util.concurrent.atomic.LongAdder;\n\npublic class LongAdderDemo {\n    public static void main(String[] args) throws InterruptedException {\n        LongAdder total = new LongAdder();\n        Thread[] threads = new Thread[8];\n        for (int i = 0; i < threads.length; i++) {\n            threads[i] = new Thread(() -> {\n                for (int j = 0; j < 100_000; j++) {\n                    total.increment();\n                }\n            });\n            threads[i].start();\n        }\n        for (Thread thread : threads) {\n            thread.join();\n        }\n        System.out.println(\"Total: \" + total.sum()); // 800000\n    }\n}",
+      "sources": [
+        "site:lecture-55.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "`DoubleAdder` is the same idea for doubles. `LongAccumulator` generalizes it: it holds an associative combination function (for example `Long::sum`, or `Math::max`) and a running accumulated value.",
+      "sources": [
+        "site:lecture-55.html"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Aspect",
+        "`AtomicLong`",
+        "`LongAdder`"
+      ],
+      "rows": [
+        [
+          "Internal structure",
+          "one value",
+          "one or more striped cells"
+        ],
+        [
+          "Read exact value",
+          "`get()` is atomic",
+          "`sum()` is **not** an atomic snapshot"
+        ],
+        [
+          "Write under contention",
+          "CAS retries on one cell",
+          "threads spread across cells"
+        ],
+        [
+          "Throughput (high contention)",
+          "lower",
+          "higher"
+        ],
+        [
+          "Memory footprint",
+          "smaller",
+          "larger"
+        ],
+        [
+          "Update returns result",
+          "yes (`incrementAndGet`)",
+          "no (`increment` returns void)"
+        ],
+        [
+          "Best for",
+          "exact current value, CAS, sequencing",
+          "high-throughput statistics and monitoring"
+        ]
+      ],
+      "sources": [
+        "site:lecture-55.html"
+      ]
+    },
+    {
+      "type": "callout",
+      "variant": "warn",
+      "title": "Important",
+      "md": "`sum()` walks the cells and is not a single atomic read. Concurrent updates during the summation may or may not be included, so `sum()` is suitable for statistics, not for a value that must be an exact instantaneous snapshot. Prefer `AtomicLong` when you need an exact current value or a CAS.",
+      "sources": [
+        "site:lecture-55.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "15. When NOT to Go Lock-Free",
+      "id": "15-when-not-to-go-lock-free",
+      "sources": [
+        "site:lecture-55.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "CAS works best for small, clearly defined state transitions. It becomes less attractive when several mutable objects, external side effects, or complex business rules must be coordinated together.",
+      "sources": [
+        "site:lecture-55.html"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Situation",
+        "Prefer",
+        "Why"
+      ],
+      "rows": [
+        [
+          "One independent value, one atomic transition",
+          "Atomic variable / CAS",
+          "Exactly what CAS models well"
+        ],
+        [
+          "Several fields must change together",
+          "Lock or concurrent collection",
+          "No single atomic value expresses the invariant"
+        ],
+        [
+          "Multiple steps form one invariant",
+          "Lock (critical section)",
+          "Individual atomics do not compose across calls"
+        ],
+        [
+          "A condition must be awaited",
+          "Lock / `Condition`",
+          "CAS cannot park and wait"
+        ],
+        [
+          "External side effects involved",
+          "Lock or immutable publication",
+          "CAS may recompute and replay effects"
+        ]
+      ],
+      "sources": [
+        "site:lecture-55.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "A concrete warning: individual atomic methods do not make a **sequence** atomic.",
+      "sources": [
+        "site:lecture-55.html"
+      ]
+    },
+    {
+      "type": "code",
+      "lang": "text",
+      "code": "if (count.get() > 0) {\n    count.decrementAndGet();\n}",
+      "sources": [
+        "site:lecture-55.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "The check and the decrement are two independent operations; two threads can both pass the check before either decrements, and the count becomes negative. The atomicity of each method is real, but the compound rule is not.",
+      "sources": [
+        "site:lecture-55.html"
+      ]
+    },
+    {
+      "type": "callout",
+      "variant": "tip",
+      "title": "Golden rule",
+      "md": "The right question is not \"Can this be written without a lock?\" but \"Which concurrency mechanism makes the invariant correct, understandable and efficient?\" Correctness is more important than avoiding locks.",
+      "sources": [
+        "site:lecture-55.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "16. Myth vs Reality",
+      "id": "16-myth-vs-reality",
+      "sources": [
+        "site:lecture-55.html"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Myth",
+        "Reality"
+      ],
+      "rows": [
+        [
+          "\"Lock-free is always faster than locks.\"",
+          "Under high contention CAS retries waste CPU and bounce cache lines; a well-designed lock can win. Lock-free is a tool, not a speed guarantee."
+        ],
+        [
+          "\"CAS checks whether the value changed since I read it.\"",
+          "CAS checks only whether the current value equals the expected value now; earlier A → B → A changes are invisible (ABA)."
+        ],
+        [
+          "\"A `volatile int` makes `count++` thread-safe.\"",
+          "`volatile` gives visibility and ordering, not atomicity; `count++` is still a non-atomic read-modify-write."
+        ],
+        [
+          "\"Atomic methods make every sequence of operations atomic.\"",
+          "Each method is atomic on its own; a check-then-act spanning two calls is not."
+        ],
+        [
+          "\"`LongAdder.sum()` gives an exact instantaneous count.\"",
+          "`sum()` traverses cells and is not a single atomic snapshot; concurrent updates may not all be reflected."
+        ],
+        [
+          "\"Every CAS locks the entire system bus.\"",
+          "Modern processors coordinate atomic updates at the cache-line and coherence-protocol level; the JVM hides the exact instruction."
+        ]
+      ],
+      "sources": [
+        "site:lecture-55.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "17. Common Trap Questions",
+      "id": "17-common-trap-questions",
+      "sources": [
+        "site:lecture-55.html"
+      ]
+    },
+    {
+      "type": "callout",
+      "variant": "mistake",
+      "md": "**Trap 1 — Retry termination: \"Can a CAS retry loop spin forever?\"**  \nFor a given thread, yes, if it repeatedly loses the race — that is starvation. The loop guarantees system-wide progress, not per-thread progress, which is why lock-free is not wait-free.\n\n**Trap 2 — ABA in a counter: \"Does ABA matter for an `AtomicInteger` counter?\"**  \nUsually not, because only the final numeric value matters. It matters when intermediate states carry meaning, as when nodes are removed and reused in a lock-free stack.\n\n**Trap 3 — Reference equality: \"Does `AtomicReference.compareAndSet` use `equals()`?\"**  \nNo. It compares references by identity (`==`). Pass the exact reference previously obtained from `get()`, or pass `null` as the expected value when appropriate.\n\n**Trap 4 — Per-slot atomicity: \"Can I book two seats in one `AtomicReferenceArray` CAS?\"**  \nNo. Each index is an independent atomic value; a multi-seat transaction needs broader coordination.\n\n**Trap 5 — Visibility versus atomicity: \"If a `volatile` flag is set, is a following compound update safe?\"**  \nSetting the flag publishes prior writes, but any read-modify-write or check-then-act after it still needs an atomic class or a lock.\n\n**Trap 6 — Adder exactness: \"Is `LongAdder` a drop-in replacement for `AtomicLong`?\"**  \nNot for exact reads or CAS. `LongAdder` has no CAS and its `sum()` is not an atomic snapshot; use it for write-mostly counters.\n\n**Trap 7 — Spin hint: \"Does `Thread.onSpinWait()` pause the thread?\"**  \nNo. It is a CPU hint that the thread is spinning; it does not sleep, yield, or release anything.",
+      "sources": [
+        "site:lecture-55.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "18. Points to Remember",
+      "id": "18-points-to-remember",
+      "sources": [
+        "site:lecture-55.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "1. CAS means compare-and-set (compare-and-swap): `compareAndSet(expected, new)` atomically replaces the value only when it still equals the expected value, returning a boolean.\n2. The lock-free recipe is read current state, compute the desired state, CAS, and retry on failure.\n3. A CAS retry loop terminates once interference stops; it guarantees system-wide progress, not per-thread progress.\n4. High contention causes retries, cache-line bouncing, latency, starvation, and lower throughput; lock-free is not automatically faster.\n5. Backoff (reread, `Thread.onSpinWait()`, bounded spinning, yielding, exponential backoff, fallback to a lock) must be measurement-driven.\n6. Atomic arrays (`AtomicIntegerArray`, `AtomicLongArray`, `AtomicReferenceArray`) give each index independent atomic access; `AtomicReferenceArray` compares by reference identity.\n7. `volatile` gives visibility and ordering but not compound atomicity; atomic classes give indivisible read-modify-write for one value.\n8. Atomic reads and writes have volatile-like memory effects: a successful update can publish prior state (happens-before) when the JMM is respected.\n9. ABA exists because CAS compares the current value only; fix it with a version via `AtomicStampedReference` or a mark via `AtomicMarkableReference`.\n10. `LongAdder`, `DoubleAdder`, and `LongAccumulator` reduce contention with striped cells, but `sum()` is not an atomic snapshot; use locks or concurrent collections when an invariant spans multiple variables or steps.",
+      "sources": [
+        "site:lecture-55.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "19. Likely Interview Questions",
+      "id": "19-likely-interview-questions",
+      "sources": [
+        "site:lecture-55.html"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Question",
+        "Crisp Answer"
+      ],
+      "rows": [
+        [
+          "What is CAS?",
+          "Compare-And-Set (or Compare-And-Swap): an atomic conditional update that replaces the value only if it still equals the expected value, returning a boolean."
+        ],
+        [
+          "What does `compareAndSet(expected, new)` return?",
+          "`true` if the current value equaled `expected` and was replaced; `false` if it did not and the value was left unchanged."
+        ],
+        [
+          "Why is CAS called optimistic?",
+          "It assumes no interference, computes the update, and detects any interference at update time instead of blocking other threads first."
+        ],
+        [
+          "What is the lock-free recipe?",
+          "Read the current state, compute the desired state, attempt CAS, and retry after re-reading if the CAS fails."
+        ],
+        [
+          "Why does a CAS retry loop terminate?",
+          "Each failure re-reads a fresh state; once interference stops, the next CAS compares against an unchanged value and succeeds."
+        ],
+        [
+          "How is CAS implemented?",
+          "The JVM maps it to platform atomic instructions or intrinsics (for example `locked CMPXCHG` on x86), coordinated at the cache-line/coherence level with JMM guarantees."
+        ],
+        [
+          "Does CAS eliminate contention?",
+          "No. It removes lock ownership, but concurrent CAS attempts on the same value still fail and retry, wasting CPU under high contention."
+        ],
+        [
+          "What is starvation in a lock-free algorithm?",
+          "An unlucky thread repeatedly loses the race while others make progress; lock-free guarantees system-wide, not per-thread, progress."
+        ],
+        [
+          "What is the ABA problem?",
+          "A value changes A → B → A between a thread's read and its CAS, so the CAS succeeds even though the state changed, potentially corrupting a reused-node structure."
+        ],
+        [
+          "How do you fix ABA?",
+          "Add a version or mark: `AtomicStampedReference` (reference + integer version) or `AtomicMarkableReference` (reference + boolean mark)."
+        ],
+        [
+          "Why use atomic arrays?",
+          "They make each array element independently atomic, unlike a plain array where `array[i]++` is a non-atomic read-modify-write."
+        ],
+        [
+          "What do `LongAdder` and friends solve?",
+          "Single-cell counters suffer under high contention; striped cells spread writes across threads, and `sum()` combines them, though it is not an atomic snapshot."
+        ]
+      ],
+      "sources": [
+        "site:lecture-55.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "20. Final Summary",
+      "id": "20-final-summary",
+      "sources": [
+        "site:lecture-55.html"
+      ]
+    },
+    {
+      "type": "code",
+      "lang": "text",
+      "code": "read X  →  compute Y  →  compareAndSet(X, Y)\n                                |-- true  →  done\n                                `-- false →  reread (backoff) → retry\n\nversioned CAS :  (A, 1) → (B, 2) → (A, 3)\n                 expected (A, 1)  ≠  current (A, 3)   →  ABA detected, CAS fails\n\ncontention  →  retries, cache-line bouncing, starvation   (lock-free ≠ wait-free)\n\nLongAdder : many threads  →  striped cells  →  sum() combines  (not a snapshot)",
+      "sources": [
+        "site:lecture-55.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- CAS → one atomic conditional update; the primitive behind lock-free code.\n- Recipe → read, compute, compare-and-set; on failure reread and retry.\n- Guarantees → system-wide progress; not wait-free, and not automatically faster under contention.\n- Atomic arrays → independent atomic slot per index; multi-slot transactions need broader coordination.\n- Visibility → atomic reads/writes behave like `volatile`; a successful update publishes prior writes (happens-before).\n- ABA → equal-looking value with changed history; fix with `AtomicStampedReference` or `AtomicMarkableReference`.\n- High contention → `LongAdder`/`DoubleAdder`/`LongAccumulator` with striped cells; `sum()` is not atomic.\n- Boundaries → multi-variable or multi-step invariants belong in locks or concurrent collections.",
+      "sources": [
+        "site:lecture-55.html"
+      ]
+    },
+    {
+      "type": "callout",
+      "variant": "tip",
+      "title": "Golden rule",
+      "md": "Reach for CAS only when the invariant fits one small, recomputable atomic transition; otherwise choose the mechanism that keeps the invariant correct, understandable, and efficient.",
+      "sources": [
+        "site:lecture-55.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**One-line takeaway:** CAS makes a conditional single-value update atomic, the read → compute → CAS retry loop turns that into lock-free progress, and versioning, atomic arrays, and striped adders handle the cases where the simple value alone is not enough.",
+      "sources": [
+        "site:lecture-55.html"
+      ]
+    }
+  ],
+  "questions": [],
+  "revise": {
+    "mustKnow": [
+      "CAS replaces only if the value still equals the expected one; returns boolean.",
+      "Recipe: read → compute → CAS → retry on failure.",
+      "Guarantees system-wide progress, not per-thread progress.",
+      "High contention: retries, cache-line bouncing, starvation — lock-free is not automatically faster.",
+      "Backoff (`Thread.onSpinWait()`, bounded spin, exponential, fallback lock) must be measured.",
+      "Atomic arrays give independent atomic access per index.",
+      "`volatile` = visibility/order; atomics = indivisible RMW on one value.",
+      "Atomic updates have volatile-like happens-before effects.",
+      "ABA: CAS sees only the value → `AtomicStampedReference` (version) or `AtomicMarkableReference` (mark).",
+      "`LongAdder`/`DoubleAdder`/`LongAccumulator` stripe cells to cut contention; `sum()` is not a snapshot."
+    ],
+    "traps": [
+      "A→B→A passes a plain CAS.",
+      "`LongAdder.sum()` is not an atomic snapshot."
+    ],
+    "compare": [],
+    "complexity": [],
+    "codePatterns": [],
+    "topQuestions": [],
+    "memoryCue": "ABA? Add a stamp.",
+    "sheet": [
+      "CAS loop: read, compute, CAS, retry.",
+      "ABA → AtomicStampedReference.",
+      "Hot counter → LongAdder."
+    ]
+  }
+}

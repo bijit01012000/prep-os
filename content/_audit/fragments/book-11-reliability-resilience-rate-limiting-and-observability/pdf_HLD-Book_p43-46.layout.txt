@@ -1,0 +1,193 @@
+PA R T 1 · C H A P T E R 1 1
+
+
+Reliability, resilience, rate limiting and
+observability
+   How systems fail and keep working — redundancy, failover, multi-region strategies, timeouts and retries done right,
+   circuit breakers, bulkheads, load shedding, rate limiting algorithms with their maths, graceful degradation, safe
+   deployments, disaster recovery, and the observability you’d describe in a wrap-up.
+
+
+   WHY INTERVIEWERS ASK THIS
+
+   The last 5–10 minutes of most interviews are “what happens when X fails?” and “how would you operate this?”.
+   Concrete mechanisms and numbers here are a strong senior signal.
+
+
+
+1. Failure model
+Expect: machine crashes, disk failures, network partitions and slowness (the worst kind — requests pile up),
+dependency outages, bad deploys (most common cause of outages), overload, data corruption, whole-zone/
+region loss.
+
+Design rules: no single point of failure · redundancy across availability zones · stateless compute · replicated state
+· bounded queues and timeouts everywhere · degrade instead of fail.
+
+
+2. Redundancy and multi-region
+Setup                     How                                           RTO / RPO             Complexity
+
+Multi-AZ (single          Replicas in 3 AZs, LB across AZs, sync/       Seconds–minutes /     Standard baseline
+region)                   semi-sync DB replica                          ~0
+
+Backup & restore          Backups to another region                     Hours / hours         Low
+(DR)
+
+Pilot light / warm        Data replicated async; minimal infra          Minutes / seconds–    Medium
+standby                   running in region B                           minutes
+
+Active-passive            Region B fully deployed, takes traffic on     Minutes / seconds     Medium
+                          failover
+
+Active-active             Both regions serve; users routed by           ~0 / ~0 for local     High: write conflicts, data home per user,
+                          geography                                     data                  global consistency
+
+
+Active-active rule of thumb: give each user/entity a home region for writes; replicate asynchronously elsewhere
+for reads and failover.
+
+
+3. The resilience toolkit
+Tool                            Problem                          Mechanism and settings
+
+Timeouts                        Hung calls exhaust threads/      Every network call; set from the dependency’s p99 (e.g. 2× p99);
+                                connections                      propagate deadlines (gRPC)
+
+Retries + exponential           Transient errors                  delay = min(cap, base × 2^attempt) × random(0.5–1) ; only
+backoff + jitter                                                 idempotent operations; 2–3 attempts; retry budget (≤ 10% extra traffic)
+
+Circuit breaker                 Hammering a failing              CLOSED → OPEN after error rate > threshold in a window → fail fast
+                                dependency; cascading            with fallback → HALF-OPEN trial requests → CLOSED
+                                failure
+Tool                     Problem                       Mechanism and settings
+
+Bulkhead                 One dependency consuming      Separate thread/connection pools per dependency or tenant
+                         all resources
+
+Load shedding            Overload → everything slows   Reject early (429/503) when queue depth/latency exceeds limits;
+                                                       prioritise critical traffic
+
+Back-pressure            Fast producers overwhelm      Bounded queues; slow or reject producers
+                         consumers
+
+Graceful degradation     Non-critical dependency       Serve cached/stale data, hide the feature, queue writes for later
+                         down
+
+Hedged requests          Tail latency                  Send a duplicate request to another replica if the first is slower than
+                                                       p95 (idempotent reads only)
+
+
+Retry storms: with 3 retries at each of 3 layers, one failing call becomes 27 calls. Retry at one layer (usually the
+edge or the caller nearest the failure), use budgets, and honour Retry-After .
+
+
+4. Rate limiting
+Algorithm         State per client         Behaviour                                 Trade-off
+
+Fixed window      1 counter per window     Count requests in the current minute      Up to 2× limit across a window boundary
+counter
+
+Sliding window    Timestamps of recent     Exact count in the last 60 s              Memory O(limit) per client
+log               requests
+
+Sliding window    Current + previous        count = curr + prev × (1 −               Close approximation, O(1)
+counter           window counts            elapsed/window)
+
+Token bucket      tokens, last_refill      Refill rate tokens/s up to capacity ; Allows bursts up to capacity, average =
+                                           each request costs 1                  rate; O(1). Most common
+
+Leaky bucket      Queue                    Drains at constant rate                   Smooth output; adds latency; drops when
+                                                                                     full
+
+
+Placement: API gateway (global per client), service-level (protect itself), per-dependency (protect partners).
+Distributed state in Redis with an atomic Lua script (refill + check + decrement in one step). Return 429 with
+Retry-After . Decide fail-open vs fail-closed if the limiter store is down.
+
+
+
+5. Safe change: deployments and migrations
+  • Rolling (replace instances gradually), blue-green (switch traffic between two stacks, instant rollback), canary
+       (1% → 10% → 100% with automated metric checks).
+  • Feature flags separate deploy from release.
+  • Backward-compatible schema changes (expand → migrate → contract) so old and new code run together.
+
+
+6. Disaster recovery
+RPO = maximum acceptable data loss (time); RTO = maximum acceptable downtime. Backups (full + incremental,
+point-in-time recovery from WAL), stored cross-region, tested by restoring. Runbooks and game days (chaos
+engineering: kill instances/zones on purpose).
+7. Observability (what you say in every wrap-up)
+Signal    What                                                                             Tools
+
+Metrics   Golden signals: latency (p50/p99), traffic, errors, saturation; business KPIs    Prometheus, Grafana, Datadog
+
+Logs      Structured JSON with request/trace id                                            ELK, Loki, ClickHouse
+
+Traces    Per-request span tree across services                                            OpenTelemetry, Jaeger, Tempo
+
+Alerts    On SLO burn rate (error budget consumption), not on every spike                  Alertmanager, PagerDuty
+
+
+SLI = measured indicator · SLO = target (99.9% of requests < 300 ms over 30 days) · SLA = contract · error
+budget = 1 − SLO, spent on releases/incidents.
+
+
+8. Interviewer probes
+
+   INTERVIEWERA downstream dependency becomes slow, and now your service is timing out too. What’s
+   happening and how do you design against it?
+
+   YO U
+
+   Requests to the slow dependency hold threads and connections, the pools fill up, and soon even requests that
+   don’t need that dependency queue behind them — a cascading failure. I’d put a tight timeout on every call based
+   on the dependency’s normal p99, isolate it with its own bounded connection pool so it can’t starve other work, and
+   wrap it in a circuit breaker that opens when the error or timeout rate spikes, failing fast with a fallback like cached
+   data. Retries happen only at one layer, with backoff, jitter and a budget, and only for idempotent calls. Load
+   shedding at the edge protects us if traffic still exceeds capacity.
+
+
+
+   INTERVIEWER   Design rate limiting for your public API.
+
+   YO U
+
+   I’d enforce it at the API gateway per API key and per endpoint class, with limits from a config service by plan. I’d
+   use a token bucket — capacity for bursts, refill rate for the sustained limit — stored in Redis and updated with a
+   Lua script so the refill, check and decrement are atomic across all gateway instances. Rejected requests get 429
+   with Retry-After and remaining-quota headers. If Redis is unavailable I fail open with a local per-instance limiter for
+   most endpoints, and fail closed for expensive or abuse-prone ones like OTP sending. For very high QPS, gateways
+   can lease token batches locally to cut Redis calls.
+
+
+
+   INTERVIEWER   How would you make this system survive the loss of an entire region?
+
+   YO U
+
+   Run in at least two regions. The simplest robust option is active-passive: the full stack is deployed in the standby
+   region, databases replicate asynchronously so RPO is seconds, and global DNS or anycast health checks shift
+   traffic within minutes. If the business needs near-zero RTO, active-active: users are routed to their nearest region,
+   each user’s writes go to a home region to avoid conflicts, and data replicates to the other. Either way we rehearse
+   failovers regularly, because an untested failover usually fails.
+
+
+
+   INTERVIEWER   Why add jitter to retries?
+
+   YO U
+
+   If many clients fail at the same moment and retry after the same delay, they come back in synchronised waves and
+   knock the recovering service over again. Exponential backoff spaces retries out; jitter randomises each client’s
+   delay so the retries spread evenly over time.
+INTERVIEWER   How do you know your system is healthy in production?
+
+YO U
+
+Each service exposes the golden signals — request rate, error rate, latency percentiles and saturation like CPU,
+queue depth and connection pool usage — plus business metrics such as orders per minute. I define SLOs, for
+example 99.9% of checkout requests succeed within 500 ms, and alert on error-budget burn rate rather than
+single spikes. Logs are structured and carry a trace id, and distributed tracing lets me follow one slow request
+across services to find the culprit.
+

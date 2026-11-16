@@ -1,0 +1,421 @@
+Wide Column Databases
+
+In one lineA wide-column database stores rows that can have many sparse columns, groups them into a partition by a partition key, and sorts them inside the partition by a clustering key — so a huge, write-heavy, single-partition query becomes a cheap sequential read.
+
+Partition key
+
+The first part of the primary key; it hashes to a node and groups all rows of one entity together.
+
+Clustering key
+
+The second part of the primary key; it sorts rows inside a partition, which is what makes ordered range reads cheap.
+
+Partition
+
+All rows sharing one partition key, stored together on one node and written as one unit.
+
+Column family
+
+A named group of columns stored and compacted together, letting a row hold many optional columns without wasting space.
+
+Sparse row
+
+A row that defines only some of the possible columns; missing columns cost nothing.
+
+Commit log
+
+The append-only durability log written before a mutation reaches memory.
+
+Tombstone
+
+A marker recording a delete so it can propagate to replicas that still hold older versions.
+
+Replication factor
+
+How many nodes hold a copy of each partition.
+
+Tunable consistency
+
+Choosing per query how many replicas must respond, from one for latency to a quorum or all for safety.
+
+Compaction
+
+The background merge of sorted files that discards overwritten values and tombstones.
+
+The problem wide-column databases solve
+
+A chat system with millions of users writes a continuous stream of messages and reads them one conversation at a time. A relational database can store that, but the shape of the workload is hostile to it.
+
+The write rate is enormous and mostly append-only, so most of the cost of joins, constraints, and multi-row transactions is wasted.
+
+The data set outgrows one machine, so partitioning must be built in rather than bolted on.
+
+The dominant query is narrow and identical every time: the latest messages in one conversation, already in order.
+
+Messages rarely change, so update paths and their locking are mostly irrelevant.
+
+Rows are also wide and sparse: different entities use different subsets of a large set of possible columns.
+
+What is needed is a store that distributes by key, appends fast, and serves one partition in sorted order.
+
+What a wide-column database is
+
+Data is stored as rows identified by a key, and each row may contain a large number of columns.
+
+Columns are grouped into column families, and a family is stored and compacted as its own set of files.
+
+Rows are sparse: a row that defines three columns costs only those three, not the full schema.
+
+The primary key has two parts: a partition key that decides placement, and a clustering key that sorts rows within the partition.
+
+All rows with the same partition key live together on one node and are read together efficiently.
+
+Inside a partition, rows are stored in clustering-key order, so range reads return sorted data with no sort step.
+
+Common engines are Cassandra, HBase, and ScyllaDB, all designed for horizontal scale and high write throughput.
+
+The data model
+
+The primary key is declared as (partition key, clustering key ...), and together they identify a row uniquely.
+
+The partition key answers where does this row live; the clustering key answers where inside the partition.
+
+Regular columns hold the values; they are not part of the key and cannot be filtered on efficiently without extra structures.
+
+A partition is the unit of distribution and of atomicity, so all rows that must change together belong to one partition.
+
+Choosing the key is the modeling decision: it fixes both the physical layout and the queries the table can serve.
+
+A table is usually built for one query, and the same data is written into several tables for several queries.
+
+Changing a key later means rewriting the table, so key design deserves more thought than column design.
+
+conversation_id (partition)
+
+message_ts (clustering)
+
+sender_id
+
+body
+
+c-101
+
+10:02:11
+
+u-42
+
+see you at nine
+
+c-101
+
+10:02:40
+
+u-77
+
+works for me
+
+c-101
+
+10:05:02
+
+u-42
+
+bring the notes
+
+c-205
+
+09:58:13
+
+u-13
+
+shipping today
+
+How the data is laid out on disk
+
+A partition is stored as one contiguous structure: the partition key, then its rows in clustering order.
+
+Reading the latest messages is therefore a single sequential read of one partition, already sorted.
+
+The engine keeps an in-memory index of partition keys to file positions, so it can seek without scanning.
+
+Column families are stored separately, which means a query touching one family never reads the others.
+
+Sparse rows are cheap because absent columns are simply not written.
+
+Wide partitions are the danger: a partition with millions of rows becomes a large, slow unit to read and repair.
+
+So the key must both group what is queried together and bound how much one partition can hold.
+
+Query-first modeling
+
+There are no joins, so a query can only read from one table.
+
+The modeling process starts from the queries, and each distinct query usually gets its own table.
+
+If messages must be found by conversation and also by sender, store the messages in two tables with different keys.
+
+Duplication is expected; the write path becomes more expensive and the read path becomes trivial.
+
+Ordering inside the partition comes from the clustering key, so put the sort order into the key.
+
+A query that does not constrain the partition key requires a scan of every node and is usually rejected by design.
+
+This is the opposite of relational modeling: you decide the questions first and derive the tables from them.
+
+Query
+
+Partition key
+
+Clustering key
+
+Latest messages in a conversation
+
+conversation_id
+
+message_ts descending
+
+Messages from one sender
+
+sender_id
+
+message_ts descending
+
+Orders for a customer
+
+customer_id
+
+order_date descending
+
+Events for one device
+
+device_id
+
+event_time
+
+Writing queries
+
+The query language is usually SQL-like — CQL in Cassandra — but the allowed shapes are much narrower than SQL.
+
+A typical statement inserts a row by full primary key; it is an upsert, not an insert-or-fail.
+
+Reads name the partition key and may bound a clustering range, such as the last fifty rows in time order.
+
+ORDER BY is normally limited to the clustering order already stored, not an arbitrary sort.
+
+Filtering on a non-key column without an index triggers a warning or an error rather than a scan.
+
+Updates and deletes also require the full primary key, because the engine must know the exact partition and row.
+
+The API is deliberately restrictive: it makes the cost of every operation predictable.
+
+The write path
+
+A write is appended to the commit log on disk for durability.
+
+It is then applied to an in-memory structure called a memtable, sorted by key.
+
+When the memtable fills, it is flushed to disk as an immutable sorted file — an SSTable.
+
+Writes never read before writing; they simply append the new version with a timestamp.
+
+That is why write throughput is high and latency is predictable: no read-modify-write, no page lookups.
+
+If a replica is temporarily down, the coordinator stores a hint and replays it when the node returns.
+
+The trade-off is that several versions of the same row may exist until compaction reconciles them.
+
+Client sends mutation
+
+Append to commit log
+
+Apply to memtable
+
+Flush memtable to SSTable
+
+Compaction merges SSTables
+
+The read path
+
+The coordinator picks replicas that should hold the partition and asks the required number of them.
+
+Each replica checks its memtable and its SSTables, newest first.
+
+Bloom filters let it skip SSTables that cannot contain the partition key.
+
+Key and row caches can answer repeated reads without touching disk.
+
+The replica merges versions of each row, keeping the newest value per column.
+
+If replicas disagree, a read repair writes the newest version back to the stale replicas.
+
+Latency is determined by the slowest replica that must respond, which is why consistency level is a latency decision.
+
+Compaction and tombstones
+
+Compaction merges SSTables, keeps the newest value per column, and discards overwritten data.
+
+A delete cannot remove a value in place, so it writes a tombstone with a timestamp.
+
+The tombstone must survive long enough to reach every replica that might still hold the deleted value.
+
+If it is purged too early, a node that missed the delete can resurrect the data — a well-known Cassandra failure mode.
+
+The grace period exists exactly to bound that risk, and it must exceed the longest realistic node outage.
+
+Tombstones consume space and read effort until compaction removes them, so delete-heavy tables degrade.
+
+Choosing the compaction strategy is choosing between write cost, read cost, and space.
+
+Replication and tunable consistency
+
+Each partition is replicated to a replication factor of nodes, often across racks or data centers.
+
+The coordinator forwards a write to all replicas but waits only for the requested consistency level.
+
+ONE is fastest but can be lost if that replica fails; QUORUM requires a majority.
+
+Reads choose their own level, so a read of QUORUM plus a write of QUORUM overlaps on at least one up-to-date replica.
+
+Writes carry timestamps and conflicts are resolved by last write wins, which can silently drop a concurrent update.
+
+Multi-data-center replication lets local reads be fast while writes propagate to other regions.
+
+The system is eventually consistent by default: a read at ONE may return an older value with no error.
+
+Scaling out
+
+Keys are distributed with consistent hashing over a ring, often with virtual nodes per physical node.
+
+Adding a node moves only its share of the ring, so capacity grows without a full rehash.
+
+Every node is equal — there is no primary for the whole cluster — so there is no single write bottleneck.
+
+The cluster detects failures with gossip and rebalances automatically.
+
+Secondary indexes are local to each node, so a query on an indexed non-key column fans out to all nodes.
+
+That makes secondary indexes useful for occasional lookups and unsuitable for high-volume query patterns.
+
+Aggregations and cross-partition reads are the application's job or belong in a different system.
+
+Limitations
+
+No joins: related data must be duplicated into the table that needs it.
+
+No ad hoc queries: the table only answers the queries its key was designed for.
+
+No efficient aggregations; scan-and-aggregate belongs in an analytical system.
+
+Cross-partition transactions are limited and expensive; lightweight transactions add coordination cost.
+
+Hot partitions and unbounded partitions are the main operational failure modes.
+
+Reads are eventually consistent unless you raise the consistency level, which costs latency and availability.
+
+Deletes are expensive in the long run because of tombstones.
+
+The result is a narrow, extremely scalable store, not a general-purpose database.
+
+When to use one
+
+High write volume with an append-heavy access pattern: messages, events, sensor readings, activity feeds.
+
+Queries that are known in advance and always constrained by a partition key.
+
+Data sets too large for one primary and tolerant of eventual consistency.
+
+Multi-region availability where local reads matter more than global linearizability.
+
+Time-ordered data inside a partition, where clustering by timestamp gives ordered reads for free.
+
+Not for payments, inventory, or reporting, where transactions, joins, and ad hoc queries dominate.
+
+A common architecture keeps relational or document data as the source of truth and uses a wide-column table for the high-volume feed.
+
+Trade-offs to say out loud
+
+Partition-key queries are fast and predictable but any query without the key fans out or is disallowed.
+
+Query-first tables make reads trivial but duplicate data and multiply write work.
+
+Append-only writes give high throughput but leave multiple versions for compaction to reconcile.
+
+Tunable consistency lets you pick latency or safety per query, but the choice must be made deliberately for every path.
+
+Last-write-wins resolves conflicts automatically but can silently lose a concurrent update.
+
+Tombstones propagate deletes reliably but hold space and add read cost until compaction.
+
+Compaction reclaims space and bounds read cost but consumes I/O and can stall ingestion.
+
+Local secondary indexes enable lookups on other columns but scatter the query across every node.
+
+Wide partitions keep related data together but become slow to read, repair, and stream.
+
+Eventual consistency keeps the cluster available during failures but exposes stale reads.
+
+Interview questions
+
+1. What makes a database wide-column?
+
+Rows can hold many columns, grouped into column families, and a row only pays for the columns it actually sets. Rows are grouped and distributed by a partition key and sorted inside the partition by a clustering key, which makes single-partition ordered reads cheap.
+
+2. What do the partition key and clustering key each do?
+
+The partition key decides which node holds the row and which rows are stored together. The clustering key decides the order of rows inside that partition. Together they form the primary key and define both the physical layout and the queries the table can answer.
+
+3. Why must you model from queries backwards?
+
+Because there are no joins and no ad hoc filtering, the table only serves queries whose partition key is known. So you list the queries first and create one table per query, duplicating data as needed. The column set is easy to change later; the key is not.
+
+4. Why are writes so fast?
+
+A write is appended to the commit log, applied in memory, and later flushed as an immutable sorted file — no read-modify-write and no page lookup. That turns writes into sequential appends, which storage handles efficiently and which keeps latency predictable under load.
+
+5. How does a read find the newest version of a row?
+
+Each replica checks its memtable and its sorted files, using Bloom filters to skip files that cannot contain the partition key, then keeps the newest value per column by timestamp. If replicas disagree, read repair writes the newest version back to the stale ones.
+
+6. What is a tombstone and why is it dangerous?
+
+It is a timestamped delete marker, needed because data is append-only and a delete must overwrite older versions on every replica. If compaction removes the tombstone while a replica is still offline, that replica can later resurrect the deleted row. The grace period exists to bound this risk.
+
+7. How does tunable consistency work?
+
+The coordinator sends a write to all replicas but waits only for the requested count, and a read waits for its own count. Choosing quorum for both makes the read and write sets overlap, so at least one response carries the newest value. Choosing one is faster but can return stale data or lose a write on failure.
+
+8. What is last-write-wins and what does it cost?
+
+When replicas hold conflicting versions, the one with the higher timestamp wins. It needs no coordination and always converges, but it discards the losing update entirely, and clock skew can make the wrong value win. Workloads where concurrent updates must merge need a different strategy.
+
+9. Why are secondary indexes a problem here?
+
+Indexes are local to each node, so a query on an indexed column cannot know which nodes hold matches and must ask all of them. That turns a cheap lookup into a cluster-wide fan-out, fine occasionally but not for a primary query path.
+
+10. What is a hot partition?
+
+A partition whose key value receives disproportionate traffic, so one node saturates while others idle. It comes from low-cardinality keys, a dominant tenant or celebrity, or a time-ordered key where all new writes land on the newest partition. Fixes include adding a bucket component to the key or splitting the entity.
+
+11. How does the cluster scale without a primary?
+
+Keys are placed on a consistent-hashing ring with virtual nodes, and every node serves its own range. Adding a node moves only its share of the ring, and failures are detected by gossip while replicas take over. There is no global write bottleneck to upgrade.
+
+12. When would you not use a wide-column database?
+
+When you need transactions across entities, joins, ad hoc queries, or aggregations — payments, inventory, and reporting are the classic mismatches. It also fits poorly when access patterns are unknown at design time, because the key fixes them.
+
+Traps
+
+Designing the table from entities instead of from queries, then discovering the key cannot serve the read path.
+
+Choosing a low-cardinality partition key that concentrates all traffic on a few nodes.
+
+Letting a partition grow without bound — a per-conversation or per-device partition with years of history.
+
+Setting a tombstone grace period shorter than the longest realistic node outage, then resurrecting deleted data.
+
+Using read consistency ONE for a flow that must reflect the user's own write.
+
+Relying on a local secondary index for a high-volume query and paying a cluster-wide fan-out.
+
+Assuming lightweight transactions give the same isolation as a relational multi-row transaction.

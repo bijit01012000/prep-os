@@ -1,0 +1,211 @@
+DESIGN 12
+
+
+Design a Web Crawler
+  Frequency: medium–high. What it really tests: a URL frontier with prioritisation and politeness, deduplication at
+  billions scale, distributing work across many workers, and robustness against traps.
+
+
+   45-MINUTE PLAN
+
+   Deep dives: (1) the URL frontier (priority + per-host politeness queues), (2) deduplication of URLs and content, (3)
+   distribution, fault tolerance and recrawl scheduling.
+
+
+
+1. Requirements
+You ask                           Assume
+
+Purpose?                          Build a search index (store HTML)
+
+Scale?                            1B pages/month; recrawl popular pages frequently
+
+Content types?                    HTML only (follow-up: images, PDFs)
+
+Politeness?                       Obey robots.txt; ≤ 1 request/s per host by default
+
+Freshness?                        News hourly, most pages monthly
+
+
+Functional: given seed URLs, fetch pages, extract links, store content, keep crawling; recrawl based on change
+frequency. Non-functional: scalable to billions of pages, polite, robust to bad HTML/slow servers/traps, no
+duplicate work, fault-tolerant (resume after crashes).
+
+
+2. Capacity estimates
+Quantity            Calculation                                                  Result
+
+Fetch rate          1B / 2.5M s per month                                        ~400 pages/s (peak ~1K)
+
+Storage             1B × 100 KB (compressed ~30 KB)                              ~30 TB/month compressed
+
+URL frontier        billions of discovered URLs × ~100 B                         hundreds of GB → disk-backed queues
+
+Seen-URL set        10B URLs; Bloom filter at 1% FP ≈ 10 bits/URL                ~12 GB in memory
+
+
+
+3. Interfaces
+Not user-facing; internal components exchange: CrawlTask { url, priority, depth, lastCrawledAt } ,
+FetchResult { url, status, headers, contentHash, storageKey, outLinks[] } . Admin API: add seeds, set host
+crawl rates, block domains.
+
+
+4. Data model
+Store                Content                                                               Tech
+
+Frontier             Per-host FIFO queues + priority buckets                               Kafka/disk-backed queues,
+                                                                                           partitioned by host hash
+
+URL metadata          url_hash → url, last_crawled, next_crawl, status,                    Cassandra/Bigtable
+                     content_hash, change_rate
+Store                 Content                                                                    Tech
+
+Seen URLs             Bloom filter + URL metadata table                                          In-memory per partition + persistent
+                                                                                                 table
+
+Content               Raw HTML by url_hash/crawl_ts                                              Object storage (WARC files)
+
+Content               content_hash / simhash → url                                               KV store
+fingerprints
+
+robots.txt + DNS      host → rules, ip, expiry                                                   Redis/in-memory per worker
+cache
+
+
+
+5. Architecture
+
+
+                                                                    Seeds + recrawl
+                                                                      scheduler
+
+
+
+
+                                                                      URL frontier
+                                                                       (priority →
+                                                                    per-host queues,
+                                                                     by host hash)
+
+                                                                      next URL per ready
+                                                                             host
+
+
+                                               Fetchers (async
+                                                    I/O)
+
+                                                                                                        new URLs
+
+
+        DNS + robots.txt                  Content store                   Fetched pages
+            cache                         (S3, WARC)                          queue
+
+
+
+
+                                                                                      Parsers / link
+                                                                                       extractors
+
+                                                                                  seen?                         duplicate content?
+
+
+
+                                                 Seen-URL Bloom                      URL metadata                       Content
+                                                      filter                          (Cassandra)                     fingerprints
+
+
+               Frontier decides what’s next per host; fetchers download; parsers extract and dedupe links and feed them back.
+
+
+
+
+6. Flow
+ 1. Scheduler/seeds enqueue URLs into the frontier with a priority.
+ 2. Frontier’s front queues (by priority) feed back queues (one per host); a host is eligible only after its politeness
+    delay.
+ 3. Fetcher resolves DNS (cached), checks robots.txt (cached per host), fetches with timeouts and size limits,
+    follows limited redirects.
+ 4. Store raw content; emit to parse queue.
+ 5. Parser extracts links, normalises (lowercase host, strip fragments/tracking params, resolve relative), filters
+    (robots, blocklists, depth, URL length), checks seen (Bloom → metadata table), enqueues new URLs.
+ 6. Content hash/SimHash detects duplicate or near-duplicate pages (mirrors).
+ 7. Update URL metadata (last crawled, change detected → adjust next crawl time).
+
+
+7. Deep dives
+7.1 Frontier: priority + politeness
+  • Priority: PageRank-like importance, freshness need (news), discovery source.
+  • Politeness: one back queue per host (or per IP for shared hosting); a min-heap keyed by next_allowed_time
+    per host; a fetcher thread takes the host whose time has come. Respect Crawl-delay , back off on 429/503.
+  • Partition by host hash: each crawler node owns a set of hosts → politeness enforced locally without
+    coordination; links to other hosts are routed to the owning node.
+
+7.2 Deduplication
+Level                  Technique
+
+URL                    Normalise; Bloom filter for fast “definitely new”; confirm in URL metadata (false positives only skip a few
+                       pages)
+
+Exact content          SHA-256 of normalised body
+
+Near-duplicate         SimHash (64-bit fingerprint; small Hamming distance = near-duplicate)
+content
+
+
+7.3 Robustness and recrawl
+  • Traps: max depth, max URLs per host, URL length limits, detect repeating path patterns, session-id parameters,
+    calendar pages.
+  • Failures: queues are durable; a crashed fetcher’s in-flight tasks return to the queue after a visibility timeout;
+    idempotent fetch/store by url_hash + crawl_ts .
+  • Recrawl scheduling: estimate change rate per URL (did the hash change?) → adaptive intervals; conditional
+    GET with If-Modified-Since /ETag to save bandwidth.
+
+
+8. Scaling and failures
+Concern                Handling
+
+400–1K pages/s         ~50–100 fetcher nodes with async I/O (thousands of concurrent connections each)
+
+Slow/huge pages        Timeouts, max body size, streaming parse
+
+DNS bottleneck         Local DNS cache + custom resolver pool
+
+Monitoring             Pages/s, error rates by type, frontier size, per-host queue age, duplicate ratio
+9. Wrap-up — say this
+“A durable frontier with priority front queues and one back queue per host enforces politeness, partitioned by host
+hash so each node owns its hosts. Async fetchers use cached DNS and robots rules and store raw pages in
+object storage; parsers normalise links, drop seen URLs with a Bloom filter backed by a metadata store, and
+detect duplicate content with hashes and SimHash. Traps are bounded by depth and per-host limits, and recrawl
+intervals adapt to how often pages change.”
+
+
+Interviewer follow-ups
+
+  INTERVIEWER   How do you guarantee you never overload a single website?
+
+  YO U
+
+  All URLs of a host map to one crawler node via host hashing, and on that node to a single per-host queue that’s
+  only served when its next-allowed time arrives — by default one request per second, or the robots.txt crawl delay.
+  If the site returns 429 or 503 or slows down, we increase the delay. Since only one place ever schedules requests
+  to that host, there’s no way for multiple machines to gang up on it.
+
+
+
+  INTERVIEWER   The Bloom filter says a URL was seen, but it wasn’t. Is that a problem?
+
+  YO U
+
+  A false positive means we skip a URL we haven’t crawled. At a 1% false-positive rate we’d miss about 1% of new
+  URLs on first discovery, but popular pages are linked from many places and get rediscovered or are added by the
+  recrawl scheduler, so the impact is small. If it matters, we confirm positives against the persistent URL table before
+  skipping — the Bloom filter’s job is to avoid lookups for the vast majority of URLs that are genuinely new.
+
+
+
+  HOW TO RECALL THIS DESIGN
+
+  “Seeds → frontier (priority → per-host queue, polite) → fetch (DNS, robots, timeouts) → store → parse →
+  normalise → dedupe (Bloom, hash, SimHash) → back to frontier; recrawl adaptively.”
+

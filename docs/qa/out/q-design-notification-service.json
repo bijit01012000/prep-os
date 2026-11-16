@@ -1,0 +1,112 @@
+{
+ "mustKnow": [
+  "Accept a notification request idempotently, persist it with an outbox, route it through per-channel queues with preference and rate-limit checks, and retry provider calls with backoff into a dead-letter queue.",
+  "Scale: 100M users and 1B notifications/day is ~12k/s average and ~50k/s peak, split about 70% push, 20% email, 10% SMS, at ~1 KB each (~1 TB/day), and a user with 5 devices means 5 push attempts per notification.",
+  "Targets: accept and enqueue in under ~100 ms p99 with asynchronous delivery, at-least-once with harmless duplicates, channel isolation, respect provider rate limits, and an auditable record of every attempt.",
+  "Entities: Notification (idempotency_key, scheduled_at, status), Template (versioned, per locale), Preference (category, channel, quiet hours, timezone), DeliveryAttempt (provider_message_id), DeviceToken and ProviderRoute.",
+  "API: POST /v1/notifications with an idempotency key returns 202 once durably stored, plus a batch endpoint for campaigns, GET status, preferences read/update, and a signed provider webhook endpoint.",
+  "Write the notification and an outbox row in one transaction (table partitioned by created_at, unique idempotency_key); a relay publishes to queues so a commit never loses a notification.",
+  "Use separate queues per channel and per priority (partitioned by user_id where per-user order matters) so a slow email vendor cannot block password-reset pushes.",
+  "Check preferences before enqueue for fast rejection and again before send, since a user may opt out while queued; quiet hours defer non-critical sends to the user's local morning with an override for security and transactional messages.",
+  "Dedupe with a Redis key per user, category and time window plus a collapse key (ten likes become 'and 9 others'); a duplicate after the TTL is not caught.",
+  "Workers are idempotent: persist the attempt ID and pass a stable idempotency key to the provider; retry only transient failures (timeouts, 429, 5xx) with backoff, jitter and a cap.",
+  "Invalid tokens and hard bounces go terminal or to the DLQ; respect provider limits with a shared token bucket per provider and channel, and fail over only for critical categories (failover can duplicate).",
+  "Provider webhooks are at-least-once and out of order: verify the signature, dedupe by provider event id, and only move status forward; schedule with UTC scheduled_at in a durable delayed-job store, not an in-process timer."
+ ],
+ "traps": [
+  "Publishing to the queue before the database commit, losing notifications.",
+  "Retrying every error including invalid device tokens and hard bounces.",
+  "One shared queue for all channels so a slow vendor blocks urgent push and SMS.",
+  "Checking preferences only at enqueue time.",
+  "Claiming exactly-once across an external provider; the claim is effectively-once via idempotency and dedupe.",
+  "Uncapped, jitter-free retries during a provider outage create a self-inflicted spike."
+ ],
+ "compare": [
+  {
+   "title": "Design choices",
+   "headers": [
+    "Decision",
+    "Gain",
+    "Cost"
+   ],
+   "rows": [
+    [
+     "Async pipeline",
+     "Decoupled from provider outages",
+     "Eventual status, retries needed"
+    ],
+    [
+     "Per-channel queues",
+     "Failure isolation",
+     "More queues to run"
+    ],
+    [
+     "At-least-once",
+     "No silent drops",
+     "Needs idempotency and dedupe"
+    ],
+    [
+     "Redis dedupe window",
+     "Cheap storm protection",
+     "Late duplicates slip through"
+    ],
+    [
+     "Provider failover",
+     "Survives vendor outage",
+     "Possible duplicate send"
+    ]
+   ]
+  }
+ ],
+ "complexity": [
+  {
+   "op": "Notifications",
+   "value": "~12k/s avg, ~50k/s peak",
+   "note": "1B per day"
+  },
+  {
+   "op": "Channel mix",
+   "value": "70% push / 20% email / 10% SMS",
+   "note": "different quotas and costs"
+  },
+  {
+   "op": "Raw storage",
+   "value": "~1 TB/day",
+   "note": "1 KB each, partition by day and archive"
+  }
+ ],
+ "topQuestions": [
+  {
+   "q": "How do you prevent duplicate notifications?",
+   "a": "Idempotency key with a unique constraint plus a short per-user category dedupe window."
+  },
+  {
+   "q": "What happens when a provider is down?",
+   "a": "Backoff with jitter, circuit breaker opens, only critical categories fail over, the rest queue or dead-letter."
+  },
+  {
+   "q": "How do you respect provider rate limits?",
+   "a": "A shared token bucket per provider and channel; workers pull at the allowed rate."
+  },
+  {
+   "q": "How do quiet hours work?",
+   "a": "Store timezone and window, defer non-critical sends, override for security and transactional messages."
+  },
+  {
+   "q": "What after retries are exhausted?",
+   "a": "DLQ with error context, alert on abnormal rate, operator replay after recovery."
+  },
+  {
+   "q": "How do you fan out a campaign to 10M users?",
+   "a": "Resolve the segment in pages, enqueue bounded batches, and let channel workers drain at provider rate."
+  }
+ ],
+ "memoryCue": "Producer -> API (idempotency key, 202) -> DB + outbox -> per-channel/priority queues -> idempotent workers -> provider -> webhook updates status; failures -> backoff -> DLQ.",
+ "sheet": [
+  "202 only after durable store plus outbox; delivery is async.",
+  "One queue per channel and priority; preferences checked at enqueue and at send.",
+  "Retry only transient errors with backoff, jitter and a cap; invalid tokens are terminal.",
+  "Effectively-once: idempotency key, provider idempotency key, dedupe window.",
+  "Webhooks verified, deduped by event id, status only moves forward."
+ ]
+}

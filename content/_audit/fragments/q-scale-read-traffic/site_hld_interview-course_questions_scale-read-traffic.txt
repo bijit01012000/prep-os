@@ -1,0 +1,284 @@
+Scale Read Traffic
+
+One-line answerServe most reads from the edge, memory, or a replica, keep only a small fraction reaching the database, and state the staleness budget for every layer you add.
+
+Requirements
+
+Functional
+
+Serve product detail, category listing, and search-result pages by ID through one read API.
+
+Serve anonymous responses that are identical for every user from the CDN and shared caches.
+
+Return the requesting user's own recent write immediately, even while replicas lag.
+
+Invalidate or refresh every cached copy when a product changes.
+
+Expose hit ratio, replica lag, and per-route latency so a bad layer can be bypassed.
+
+Non-functional
+
+p99 under 100 ms at the edge and under 200 ms at origin for a cache hit.
+
+Sustain 50k reads/s at peak with a roughly 100:1 read-to-write ratio.
+
+99.95% read availability; a cache outage degrades latency, not correctness.
+
+Staleness budgets: public catalog 60 s, stock 5 s, the user's own write 0 s.
+
+Scale horizontally with no downtime, no single hot node, and no shared mutable state in the app tier.
+
+Assume 50k reads/s at peak and 500 writes/s at peak, a 100:1 read-to-write ratio.
+
+10M products at about 2 KB each is about 20 GB raw; the hot 5% is about 1 GB, which fits in memory.
+
+At a 95% cache hit ratio, 2,500 reads/s reach the database; at 90%, 5,000 reads/s do.
+
+Four replicas at about 10k simple reads/s each give about 40k reads/s, enough for the miss path with failover headroom.
+
+If the CDN serves 60% of public traffic, origin sees about 20k reads/s before local and Redis caches.
+
+Key entities
+
+Productproduct_id, title, description, price_cents, stock, category_id, version, updated_at
+
+Categorycategory_id, name, parent_id, sort_rank, product_count
+
+CacheEntrykey, value, version, ttl_seconds, cached_at, size_bytes
+
+ReadReplicareplica_id, region, lag_ms, status, connections
+
+ListingPagecategory_id, cursor, product_ids, generated_at, version
+
+API design
+
+Method
+
+Path
+
+Purpose
+
+GET
+
+/v1/products/{id}
+
+Read one product; cache-first, replica on miss, 404 for unknown IDs.
+
+GET
+
+/v1/categories/{id}/products?cursor=&limit=
+
+Cursor-paginated listing served from a precomputed page or a covering index.
+
+GET
+
+/v1/products/{id}/availability
+
+Short-TTL stock read with its own tighter freshness budget.
+
+PUT
+
+/v1/products/{id}
+
+Write path; commits the change and returns the new version for cache invalidation.
+
+GET
+
+/internal/read-health
+
+Per-route hit ratio, origin QPS, replica lag, and cache error rate for routing decisions.
+
+Data modelling
+
+Decision
+
+Choice
+
+Why
+
+Primary lookup
+
+Covering index on (product_id) with the list and price columns included
+
+One index lookup returns the whole card without touching the table or issuing a second query.
+
+Listing query
+
+Composite index on (category_id, sort_rank, product_id)
+
+Filter first, sort second, and paginate by the last key instead of using a growing OFFSET.
+
+Denormalized read model
+
+product_summary table with category name, rating count, and thumbnail URL
+
+Turns a multi-table page load into one row read; the write path pays the extra upkeep.
+
+Cache key
+
+product:{id}:v{version} with a 60 s TTL and 10% jitter
+
+A version in the key prevents an old value from overwriting a newer one during a race.
+
+Replica routing
+
+Reads go to replicas; own-write reads pin to the primary for 2 s or until the version is seen
+
+Preserves read-your-writes without sending all traffic back to the primary.
+
+Hot-key handling
+
+Local in-process cache for the hottest 1% with a 1–2 s TTL, plus suffixed Redis copies
+
+One popular key otherwise saturates a single cache node no matter how many nodes you add.
+
+Architecture
+
+flowchart LR
+  C[📱 Client] --> CDN[🌍 CDN edge]
+  CDN -->|miss| GW[🛡️ API gateway]
+  GW --> APP[⚙️ Read service]
+  APP --> L1[⚡ Local cache]
+  L1 -->|miss| RDS[⚡ Redis cluster]
+  RDS -->|miss| RT[🔀 Read router]
+  RT --> R1[🗄️ Read replica 1]
+  RT --> R2[🗄️ Read replica 2]
+  APP -.->|fresh read| P[🗄️ Primary]
+  APP --> Q[📬 Invalidation bus]
+  Q -.->|invalidate| APP
+  classDef client fill:#e8efff,stroke:#4d74dc,color:#17211f;
+  classDef edge fill:#fff2d6,stroke:#c07a12,color:#17211f;
+  classDef svc fill:#e2f4ef,stroke:#0f766e,color:#17211f;
+  classDef store fill:#f0e9ff,stroke:#7c55c9,color:#17211f;
+  classDef bus fill:#ffe8ec,stroke:#b42342,color:#17211f;
+  class C client;
+  class CDN,GW edge;
+  class APP,L1,RDS,RT svc;
+  class R1,R2,P store;
+  class Q bus;
+
+Reads fall through the cheapest layer first: CDN, then local memory, then Redis, then a replica, with the primary reserved for fresh own-write reads.
+
+Fix the query before adding infrastructure: a missing index or an N+1 pattern can consume the same capacity a cache would have saved.
+
+Every layer has a stated staleness budget and an update mechanism; a layer with no invalidation plan is a bug waiting to surface.
+
+Use cache-aside with delete-on-write and a TTL backstop; the cache is derived data and losing it must not lose correctness.
+
+Read replicas are asynchronous by default, so route own-write reads to the primary briefly instead of pretending lag does not exist.
+
+Precompute expensive pages and counters at write time when reads dominate; a feed or listing should not run the same join per request.
+
+Design the full-miss path: timeouts, circuit breakers, request coalescing, and load shedding, because the cache will be cold or down at some point.
+
+Optimisation & trade-offs
+
+Decision
+
+Gain
+
+Cost / risk
+
+CDN caching
+
+Answers requests before they reach origin and cuts latency for distant users
+
+Stale content and coarse purges; personal data can leak if responses are not marked correctly
+
+Read replicas
+
+Adds read capacity and failover targets without changing the write path
+
+Scales sub-linearly because every replica applies every write and costs storage and operations
+
+Asynchronous replication
+
+Keeps write latency low and writes available when a replica is slow
+
+Replication lag breaks naive read-your-writes and needs per-endpoint handling
+
+Local in-process cache
+
+Fastest possible hit with no network hop
+
+One copy per instance, duplicated memory, and short TTLs to bound divergence
+
+Redis cache-aside
+
+Removes most database reads and shares one view across app servers
+
+Adds a network hop, invalidation logic, and a second copy that can be stale
+
+Denormalized read model
+
+One-row page loads and predictable read latency
+
+Write amplification and a second place that must be kept in sync
+
+Long TTL
+
+Higher hit ratio and less database load
+
+Wider staleness window and slower propagation of corrections
+
+Pin own reads to the primary
+
+Correct read-your-writes without special client logic
+
+Puts a slice of read traffic back on the primary and reduces read scaling
+
+Add the composite and covering indexes that the top read queries need, and verify them with the query plan.
+
+Cache public pages at the CDN with s-maxage plus stale-while-revalidate; mark anything user-specific private or no-store.
+
+Keep a small local cache for the hottest keys to avoid a network hop on the majority of requests.
+
+Use single-flight or a short lock on a miss so one request rebuilds a key while the rest wait briefly.
+
+Add TTL jitter and refresh popular entries in the background so expirations do not arrive in a wave.
+
+Negative-cache unknown IDs for about 30 s to stop repeated misses from reaching the database.
+
+Precompute category listings, rating counts, and other aggregates instead of recalculating them on every read.
+
+Monitor and rebalance hot shards; split or salt a key rather than adding cache nodes that cannot help one key.
+
+Follow-ups — one-line answers
+
+How do you know reads are the real bottleneck? Measure the read-to-write ratio, peak reads per second, database CPU and I/O, query latency percentiles, and hit ratio; reads are the problem when the database saturates on read queries while writes are modest.
+
+What would you fix before adding a cache or replicas? Indexes, query shape, and result-set size — a full scan or an N+1 pattern multiplies load without adding a single new component.
+
+Why is replica scaling not linear? Every replica must apply every write and costs storage and operations, so read capacity grows with replica count but efficiency does not.
+
+How do you preserve read-your-writes with lagging replicas? Route that user's reads to the primary for a short window after a write, or return a version watermark and wait until a replica has reached it.
+
+A 95% hit ratio still overloads the database — why? Because the absolute miss rate is what reaches the database: at 50k reads/s, 5% is 2,500 queries/s, so size the database for misses, not total traffic.
+
+TTL or delete-on-write? Use both: delete after the database commit so the next read reloads fresh data, and keep a TTL so a missed delete expires eventually.
+
+How do you stop a cache stampede? Coalesce misses with a per-key lock or single-flight, refresh popular keys before expiry, and add jitter so keys do not expire together.
+
+How do you handle one viral product? Replicate the key under suffixed names that hash to different cache nodes and keep a very short-TTL local copy so most reads never reach the cluster.
+
+When is a CDN appropriate for API responses? When the response is identical for every user and a short staleness window is acceptable, such as a public product page or article.
+
+What happens when the cache is down? The database sees the full read load, so use timeouts, a circuit breaker, load shedding, and possibly stale data, and size the database for a survivable miss rate.
+
+How would you serve multiple regions? Terminate reads at the nearest edge or replica, keep writes in a primary region, and replicate asynchronously while respecting data-residency rules.
+
+What would you monitor? Hit ratio per route, origin and CDN QPS, p99 latency, replica lag, eviction rate, cache errors, and per-key skew for hot keys.
+
+Traps
+
+Adding a cache before checking for a missing index or an N+1 query pattern.
+
+Routing every read to a replica and assuming the result is strongly consistent.
+
+Caching a personalised response at the CDN because the page looked public.
+
+Adding a cache with no invalidation strategy, then treating stale reads as a mystery.
+
+Claiming replica throughput scales linearly with replica count.
+
+Treating the cache as the source of truth and losing the ability to rebuild it from the database.

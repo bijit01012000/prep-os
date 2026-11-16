@@ -1,0 +1,287 @@
+DESIGN 3
+
+
+Design a News Feed (Twitter / Instagram home
+timeline)
+  Frequency: very high. What it really tests: fan-out strategy (push vs pull vs hybrid), timeline storage and caching,
+  media delivery, and counters at scale.
+
+
+   45-MINUTE PLAN
+
+   Deep dives: (1) fan-out on write vs read and the celebrity problem, (2) timeline cache layout and feed assembly
+   (hydration, pagination), (3) media pipeline and like/view counters. (1) is the heart of this question.
+
+
+
+1. Requirements
+You ask                    Assume
+
+Post types?                Text + up to 4 images/video
+
+Feed ordering?             Reverse-chronological first; ranking as a follow-up
+
+Follow model?              Asymmetric follow (Twitter/Instagram)
+
+Scale?                     300M DAU; avg 200 followees; some accounts have 100M followers
+
+Freshness?                 New posts visible to followers within ~5 s
+
+
+Functional: (1) create a post, (2) follow/unfollow, (3) view home timeline (paged, newest first), (4) like/comment
+counts on posts. Out of scope: search, DMs, notifications (mention the event hook), ads. Non-functional: feed
+load p99 < 200 ms; availability over consistency (eventual, ~seconds); read-heavy; durable posts.
+
+
+2. Capacity estimates
+Quantity                        Calculation                                      Result
+
+Posts                           300M × 0.5/day = 150M/day                        ~1.7K /s (peak ~5K)
+
+Feed reads                      300M × 20 loads/day = 6B/day                     ~70K /s (peak ~200K)
+
+Fan-out writes (if push)        150M posts × 200 followers avg                   30B timeline inserts/day ≈ 350K /s
+
+Post storage                    150M × 1 KB                                      150 GB/day ≈ 55 TB/year
+
+Media                           30% with 1 image × 500 KB × 3 sizes              ~65 TB/day → object storage + CDN
+
+Timeline cache                  300M users × 800 ids × 8 B                       ~2 TB (keep only active users → ~600 GB)
+
+
+Implications: read-heavy → precompute timelines; push fan-out is ~350K writes/s average — fine for normal
+users, impossible for a 100M-follower account (one post = 100M writes).
+
+
+3. API design
+  API
+
+  POST /v1/posts                      Idempotency-Key: …
+  { "text": "…", "mediaIds": ["m1"] }          → 201 { "postId": "1859…", "createdAt": "…" }
+
+  POST /v1/media/uploads                      → 200 { "mediaId": "m1", "uploadUrl": "<pre-signed S3 URL>" }
+  PUT      /v1/users/{id}/follow        → 204          DELETE /v1/users/{id}/follow → 204
+
+  GET /v1/feed?limit=20&cursor=<opaque>
+  → 200 { "items": [ { "postId", "author": {…}, "text", "media": [cdnUrls], "likes", "createdAt" } ],
+          "nextCursor": "…" }
+
+  POST /v1/posts/{id}/likes             → 204   (idempotent per user)
+
+
+
+
+4. Data model
+Store        Schema (key → value)                             Tech and why
+
+Posts        post_id (Snowflake, PK), author_id , text ,      Cassandra/DynamoDB by post_id ; plus
+             media_keys , created_at                           user_posts(author_id, post_id DESC) for profile
+                                                              pages and celebrity pulls
+
+Follows      followers(followee_id, follower_id) and          Sharded SQL or Cassandra; both directions for fan-out and
+             following(follower_id, followee_id)              feed building
+
+Home         timeline:{user_id} → sorted set/list of          Redis (cluster), rebuilt from DB if lost
+timeline     post_id (latest ~800)
+
+Counters     post_id → likes, comments, views                 Redis counters flushed to Cassandra counters/SQL
+
+Likes        likes(post_id, user_id)                          Cassandra; unique per user
+
+Media        Objects by key                                   S3 + CDN
+5. Architecture
+
+
+                              Mobile / web
+
+
+                                 images / video
+
+
+
+            CDN (media)                                                       API gateway
+
+
+                                                                             POST /posts             GET /feed
+
+
+
+                                          Post service                                            Feed service
+
+
+                                                                                        celebrity recent
+                                                                                                                  hydrate                       counts
+                                                                                             posts
+
+
+       Kafka:                                                                                      Post + user
+                                                         Posts store                                                                             Counter service
+     post.created                                                                                    cache
+
+                                                                                                                                                                                              ids
+
+
+
+                                                                                 Fan-out workers
+
+
+                                                                                                 followers (skip
+                                                                                                                                           ZADD post id
+                                                                                                   celebrities)
+
+
+                                                                                                                                           Timeline cache
+                                                                                    Follow graph
+                                                                                                                                              (Redis)
+
+    Write path fans post IDs into follower timelines via Kafka; read path merges the cached timeline with celebrity posts and hydrates.
+
+
+
+
+6. Request flows
+
+   Client                Post service                                     Posts store            Kafka               Fan-out worker                           Follow graph         Timeline cache
+
+
+            1. POST /posts
+
+                                        2. insert (post_id = Snowflake)
+
+                                                              3. post.created
+
+                4. 201
+
+                                                                                                         5. post.created
+
+                                                                                                                                 6. followers of author (paged)
+
+                                                                                                                                            7. ZADD timeline:{follower} for each
+
+
+
+
+                                            Post creation: the write completes after one DB write; fan-out is asynchronous.
+      Client                      Feed service                                    Timeline cache             Posts store           Post cache
+
+
+                 1. GET /feed?cursor
+
+                                                   2. ZREVRANGE timeline:{me}
+
+                                                             3. recent posts of followed celebrities
+
+
+
+                                                 4. merge by post_id, take 20
+                                                                                  5. MGET posts, authors
+
+               6. items + nextCursor
+
+
+
+
+                                       Feed read: cached ids + celebrity pull, merged, then hydrated in batch.
+
+
+
+
+7. Deep dives
+7.1 Fan-out strategy
+                              Fan-out on write (push)                               Fan-out on read (pull)        Hybrid
+
+Post cost                     O(followers) writes                                   O(1)                          O(followers) for normal users
+                                                                                                                  only
+
+Read cost                     O(1) cache read                                       O(followees) queries +        Cache read + a few celebrity
+                                                                                    merge                         queries
+
+Celebrity (100M               100M writes per post — infeasible, slow               Fine                          Pulled at read time
+followers)                    delivery
+
+Inactive users                Wasted writes                                         No waste                      Skip users inactive > 30 days
+
+
+Choice: hybrid. Accounts above a threshold (e.g. 100K followers) are not fanned out; their posts are fetched at
+read time from user_posts (which is heavily cached because many readers share it) and merged. Normal
+accounts push. Inactive users’ timelines are built on demand when they return.
+
+7.2 Timeline storage and pagination
+ • Redis sorted set per user, score = post_id (time-ordered), trimmed to ~800 entries ( ZREMRANGEBYRANK ).
+ • Store IDs only: a post is stored once; edits/deletes apply once; 8 bytes per entry.
+ • Cursor = last post_id seen → ZREVRANGEBYSCORE timeline (cursor -inf LIMIT 0 20 .
+ • Cache loss → rebuild lazily from follow graph + user_posts .
+ • Hydration: batch MGET posts and authors from cache; missing → DB; filter deleted/blocked posts at read time.
+
+7.3 Ranking (if asked)
+Candidate generation (timeline ids + celebrity posts + recommendations) → feature fetch (affinity, engagement,
+recency) → scoring model → re-rank with diversity rules. Precompute features offline; keep online scoring within
+the latency budget.
+
+7.4 Media
+Pre-signed upload to S3 → event → resize/transcode workers → variants stored → post references media keys →
+clients load from CDN.
+7.5 Counters
+Likes are high-write: increment Redis counters ( INCR likes:{postId} ) and record the like row idempotently; flush
+aggregated counts to durable storage every few seconds. For viral posts, shard the counter key ( likes:
+{postId}:#0..#15 ) and sum on read. Display counts can be approximate.
+
+
+
+8. Scaling and failures
+Concern                          Handling
+
+Fan-out backlog during spikes    Kafka buffers; scale fan-out workers by partition; delivery delay of seconds is acceptable
+
+Timeline cache node loss         Replicas; rebuild on miss
+
+Celebrity post hot read           user_posts for celebrities cached in-process + Redis replicas
+
+Deletes / blocks                 Filter at hydration; async cleanup of timelines
+
+Monitoring                       Feed p99, fan-out lag, cache hit ratio, post publish → visible latency
+
+
+
+9. Wrap-up — say this
+“Posts are written once and fanned out asynchronously into Redis timelines of post IDs for normal accounts, while
+celebrity posts are pulled at read time and merged — that bounds write amplification. The feed service reads ids,
+merges, and hydrates from caches in batch, so feeds load in tens of milliseconds. Media goes through S3 and a
+CDN. Everything is eventually consistent by a few seconds, which fits a social feed.”
+
+
+Interviewer follow-ups
+
+  INTERVIEWER      How do you pick the celebrity threshold, and what about users who follow 2,000 celebrities?
+
+  YO U
+
+  The threshold is a tuning knob based on fan-out cost — around 10K–100K followers — and can be dynamic per
+  account. For a user following many celebrities, pulling all of them at read time would be slow, so I’d cap the pull to
+  the most-engaged or most recently active celebrities, cache each celebrity’s recent posts aggressively since
+  millions share them, and precompute a merged celebrity segment for heavy users periodically.
+
+
+
+  INTERVIEWER      A user unfollows someone. What happens to their timeline?
+
+  YO U
+
+  The follow graph updates immediately. Already-pushed posts from that author stay in the cached timeline but are
+  filtered out at hydration time by checking the current follow set, and an async job removes them. New posts won’t
+  be fanned out to that user.
+
+
+
+  INTERVIEWER      How long until a new post is visible, and how do you guarantee the author sees it immediately?
+
+  YO U
+
+  For followers, fan-out through Kafka typically completes within a few seconds — I’d track publish-to-visible
+  latency as an SLO. The author gets read-your-writes: their own recent posts are merged into their feed directly
+  from user_posts , so they see it instantly regardless of fan-out lag.
+HOW TO RECALL THIS DESIGN
+
+“Post once → Kafka → push IDs to followers (skip celebrities) → read = cached IDs + pulled celebrities → hydrate
+→ page by post_id.”
+

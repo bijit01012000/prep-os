@@ -1,0 +1,262 @@
+DESIGN 5
+
+
+Design a Notification System
+  Frequency: high. What it really tests: an ingestion API that never blocks callers, priority isolation, user preferences
+  and rate limits, reliable delivery through flaky vendors, deduplication, and tracking.
+
+
+   45-MINUTE PLAN
+
+   Deep dives: (1) queue topology and priority isolation, (2) reliability: retries, vendor failover, idempotency/dedupe,
+   (3) preferences, rate limits, scheduling and quiet hours. Mention templates and analytics briefly.
+
+
+
+1. Requirements
+You ask                Assume
+
+Channels?              Push (APNs/FCM), SMS, email, in-app
+
+Types?                 Transactional (OTP, order updates) and marketing campaigns
+
+Who calls it?          Internal services; campaigns from a marketing tool
+
+Scale?                 50M notifications/day; campaigns of 20M users at once
+
+Latency?               OTP < 5 s end to end; marketing can take hours
+
+
+Functional: (1) send a notification to a user on their allowed channels, (2) respect preferences/opt-outs/quiet
+hours, (3) templates with parameters, (4) delivery status tracking, (5) scheduled and bulk sends. Non-functional:
+caller latency < 50 ms (async); no loss of transactional messages; no duplicates; isolate priorities; survive vendor
+outages; horizontally scalable.
+
+
+2. Capacity estimates
+Quantity                 Calculation                                    Result
+
+Average                  50M/day                                        ~600 /s
+
+Campaign burst           20M in 1 hour                                  ~5.5K /s for an hour
+
+Per-channel splits       ~60% push, 30% email, 10% SMS                  SMS ~60/s avg — vendor rate limits matter
+
+Status log               50M × 3 events × 200 B                         ~30 GB/day
+
+
+
+3. API design
+  API
+
+  POST /v1/notifications                         Idempotency-Key: order-9812-shipped
+  { "userId": "u42", "type": "ORDER_SHIPPED", "priority": "high",
+    "templateId": "order_shipped_v3", "params": { "orderId": "9812", "eta": "Fri" },
+    "channels": ["push", "email"],               // optional override
+    "sendAt": null }                              // or a future time
+  → 202 Accepted { "notificationId": "n-55" }
+
+  POST /v1/campaigns { "segmentId": "s-7", "templateId": "diwali_sale", "sendAt": "…" } → 202
+  GET /v1/notifications/{id}                     → { "status": { "push": "DELIVERED", "email": "SENT" } }
+  PUT /v1/users/{id}/preferences                 { "marketing": { "email": false }, "quietHours": "22:00-08:00" }
+  POST /v1/devices { "userId": "u42", "platform": "ios", "token": "…" }
+4. Data model
+Store             Content                                                      Tech
+
+Templates         template_id, channel, locale, body, version                  SQL + cache
+
+Preferences       user_id → per type/channel opt-in, quiet hours, timezone     SQL/DynamoDB + Redis
+                                                                               cache
+
+Devices           user_id → device tokens (platform, token, last_seen)         DynamoDB/Cassandra
+
+Notifications      notification_id, user_id, type, idempotency_key (unique),   Cassandra / DynamoDB
+                  status per channel, created_at                               (high write)
+
+Delivery events   (notification_id, channel, event, ts, vendor_msg_id)         Cassandra / ClickHouse for
+                                                                               analytics
+
+Rate/frequency    user:type:day → count                                        Redis
+counters
+5. Architecture
+
+
+                                    Internal
+                                   services /
+                                 campaign tool
+
+
+
+
+                                Notification API
+
+
+                               insert if key new         enqueue intake
+
+
+                                                      Processor:
+                 Notifications DB
+                                                      prefs, limits,
+                  (idempotency)
+                                                         render
+
+                                                        deferred
+
+
+                                         Scheduler                        Kafka: high
+        Prefs +                                                                                          Kafka: bulk (per
+                                       (sendAt, quiet                     priority (per
+    templates cache                                                                                         channel)
+                                           hours)                          channel)
+
+
+
+
+                                        SMS workers                      Push workers                     Email workers
+
+
+
+
+                                          Retry +                     APNs/FCM · SMS
+                                         dead-letter                   vendors A/B ·
+                                           topics                          SES
+
+                                                                                    webhooks
+
+
+
+                                                                        Delivery events
+
+
+       Accept fast, decide once, then per-channel and per-priority queues feed workers that call vendors through adapters.
+6. Request flow
+
+     Order service                       Notification API                      Notifications DB   Processor                                                          Kafka high.push   Push worker                                      APNs/FCM   Delivery events
+
+
+               1. POST (Idempotency-Key)
+
+                                                       2. insert unless key exists
+
+                     3. 202 notificationId
+
+                                                                           4. intake event
+
+
+
+                                                                                                              5. prefs, opt-out, frequency cap, render per channel
+
+                                                                                                                                 6. message (key = userId)
+
+                                                                                                                                                                                                 7. send with collapse/idempotency id
+
+                                                                                                                                                                                                             8. accepted
+
+                                                                                                                                                                                                                            9. SENT
+
+
+
+
+                                                                                                  A high-priority transactional notification.
+
+
+
+
+7. Deep dives
+7.1 Queue topology and priority isolation
+  • Separate topics per channel × priority ( push.high , push.bulk , sms.high …), each with its own consumer
+    group and worker pool → a 20M campaign never delays OTPs.
+  • Partition by user_id so per-user ordering and frequency caps are handled by one consumer.
+  • Workers respect vendor rate limits (token bucket per vendor account) and scale independently per channel.
+
+7.2 Reliability
+Failure                                                                     Handling
+
+Caller retries                                                              Idempotency key unique in Notifications DB → 202 with the same id, no second send
+
+Kafka redelivery                                                            Worker checks (notification_id, channel) already SENT before calling vendor
+
+Vendor 5xx/timeout                                                          Retry with exponential backoff via retry topics (1 min, 10 min, 1 h); failover to a secondary SMS/
+                                                                            email vendor; circuit breaker per vendor
+
+Permanent failure (invalid                                                  No retry; mark FAILED; clean up device token
+token/number)
+
+Exhausted retries                                                           DLQ + alert; replay tool
+
+Ambiguous vendor timeout                                                    Pass our id to vendor (many accept idempotency/reference ids); accept rare duplicates for
+                                                                            non-critical types
+
+
+7.3 Preferences, limits, scheduling
+  • Preferences cached in Redis; evaluated once in the processor (opt-out per type/channel, legal unsubscribes).
+  • Frequency caps (e.g. ≤ 3 marketing/day) with Redis counters keyed per user/day.
+  • Quiet hours/timezone: defer to the scheduler, which stores due items and re-enqueues at the right local time
+    (time-bucketed table or delayed queue).
+  • Campaigns: segment resolved in batches by a campaign worker that streams user ids into the bulk topics at a
+    controlled rate.
+
+7.4 In-app and tracking
+In-app: write to a per-user inbox table; deliver live via WebSocket/SSE if connected; badge counts in Redis.
+Tracking: vendor webhooks (delivered, bounced, opened, clicked) → delivery events → analytics; unsubscribes
+update preferences.
+8. Scaling and failures
+Concern           Handling
+
+API overload      Stateless API, writes one row + one event; autoscale
+
+Vendor outage     Breaker opens → failover vendor; bulk paused automatically
+
+Region failure    Kafka + DB replicated; workers in standby region; idempotency prevents double sends after failover
+
+Monitoring        End-to-end latency by priority, queue lag per topic, vendor error rates, DLQ size, opt-out rate
+
+
+
+9. Wrap-up — say this
+“Callers get a 202 in milliseconds after an idempotent insert. A processor applies preferences, caps and
+templates once, then routes per channel and priority into separate Kafka topics so OTPs never wait behind
+campaigns. Channel workers call vendors through adapters with backoff, retry topics, vendor failover, circuit
+breakers and a DLQ, and dedupe on redelivery. Vendor webhooks feed delivery tracking.”
+
+
+Interviewer follow-ups
+
+  INTERVIEWER    How do you make sure an OTP isn’t delayed by a 20-million-user campaign?
+
+  YO U
+
+  They never share a queue or workers. OTPs go to a high-priority topic with its own consumer group and dedicated
+  worker capacity, and the SMS vendor account used for OTPs can be separate from the marketing one so the
+  campaign can’t exhaust its rate limit. Bulk sends are throttled into their own topic at a controlled rate and are
+  automatically paused if vendor error rates rise.
+
+
+
+  INTERVIEWER    How do you avoid sending the same push twice?
+
+  YO U
+
+  Three layers: the API rejects a repeated idempotency key with the original notification id; workers check the per-
+  channel status before calling the vendor, so a Kafka redelivery after a crash doesn’t resend; and we pass a stable
+  collapse or reference id to the vendor where supported. The remaining gap — a vendor accepted the message but
+  our ack was lost — can produce a rare duplicate, which is acceptable for non-financial messages.
+
+
+
+  INTERVIEWER    How would you send at 9 am in each user’s local time?
+
+  YO U
+
+  The processor computes each user’s local send time from their timezone and writes the item into a time-bucketed
+  schedule table (bucket per minute). A scheduler service scans the current bucket every minute and publishes due
+  items to the bulk topic, spreading them across the minute to smooth load. Workers are idempotent, so a rescan
+  after a scheduler failover is safe.
+
+
+
+  HOW TO RECALL THIS DESIGN
+
+  “Idempotent accept (202) → decide once (prefs, caps, template) → priority × channel topics → workers + vendor
+  adapters → retry, failover, DLQ → webhooks track.”
+

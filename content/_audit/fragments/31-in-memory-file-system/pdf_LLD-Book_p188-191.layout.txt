@@ -1,0 +1,256 @@
+CHAPTER 31      P1                                                                                                   P R OBL E M S · 3 5 M IN
+
+
+
+In-Memory File System
+  The Composite problem. Signature moves: one Node type for files and directories, path resolution, mkdir -p, sorted
+  listing, recursive size, and safe delete.
+
+
+1. Clarify
+Ask                                            Assume
+
+Operations?                                     mkdir -p , create/write/append/read file, ls , rm , size
+
+Paths?                                         Absolute, / -separated
+
+ls on a file?                                  Returns the file name
+
+Permissions, links, search?                    Follow-ups
+
+
+
+2. Entities and patterns
+Class                    Responsibility                                                            Pattern
+
+Node                     Name, size                                                                Composite component
+
+FileNode                 Content                                                                   leaf
+
+Directory                Children sorted by name ( TreeMap )                                       composite
+
+FileSystem               Path parsing and operations                                               Facade
+
+
+
+
+                                                         «abstract»
+                                                           Node                            FileSystem
+
+                                                      - name: String                     + mkdir(path)
+                                                                                         + write(path, text)
+                                                                                         + ls(path): List
+                                                      + size(): long
+                                                                 0..*
+
+                                                                             children       root
+
+
+
+                                       FileNode                             Directory
+
+                              - content: StringBuilder                   - children: TreeMap
+
+
+                                          Directory contains Nodes, which may be files or directories.
+
+
+
+
+3. Code
+  FileSystem.java    lld.problems.fs
+
+
+  import java.util.ArrayList;
+  import java.util.List;
+  import java.util.TreeMap;
+
+  abstract class Node {
+      final String name;
+      Node(String name) { this.name = name; }
+    abstract long size();
+}
+
+class FileNode extends Node {
+    private final StringBuilder content = new StringBuilder();
+    FileNode(String name) { super(name); }
+    void append(String text) { content.append(text); }
+    String read() { return content.toString(); }
+    long size() { return content.length(); }
+}
+
+class Directory extends Node {
+    final TreeMap<String, Node> children = new TreeMap<>();            // sorted ls for free
+    Directory(String name) { super(name); }
+    long size() { return children.values().stream().mapToLong(Node::size).sum(); }   // recursive
+}
+
+class FileSystem {
+    private final Directory root = new Directory("");
+
+    synchronized void mkdir(String path) { walk(path, true); }
+
+    synchronized void write(String path, String text) { file(path, true).append(text); }
+
+    synchronized String read(String path) { return file(path, false).read(); }
+
+    synchronized List<String> ls(String path) {
+        Node node = resolve(path);
+        if (node instanceof FileNode) return List.of(node.name);
+        return new ArrayList<>(((Directory) node).children.keySet());
+    }
+
+    synchronized long size(String path) { return resolve(path).size(); }
+
+    synchronized void rm(String path, boolean recursive) {
+        List<String> parts = split(path);
+        if (parts.isEmpty()) throw new IllegalArgumentException("cannot remove /");
+        Directory parent = walk(String.join("/", parts.subList(0, parts.size() - 1)), false);
+        Node target = parent.children.get(parts.get(parts.size() - 1));
+        if (target == null) throw new IllegalArgumentException("no such path " + path);
+        if (target instanceof Directory d && !d.children.isEmpty() && !recursive) {
+            throw new IllegalStateException("directory not empty: " + path);
+        }
+        parent.children.remove(target.name);
+    }
+
+    private FileNode file(String path, boolean create) {
+        List<String> parts = split(path);
+        if (parts.isEmpty()) throw new IllegalArgumentException("not a file: /");
+        Directory dir = walk(String.join("/", parts.subList(0, parts.size() - 1)), create);
+        String name = parts.get(parts.size() - 1);
+        Node node = dir.children.get(name);
+        if (node == null) {
+            if (!create) throw new IllegalArgumentException("no such file " + path);
+            node = new FileNode(name);
+            dir.children.put(name, node);
+        }
+        if (!(node instanceof FileNode f)) throw new IllegalArgumentException(path + " is a directory");
+        return f;
+    }
+
+    private Directory walk(String path, boolean create) {               // mkdir -p when create = true
+        Directory current = root;
+        for (String part : split(path)) {
+            Node next = current.children.get(part);
+            if (next == null) {
+                if (!create) throw new IllegalArgumentException("no such directory " + part);
+                next = new Directory(part);
+                current.children.put(part, next);
+             }
+             if (!(next instanceof Directory d)) throw new IllegalArgumentException(part + " is a file");
+             current = d;
+         }
+         return current;
+     }
+
+     private Node resolve(String path) {
+         Node current = root;
+         for (String part : split(path)) {
+             if (!(current instanceof Directory d) || !d.children.containsKey(part)) {
+                 throw new IllegalArgumentException("no such path " + path);
+             }
+             current = d.children.get(part);
+         }
+         return current;
+     }
+
+     private static List<String> split(String path) {
+         List<String> parts = new ArrayList<>();
+         for (String p : path.split("/")) if (!p.isEmpty()) parts.add(p);
+         return parts;
+     }
+ }
+
+
+
+
+4. Tests
+ FileSystemTest.java   lld.problems.fs                                                                      J UNIT 5
+
+
+ import static org.junit.jupiter.api.Assertions.*;
+
+ import java.util.List;
+ import org.junit.jupiter.api.Test;
+
+ class FileSystemTest {
+     @Test
+     void mkdirWriteLsAndRecursiveSize() {
+         FileSystem fs = new FileSystem();
+         fs.mkdir("/a/b/c");
+         fs.write("/a/b/notes.txt", "hello");
+         fs.write("/a/b/notes.txt", " world");
+         fs.write("/a/readme", "abc");
+         assertEquals("hello world", fs.read("/a/b/notes.txt"));
+         assertEquals(List.of("c", "notes.txt"), fs.ls("/a/b"));
+         assertEquals(List.of("readme"), fs.ls("/a/readme"));
+         assertEquals(14, fs.size("/a"));
+     }
+
+     @Test
+     void removeRequiresRecursiveForNonEmptyDirectories() {
+         FileSystem fs = new FileSystem();
+         fs.write("/docs/a.txt", "x");
+         assertThrows(IllegalStateException.class, () -> fs.rm("/docs", false));
+         fs.rm("/docs", true);
+         assertEquals(List.of(), fs.ls("/"));
+     }
+
+     @Test
+     void cannotTreatAFileAsADirectory() {
+         FileSystem fs = new FileSystem();
+         fs.write("/a.txt", "x");
+         assertThrows(IllegalArgumentException.class, () -> fs.mkdir("/a.txt/b"));
+         assertThrows(IllegalArgumentException.class, () -> fs.read("/missing"));
+     }
+ }
+5. Follow-ups
+
+  Q31.1    Which pattern is this and why does it fit?
+   P1     · IN TE R M E DIATE
+
+
+  W H AT ' S G O I N G O N   They want you to name Composite and explain what makes this problem a tree.
+
+  MODEL ANSWER
+
+  Composite: files and directories share the Node type; a directory holds Node s, so size() on a directory
+  recursively sums its children without type checks, and new node types (symlink, zip archive) plug in. TreeMap
+  children give sorted ls .
+
+  T R I C K TO R E M E M B E R   Folder inside folder → Composite. Size = sum of children.
+
+
+
+  Q31.2     Add search (“find all *.log files larger than 1 KB”) and permissions.
+   P1     · A DVA N CE D
+
+
+  W H AT ' S G O I N G O N   Tests traversal plus composable filters, and where access checks belong.
+
+  MODEL ANSWER
+
+  Search: a depth-first traversal (Iterator or Visitor) with a composable Predicate<Node> filter — name pattern AND
+  size — that’s the Specification idea. Permissions: owner + mode bits on Node , checked in a protection Proxy
+  around FileSystem (or in each operation) using the calling user; directories need execute to traverse and write to
+  create/delete children.
+
+  T R I C K TO R E M E M B E R   Walk the tree with a combined filter; guard operations with a protection Proxy.
+
+
+
+  Q31.3     Make it efficient under many concurrent readers.
+   P2     · A DVA N CE D
+
+
+  W H AT ' S G O I N G O N   Readers far outnumber writers → a read-write lock or finer locking.
+
+  MODEL ANSWER
+
+  Replace the single synchronized with a ReentrantReadWriteLock (many concurrent read / ls , exclusive
+  writers), or lock per directory with hand-over-hand locking along the path, always top-down to avoid deadlock.
+  Copy-on-write for directory child maps also gives lock-free reads.
+
+  T R I C K TO R E M E M B E R   Many readers, one writer → ReadWriteLock. Lock top-down to avoid deadlock.
+

@@ -1,0 +1,949 @@
+{
+  "id": "hld.fundamentals.service-discovery",
+  "subject": "hld",
+  "slug": "service-discovery",
+  "title": "Service Discovery",
+  "summary": "Service discovery lets a caller find a service by name and receive its currently healthy instances, so addresses can change with autoscaling, crashes, and deploys without anyone editing configuration.",
+  "group": "HLD Fundamentals",
+  "order": 189,
+  "difficulty": "core",
+  "estMinutes": {
+    "learn": 19,
+    "revise": 2
+  },
+  "origin": "source",
+  "tags": [
+    "hld",
+    "fundamentals",
+    "service",
+    "discovery"
+  ],
+  "sources": [
+    {
+      "id": "site:hld/fundamentals/service-discovery.html",
+      "title": "Service Discovery — System Design Fundamentals",
+      "url": "https://bijit01012000.github.io/java-full-course-notes/hld/fundamentals/service-discovery.html"
+    }
+  ],
+  "related": [],
+  "learn": [
+    {
+      "type": "callout",
+      "variant": "note",
+      "title": "In one line",
+      "md": "Service discovery lets a caller find a service by name and receive its currently healthy instances, so addresses can change with autoscaling, crashes, and deploys without anyone editing configuration.",
+      "sources": [
+        "site:hld/fundamentals/service-discovery.html"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Term",
+        "Meaning"
+      ],
+      "rows": [
+        [
+          "Service registry",
+          "A database of service instances that maps each service name to its current addresses, ports, and routing metadata."
+        ],
+        [
+          "Service discovery",
+          "The process of automatically finding the network locations of healthy service instances instead of hardcoding addresses."
+        ],
+        [
+          "Self-registration",
+          "A model where each instance registers itself with the registry and sends heartbeats, usually through a client library."
+        ],
+        [
+          "Third-party registration",
+          "A model where a separate registrar or the deployment platform adds and removes instances on the application's behalf."
+        ],
+        [
+          "Readiness check",
+          "A probe answering \"can this instance accept new traffic right now?\"; failing it removes the instance from discovery results."
+        ],
+        [
+          "Liveness check",
+          "A probe answering \"is this process stuck beyond recovery?\"; failing it causes a restart, not just traffic removal."
+        ],
+        [
+          "Client-side discovery",
+          "The caller queries the registry, chooses an instance, and calls it directly, with no extra network hop."
+        ],
+        [
+          "Server-side discovery",
+          "The caller sends requests to a load balancer at a stable address, and the load balancer resolves and forwards to a healthy instance."
+        ],
+        [
+          "Headless service",
+          "A Kubernetes Service without a virtual IP that returns pod IPs directly, used when the client must choose specific pods."
+        ],
+        [
+          "Graceful shutdown",
+          "Deregistering or failing readiness first, then draining in-flight requests before the process exits."
+        ]
+      ],
+      "sources": [
+        "site:hld/fundamentals/service-discovery.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "The problem with fixed addresses",
+      "id": "s1",
+      "sources": [
+        "site:hld/fundamentals/service-discovery.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- In a monolith, one component calls another in the same process; in microservices, that becomes a network call to an address that can change at any time.\n- Autoscaling changes the instance count: five payment instances today might be twenty tomorrow.\n- A crashed instance is replaced with a new IP, and a deployment replaces old instances with new ones.\n- On a container platform this churn happens many times a day, sometimes without any human involved.\n- A hardcoded list goes stale immediately: callers keep hitting dead addresses and never discover the new ones.\n- The result is failed requests during scale-out, traffic to removed instances during scale-in, and errors on every deployment.\n- Configuration management can distribute a list, but it cannot keep up with per-minute changes or react to a single crash.",
+      "sources": [
+        "site:hld/fundamentals/service-discovery.html"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Scenario",
+        "What breaks with fixed addresses"
+      ],
+      "rows": [
+        [
+          "Scale out",
+          "New instances never receive traffic"
+        ],
+        [
+          "Scale in",
+          "Callers keep calling removed instances"
+        ],
+        [
+          "Instance crash",
+          "The replacement comes up on an IP nobody knows"
+        ],
+        [
+          "Deployment",
+          "Old addresses disappear and new ones appear"
+        ],
+        [
+          "Multi-region failover",
+          "The fixed list points at the failed region"
+        ]
+      ],
+      "sources": [
+        "site:hld/fundamentals/service-discovery.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "What service discovery is",
+      "id": "s2",
+      "sources": [
+        "site:hld/fundamentals/service-discovery.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Service discovery is the process of automatically finding the network locations of service instances.\n- A caller asks for `payment` by name and receives the healthy instances it can call right now.\n- Think of a phone book that keeps itself up to date: people move, but searching by name returns the current number.\n- It has two parts: a **registry** that tracks where instances are running, and a **discovery mechanism** that lets callers look them up.\n- The registry is the source of truth; the mechanism is how that truth reaches the caller — a client library, a load balancer, DNS, or a sidecar proxy.\n- Discovery answers \"which instances exist and are healthy\", not \"which one is best for this request\"; routing policy is layered on top.\n- The service name becomes the stable contract, and instance addresses become an implementation detail.",
+      "sources": [
+        "site:hld/fundamentals/service-discovery.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "The service registry",
+      "id": "s3",
+      "sources": [
+        "site:hld/fundamentals/service-discovery.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- A registry is essentially a database of available instances, keyed by service name.\n- Each entry normally holds the IP address, port, and metadata such as version, zone, region, or weight.\n- For example, `payment` might currently map to three instances, each with an address and a zone tag.\n- As instances start, stop, or fail, the list changes continuously.\n- Metadata enables smarter routing: prefer the caller's own zone to cut latency and cross-zone data transfer, or send only a small share of traffic to a new version during a canary.\n- Keep metadata to keys that routing or operations actually use, and document each one; unused metadata rots.\n- Common registries include Consul, etcd, ZooKeeper, and Eureka; Kubernetes maintains its own internal view of running services.\n- The registry itself must be highly available, because if it is unreachable, new instances cannot be found.",
+      "sources": [
+        "site:hld/fundamentals/service-discovery.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Self-registration",
+      "id": "s4",
+      "sources": [
+        "site:hld/fundamentals/service-discovery.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- With **self-registration**, each instance is responsible for adding itself to the registry on startup.\n- It sends its service name, address, and port, and on a clean shutdown it sends a request to remove itself.\n- Services do not always shut down cleanly, so instances also send periodic heartbeats — for example every ten seconds.\n- If the registry stops receiving heartbeats for long enough, it assumes the instance is gone and removes it.\n- The advantage is that the application controls its own lifecycle and can register rich metadata directly.\n- The downside is that every service needs registration logic, usually through a registry-specific client library.\n- That couples application code to the discovery system and means every language needs a correct client that handles startup, heartbeats, and shutdown.\n- A bug in that library — a missed heartbeat, a registration before the port is listening — becomes a service-wide outage pattern.",
+      "sources": [
+        "site:hld/fundamentals/service-discovery.html"
+      ]
+    },
+    {
+      "type": "steps",
+      "items": [
+        {
+          "title": "Instance starts and registers payment, 10.0.1.5:8080"
+        },
+        {
+          "title": "Registry acknowledges"
+        },
+        {
+          "title": "Instance sends a heartbeat every 10 seconds"
+        },
+        {
+          "title": "Instance crashes; heartbeats stop"
+        },
+        {
+          "title": "Registry removes the instance after the timeout window"
+        }
+      ],
+      "sources": [
+        "site:hld/fundamentals/service-discovery.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Third-party registration",
+      "id": "s5",
+      "sources": [
+        "site:hld/fundamentals/service-discovery.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- With **third-party registration**, the application does not register itself; a separate component, the registrar, watches the environment and updates the registry.\n- When the platform starts a new payment container, the registrar notices it and adds it; when the container stops, the registrar removes it.\n- Kubernetes works this way: the application does not need to know a registry exists, because the platform tracks running containers and keeps endpoints current.\n- Registration logic stays out of application code, so behavior is consistent across services written in different languages.\n- The trade-off is that the registrar or platform becomes another critical piece of infrastructure that must be reliable.\n- The application must still expose health signals the platform can interpret; third-party registration removes the client library, not the need for readiness.\n- If the registrar's view of the world is wrong — a stuck controller, a broken watch — the registry inherits that error.",
+      "sources": [
+        "site:hld/fundamentals/service-discovery.html"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Aspect",
+        "Self-registration",
+        "Third-party registration"
+      ],
+      "rows": [
+        [
+          "Who registers the instance",
+          "The instance itself",
+          "A registrar or the platform"
+        ],
+        [
+          "Code in each service",
+          "Registry client and heartbeats",
+          "None"
+        ],
+        [
+          "Behavior across languages",
+          "Can differ by library",
+          "Consistent"
+        ],
+        [
+          "Extra infrastructure",
+          "None beyond the registry",
+          "The registrar must be reliable"
+        ],
+        [
+          "Example",
+          "Spring services with Eureka",
+          "Kubernetes"
+        ]
+      ],
+      "sources": [
+        "site:hld/fundamentals/service-discovery.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Health checks",
+      "id": "s6",
+      "sources": [
+        "site:hld/fundamentals/service-discovery.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Knowing an instance exists is not enough; a process can be running while unable to serve requests.\n- Discovery therefore tracks **health**, not just presence.\n- With heartbeats, the instance reports that it is alive; with active checks, the registry calls `/health` every few seconds.\n- After several consecutive failures the instance is marked unhealthy and removed from results; requiring multiple failures avoids reacting to one brief hiccup.\n- A useful check reflects whether the instance can actually serve: a payment service that lost its database connection pool should report not ready.\n- Kubernetes splits the question into readiness (should this instance get traffic?), liveness (should it be restarted?), and startup (has initialization finished?).\n- Keep liveness checks simple: if liveness fails whenever a downstream database is slow, every instance restarts at once and turns a degradation into an outage.\n- Use readiness to take an instance out of rotation and liveness only for a genuinely stuck process.",
+      "sources": [
+        "site:hld/fundamentals/service-discovery.html"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Check",
+        "Question",
+        "What happens when it fails"
+      ],
+      "rows": [
+        [
+          "Readiness",
+          "Can this instance accept new traffic?",
+          "Removed from discovery results until it passes"
+        ],
+        [
+          "Liveness",
+          "Is the process stuck and unable to recover?",
+          "The process is restarted"
+        ],
+        [
+          "Startup",
+          "Is the instance still starting?",
+          "Other checks wait until startup completes"
+        ]
+      ],
+      "sources": [
+        "site:hld/fundamentals/service-discovery.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Client-side discovery",
+      "id": "s7",
+      "sources": [
+        "site:hld/fundamentals/service-discovery.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- In **client-side discovery**, the calling service talks to the registry directly.\n- The order service asks the registry for healthy payment instances, receives three addresses, chooses one, and sends the request straight to it.\n- The choice can be round robin, fewest active requests, same-zone preference, or consistent hashing so a key usually lands on the same instance.\n- There is no extra network hop, and the caller can apply routing logic the platform does not know about.\n- The cost is that every service needs discovery and load-balancing logic, implemented and maintained in each language.\n- Netflix popularized this style with Eureka plus a client library that combined discovery and load balancing inside each service.\n- Client-side discovery fits when application teams need fine control over routing decisions.\n- It also means every caller must cache the instance list and refresh it sensibly, or the registry becomes a per-request dependency.",
+      "sources": [
+        "site:hld/fundamentals/service-discovery.html"
+      ]
+    },
+    {
+      "type": "steps",
+      "items": [
+        {
+          "title": "Order service queries the registry for payment"
+        },
+        {
+          "title": "Registry returns healthy instances with addresses"
+        },
+        {
+          "title": "Client-side load balancer picks one"
+        },
+        {
+          "title": "Order service calls that instance directly"
+        }
+      ],
+      "sources": [
+        "site:hld/fundamentals/service-discovery.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Server-side discovery",
+      "id": "s8",
+      "sources": [
+        "site:hld/fundamentals/service-discovery.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- In **server-side discovery**, the client does not query the registry; it sends requests to a load balancer or router at a stable, well-known address.\n- The load balancer looks up healthy instances, chooses one, and forwards the request.\n- From the caller's point of view, the payment service has one stable address and everything behind it is invisible.\n- AWS load balancers work this way: instances register with a target group, and clients only talk to the load balancer.\n- Clients stay simple — any service, in any language, makes a normal network call with no discovery library.\n- The cost is an extra network hop and a critical component that must be highly available and sized for the full traffic volume.\n- It also centralizes routing policy, which is good for consistency and bad when a team needs per-request control.\n- Server-side discovery is a natural fit when a platform team owns routing.",
+      "sources": [
+        "site:hld/fundamentals/service-discovery.html"
+      ]
+    },
+    {
+      "type": "steps",
+      "items": [
+        {
+          "title": "Order service calls the load balancer's stable address"
+        },
+        {
+          "title": "Load balancer looks up healthy payment instances in the registry"
+        },
+        {
+          "title": "Load balancer selects an instance"
+        },
+        {
+          "title": "Load balancer forwards the request"
+        }
+      ],
+      "sources": [
+        "site:hld/fundamentals/service-discovery.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "DNS-based discovery",
+      "id": "s9",
+      "sources": [
+        "site:hld/fundamentals/service-discovery.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- DNS already maps names to addresses, so the caller can use `payment.internal` instead of a hardcoded IP.\n- The DNS server returns the addresses of current instances; Consul, for example, exposes its registry as names like `payment.service.consul`.\n- The advantage is compatibility: almost every language and operating system understands DNS, so no special client library is needed.\n- The challenge is caching: answers live for a TTL, and some clients or operating systems hold them longer than expected.\n- A stale answer means a client keeps sending requests to an address that no longer exists.\n- A very short TTL shrinks that window but multiplies DNS lookups and load on the DNS servers.\n- Long-lived connections are a related problem: HTTP keep-alive, HTTP/2, and gRPC may resolve once and reuse the same instance for hours.\n- Those clients need periodic connection recycling, or they will ignore DNS changes entirely.",
+      "sources": [
+        "site:hld/fundamentals/service-discovery.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Service discovery in Kubernetes",
+      "id": "s10",
+      "sources": [
+        "site:hld/fundamentals/service-discovery.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- A Kubernetes **Service** gets a stable name and a stable virtual IP, so other services call `payment` by name.\n- Cluster DNS resolves the name to the Service's virtual IP rather than to individual pods.\n- Kubernetes tracks which pods belong to the Service and keeps the ready pod list current, usually in EndpointSlices.\n- Forwarding from the virtual IP to a pod is done by kube-proxy (iptables or IPVS) or by an eBPF layer such as Cilium.\n- This combines all three ideas: third-party registration from the platform, DNS for lookup, and server-side-style routing because the app sees one stable address.\n- Most clusters use CoreDNS for name resolution.\n- A **headless Service** skips the virtual IP and returns pod IPs directly, which is useful when the client must reach specific pods, such as members of a database cluster.\n- Because discovery is built in, teams on Kubernetes often do not need a separate registry such as Consul or Eureka.",
+      "sources": [
+        "site:hld/fundamentals/service-discovery.html"
+      ]
+    },
+    {
+      "type": "steps",
+      "items": [
+        {
+          "title": "Order pod looks up payment in cluster DNS"
+        },
+        {
+          "title": "CoreDNS returns the Service virtual IP"
+        },
+        {
+          "title": "Order pod sends the request to the virtual IP"
+        },
+        {
+          "title": "Node networking forwards it to a ready payment pod"
+        }
+      ],
+      "sources": [
+        "site:hld/fundamentals/service-discovery.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "The registry must stay available",
+      "id": "s11",
+      "sources": [
+        "site:hld/fundamentals/service-discovery.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Once discovery is central to communication, the registry becomes a critical dependency: if services cannot find each other, they cannot talk.\n- Registries are therefore deployed as multi-node clusters, not as a single server.\n- Consensus-based registries such as Consul, etcd, and ZooKeeper favor consistency; a node that cannot reach a majority may stop serving some operations.\n- Eureka favors availability and keeps serving its last known view during a network problem, even if some of it is stale.\n- For discovery, slight staleness is often acceptable because the caller can retry another instance.\n- Clients commonly cache discovery results locally, so a short registry outage does not stop traffic.\n- When the registry recovers, clients must not all refresh at the same instant; adding jitter to refresh intervals prevents a thundering herd.\n- An unavailable registry should degrade discovery, not take down every existing connection.",
+      "sources": [
+        "site:hld/fundamentals/service-discovery.html"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Registry",
+        "Approach",
+        "During a network problem"
+      ],
+      "rows": [
+        [
+          "Consul, etcd, ZooKeeper",
+          "Consensus, favors consistency",
+          "A node without a majority may stop serving some operations"
+        ],
+        [
+          "Eureka",
+          "Favors availability",
+          "Keeps serving its last known information, possibly stale"
+        ]
+      ],
+      "sources": [
+        "site:hld/fundamentals/service-discovery.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Stale results, retries, and graceful shutdown",
+      "id": "s12",
+      "sources": [
+        "site:hld/fundamentals/service-discovery.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Discovery data is never perfectly current: there is always a delay between an instance failing and the registry noticing.\n- During that window, callers can still receive a failed instance, so they must never assume every discovered address works.\n- Calls need timeouts so a dead instance cannot hold a request open indefinitely.\n- Failed requests may be retried against another instance, but only operations that are safe to repeat — reads or requests carrying an idempotency key.\n- Retrying a payment without an idempotency key can charge a customer twice.\n- Load balancers can eject an instance after repeated failures even before the registry updates, which shortens the bad window.\n- On shutdown, an instance should first deregister or fail readiness so new traffic stops arriving, then wait for in-flight requests to finish before exiting.\n- That graceful shutdown avoids an error burst on every deployment, when instances are replaced quickly.",
+      "sources": [
+        "site:hld/fundamentals/service-discovery.html"
+      ]
+    },
+    {
+      "type": "steps",
+      "items": [
+        {
+          "title": "Shutdown signal received"
+        },
+        {
+          "title": "Deregister or fail readiness"
+        },
+        {
+          "title": "New traffic stops arriving"
+        },
+        {
+          "title": "Finish requests already in flight"
+        },
+        {
+          "title": "Process exits"
+        }
+      ],
+      "sources": [
+        "site:hld/fundamentals/service-discovery.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Service discovery and service mesh",
+      "id": "s13",
+      "sources": [
+        "site:hld/fundamentals/service-discovery.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- In a service mesh, discovery and routing move out of the application and into a sidecar proxy such as Envoy.\n- A request from the order service first goes to its local sidecar, which gets the healthy payment instances from the mesh control plane.\n- The sidecar chooses an instance and forwards the request; the application contains no discovery code.\n- This resembles client-side discovery because the decision happens next to the caller, with no central load balancer in the request path.\n- The proxy also handles retries, timeouts, and service-to-service encryption, giving consistent behavior across languages.\n- The cost is another control plane and data plane to run, upgrade, and debug, plus latency and resource overhead per pod.\n- Many microservice systems work well without a mesh; adopt one when consistent traffic policy across many services justifies the operational burden.\n- The mesh does not remove stale data — the control plane still learns about failures after a delay, so timeouts and retries remain necessary.",
+      "sources": [
+        "site:hld/fundamentals/service-discovery.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Comparing approaches and when you need discovery",
+      "id": "s14",
+      "sources": [
+        "site:hld/fundamentals/service-discovery.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- The approaches differ mainly in **who picks the instance** and **where the routing decision lives**.\n- Client-side discovery puts control in the caller; server-side puts it in a load balancer; DNS puts it in the resolver; a mesh puts it in a sidecar.\n- The choice often comes down to ownership: platform teams tend toward server-side, Kubernetes Services, or a mesh; application teams wanting per-key routing tend toward client-side.\n- Adopt dedicated discovery when instances change frequently — autoscaling, containers, frequent deploys — or when many services must find each other.\n- On Kubernetes or a similar platform, use the built-in discovery instead of adding another registry.\n- Services on virtual machines across several environments may justify a tool such as Consul.\n- A small application with a handful of rarely changing servers may need nothing more than a load balancer with a stable address.\n- Discovery adds a critical dependency; if addresses are genuinely static, it is complexity without benefit.",
+      "sources": [
+        "site:hld/fundamentals/service-discovery.html"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Aspect",
+        "Client-side",
+        "Server-side",
+        "DNS",
+        "Service mesh"
+      ],
+      "rows": [
+        [
+          "Who picks the instance",
+          "The calling service",
+          "A load balancer",
+          "The client, from the DNS answer",
+          "The caller's sidecar proxy"
+        ],
+        [
+          "Discovery code in the app",
+          "Yes",
+          "No",
+          "No",
+          "No"
+        ],
+        [
+          "Extra network hop",
+          "No",
+          "Yes",
+          "No",
+          "Through local proxies"
+        ],
+        [
+          "Main risk",
+          "Logic repeated in every language",
+          "Load balancer is critical",
+          "Stale cached answers",
+          "More infrastructure to operate"
+        ],
+        [
+          "Example",
+          "Eureka with a client library",
+          "AWS load balancer and target groups",
+          "Consul DNS",
+          "Istio with Envoy"
+        ]
+      ],
+      "sources": [
+        "site:hld/fundamentals/service-discovery.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Trade-offs to say out loud",
+      "id": "tradeoffs",
+      "sources": [
+        "site:hld/fundamentals/service-discovery.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- **Service discovery** removes hardcoded addresses and supports autoscaling, but adds a registry and a lookup path that must themselves be highly available.\n- **Self-registration** keeps lifecycle control in the service but couples every language to a registry client library and its bugs.\n- **Third-party registration** keeps application code clean and consistent, but makes the platform or registrar a critical dependency.\n- **Client-side discovery** avoids an extra hop and enables fine-grained routing, but duplicates discovery and load-balancing logic in every service.\n- **Server-side discovery** keeps clients simple but inserts a critical, high-traffic load balancer and an extra network hop.\n- **DNS-based discovery** works everywhere with no library, but TTL caching and long-lived connections make results stale.\n- **A consistency-first registry** avoids serving conflicting data but may refuse operations during a partition; an availability-first registry keeps serving but can return stale instances.\n- **A service mesh** gives consistent retries, timeouts, encryption, and discovery across languages, at the cost of a control plane, sidecars, and harder debugging.\n- **Graceful shutdown** prevents error bursts during deploys but lengthens rollout time and requires drain logic in every service.",
+      "sources": [
+        "site:hld/fundamentals/service-discovery.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Interview questions",
+      "id": "questions",
+      "sources": [
+        "site:hld/fundamentals/service-discovery.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "1. Why do microservices need service discovery?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "Because instance addresses change constantly with autoscaling, crashes, and deployments, especially on container platforms. Discovery lets a caller ask for a service by name and receive the currently healthy instances, instead of maintaining a configuration list that is stale within minutes.",
+          "sources": [
+            "site:hld/fundamentals/service-discovery.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/fundamentals/service-discovery.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "2. What are the two main parts of service discovery?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "A service registry that tracks where instances are running and whether they are healthy, and a discovery mechanism that gets that information to callers — through a client library, a load balancer, DNS, or a sidecar proxy.",
+          "sources": [
+            "site:hld/fundamentals/service-discovery.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/fundamentals/service-discovery.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "3. Self-registration versus third-party registration?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "Self-registration has each instance register itself and send heartbeats, often through a client library; it puts logic in every service and can differ by language. Third-party registration has a registrar or platform track instances and update the registry, as Kubernetes does; code stays clean but the platform becomes critical infrastructure.",
+          "sources": [
+            "site:hld/fundamentals/service-discovery.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/fundamentals/service-discovery.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "4. Why are heartbeats not enough on their own?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "A heartbeat only shows the process is alive, not that it can serve requests. An instance may have lost its database connection or be stuck in a bad state. Active readiness checks against a meaningful health endpoint catch failures that heartbeats miss.",
+          "sources": [
+            "site:hld/fundamentals/service-discovery.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/fundamentals/service-discovery.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "5. What is the difference between readiness and liveness?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "Readiness answers \"should this instance receive traffic?\" and failing it removes the instance from discovery. Liveness answers \"is the process stuck beyond recovery?\" and failing it restarts the process. Confusing them causes restart storms and outages.",
+          "sources": [
+            "site:hld/fundamentals/service-discovery.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/fundamentals/service-discovery.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "6. How does client-side discovery work?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "The caller queries the registry, gets the healthy instances, picks one with its own load-balancing policy, and calls it directly. There is no extra hop and routing can be sophisticated, but every service needs discovery and balancing logic in its language.",
+          "sources": [
+            "site:hld/fundamentals/service-discovery.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/fundamentals/service-discovery.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "7. How does server-side discovery work?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "The caller sends requests to a load balancer at a stable address. The load balancer resolves healthy instances from the registry and forwards the request. Clients stay simple and language-agnostic, but the load balancer is a critical component and adds a hop.",
+          "sources": [
+            "site:hld/fundamentals/service-discovery.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/fundamentals/service-discovery.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "8. What are the problems with DNS-based discovery?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "DNS answers are cached for a TTL that clients may exceed, so callers can keep using a dead address. Very short TTLs increase lookup volume. Long-lived HTTP/2 or gRPC connections resolve once and may never notice a change unless connections are recycled.",
+          "sources": [
+            "site:hld/fundamentals/service-discovery.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/fundamentals/service-discovery.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "9. How does discovery work in Kubernetes?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "A Service gets a stable name and virtual IP. Cluster DNS resolves the name to that IP, EndpointSlices track ready pods, and kube-proxy or an eBPF layer forwards to a pod. It combines third-party registration, DNS lookup, and server-side-style routing.",
+          "sources": [
+            "site:hld/fundamentals/service-discovery.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/fundamentals/service-discovery.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "10. What is a headless Service and when do you use one?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "A Service without a virtual IP that returns pod IPs directly through DNS. It is used when the client must address specific pods, such as database cluster members or stateful workloads that need stable identities.",
+          "sources": [
+            "site:hld/fundamentals/service-discovery.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/fundamentals/service-discovery.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "11. How do you keep the registry highly available?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "Run it as a multi-node cluster. Consensus systems such as Consul, etcd, and ZooKeeper favor consistency and may refuse some operations without a majority; Eureka favors availability and serves its last known view. Clients should cache results and refresh with jitter.",
+          "sources": [
+            "site:hld/fundamentals/service-discovery.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/fundamentals/service-discovery.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "12. Discovery data is stale — how do callers cope?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "Treat every discovered address as possibly dead: use timeouts, retry idempotent operations on another instance, and let load balancers eject failing instances. For writes, require an idempotency key before retrying. Combine this with graceful shutdown to reduce the stale window.",
+          "sources": [
+            "site:hld/fundamentals/service-discovery.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/fundamentals/service-discovery.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "13. What is graceful shutdown and why does it matter for discovery?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "On shutdown, deregister or fail readiness first so new traffic stops, then finish in-flight requests before exiting. Without it, deployments send requests to instances that are already terminating, producing a burst of errors on every rollout.",
+          "sources": [
+            "site:hld/fundamentals/service-discovery.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/fundamentals/service-discovery.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "14. When do you not need service discovery?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "When there are only a few servers and addresses rarely change, a load balancer with a stable address is enough. On Kubernetes, the platform already provides discovery, so adding a second registry usually adds complexity without value.",
+          "sources": [
+            "site:hld/fundamentals/service-discovery.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/fundamentals/service-discovery.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Traps",
+      "id": "traps",
+      "sources": [
+        "site:hld/fundamentals/service-discovery.html"
+      ]
+    },
+    {
+      "type": "callout",
+      "variant": "mistake",
+      "title": "Traps",
+      "md": "- Hardcoding instance IPs and calling the deployment \"auto-scaling\" because new machines start successfully but receive no traffic.\n- Using a heartbeat as the only health signal, so an instance with a broken database connection keeps receiving requests.\n- Pointing liveness at a downstream dependency and restarting every instance when that dependency slows down.\n- Forgetting that DNS TTLs and long-lived HTTP/2 or gRPC connections can keep a client on a dead instance.\n- Retrying a non-idempotent write against another instance without an idempotency key and double-charging the customer.\n- Shutting instances down without deregistering or draining, producing errors on every deployment.\n- Running a single-node registry and discovering that discovery itself is the outage.\n- Caching discovery results forever to avoid registry load, so the cache never learns about new or failed instances.",
+      "sources": [
+        "site:hld/fundamentals/service-discovery.html"
+      ]
+    }
+  ],
+  "questions": [],
+  "revise": {
+    "mustKnow": [
+      "Service discovery lets a caller find a service by name and get its currently healthy instances, because autoscaling, crashes, and deployments change addresses many times a day.",
+      "A service registry maps each service name to current addresses, ports, and metadata; discovery gets that to callers via a client library, load balancer, DNS, or sidecar.",
+      "Self-registration has each instance register and send heartbeats (logic in every service); third-party registration lets the platform or a registrar do it, as Kubernetes does.",
+      "Heartbeats show only that the process is alive; readiness checks against a meaningful endpoint catch broken dependencies.",
+      "Readiness failing removes the instance from discovery; liveness failing restarts the process; confusing them causes restart storms.",
+      "Client-side discovery: the caller queries the registry, picks an instance, and calls directly (no extra hop, logic in every client); server-side: a load balancer at a stable address resolves and forwards (simple clients, extra hop).",
+      "DNS discovery is limited by caching beyond TTL, high lookup volume with very short TTLs, and long-lived HTTP/2 or gRPC connections that never re-resolve.",
+      "Kubernetes gives a Service a stable name and virtual IP, EndpointSlices track ready pods, and a headless Service returns pod IPs directly for stateful workloads.",
+      "Run the registry as a multi-node cluster: Consul, etcd, and ZooKeeper favor consistency; Eureka favors availability; clients should cache and refresh with jitter.",
+      "Treat discovered addresses as possibly dead: use timeouts, retry idempotent calls on another instance, require idempotency keys for writes, and shut down gracefully by failing readiness then draining."
+    ],
+    "traps": [
+      "Hardcoding instance IPs so new machines start but receive no traffic.",
+      "Using a heartbeat as the only health signal.",
+      "Pointing liveness at a downstream dependency and restarting every instance when it slows.",
+      "Retrying a non-idempotent write on another instance without an idempotency key and double-charging.",
+      "Running a single-node registry so discovery itself becomes the outage."
+    ],
+    "compare": [
+      {
+        "title": "Client-side vs server-side discovery",
+        "headers": [
+          "",
+          "Client-side",
+          "Server-side"
+        ],
+        "rows": [
+          [
+            "Who picks instance",
+            "Caller",
+            "Load balancer"
+          ],
+          [
+            "Extra hop",
+            "No",
+            "Yes"
+          ],
+          [
+            "Client complexity",
+            "Logic in every language",
+            "Simple, language-agnostic"
+          ],
+          [
+            "Critical component",
+            "Registry",
+            "Load balancer"
+          ]
+        ]
+      }
+    ],
+    "topQuestions": [
+      {
+        "q": "Why do microservices need discovery?",
+        "a": "Addresses change constantly with scaling, crashes, and deploys; a hardcoded list is stale within minutes."
+      },
+      {
+        "q": "Readiness vs liveness?",
+        "a": "Readiness controls traffic (removed from discovery); liveness controls restart."
+      },
+      {
+        "q": "Self vs third-party registration?",
+        "a": "Self: instances register and heartbeat via a library. Third-party: platform tracks instances, as in Kubernetes."
+      },
+      {
+        "q": "Problems with DNS-based discovery?",
+        "a": "Cached answers beyond TTL, lookup load with short TTLs, long-lived connections that never re-resolve."
+      },
+      {
+        "q": "What is graceful shutdown?",
+        "a": "Fail readiness or deregister first, then drain in-flight requests before exit."
+      },
+      {
+        "q": "When skip discovery?",
+        "a": "Few servers with stable addresses behind a load balancer, or on Kubernetes which already provides it."
+      }
+    ],
+    "memoryCue": "Phone directory that updates itself: instances sign in with heartbeats, the registry only lists those who answer the door (readiness), and callers look up by name, never by number.",
+    "sheet": [
+      "Registry maps name to healthy instances; callers look up by name.",
+      "Readiness removes from traffic; liveness restarts.",
+      "Client-side = caller picks; server-side = load balancer picks.",
+      "DNS TTLs and long-lived connections cause stale addresses.",
+      "Graceful shutdown: fail readiness, drain, then exit."
+    ]
+  },
+  "subgroup": "Architecture Styles & Patterns"
+}

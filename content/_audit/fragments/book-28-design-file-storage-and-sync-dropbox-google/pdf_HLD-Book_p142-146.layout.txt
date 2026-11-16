@@ -1,0 +1,271 @@
+DESIGN 8
+
+
+Design File Storage and Sync (Dropbox / Google
+Drive)
+  Frequency: high. What it really tests: chunking and content-addressed storage, separating metadata from blocks,
+  efficient sync across devices, consistency of the file tree, and conflict handling.
+
+
+   45-MINUTE PLAN
+
+   Deep dives: (1) chunking + content hashes (dedupe, delta upload), (2) metadata model and the commit protocol
+   (consistency of versions), (3) sync notifications and conflict resolution. Sharing/permissions briefly.
+
+
+
+1. Requirements
+You ask                                Assume
+
+File sizes?                            Up to 50 GB
+
+Devices per user?                      Several; desktop clients watch folders
+
+Offline edits?                         Yes — conflicts possible
+
+Sharing?                               Share files/folders with users (view/edit)
+
+Versioning?                            Keep 30 days of versions
+
+Scale?                                 100M DAU, 500M users, average 10 GB each
+
+
+Functional: (1) upload/download files, (2) automatic sync across devices, (3) share with permissions, (4) version
+history. Non-functional: never lose data (high durability), metadata strongly consistent (file tree must not corrupt),
+sync efficient in bandwidth, changes propagate within seconds, large files resumable.
+
+
+2. Capacity estimates
+Quantity                Calculation                                  Result
+
+Total storage           500M × 10 GB                                 5 EB logical; dedupe saves ~30–50%
+
+Daily new data          100M DAU × 100 MB changed                    10 PB/day uploads (before dedupe/delta)
+
+Metadata ops            100M × 200 file events/day                   ~230K /s
+
+Block size              4 MB                                         a 1 GB file = 256 blocks
+
+
+
+3. API design
+  API
+
+  POST /v1/files/commit-intent  { "path": "/docs/plan.docx", "size": 9800000,
+                                 "blocks": ["sha256:ab…", "sha256:cd…"], "baseVersion": 41 }
+  → 200 { "missingBlocks": ["sha256:cd…"], "uploadUrls": { "sha256:cd…": "<pre-signed>" } }
+  PUT <pre-signed URL>          (block bytes → block store)
+  POST /v1/files/commit         { "path": "...", "blocks": [...], "baseVersion": 41 }
+  → 200 { "fileId": "f7", "version": 42 }      | 409 Conflict { "currentVersion": 42 }
+
+  GET      /v1/files/{id}?version=42 → { "blocks": [ {"hash","url"} … ] }
+  GET /v1/changes?cursor=…       → { "entries": [ {path, fileId, version, op} ], "cursor", "hasMore" }
+  GET /v1/changes/longpoll?cursor=… → { "changes": true } (held up to 60 s)
+  POST /v1/shares { "fileId": "f7", "grantee": "u9", "role": "editor" }
+
+
+
+
+4. Data model
+Table (metadata, SQL sharded by
+                                  Columns
+namespace/user)
+
+files                              file_id, namespace_id, parent_id, name, is_folder, latest_version,
+                                  deleted (unique (parent_id, name) )
+
+file_versions                      file_id, version, size, block_list (ordered hashes), created_by,
+                                  created_at
+
+journal (per namespace)           namespace_id, seq (monotonic), file_id, version, op → drives sync cursors
+
+shares                            file_id/namespace_id, grantee_id, role
+
+blocks (block index)              hash → storage location, ref_count
+
+
+Blocks live in object storage keyed by sha256 , immutable — content-addressed. Metadata is relational because
+path uniqueness, moves/renames and versions need transactions.
+5. Architecture
+
+                                                                                         Desktop client
+                                                                                           (watcher,
+                                                                                         chunker, local
+                                                                                             DB)
+
+
+
+
+                                                               API gateway
+
+
+                                                                       commit-intent /
+                                                                          commit
+
+
+
+                                                            Metadata service
+
+
+                                                                       which hashes
+                                                                                             journal appended
+                                                                         missing?
+
+
+
+                             Metadata DB                      Block service
+       GET                                                                                   Kafka: journal                 upload missing
+                           (SQL, sharded by                 (presign, dedupe
+  /changes?cursor                                                                               events                          blocks
+                             namespace)                          check)
+
+
+
+
+                                                                                             Notification
+                                                                                               service
+                                                                                             (long-poll /
+                                                                                             WebSocket)
+
+                                                                                                    "changes
+                                                                                                    available"
+
+
+
+                                                                                           Other devices
+
+
+                                                                                                    download missing
+                                                                                                         blocks
+
+
+                                                                                                      Block store (S3,
+                                                                                                    content-addressed)
+
+   Clients chunk and hash; metadata service commits versions transactionally; blocks go straight to object storage; a notification service
+                                                           wakes other devices.
+6. Flows
+
+     Client                                                        Metadata                      Block service                  Block store         Metadata DB   Notification
+
+
+
+              1. detect change, chunk (4 MB), hash blocks
+                   2. commit-intent(blocks, baseVersion 41)
+
+                                                                              3. which hashes exist?
+
+                       4. missing = [cd…] + upload URLs
+
+                                                              5. PUT block cd…
+
+                      6. commit(blocks, baseVersion 41)
+
+                                                                                           7. txn: new version 42 if latest == 41; append journal
+
+                                 8. version 42
+
+                                                                                                                        9. namespace changed
+
+
+
+
+                               Editing a large file: only changed blocks are uploaded, then a version is committed atomically.
+
+
+
+
+7. Deep dives
+7.1 Chunking and content addressing
+ • Fixed 4 MB blocks are simple; content-defined chunking (rolling hash boundaries) keeps boundaries stable
+   when bytes are inserted, so a small insert doesn’t change every following block.
+ • Block id = SHA-256 of content → dedupe across versions and users (same block stored once), integrity check
+   on download, safe retries (idempotent PUT by hash).
+ • Delta sync: only blocks with new hashes are uploaded/downloaded. Compression per block.
+ • Garbage collection: ref counts (or mark-and-sweep over versions within retention) delete unreferenced blocks.
+
+7.2 Commit protocol and consistency
+ • Blocks first, metadata last: a version is only visible after its blocks exist → readers never see a version with
+   missing data.
+ • Commit is a transaction with optimistic concurrency: UPDATE files SET latest_version = 42 WHERE file_id
+   = ? AND latest_version = 41 plus insert into file_versions and journal . Fails with 409 if someone
+   committed first.
+ • Namespace-level journal with monotonic sequence numbers gives each device a cursor (“give me everything
+   after seq 18,203”) → no missed or reordered changes.
+
+7.3 Sync and conflicts
+ • Devices hold a long-poll (or WebSocket) to the notification service per namespace; on “changed”, they pull /
+   changes?cursor , then fetch needed blocks.
+
+ • Conflict: device B commits with baseVersion 41 after A created 42 → 409 → client saves its version as “plan
+   (B’s conflicted copy).docx” and keeps both; user resolves. Never silently overwrite.
+ • Moves/renames are metadata-only operations (cheap); folder moves update one parent_id .
+
+7.4 Sharing and permissions
+Shared folders are separate namespaces mounted into each member’s tree; permission checks on every metadata
+operation and when issuing pre-signed URLs; links with tokens for public sharing.
+8. Scaling and failures
+Concern                             Handling
+
+Metadata hot spots (huge shared     Shard by namespace; cache listings; rate-limit chatty clients
+folder)
+
+Block store durability              S3-class durability (erasure coding, multi-AZ); cross-region replication for DR
+
+Upload interrupted                  Blocks uploaded independently; resume by re-asking which are missing
+
+Notification fan-out                Notify per namespace, not per file; clients coalesce changes
+
+Monitoring                          Commit latency, sync lag (journal seq vs device cursor), upload failure rate, storage
+                                    growth, dedupe ratio
+
+
+
+9. Wrap-up — say this
+“Clients split files into blocks identified by SHA-256 and upload only blocks the server doesn’t have, straight to
+object storage. The metadata service commits a new version as an ordered block list in a transaction with
+optimistic concurrency, appending to a per-namespace journal. Other devices are woken by a long-poll, pull
+changes since their cursor and download only missing blocks. Concurrent offline edits produce a conflicted copy
+rather than lost data.”
+
+
+Interviewer follow-ups
+
+   INTERVIEWER   Why store metadata in SQL but blocks in object storage?
+
+   YO U
+
+   They have opposite needs. Metadata is small but requires transactions and constraints — unique names in a
+   folder, atomic version commits, moves — and must be strongly consistent, which a relational database sharded by
+   namespace handles well. Blocks are huge, immutable and addressed only by hash, so object storage gives cheap,
+   extremely durable, effectively unlimited capacity, and clients can transfer them directly with pre-signed URLs.
+
+
+
+   INTERVIEWER   Two users edit the same shared document offline. What happens?
+
+   YO U
+
+   Both edited based on version 41. The first to sync commits version 42. The second’s commit says its base is 41,
+   the optimistic check fails, and the client keeps the user’s work as a conflicted copy next to the original and tells
+   them. For formats that support it, an app-level merge could be attempted, but the storage layer’s rule is never to
+   drop data silently.
+
+
+
+   INTERVIEWER   How does deduplication across users affect security?
+
+   YO U
+
+   Cross-user dedupe can leak information — an attacker can test whether a specific file exists by uploading it and
+   seeing if the upload is skipped. Mitigations are deduping only within a user or team, always performing the upload
+   but deduping on the server side invisibly, or using convergent encryption carefully. Many products limit dedupe to
+   within an account for this reason.
+
+
+
+   HOW TO RECALL THIS DESIGN
+
+   “Chunk → hash → ask what’s missing → upload blocks to S3 → commit version (optimistic) → journal → notify →
+   others pull by cursor → conflicted copy if clash.”
+

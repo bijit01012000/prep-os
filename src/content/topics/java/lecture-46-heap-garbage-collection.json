@@ -1,0 +1,1025 @@
+{
+  "id": "java.course.lecture-46",
+  "subject": "java",
+  "slug": "lecture-46-heap-garbage-collection",
+  "title": "Java Heap Memory Deep Dive | Garbage Collection Algorithms Explained",
+  "summary": "The collector traces roots through a generational heap — copying live young survivors into the old generation, reclaiming the rest under a chosen throughput-versus-latency trade-off — while reachable-but-unused objects remain a leak you alone must fix.",
+  "difficulty": "core",
+  "group": "Java Full Course",
+  "order": 46,
+  "estMinutes": {
+    "learn": 18,
+    "revise": 2
+  },
+  "origin": "source",
+  "tags": [
+    "heap",
+    "garbage",
+    "collection"
+  ],
+  "sources": [
+    {
+      "id": "site:lecture-46.html",
+      "title": "Lecture 46 · Java Heap Memory Deep Dive | Garbage Collection Algorithms Explained",
+      "url": "https://bijit01012000.github.io/java-full-course-notes/lecture-46.html"
+    }
+  ],
+  "related": [],
+  "learn": [
+    {
+      "type": "callout",
+      "variant": "note",
+      "md": "Scope evidence: \"Java Heap Memory Deep Dive | Garbage Collection Algorithms Explained\" (playlist map, verified). Repo evidence: code/Demo.java.",
+      "sources": [
+        "site:lecture-46.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "Lecture 45 mapped the runtime memory areas and showed that every `new` places an object on the heap with no matching `free` in sight. This lecture answers the obvious follow-up: who reclaims that memory, and when. It defines garbage collection, GC roots and reachability, the generational heap, minor versus full collections, the classic algorithms, the modern collector families, reference types, and the flags that tune them. The governing idea is that Java guarantees memory safety, not memory economy: unreachable objects are reclaimed automatically, while reachable-but-unused objects remain a leak under any collector.",
+      "sources": [
+        "site:lecture-46.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "1. What Garbage Collection Is and Why It Exists",
+      "id": "1-what-garbage-collection-is-and-why-it-exists",
+      "sources": [
+        "site:lecture-46.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**Garbage Collection (GC)** is the automatic process that identifies heap objects which are no longer reachable from **GC roots** and reclaims the space they occupy. In C and C++, the programmer pairs `malloc` with `free` and owns every mistake: a missed `free` leaks, a doubled `free` corrupts. Java removes that burden: you call `new`, and the runtime decides when the object's memory returns to a free pool.",
+      "sources": [
+        "site:lecture-46.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "Three facts frame every later section:",
+      "sources": [
+        "site:lecture-46.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "1. **The programmer never frees memory.** There is no `delete`; the last reference simply goes out of scope or is overwritten, and the object becomes eligible for collection.\n2. **GC is not free.** It consumes CPU time and, for most collectors, stops application threads briefly while it walks the object graph.\n3. **GC reclaims memory, not intent.** It cannot know that an object is still referenced but useless; handling that is the programmer's job (Section 12).",
+      "sources": [
+        "site:lecture-46.html"
+      ]
+    },
+    {
+      "type": "callout",
+      "variant": "warn",
+      "title": "Important",
+      "md": "The stack, the program counter and the method area were fixed structures in Lecture 45. The heap is the one region whose live content is decided at runtime by reachability, which is exactly why GC exists.",
+      "sources": [
+        "site:lecture-46.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "2. GC Roots and Reachability",
+      "id": "2-gc-roots-and-reachability",
+      "sources": [
+        "site:lecture-46.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "An object is **reachable** when a chain of references leads to it from at least one **GC root**. Reachable objects are **alive** and are never collected; everything else is **garbage**. The root set is small and precise:",
+      "sources": [
+        "site:lecture-46.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "1. **Local variables and operand-stack entries in the stack of every active thread.**\n2. **Static fields** of every loaded class.\n3. **JNI references** held by native code.\n4. **Class metadata** — the loaded classes, their `Class` objects and constant pools.\n5. **Active monitors** — objects locked by a `synchronized` block on any live thread.",
+      "sources": [
+        "site:lecture-46.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "A subtle but important consequence: Java does **not** use reference counting. It uses **tracing reachability**, so a cycle of objects that only point at each other, with no root above them, is still collected. Reference counting would leak such cycles; tracing does not.",
+      "sources": [
+        "site:lecture-46.html"
+      ]
+    },
+    {
+      "type": "callout",
+      "variant": "note",
+      "title": "Memory aid",
+      "md": "Ask not \"does it have a reference?\" but \"can a live thread starting at a root walk to it?\" If no walk exists, it is garbage no matter how many objects point at it.",
+      "sources": [
+        "site:lecture-46.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "3. The Generational Hypothesis and Heap Layout",
+      "id": "3-the-generational-hypothesis-and-heap-layout",
+      "sources": [
+        "site:lecture-46.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "GC design is built on one empirical observation, the **weak generational hypothesis**: the overwhelming majority of objects die young, while the few that survive their youth tend to survive for a long time. The **strong generational hypothesis** adds that survivors keep surviving.",
+      "sources": [
+        "site:lecture-46.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "The heap is therefore divided by object age:",
+      "sources": [
+        "site:lecture-46.html"
+      ]
+    },
+    {
+      "type": "code",
+      "lang": "java",
+      "code": "Young Generation                     Old Generation (Tenured)\n+-------------------+---------------+\n|  Eden  | S0 | S1  |   Old / Tenured  |\n+-------------------+---------------+\n| new objects land  | long-lived and promoted objects |\n+-------------------+---------------+",
+      "sources": [
+        "site:lecture-46.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- **Young generation** holds newly created objects and is collected frequently and cheaply; it consists of **Eden** plus two survivor spaces, **S0** and **S1**.\n- **Old (tenured) generation** holds objects that survived enough young collections; it is collected rarely and at higher cost.",
+      "sources": [
+        "site:lecture-46.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "The payoff is efficiency: collecting a small region that is mostly dead is fast, so the frequent collections stay cheap.",
+      "sources": [
+        "site:lecture-46.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "4. Young vs Old Generation",
+      "id": "4-young-vs-old-generation",
+      "sources": [
+        "site:lecture-46.html"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Aspect",
+        "Young Generation",
+        "Old Generation"
+      ],
+      "rows": [
+        [
+          "Contents",
+          "freshly allocated, short-lived objects",
+          "long-lived and promoted objects"
+        ],
+        [
+          "Internal spaces",
+          "Eden, Survivor S0, Survivor S1",
+          "a single tenured space"
+        ],
+        [
+          "Collection name",
+          "Minor GC",
+          "Major GC (often Full GC)"
+        ],
+        [
+          "Frequency",
+          "frequent",
+          "rare"
+        ],
+        [
+          "Typical algorithm",
+          "copying",
+          "mark-sweep-compact"
+        ],
+        [
+          "Relative pause",
+          "short",
+          "long"
+        ],
+        [
+          "Trigger",
+          "Eden fills up",
+          "old-occupancy threshold reached"
+        ],
+        [
+          "Default share",
+          "smaller portion of the heap",
+          "larger portion of the heap"
+        ]
+      ],
+      "sources": [
+        "site:lecture-46.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "Reading the table: the young generation is optimized for high mortality, the old generation for low mortality and compact layout.",
+      "sources": [
+        "site:lecture-46.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "5. Allocation, Minor GC, and Promotion",
+      "id": "5-allocation-minor-gc-and-promotion",
+      "sources": [
+        "site:lecture-46.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "Allocation is trivial and fast: `new` bumps a pointer inside **Eden**, normally inside a thread-private **TLAB** (Thread-Local Allocation Buffer) so threads rarely contend. Nothing is collected until Eden is full.",
+      "sources": [
+        "site:lecture-46.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "When Eden fills, the JVM runs a **Minor GC**:",
+      "sources": [
+        "site:lecture-46.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "1. Every live object in Eden is **copied** into the current survivor space (a copying collector).\n2. Live objects already in the other survivor space are copied across as well.\n3. S0 and S1 swap roles: the new empty space becomes the destination for the next cycle.\n4. Each survivor's **age** counter is incremented.",
+      "sources": [
+        "site:lecture-46.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "When an object's age reaches the **tenuring threshold** (HotSpot default `15`), it is **promoted** to the Old Generation. A copy is expensive only in proportion to the number of **survivors**, and because most young objects are already dead, that number is small — this is why copying is ideal for the young generation.",
+      "sources": [
+        "site:lecture-46.html"
+      ]
+    },
+    {
+      "type": "code",
+      "lang": "java",
+      "code": "// Demo.java — most allocations die immediately, so the young GC stays cheap\npublic class Demo {\n    public static void main(String[] args) {\n        long total = 0;\n        for (int i = 0; i < 1_000_000; i++) {\n            String s = \"item-\" + i;   // a new String each iteration\n            total += s.length();      // s dies as the loop advances\n        }\n        System.out.println(total);\n    }\n}",
+      "sources": [
+        "site:lecture-46.html"
+      ]
+    },
+    {
+      "type": "callout",
+      "variant": "interview",
+      "title": "Interviewer's perspective",
+      "md": "\"Why does the young generation use a copying collector rather than mark-and-sweep?\" Because nearly everything there is garbage, so the collector copies only the small live remainder and can use one free pointer for allocation. Marking everything to find that small remainder would do far more work than the copy itself.",
+      "sources": [
+        "site:lecture-46.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "6. Major GC, Full GC, and Stop-the-World Pauses",
+      "id": "6-major-gc-full-gc-and-stop-the-world-pauses",
+      "sources": [
+        "site:lecture-46.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "A **Major GC** reclaims the Old Generation once its occupancy crosses a threshold. A **Full GC** is the broadest case: it collects young and old (and can include metaspace cleanup) and is the most expensive operation the collector performs.",
+      "sources": [
+        "site:lecture-46.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "Most collectors stop every application thread during parts of a collection. Such a **Stop-The-World (STW) pause** freezes the program so that the object graph cannot change while it is being traced. Two metrics describe the cost:",
+      "sources": [
+        "site:lecture-46.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- **Throughput** — the fraction of time spent doing application work rather than GC.\n- **Latency** — the length of an individual pause; users feel this directly.",
+      "sources": [
+        "site:lecture-46.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "The trade-off is real: a larger young generation produces fewer but longer pauses and better throughput; a smaller one produces more frequent but shorter pauses and better latency.",
+      "sources": [
+        "site:lecture-46.html"
+      ]
+    },
+    {
+      "type": "callout",
+      "variant": "warn",
+      "title": "Important",
+      "md": "A \"concurrent\" collector does not eliminate pauses; it moves most work off the application threads and leaves only short STW phases. Pauses are reduced, never removed entirely.",
+      "sources": [
+        "site:lecture-46.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "7. GC Algorithms Compared",
+      "id": "7-gc-algorithms-compared",
+      "sources": [
+        "site:lecture-46.html"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Algorithm",
+        "How it works",
+        "Strength",
+        "Weakness"
+      ],
+      "rows": [
+        [
+          "Mark-and-Sweep",
+          "mark all reachable objects, then sweep unreachable ones",
+          "simple; no object copying",
+          "free space becomes fragmented; pause scales with live set"
+        ],
+        [
+          "Mark-Sweep-Compact",
+          "mark, sweep, then slide live objects together",
+          "no fragmentation; fast bump allocation afterwards",
+          "extra moving cost; longer pauses"
+        ],
+        [
+          "Copying",
+          "split space into from and to; copy live objects into the empty half",
+          "very cheap when few objects survive; no fragmentation",
+          "wastes half the space; costly if many survive"
+        ],
+        [
+          "Generational",
+          "divide the heap by age; copying for young, mark-sweep-compact for old",
+          "exploits the generational hypothesis; balanced",
+          "more complex; requires promotion tuning"
+        ]
+      ],
+      "sources": [
+        "site:lecture-46.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "The generational design is the synthesis: it applies copying where survival is low (Section 5) and compaction where survival is high, which is why it underpins every production collector.",
+      "sources": [
+        "site:lecture-46.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "8. Garbage Collectors Compared",
+      "id": "8-garbage-collectors-compared",
+      "sources": [
+        "site:lecture-46.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "Modern JVMs ship several collectors. They share the algorithms above but differ in threading and concurrency, which is what decides the throughput-versus-latency result.",
+      "sources": [
+        "site:lecture-46.html"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Collector",
+        "Selection flag",
+        "Primary focus",
+        "Notes"
+      ],
+      "rows": [
+        [
+          "Serial",
+          "`-XX:+UseSerialGC`",
+          "smallest footprint",
+          "single-threaded, STW; best for tiny heaps and clients"
+        ],
+        [
+          "Parallel",
+          "`-XX:+UseParallelGC`",
+          "throughput",
+          "multi-threaded; the default in JDK 8"
+        ],
+        [
+          "CMS",
+          "`-XX:+UseConcMarkSweepGC`",
+          "low pause",
+          "concurrent mark-sweep; deprecated in Java 9, removed in Java 14"
+        ],
+        [
+          "G1",
+          "`-XX:+UseG1GC`",
+          "balanced latency and throughput",
+          "region-based with a soft pause target; default since Java 9"
+        ],
+        [
+          "ZGC",
+          "`-XX:+UseZGC`",
+          "ultra-low latency",
+          "concurrent and highly scalable; suited to very large heaps"
+        ],
+        [
+          "Shenandoah",
+          "`-XX:+UseShenandoahGC`",
+          "ultra-low latency",
+          "concurrent compaction; originated with Red Hat"
+        ]
+      ],
+      "sources": [
+        "site:lecture-46.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "G1 (Garbage-First) is the modern default because it treats the heap as many equal **regions** rather than two fixed generations, prioritizes the regions with the most garbage, and honors a **pause target** (`-XX:MaxGCPauseMillis`) as a goal rather than a guarantee.",
+      "sources": [
+        "site:lecture-46.html"
+      ]
+    },
+    {
+      "type": "callout",
+      "variant": "tip",
+      "title": "Golden rule",
+      "md": "There is no best collector, only a best collector for a stated goal. Parallel maximizes throughput, G1 balances it with predictable pauses, and ZGC or Shenandoah chase latency for large heaps.",
+      "sources": [
+        "site:lecture-46.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "9. Reference Types: Strong, Soft, Weak, Phantom",
+      "id": "9-reference-types-strong-soft-weak-phantom",
+      "sources": [
+        "site:lecture-46.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "Reachability has strengths, and Java exposes four reference types that let a program express how eagerly an object may be reclaimed.",
+      "sources": [
+        "site:lecture-46.html"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Type",
+        "Class",
+        "When collected",
+        "Typical use"
+      ],
+      "rows": [
+        [
+          "Strong",
+          "default reference",
+          "never while any strong reference exists",
+          "ordinary object references"
+        ],
+        [
+          "Soft",
+          "`SoftReference`",
+          "only when memory is under pressure",
+          "memory-sensitive caches"
+        ],
+        [
+          "Weak",
+          "`WeakReference`",
+          "as soon as only weak references remain",
+          "`WeakHashMap` keys, canonicalizing maps"
+        ],
+        [
+          "Phantom",
+          "`PhantomReference`",
+          "after the object has been finalized",
+          "post-mortem cleanup; `get()` always returns `null`"
+        ]
+      ],
+      "sources": [
+        "site:lecture-46.html"
+      ]
+    },
+    {
+      "type": "code",
+      "lang": "java",
+      "code": "// Demo.java — a weak reference does not keep its referent alive\nimport java.lang.ref.WeakReference;\n\npublic class Demo {\n    public static void main(String[] args) {\n        Object strong = new Object();\n        WeakReference<Object> weak = new WeakReference<>(strong);\n        System.out.println(weak.get());   // reference is reachable here\n\n        strong = null;                     // now only weakly reachable\n        System.gc();                       // a request, not a command\n\n        System.out.println(weak.get());    // usually null, but not guaranteed\n    }\n}",
+      "sources": [
+        "site:lecture-46.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "`System.gc()` merely suggests a collection; the JVM is free to ignore it, and good code never depends on it.",
+      "sources": [
+        "site:lecture-46.html"
+      ]
+    },
+    {
+      "type": "callout",
+      "variant": "note",
+      "title": "Memory aid",
+      "md": "Survival strength falls left to right: **Strong > Soft > Weak > Phantom**, while the eagerness to reclaim rises in the same direction.",
+      "sources": [
+        "site:lecture-46.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "10. finalize() Is Deprecated: Cleaner and try-with-resources",
+      "id": "10-finalize-is-deprecated-cleaner-and-try-with-resources",
+      "sources": [
+        "site:lecture-46.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "`Object.finalize()` was once the advertised cleanup hook. In practice it is unreliable: it runs on a GC-owned thread at an unpredictable time, may never run at all if GC never occurs, can be delayed arbitrarily, and can even resurrect an object by re-publishing `this`. It was deprecated in Java 9 and marked for removal.",
+      "sources": [
+        "site:lecture-46.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "Prefer deterministic mechanisms:",
+      "sources": [
+        "site:lecture-46.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "1. **`try-with-resources`** for anything implementing `AutoCloseable` — the resource closes at the end of the block, on the normal path and on exceptions alike (cross-ref Lecture 43).\n2. **`java.lang.ref.Cleaner`** for cleanup triggered when an object becomes phantom-reachable, without overriding `finalize`.",
+      "sources": [
+        "site:lecture-46.html"
+      ]
+    },
+    {
+      "type": "code",
+      "lang": "java",
+      "code": "// Demo.java — deterministic cleanup with a Cleaner instead of finalize()\nimport java.lang.ref.Cleaner;\n\npublic class Demo implements AutoCloseable {\n    private static final Cleaner CLEANER = Cleaner.create();\n    private final Cleaner.Cleanable cleanable;\n\n    Demo() {\n        this.cleanable = CLEANER.register(this, () -> System.out.println(\"released\"));\n    }\n\n    @Override\n    public void close() {\n        cleanable.clean();   // runs exactly once, eagerly\n    }\n}",
+      "sources": [
+        "site:lecture-46.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "11. Tuning Flags Overview",
+      "id": "11-tuning-flags-overview",
+      "sources": [
+        "site:lecture-46.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "These flags shape the heap and the collector. Treat them as instruments to be adjusted after measurement, not as defaults to copy from a blog.",
+      "sources": [
+        "site:lecture-46.html"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Flag",
+        "Meaning"
+      ],
+      "rows": [
+        [
+          "`-Xms`",
+          "initial heap size"
+        ],
+        [
+          "`-Xmx`",
+          "maximum heap size"
+        ],
+        [
+          "`-Xmn`",
+          "size of the young generation"
+        ],
+        [
+          "`-XX:MaxTenuringThreshold`",
+          "survivor age at which an object is promoted"
+        ],
+        [
+          "`-XX:+UseG1GC`",
+          "select the G1 collector"
+        ],
+        [
+          "`-XX:MaxGCPauseMillis`",
+          "G1's soft target for a single pause"
+        ],
+        [
+          "`-XX:+HeapDumpOnOutOfMemoryError`",
+          "write a heap dump when an OOM occurs"
+        ]
+      ],
+      "sources": [
+        "site:lecture-46.html"
+      ]
+    },
+    {
+      "type": "callout",
+      "variant": "warn",
+      "title": "Important",
+      "md": "`-Xmx` should generally equal `-Xms` in a server so the heap does not repeatedly grow and shrink. Beyond that, tune only against a measured problem: enabling GC logging and reading it beats guessing flags.",
+      "sources": [
+        "site:lecture-46.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "12. Memory Leaks in a GC Language",
+      "id": "12-memory-leaks-in-a-gc-language",
+      "sources": [
+        "site:lecture-46.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "A **memory leak** here is a **reachable but unused object**: something the program will never read again, yet a root still points at it, so no collector may touch it. Classic sources:",
+      "sources": [
+        "site:lecture-46.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- **Static collections that only grow** — a `static Map` used as a registry and never pruned.\n- **Caches without eviction** — unbounded maps where entries are added but never removed.\n- **`ThreadLocal` leaks** — values left on long-lived pool threads (cross-ref Lecture 57).\n- **Listeners and callbacks** — registered but never unregistered, holding the listener's enclosing object alive.\n- **Class loader leaks** — in application servers, a discarded class loader kept reachable prevents every class it loaded from being collected.\n- **Unclosed resources** — streams and connections that keep buffers and native handles reachable.",
+      "sources": [
+        "site:lecture-46.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "The fix is ownership discipline: null out references you are done with, bound caches and evict, remove listeners, and call `remove()` on `ThreadLocal`. GC handles unreachability; it cannot infer disuse.",
+      "sources": [
+        "site:lecture-46.html"
+      ]
+    },
+    {
+      "type": "callout",
+      "variant": "mistake",
+      "md": "**Trap**  \n\"It is garbage collected, so it cannot leak\" is the single most expensive misconception in this lecture. Reachability and usefulness are different properties, and only the first is automatic.",
+      "sources": [
+        "site:lecture-46.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "13. Major vs Minor Collection at a Glance",
+      "id": "13-major-vs-minor-collection-at-a-glance",
+      "sources": [
+        "site:lecture-46.html"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Dimension",
+        "Minor GC",
+        "Major / Full GC"
+      ],
+      "rows": [
+        [
+          "Region collected",
+          "young generation (Eden plus survivors)",
+          "old generation, and the whole heap for Full GC"
+        ],
+        [
+          "Frequency",
+          "high",
+          "low"
+        ],
+        [
+          "Relative duration",
+          "short",
+          "long"
+        ],
+        [
+          "Typical cause",
+          "Eden exhausted",
+          "old-occupancy threshold or a metadata/commit request"
+        ],
+        [
+          "Effect on latency",
+          "small, frequent pauses",
+          "large, rarer pauses"
+        ],
+        [
+          "Algorithm",
+          "copying",
+          "mark-sweep-compact"
+        ]
+      ],
+      "sources": [
+        "site:lecture-46.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "Keeping allocation rates modest and object lifetimes short keeps collections in the cheap Minor column, which is the single most effective GC optimization available to application code.",
+      "sources": [
+        "site:lecture-46.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "14. Pitfalls and Common Errors",
+      "id": "14-pitfalls-and-common-errors",
+      "sources": [
+        "site:lecture-46.html"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Pitfall",
+        "What goes wrong",
+        "Correct approach"
+      ],
+      "rows": [
+        [
+          "Calling `System.gc()` to force a collection",
+          "it is only a hint and may be ignored",
+          "fix ownership and reference leaks instead"
+        ],
+        [
+          "Relying on `finalize()` for cleanup",
+          "timing is unpredictable and it may never run",
+          "use `try-with-resources` or a `Cleaner`"
+        ],
+        [
+          "Believing GC prevents all leaks",
+          "reachable-but-unused objects survive collection",
+          "null references, evict caches, remove listeners"
+        ],
+        [
+          "Confusing `StackOverflowError` with heap OOM",
+          "different regions and causes",
+          "stack: deep recursion; heap: allocation shortfall"
+        ],
+        [
+          "Assuming one algorithm fits all",
+          "wrong throughput or latency result",
+          "choose per workload and measure"
+        ],
+        [
+          "Mixing up survivors and promotion",
+          "objects promoted prematurely; old-gen pressure",
+          "size survivor spaces and the tenuring threshold correctly"
+        ],
+        [
+          "Tuning flags without measuring",
+          "random changes, worse pauses",
+          "enable GC logs, read them, then adjust"
+        ],
+        [
+          "Ignoring allocation rate",
+          "constant Minor GCs and CPU burn",
+          "reduce short-lived allocations where it matters"
+        ]
+      ],
+      "sources": [
+        "site:lecture-46.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "15. Myth vs Reality",
+      "id": "15-myth-vs-reality",
+      "sources": [
+        "site:lecture-46.html"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Myth",
+        "Reality"
+      ],
+      "rows": [
+        [
+          "\"`System.gc()` forces immediate collection.\"",
+          "It is a request; the JVM may ignore it, and code must not depend on it."
+        ],
+        [
+          "\"`finalize()` reliably cleans up resources.\"",
+          "It is deprecated, timing is unpredictable, and it may never run; prefer `try-with-resources` or `Cleaner`."
+        ],
+        [
+          "\"A garbage-collected language cannot leak memory.\"",
+          "Reachable-but-unused objects leak; GC only removes unreachable ones."
+        ],
+        [
+          "\"GC eliminates all pauses.\"",
+          "Every collector has Stop-The-World phases; concurrency reduces them, never removes them."
+        ],
+        [
+          "\"G1 is always the fastest collector.\"",
+          "G1 trades throughput for predictable pauses; Parallel wins raw throughput and ZGC wins latency."
+        ]
+      ],
+      "sources": [
+        "site:lecture-46.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "16. Common Trap Questions",
+      "id": "16-common-trap-questions",
+      "sources": [
+        "site:lecture-46.html"
+      ]
+    },
+    {
+      "type": "callout",
+      "variant": "mistake",
+      "md": "**Trap 1 — `System.gc()`: \"I called `System.gc()` and the object was freed, so it is a command, right?\"**  \nNo. It is a hint. The JVM may ignore it, may defer it, or may collect unrelated objects; any behavior that depends on it is broken.\n\n**Trap 2 — `finalize()`: \"My resource is closed in `finalize()`, so it is safe.\"**  \nNo. `finalize()` runs on a GC-owned thread at an unpredictable time and may never run; `try-with-resources` or `Cleaner` is required.\n\n**Trap 3 — Leak definition: \"Java has GC, so memory leaks are impossible.\"**  \nNo. An object still reachable from a root but never used again is a leak; static collections, unbounded caches and `ThreadLocal` values are common sources.\n\n**Trap 4 — Error type: \"My program throws `StackOverflowError`, so the heap ran out.\"**  \nNo. `StackOverflowError` means the thread stack was exhausted, typically by deep recursion; heap exhaustion produces `OutOfMemoryError`.\n\n**Trap 5 — Promotion: \"Survivor spaces and the young generation are the same thing.\"**  \nNo. Eden and the two survivor spaces together form the young generation; survivors are copied between S0 and S1 and promoted to the old generation at the tenuring threshold.\n\n**Trap 6 — Default collector: \"Parallel GC is always the default.\"**  \nNo. Parallel was the JDK 8 default; G1 has been the default since Java 9. The right choice depends on the throughput-versus-latency requirement.\n\n**Trap 7 — Cyclic garbage: \"Objects that reference each other can never be collected.\"**  \nNo. Java traces reachability from roots, not reference counts, so an unreachable cycle is collected in full.",
+      "sources": [
+        "site:lecture-46.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "17. Points to Remember",
+      "id": "17-points-to-remember",
+      "sources": [
+        "site:lecture-46.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "1. GC automatically reclaims heap memory of objects unreachable from GC roots; the programmer never frees memory (cross-ref Lecture 45).\n2. GC roots are active thread stacks and local references, static fields, JNI references, class metadata, and active monitors.\n3. Reachability is traced from roots, so unreachable cycles are collected despite pointing at each other.\n4. The generational hypothesis — most objects die young — drives the Young (Eden plus S0 and S1) and Old design.\n5. Allocation happens in Eden; a Minor GC copies survivors between S0 and S1 and promotes them at the tenuring threshold.\n6. Minor GCs are frequent and cheap; Major and Full GCs are rarer and expensive, and cause longer Stop-The-World pauses.\n7. Algorithms: mark-and-sweep fragments, mark-sweep-compact moves, copying duplicates-space but is ideal when few survive, and generational combines them.\n8. Collectors: Serial (footprint), Parallel (throughput), CMS (deprecated), G1 (default since Java 9, pause target), ZGC or Shenandoah (ultra-low latency).\n9. Reference types run Strong, Soft, Weak, Phantom by survival; `finalize()` is deprecated in favor of `Cleaner` and `try-with-resources`.\n10. Tune with `-Xms`, `-Xmx`, `-Xmn`, `-XX:+UseG1GC` and `-XX:MaxGCPauseMillis` only after measuring, and hunt reachable-but-unused objects for leaks.",
+      "sources": [
+        "site:lecture-46.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "18. Likely Interview Questions",
+      "id": "18-likely-interview-questions",
+      "sources": [
+        "site:lecture-46.html"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Question",
+        "Crisp Answer"
+      ],
+      "rows": [
+        [
+          "What is garbage collection?",
+          "The automatic reclamation of heap memory occupied by objects no longer reachable from GC roots; the programmer never frees memory explicitly."
+        ],
+        [
+          "What are GC roots?",
+          "Thread stacks and local references, static fields, JNI references, class metadata, and active monitors; reachable objects are alive."
+        ],
+        [
+          "What is the generational hypothesis?",
+          "Most objects die young and the few survivors tend to keep surviving, which justifies splitting the heap into young and old generations."
+        ],
+        [
+          "What is the difference between Minor and Major GC?",
+          "Minor GC collects the young generation frequently and cheaply; Major or Full GC collects the old generation (or the whole heap) rarely and expensively."
+        ],
+        [
+          "What is promotion and the tenuring threshold?",
+          "A survivor is promoted to the old generation once its age reaches the tenuring threshold (HotSpot default 15); Eden plus S0 and S1 form the young generation."
+        ],
+        [
+          "What causes Stop-The-World pauses?",
+          "Most collectors must freeze application threads while tracing the object graph, so references cannot change mid-collection."
+        ],
+        [
+          "Which collector is the default in modern Java?",
+          "G1 since Java 9; siblings are Serial, Parallel, CMS (removed), ZGC and Shenandoah, each trading throughput against latency."
+        ],
+        [
+          "What is the difference between Mark-and-Sweep and Mark-Sweep-Compact?",
+          "Mark-and-Sweep leaves fragmented free space; Mark-Sweep-Compact slides live objects together so allocation stays fast."
+        ],
+        [
+          "What are the four reference types?",
+          "Strong, Soft (memory-pressure caches), Weak (weakly reachable), and Phantom (post-mortem cleanup); strengths fall in that order."
+        ],
+        [
+          "Can a GC language leak memory?",
+          "Yes: a reachable-but-unused object is never collected; static collections, unbounded caches and `ThreadLocal` values are common causes."
+        ],
+        [
+          "Why is `finalize()` discouraged?",
+          "It is deprecated, runs at an unpredictable time and may never run; use `try-with-resources` or `Cleaner` instead."
+        ],
+        [
+          "Does `System.gc()` force collection?",
+          "No. It is a hint the JVM may ignore; correctness must never depend on it."
+        ]
+      ],
+      "sources": [
+        "site:lecture-46.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "19. Final Summary",
+      "id": "19-final-summary",
+      "sources": [
+        "site:lecture-46.html"
+      ]
+    },
+    {
+      "type": "code",
+      "lang": "java",
+      "code": "new Object() --> Eden (allocation)\n      Eden full --> Minor GC --> copy live survivors into S0 or S1\n      age reaches tenuring threshold --> promote to Old Generation\n      Old full --> Major / Full GC (mark -> sweep -> compact) --> memory reclaimed\n\nroots        : thread stacks · static fields · JNI refs · class metadata · monitors\nalgorithms   : mark-sweep · mark-sweep-compact · copying · generational\ncollectors   : Serial · Parallel · CMS (deprecated) · G1 (default) · ZGC / Shenandoah\nreferences   : Strong > Soft > Weak > Phantom\npauses       : Stop-The-World ; throughput vs latency trade-off\nleaks        : reachable but unused (static maps · caches · ThreadLocal · listeners)",
+      "sources": [
+        "site:lecture-46.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Roots and reachability → decide what is alive; tracing collects unreachable cycles that reference counting would keep.\n- Generational heap → Eden plus S0 and S1 for the young, a tenured space for the old; Minor GC is cheap, Major or Full GC is not.\n- Algorithms → mark-and-sweep fragments, mark-sweep-compact moves, copying duplicates space but suits low survival, generational combines them.\n- Collectors → Serial for footprint, Parallel for throughput, G1 for balanced predictable pauses, ZGC or Shenandoah for ultra-low latency.\n- Pauses → concurrency reduces Stop-The-World time but never removes it; the goal is a chosen throughput-versus-latency point.\n- References and cleanup → Soft, Weak and Phantom tune reclamation eagerness; `finalize()` is deprecated in favor of `Cleaner` and `try-with-resources`.\n- Leaks → reachable-but-unused objects survive every collector, so ownership and eviction remain the programmer's responsibility.",
+      "sources": [
+        "site:lecture-46.html"
+      ]
+    },
+    {
+      "type": "callout",
+      "variant": "tip",
+      "title": "Golden rule",
+      "md": "Garbage collection reclaims what is unreachable, not what is unwanted; write code that drops references you no longer need and let the collector do the rest.",
+      "sources": [
+        "site:lecture-46.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**One-line takeaway:** the collector traces roots through a generational heap — copying live young survivors into the old generation, reclaiming the rest under a chosen throughput-versus-latency trade-off — while reachable-but-unused objects remain a leak you alone must fix.",
+      "sources": [
+        "site:lecture-46.html"
+      ]
+    }
+  ],
+  "questions": [],
+  "revise": {
+    "mustKnow": [
+      "GC reclaims heap objects unreachable from GC roots.",
+      "GC roots: thread stacks/locals, static fields, JNI references, class metadata, active monitors.",
+      "Tracing from roots collects unreachable cycles too.",
+      "Generational hypothesis: most objects die young → Young (Eden + S0/S1) and Old.",
+      "Allocate in Eden; Minor GC copies survivors S0↔S1, promotes at the tenuring threshold.",
+      "Minor GC frequent, cheap; Major/Full GC rare, expensive, longer Stop-The-World.",
+      "Algorithms: mark-sweep (fragments), mark-sweep-compact, copying, generational.",
+      "Collectors: Serial, Parallel, CMS (deprecated), G1 (default since 9), ZGC/Shenandoah.",
+      "References: Strong > Soft > Weak > Phantom; `finalize()` deprecated → `Cleaner`, try-with-resources.",
+      "Tune `-Xms`, `-Xmx`, `-Xmn`, `-XX:+UseG1GC`, `-XX:MaxGCPauseMillis` only after measuring."
+    ],
+    "traps": [
+      "`System.gc()` is only a request.",
+      "Leaks in Java = reachable-but-unused objects."
+    ],
+    "compare": [],
+    "complexity": [],
+    "codePatterns": [],
+    "topQuestions": [],
+    "memoryCue": "Eden → Survivor → Old; roots decide life.",
+    "sheet": [
+      "Unreachable from roots = garbage.",
+      "G1 default since Java 9.",
+      "Minor cheap, Full expensive."
+    ]
+  }
+}

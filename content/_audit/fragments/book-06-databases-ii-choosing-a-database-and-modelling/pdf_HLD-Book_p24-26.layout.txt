@@ -1,0 +1,154 @@
+PA R T 1 · C H A P T E R 6
+
+
+Databases II — choosing a database and modelling
+data
+   A decision procedure for picking a database, and how to model data for relational stores, Cassandra, DynamoDB,
+   MongoDB, search and time-series — the “data model” step of every design.
+
+
+   WHY INTERVIEWERS ASK THIS
+
+   The data model step is where interviewers see whether you design from access patterns. A schema that can’t
+   serve the main query efficiently, or a NoSQL key that creates hot partitions, sinks an otherwise good design.
+
+
+
+1. Decision procedure
+ 1. List the access patterns (top 3–5 queries with frequency) and the write rate.
+ 2. Do you need multi-row transactions, joins, or strong constraints? → relational (PostgreSQL/MySQL; Spanner/
+    CockroachDB if you also need global horizontal scale).
+ 3. Is the dominant access “get/put by key” at huge scale? → key-value (DynamoDB, Redis as primary for
+    ephemeral data).
+ 4. Huge write volume, read by partition + sorted range (time)? → wide-column (Cassandra, ScyllaDB, HBase,
+    Bigtable).
+ 5. Self-contained documents with varying shape, read whole? → document (MongoDB).
+ 6. Full-text, fuzzy, faceted search? → Elasticsearch/OpenSearch beside the primary DB.
+ 7. Metrics/time-stamped points with downsampling? → time-series (Prometheus, InfluxDB, TimescaleDB).
+ 8. Relationship traversal (friends-of-friends, fraud rings)? → graph (Neo4j) or precomputed adjacency.
+ 9. Files/blobs? → object storage (S3) + metadata in a DB.
+10. Analytics over large history? → columnar warehouse/OLAP (BigQuery, Snowflake, ClickHouse, Druid).
+
+Most real systems are polyglot: say which store holds which entity and why.
+
+
+2. Relational modelling
+  • Normalise for integrity (orders, order_items, products, users) — joins are fine at moderate scale.
+  • Denormalise deliberately for read-heavy paths (store author_name on a post, or keep a read-optimised
+    projection) — and say how it’s kept in sync (events/CDC).
+  • Scale path: indexes → read replicas → caching → partitioning large tables (by time or tenant) → sharding by a
+    key (Citus/Vitess) → or a distributed SQL DB.
+
+
+3. Cassandra (wide-column) — query-first modelling
+Concept                      Meaning
+
+Partition key                Decides the node (hash). All rows with the same partition key live together
+
+Clustering key               Sort order of rows within the partition; supports range queries and ORDER BY
+
+One table per query          Duplicate data across tables rather than join
+
+Partition size               Keep under ~100 MB / ~100K rows → bucket by time if unbounded
+  Chat messages: one partition per conversation per month
+
+  CREATE TABLE messages (
+    conversation_id uuid,
+    month          int,            -- bucket keeps partitions bounded
+    message_id     timeuuid,       -- time-ordered
+    sender_id      uuid,
+    body           text,
+    PRIMARY KEY ((conversation_id, month), message_id)
+  ) WITH CLUSTERING ORDER BY (message_id DESC);
+  -- Query: latest 50 messages of a chat = one partition, already sorted
+
+
+
+Gotchas: no joins, limited secondary indexes, tombstones from deletes, lightweight transactions (Paxos-based IF
+NOT EXISTS ) are slow — avoid on hot paths.
+
+
+
+4. DynamoDB — keys and indexes
+Concept           Meaning
+
+Partition key     Hashed → physical partition
+(PK)
+
+Sort key (SK)     Order within a partition; enables range queries and single-table design ( PK = USER#42 , SK =
+                  ORDER#2026-11-14#981 )
+
+GSI               Global secondary index with its own PK/SK, eventually consistent, separate capacity
+
+LSI               Same PK, alternate SK; created with the table
+
+Limits            Per-partition throughput limits → hot partitions if one key dominates; conditional writes for uniqueness;
+                  transactions up to 100 items
+
+
+
+5. MongoDB — embed or reference?
+Embed (nested document)                                           Reference (separate collection)
+
+Data read together, bounded size, one owner (order + its line Unbounded growth (post + millions of comments), shared by
+items, user + addresses)                                      many, updated independently
+
+
+Shard by a high-cardinality key used in most queries (hashed user_id ); avoid monotonically increasing shard
+keys (all inserts hit one shard).
+
+
+6. Search and time-series alongside
+ • Search: primary DB is the source of truth; changes flow to Elasticsearch via events/CDC; index documents
+      denormalised for the search screen; search returns IDs + snippets; accept ~1 s indexing lag.
+ • Time-series: model as metric + tags → (timestamp, value) ; partition by metric and time window; compress;
+      downsample old data; watch tag cardinality.
+7. Interviewer probes
+
+ INTERVIEWER   Walk me through how you’d choose the database for this design.
+
+ YO U
+
+ I start from the access patterns. Let me list the main queries and their rates… The core entity — say orders and
+ payments — needs transactions and constraints, so that’s PostgreSQL, sharded by customer id once it outgrows
+ one primary. The high-volume event data — clicks or messages — is append-heavy and read by key and time, so
+ that goes to Cassandra with a partition key matching the read. Full-text search goes to Elasticsearch fed by
+ change events, files go to S3 with metadata in the database, and hot reads go through Redis. Each store has one
+ job and a clear source of truth.
+
+
+
+ INTERVIEWER   How would you model a Twitter timeline in Cassandra?
+
+ YO U
+
+ I design from the query “get user X’s home timeline, newest first, 20 at a time”. Table home_timeline with
+ partition key user_id and clustering key post_id descending — post ids are Snowflake ids so they sort by time
+ — holding the author id and maybe a preview. A page is a single partition slice. To bound partition size I keep only
+ the last ~800 entries per user, trimmed asynchronously, and fall back to the posts table for older history. A
+ separate user_posts table partitioned by author serves profile pages. Data is duplicated across tables on
+ purpose.
+
+
+
+ INTERVIEWER   What’s a hot partition in DynamoDB/Cassandra and how do you avoid it?
+
+ YO U
+
+ All requests for one partition key go to the same physical partition, so a skewed key — a celebrity’s id, today’s
+ date, a global counter — concentrates traffic beyond one partition’s capacity and gets throttled or overloads a
+ node. Avoid it by choosing high-cardinality keys that match access, adding a shard suffix to hot keys
+ ( counter#0..#9 ) and aggregating on read, bucketing by time to spread writes, and caching hot reads in front.
+
+
+
+ INTERVIEWER   SQL or NoSQL for an e-commerce order system?
+
+ YO U
+
+ Relational for orders, payments and inventory: an order with its line items, payment and stock decrement is a
+ transactional unit, needs constraints, and is queried in varied ways by support and finance. I’d shard by customer
+ or use a distributed SQL database when volume demands. The catalogue browsing side can be a document store
+ plus a search index because products have varying attributes and are read-heavy, and carts can live in a key-
+ value store like DynamoDB since they’re accessed only by user and must always accept writes.
+

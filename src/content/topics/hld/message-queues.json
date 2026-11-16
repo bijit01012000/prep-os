@@ -1,0 +1,748 @@
+{
+  "id": "hld.fundamentals.message-queues",
+  "subject": "hld",
+  "slug": "message-queues",
+  "title": "Message Queues",
+  "summary": "A message queue is a durable buffer between producers and consumers that turns slow, bursty, failure-prone work into independent background tasks — at the price of duplicates, retries, and eventual completion.",
+  "group": "HLD Fundamentals",
+  "order": 140,
+  "difficulty": "core",
+  "estMinutes": {
+    "learn": 17,
+    "revise": 2
+  },
+  "origin": "source",
+  "tags": [
+    "hld",
+    "fundamentals",
+    "message",
+    "queues"
+  ],
+  "sources": [
+    {
+      "id": "site:hld/fundamentals/message-queues.html",
+      "title": "Message Queues — System Design Fundamentals",
+      "url": "https://bijit01012000.github.io/java-full-course-notes/hld/fundamentals/message-queues.html"
+    }
+  ],
+  "related": [],
+  "learn": [
+    {
+      "type": "callout",
+      "variant": "note",
+      "title": "In one line",
+      "md": "A message queue is a durable buffer between producers and consumers that turns slow, bursty, failure-prone work into independent background tasks — at the price of duplicates, retries, and eventual completion.",
+      "sources": [
+        "site:hld/fundamentals/message-queues.html"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Term",
+        "Meaning"
+      ],
+      "rows": [
+        [
+          "Broker",
+          "The system that stores messages, delivers them to consumers, and tracks which ones have been acknowledged."
+        ],
+        [
+          "Visibility timeout",
+          "The period after delivery during which a message is hidden from other consumers; if it expires without an ack, the message becomes visible again."
+        ],
+        [
+          "Acknowledgment and redelivery",
+          "The consumer signals completion with an ack (SQS delete, RabbitMQ ack); without it, the broker redelivers the message after a timeout or connection loss."
+        ],
+        [
+          "Competing consumers",
+          "Multiple workers reading from the same queue so each message is processed by exactly one of them."
+        ],
+        [
+          "Prefetch",
+          "How many messages a consumer fetches or buffers at once; too high causes uneven load and long visibility timeouts."
+        ],
+        [
+          "Queue depth",
+          "The number of messages waiting to be processed; the usual autoscaling signal."
+        ],
+        [
+          "Age of the oldest message",
+          "How long the oldest pending message has waited; often a better health signal than depth alone."
+        ],
+        [
+          "Poison message",
+          "A message that fails every attempt to process it, usually because of corrupt data or a missing referenced entity."
+        ],
+        [
+          "Dead-letter queue (DLQ)",
+          "A separate queue that receives messages after a configured number of failed deliveries so they stop blocking normal work."
+        ],
+        [
+          "Message group ID",
+          "A FIFO queue attribute that keeps messages with the same group key in order while different groups process in parallel."
+        ]
+      ],
+      "sources": [
+        "site:hld/fundamentals/message-queues.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "The problem: slow work in the request path",
+      "id": "s1",
+      "sources": [
+        "site:hld/fundamentals/message-queues.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "A video upload triggers transcoding into several resolutions, thumbnail generation, and a content check. Transcoding alone can take minutes.",
+      "sources": [
+        "site:hld/fundamentals/message-queues.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- If the upload request waits for all of that work, the user stares at a spinner and the request may time out before processing finishes.\n- A hundred simultaneous uploads make the servers attempt a hundred transcodes at once, exhausting CPU and memory.\n- If transcoding fails halfway, the whole upload request fails even though the file was stored successfully.\n- The root cause is that slow, resource-intensive work is tied directly to the user's synchronous request.\n- The fix is to accept the upload quickly, record the work to be done, and let separate workers process it at their own pace.\n- That record is a message, and the buffer that holds it is a queue.",
+      "sources": [
+        "site:hld/fundamentals/message-queues.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "The core model",
+      "id": "s2",
+      "sources": [
+        "site:hld/fundamentals/message-queues.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- **Producers** create work and publish a message describing a task, such as \"transcode video 456\".\n- **Consumers** take a message, do the work, and tell the queue it is finished.\n- The **broker** stores messages durably, hands them out, and tracks acknowledgments.\n- The defining property is **one message, one consumer**: ten workers on the same queue means each message goes to only one of them.\n- That is what separates a queue from pub/sub, where every subscriber gets its own copy.\n- With a queue in place, the upload service stores the file, enqueues the task, and immediately returns \"processing\" to the user.\n- The producer and consumers scale independently: producers can burst while consumers stay at a sustainable rate.",
+      "sources": [
+        "site:hld/fundamentals/message-queues.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "The life of a message",
+      "id": "s3",
+      "sources": [
+        "site:hld/fundamentals/message-queues.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- **Send:** the producer publishes to the queue, which writes the message durably — typically to disk and often to replicas — before confirming.\n- The confirmation lets the producer move on knowing the message will survive a broker failure.\n- **Deliver:** a consumer receives the message, but the queue does not delete it; it hides it from other consumers for the visibility timeout.\n- While hidden, the message is \"in flight\": another worker cannot take it, so duplicate concurrent processing is avoided by default.\n- **Acknowledge:** when the work finishes, the consumer acks (SQS deletes it; RabbitMQ sends an ack), and the broker removes it from the pending set.\n- The ack is a statement about completed work, not about receipt — which is why it must come after the side effect, not before it.\n- Until the ack, the broker must assume the work might still fail.",
+      "sources": [
+        "site:hld/fundamentals/message-queues.html"
+      ]
+    },
+    {
+      "type": "steps",
+      "items": [
+        {
+          "title": "Producer sends the message"
+        },
+        {
+          "title": "Broker stores it durably and confirms receipt"
+        },
+        {
+          "title": "Broker delivers it to one consumer and hides it for the visibility timeout"
+        },
+        {
+          "title": "Consumer performs the work"
+        },
+        {
+          "title": "Consumer acknowledges (or deletes) the message"
+        },
+        {
+          "title": "Broker removes it from the queue"
+        }
+      ],
+      "sources": [
+        "site:hld/fundamentals/message-queues.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Crashes, visibility timeouts, and redelivery",
+      "id": "s4",
+      "sources": [
+        "site:hld/fundamentals/message-queues.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- If the consumer crashes before acking, the message is still in the queue, so the work is not lost.\n- In SQS, the visibility timeout expires and the message becomes visible to another consumer.\n- In RabbitMQ, the broker notices the consumer's connection closed and requeues any unacknowledged deliveries.\n- This is the core reliability mechanism: the broker never assumes success without an explicit ack.\n- The visibility timeout must be longer than normal processing time; too short causes a second worker to start the same job while the first is still running.\n- Too long a timeout delays recovery, because a crashed consumer's message stays invisible until the timeout expires.\n- Long jobs often extend the timeout with periodic heartbeats rather than setting one huge value.\n- A message that is redelivered many times without progress is heading for a poison-message problem.",
+      "sources": [
+        "site:hld/fundamentals/message-queues.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Duplicates and idempotency",
+      "id": "s5",
+      "sources": [
+        "site:hld/fundamentals/message-queues.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- The safety net creates duplicates: a consumer that finishes the work but crashes before acking gets the message again and the work runs twice.\n- Network partitions, broker failover, and client retries after a lost publish confirmation can also duplicate a message.\n- Most queues therefore provide **at-least-once** delivery, not exactly-once.\n- Consumers must be **idempotent**: record processed message IDs, or use a conditional write keyed by message ID.\n- Prefer idempotent state transitions (\"set status to processed\") over increments (\"add one credit\") that double-apply.\n- Deduplication state needs its own retention window; too short and a late duplicate slips through.\n- For external side effects such as payments or emails, pass an idempotency key to the downstream API so it can reject the repeat.\n- Exactly-once delivery, where offered, is usually scoped to the broker and a transactional consumer — not to arbitrary third parties.",
+      "sources": [
+        "site:hld/fundamentals/message-queues.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Scaling with competing consumers",
+      "id": "s6",
+      "sources": [
+        "site:hld/fundamentals/message-queues.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Add more consumers to the same queue and each worker picks up available messages; this is the **competing consumers** pattern.\n- Throughput scales roughly with worker count until a shared dependency becomes the bottleneck.\n- If every worker calls the same database or third-party API, that dependency saturates and more workers just add contention and retries.\n- Workers should be stateless and pull work rather than being assigned specific messages, so any worker can handle any task.\n- Uneven task duration causes imbalance: one worker may hold a long job while others idle, so monitor per-worker utilization.\n- Scaling down should drain in-flight work before termination, or the message returns after the visibility timeout and runs again.",
+      "sources": [
+        "site:hld/fundamentals/message-queues.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Queue depth, prefetch, and autoscaling",
+      "id": "s7",
+      "sources": [
+        "site:hld/fundamentals/message-queues.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Autoscaling commonly uses **queue depth**: a growing backlog adds workers, a near-empty queue scales them down.\n- Depth alone can mislead, because message sizes and processing times differ; pair it with the age of the oldest message.\n- **Prefetch** controls how many messages a consumer buffers, reducing network round trips when several are fetched at once.\n- A large prefetch can let one worker grab a hundred messages while others sit idle, which is bad for long-running tasks.\n- A small prefetch spreads work evenly but increases round trips, which hurts throughput for tiny, fast tasks.\n- Choose prefetch from task duration: small for video transcoding, larger for lightweight notifications.\n- Scale-in should be slower than scale-out, because terminating a worker mid-task only creates redelivery and duplicate work.",
+      "sources": [
+        "site:hld/fundamentals/message-queues.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Absorbing traffic spikes",
+      "id": "s8",
+      "sources": [
+        "site:hld/fundamentals/message-queues.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "A flash sale takes orders from 100 per second to 5,000 per second for ten minutes, while fulfillment can handle only 1,000 per second.",
+      "sources": [
+        "site:hld/fundamentals/message-queues.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Without a queue, fulfillment is overwhelmed in seconds, requests fail, and failures propagate back to the order service.\n- With a queue between them, the extra orders wait while workers keep processing at a steady, sustainable rate.\n- The backlog clears after traffic returns to normal; this smoothing is called **load leveling**.\n- It works only because fulfillment can happen minutes later — a queue cannot make a synchronous requirement disappear.\n- The user experience must reflect that delay: show \"processing\" and notify on completion rather than pretending the work is done.\n- The queue also decouples availability: if fulfillment is down for maintenance, orders keep being accepted rather than failing.\n- Spikes that are sustained rather than temporary do not get absorbed; they require real capacity, not a bigger buffer.",
+      "sources": [
+        "site:hld/fundamentals/message-queues.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "The limits of buffering and backpressure",
+      "id": "s9",
+      "sources": [
+        "site:hld/fundamentals/message-queues.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- A queue is a buffer, not infinite capacity; if arrival consistently exceeds processing, the backlog grows without bound.\n- Growing backlog means longer waits for users and eventually a full queue that rejects new messages or loses retention.\n- Queue depth tells you how many messages are waiting; age of the oldest message tells you how bad the wait actually is.\n- A queue with only a hundred messages is unhealthy if the oldest has waited an hour — depth and age answer different questions.\n- Backpressure must reach the producer eventually: reject with a clear error, shed low-priority work, or slow intake.\n- Retention limits are a hard boundary — messages older than the retention window can be dropped, silently losing work.\n- Monitoring should alert on both backlog growth rate and oldest-message age, not just a static depth threshold.",
+      "sources": [
+        "site:hld/fundamentals/message-queues.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Poison messages and dead-letter queues",
+      "id": "s10",
+      "sources": [
+        "site:hld/fundamentals/message-queues.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- A message that always fails — a corrupt video, a deleted user account, an unparseable payload — is a **poison message**.\n- Without a retry limit, it returns to the queue after every failure and is picked up again by another worker indefinitely.\n- That cycle wastes capacity and delays every healthy message behind it.\n- The standard fix is a delivery-attempt limit such as SQS `maxReceiveCount`: after that many receives, the message moves to a **dead-letter queue**.\n- The DLQ isolates the bad message so normal processing continues, and preserves it for investigation instead of discarding it.\n- Operationally you need a DLQ alarm, an owner, a documented inspection procedure, and a safe way to redrive after a fix.\n- Redriving must be idempotent too, because some of those messages may have partially succeeded before failing.\n- A DLQ that nobody watches is just a slower way to lose messages.",
+      "sources": [
+        "site:hld/fundamentals/message-queues.html"
+      ]
+    },
+    {
+      "type": "steps",
+      "items": [
+        {
+          "title": "Consumer fails to process the message"
+        },
+        {
+          "title": "Message returns to the queue"
+        },
+        {
+          "title": "Received fewer than maxReceiveCount times? If yes, retry"
+        },
+        {
+          "title": "Attempt limit reached: move the message to the DLQ"
+        },
+        {
+          "title": "Inspect the cause, fix it, then redrive deliberately"
+        }
+      ],
+      "sources": [
+        "site:hld/fundamentals/message-queues.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Message ordering",
+      "id": "s11",
+      "sources": [
+        "site:hld/fundamentals/message-queues.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- \"Queue\" suggests first in, first out, but standard queues generally do not guarantee order.\n- Even in-order delivery breaks when consumers run in parallel: worker 1 takes the first message, stalls on a slow call, and worker 2 finishes the second first.\n- Retries reorder further, because a failed message may be retried after newer ones have completed.\n- For independent tasks such as transcoding two different videos, order does not matter and parallelism is more valuable.\n- For dependent operations it does: if \"ship order\" is processed before \"update address\", the package goes to the wrong place.\n- The usual solution is ordering **within a group**, via a message group ID or partition key, so messages for one order stay in order.\n- Different groups still process in parallel, which keeps throughput without forcing the entire queue through one worker.\n- Strict global ordering on a busy queue rarely scales; if you truly need it, you probably need a log with a single partition and a very good reason.",
+      "sources": [
+        "site:hld/fundamentals/message-queues.html"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Queue type",
+        "Ordering",
+        "Throughput",
+        "Use when"
+      ],
+      "rows": [
+        [
+          "Standard",
+          "Best effort, no guarantee",
+          "Very high, no limits on in-flight groups",
+          "Independent tasks where order is irrelevant"
+        ],
+        [
+          "FIFO with message groups",
+          "Ordered per group",
+          "Limited by group concurrency",
+          "Events for the same entity must apply in order"
+        ],
+        [
+          "Single consumer",
+          "Total order",
+          "Lowest",
+          "Rare cases where global order is unavoidable"
+        ]
+      ],
+      "sources": [
+        "site:hld/fundamentals/message-queues.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Designing messages",
+      "id": "s12",
+      "sources": [
+        "site:hld/fundamentals/message-queues.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Keep messages small; queues are built for many small messages and impose a size limit.\n- Store large payloads in object storage and put only a reference in the message: the video ID and its location, not the video.\n- Include a unique message ID so consumers can deduplicate.\n- Include a message type so a consumer knows what kind of task it received, especially when a queue carries several types.\n- Include a schema version so the format can change without breaking consumers that still expect the old shape.\n- Add correlation or trace IDs so a task can be followed across producer, broker, and worker in logs and tracing.\n- Do not put secrets or full personal data in messages, because queue contents are often visible to more operators than the database.\n- Design the message as a self-contained instruction: the consumer should not need to call back to the producer to understand it.",
+      "sources": [
+        "site:hld/fundamentals/message-queues.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Choosing a queue — and when not to use one",
+      "id": "s13",
+      "sources": [
+        "site:hld/fundamentals/message-queues.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Queues fit slow, resource-intensive, or retryable work that does not need to finish before the user gets a response.\n- Common examples: video and image processing, email and notifications, report generation, background payment workflows, and webhook events.\n- They also fit when one service produces faster than another can consume, or when a downstream failure should be retried rather than lost.\n- Use a queue when one worker should do a task; use pub/sub when several independent services should each react to an event.\n- Use a log or stream when consumers need replay, ordering per partition, or multiple independent readers of the same history.\n- Do not use a queue when the caller needs an immediate result — password verification during login is simpler as a direct call.\n- Do not use a queue to hide a permanently undersized consumer; sustained overload needs capacity or admission control, not more buffer.\n- Every queue you add is another component to monitor, secure, and drain during incidents.",
+      "sources": [
+        "site:hld/fundamentals/message-queues.html"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Pattern",
+        "Delivery",
+        "Best for"
+      ],
+      "rows": [
+        [
+          "Message queue",
+          "One consumer per message",
+          "Task distribution and load leveling"
+        ],
+        [
+          "Pub/sub topic",
+          "Every subscriber gets a copy",
+          "Broadcasting events to many services"
+        ],
+        [
+          "Append-only log",
+          "Ordered per partition, replayable",
+          "Stream processing, event sourcing, multiple readers"
+        ]
+      ],
+      "sources": [
+        "site:hld/fundamentals/message-queues.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Trade-offs to say out loud",
+      "id": "tradeoffs",
+      "sources": [
+        "site:hld/fundamentals/message-queues.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- **Asynchronous processing** keeps the request fast and isolates failures, but the user gets eventual completion rather than an immediate result.\n- **A durable buffer** absorbs spikes and survives broker failures, but adds storage cost, retention limits, and another critical dependency.\n- **At-least-once delivery** avoids silent loss, but forces every consumer to be idempotent because duplicates are normal.\n- **Competing consumers** scale throughput easily, but stop helping once a shared database or third-party API saturates.\n- **Large prefetch** improves throughput for tiny tasks but causes uneven load and long visibility timeouts for slow ones.\n- **FIFO ordering** makes dependent operations safe, but limits concurrency and can make a hot message group the bottleneck.\n- **Dead-letter queues** stop poison messages from blocking the queue, but require alarms, ownership, and a deliberate redrive process.\n- **Long visibility timeouts** reduce accidental double processing of slow jobs, but delay recovery when a consumer actually dies.\n- **Autoscaling on queue depth** reacts to backlog quickly, but can add workers that only pile pressure on an already saturated dependency.",
+      "sources": [
+        "site:hld/fundamentals/message-queues.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Interview questions",
+      "id": "questions",
+      "sources": [
+        "site:hld/fundamentals/message-queues.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "1. What is a message queue and what problem does it solve?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "It is a durable buffer between producers that create work and consumers that perform it. It decouples the request from slow processing, absorbs bursts, and lets failed work be retried instead of lost. The user gets an accepted response while the work happens asynchronously.",
+          "sources": [
+            "site:hld/fundamentals/message-queues.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/fundamentals/message-queues.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "2. How is a queue different from pub/sub?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "A queue delivers each message to exactly one consumer, which is how work is spread across workers. Pub/sub delivers a copy to every subscriber, which is how one event reaches many independent services. Many systems combine the two, with a topic fanning out into per-service queues.",
+          "sources": [
+            "site:hld/fundamentals/message-queues.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/fundamentals/message-queues.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "3. Walk through a message from send to acknowledgment.",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "The producer sends it and the broker stores it durably before confirming. A consumer receives it, and the broker hides it for the visibility timeout. On success the consumer acks or deletes it. If the consumer dies first, the timeout expires or the connection closes, and the message is redelivered to another worker.",
+          "sources": [
+            "site:hld/fundamentals/message-queues.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/fundamentals/message-queues.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "4. What happens if a consumer crashes mid-processing?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "Because it never acked, the message is still the broker's responsibility. After the visibility timeout, or when the connection loss is detected, the message becomes available again and another consumer retries it. That is why consumers must tolerate processing the same message twice.",
+          "sources": [
+            "site:hld/fundamentals/message-queues.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/fundamentals/message-queues.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "5. Why do queues produce duplicates?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "Delivery is at-least-once. A consumer can finish the work and crash before acking, a producer can retry after a lost confirmation, or the broker can redeliver after failover. The fix is idempotent consumers using a message ID or an idempotency key at the downstream service.",
+          "sources": [
+            "site:hld/fundamentals/message-queues.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/fundamentals/message-queues.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "6. How do you scale consumers?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "Add workers to the same queue so they compete for messages. Throughput rises until a shared dependency saturates. Then optimize that dependency or split the queue by workload rather than adding more workers that only increase contention.",
+          "sources": [
+            "site:hld/fundamentals/message-queues.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/fundamentals/message-queues.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "7. What is prefetch and how do you set it?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "Prefetch is how many messages a consumer buffers at once. A large value cuts round trips for fast tasks but lets one worker hoard work. A small value spreads long-running jobs evenly. Set it based on task duration and the cost of an idle worker.",
+          "sources": [
+            "site:hld/fundamentals/message-queues.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/fundamentals/message-queues.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "8. Which metrics matter for a queue?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "Queue depth, age of the oldest message, arrival versus processing rate, redelivery count, DLQ size, and consumer utilization. Depth alone can look fine while the oldest message has waited an hour, so track both depth and age.",
+          "sources": [
+            "site:hld/fundamentals/message-queues.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/fundamentals/message-queues.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "9. How does a queue absorb a traffic spike?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "Producers write at the higher rate while consumers keep processing at a sustainable rate, and the difference waits as backlog. This is load leveling. It only works if the work can be delayed; a sustained overload just grows the backlog until retention or capacity fails.",
+          "sources": [
+            "site:hld/fundamentals/message-queues.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/fundamentals/message-queues.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "10. What is a poison message and how do you handle it?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "A message that fails every attempt, usually due to corrupt data or a missing referenced entity. Cap delivery attempts with something like `maxReceiveCount` and route exhausted messages to a dead-letter queue. Then alarm on the DLQ, investigate, fix, and redrive carefully.",
+          "sources": [
+            "site:hld/fundamentals/message-queues.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/fundamentals/message-queues.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "11. Does a queue guarantee ordering?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "Standard queues do not. Even ordered delivery breaks with parallel consumers and retries. FIFO queues with message groups preserve order per group while different groups run in parallel, which covers most business needs without serializing the entire queue.",
+          "sources": [
+            "site:hld/fundamentals/message-queues.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/fundamentals/message-queues.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "12. How do you design a good message?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "Keep it small, store large payloads in object storage and reference them, and include a unique ID, type, schema version, and trace ID. Avoid secrets and unnecessary personal data. A consumer should understand the task from the message alone.",
+          "sources": [
+            "site:hld/fundamentals/message-queues.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/fundamentals/message-queues.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "13. When should you not use a queue?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "When the caller needs the result immediately, such as authenticating a login or confirming a payment before proceeding. A direct call is simpler. Also avoid a queue as a substitute for capacity: if consumers are permanently too slow, the backlog only grows.",
+          "sources": [
+            "site:hld/fundamentals/message-queues.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/fundamentals/message-queues.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "14. How do you avoid double processing during deploys?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "Stop accepting new messages, let in-flight work finish within the visibility timeout, then ack and exit. If a worker is killed mid-task, the message is redelivered and the work repeats, so idempotency and a sensible timeout are still required.",
+          "sources": [
+            "site:hld/fundamentals/message-queues.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/fundamentals/message-queues.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Traps",
+      "id": "traps",
+      "sources": [
+        "site:hld/fundamentals/message-queues.html"
+      ]
+    },
+    {
+      "type": "callout",
+      "variant": "mistake",
+      "title": "Traps",
+      "md": "- Acking the message before the side effect completes, so a crash loses the work permanently.\n- Setting the visibility timeout shorter than normal processing time and silently running every job twice.\n- Assuming a queue gives exactly-once delivery and skipping idempotency.\n- Adding workers when the real bottleneck is a shared database or third-party API.\n- Scaling workers purely on queue depth while the age of the oldest message keeps climbing.\n- Leaving a dead-letter queue unwatched, so failures accumulate invisibly until messages expire.\n- Putting the video or large file in the message instead of a reference to object storage.\n- Relying on order in a standard queue with many competing consumers, or using one global FIFO group that serializes everything.",
+      "sources": [
+        "site:hld/fundamentals/message-queues.html"
+      ]
+    }
+  ],
+  "questions": [],
+  "revise": {
+    "mustKnow": [
+      "A message queue is a durable buffer between producers and consumers that turns slow, bursty, failure-prone work into independent background tasks, at the price of duplicates, retries and eventual completion.",
+      "The defining property is one message, one consumer (competing consumers); pub/sub differs because every subscriber gets its own copy.",
+      "Life of a message: producer sends, broker stores durably and confirms, delivers to one consumer and hides it for the visibility timeout, consumer does the work, then acks (SQS delete or RabbitMQ ack).",
+      "Ack only after the side effect completes; acking first means a crash loses the work permanently, while a crash before ack makes the broker redeliver.",
+      "The visibility timeout must exceed normal processing time (too short runs jobs twice, too long delays recovery); extend it with heartbeats for long jobs.",
+      "Delivery is at-least-once, so consumers must be idempotent: record processed message IDs, prefer idempotent state transitions over increments, and pass idempotency keys to downstream APIs.",
+      "Adding consumers scales throughput until a shared database or third-party API saturates; scale on queue depth plus age of the oldest message, scale in slower than out, and drain before terminating.",
+      "Prefetch trades round trips against balance: small for long tasks like transcoding, larger for tiny fast tasks.",
+      "A poison message fails every attempt; set a delivery-attempt limit (SQS maxReceiveCount) so it moves to a dead-letter queue, and give the DLQ an alarm, an owner and an idempotent redrive procedure.",
+      "Standard queues don't guarantee order; use ordering within a group (message group ID or partition key) so related messages stay ordered while groups run in parallel.",
+      "Keep messages small with a unique ID, type, schema version and trace ID, store large payloads in object storage and send a reference, and never put secrets in messages."
+    ],
+    "traps": [
+      "Acking before the side effect completes.",
+      "Visibility timeout shorter than processing time silently runs every job twice.",
+      "Assuming exactly-once delivery and skipping idempotency.",
+      "Adding workers when the real bottleneck is a shared database or API.",
+      "A queue buffers but is not infinite capacity; sustained overload needs real capacity, and a DLQ nobody watches just loses messages slowly."
+    ],
+    "topQuestions": [
+      {
+        "q": "Why use a message queue?",
+        "a": "To move slow or bursty work out of the request path, level load and isolate failures, with eventual completion."
+      },
+      {
+        "q": "What happens if a consumer crashes mid-job?",
+        "a": "No ack arrives, so the visibility timeout expires or the connection closes and the message is redelivered."
+      },
+      {
+        "q": "How do you handle duplicates?",
+        "a": "Make consumers idempotent using message IDs, conditional writes and downstream idempotency keys."
+      },
+      {
+        "q": "How do you handle poison messages?",
+        "a": "A max-receive limit moves them to a dead-letter queue for investigation and safe redrive."
+      },
+      {
+        "q": "How do you keep ordering?",
+        "a": "Order within a group via a message group ID or partition key; global ordering rarely scales."
+      },
+      {
+        "q": "Queue vs pub/sub vs log?",
+        "a": "Queue: one worker per task; pub/sub: many services react; log: replay and independent readers."
+      }
+    ],
+    "memoryCue": "Drop the ticket in the tray: broker stores it, one cook takes it and hides it, ack only after the dish is done, and a burnt ticket goes to the DLQ.",
+    "sheet": [
+      "One message, one consumer; at-least-once so be idempotent.",
+      "Ack after the side effect; visibility timeout > processing time.",
+      "Scale on queue depth and oldest-message age; shared dependency limits scaling.",
+      "Poison message goes to a DLQ after max receives; watch and redrive it.",
+      "Order within a group key, not globally."
+    ]
+  },
+  "subgroup": "Messaging & Event Streaming"
+}

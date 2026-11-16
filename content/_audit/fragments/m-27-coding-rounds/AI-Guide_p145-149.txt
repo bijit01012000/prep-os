@@ -1,0 +1,187 @@
+PA R T 6 · I N T E R V I E W E X E C U T I O N
+Interview execution
+Knowledge is not the same as performance. This part turns the book into answers,
+code, a take-home plan and a last-mile revision system.
+27 Coding rounds: patterns and six exercises
+28 The take-home playbook
+29 Rapid-fire question bank and incidents
+30 Revision, glossary and sources
+WHAT THIS PART ANSWERS
+How to perform in coding rounds
+How to build and defend a take-home
+How to rehearse 60 answers and 40 traps
+KEY INTERVIEW QUESTIONS
+How do I perform in coding?
+How do I build a take-home?
+How do I rehearse?
+“If you cannot say it in 45 seconds, you do not know it yet.”
+• 
+• 
+• 
+1. 
+2. 
+3. 
+
+M O D U L E 2 7 · 
+P0
+CODING · 60 MIN
+Coding rounds: patterns and six exercises
+After this module you can handle the practical coding round: clarify, design for extension, write clean
+Python, test edge cases, and explain complexity.
+PREREQUISITES
+Modules 7–13. The exercises use embeddings, retrieval, structured output and agent loops.
+1. How the round works
+Most AI coding rounds are implementation rounds, not LeetCode-hard. You get a realistic problem
+with layers: a retrieval loop, a chunker, a parser, a cache. The interviewer adds requirements and
+watches whether your design survives.
+Signal
+What strong candidates do
+Clarify
+Inputs, outputs, scale, error behavior, edge cases.
+Design for extension
+Small functions and interfaces, not one 120-line blob.
+Test
+One happy path, one edge, one failure; state expected output first.
+Narrate
+Time/space, exact vs approximate, sync vs async.
+Handle failure
+Empty results, malformed input, timeouts.
+2. Exercise 0 — top-k cosine similarity
+Prompt: given a query vector and document vectors, return the k most cosine-similar indices.
+ 1 import numpy as np
+ 3 def top_k_cosine(query, vectors, k):
+q = np.asarray(query, dtype=np.float32)
+m = np.asarray(vectors, dtype=np.float32)
+qn = np.linalg.norm(q)
+mn = np.linalg.norm(m, axis=1)
+sims = (m @ q) / np.maximum(mn * qn, 1e-12)
+idx = np.argpartition(-sims, k - 1)[:k]
+# O(n) selection
+idx = idx[np.argsort(-sims[idx])]
+# sort only winners
+return [(int(i), float(sims[i])) for i in idx]
+Complexity: O(n·d), not O(n log n). Edge cases: zero query norm, k > n, empty input.
+3. Exercise 1 — recursive chunker
+ 1 def chunk_text(text, max_chars=400, overlap=60,
+separators=("\n\n", "\n", ". ", " ")):
+if max_chars <= 0: raise ValueError("max_chars must be positive")
+if not text.strip(): return []
+overlap = max(0, min(overlap, max_chars // 2))
+
+def split(block, seps):
+if len(block) <= max_chars: return [block]
+if not seps:
+return [block[i:i+max_chars] for i in range(0, len(block), max_chars)]
+sep, rest = seps[0], seps[1:]
+out, cur = [], ""
+for part in block.split(sep):
+cand = part if not cur else cur + sep + part
+if len(cand) <= max_chars:
+cur = cand; continue
+if cur: out.append(cur)
+if len(part) > max_chars:
+out.extend(split(part, rest)); cur = ""
+else:
+cur = part
+if cur: out.append(cur)
+return out
+raw = split(text, separators)
+out = []
+for i, c in enumerate(raw):
+tail = raw[i-1][-overlap:] if i else ""
+out.append((("" if c.startswith(tail) else tail) + c).strip())
+return [c for c in out if c]
+4. Exercise 2 — hybrid retrieval with RRF
+Run BM25 and dense retrieval, filter by tenant before scoring, and fuse with 1/(60+rank) . The import‐
+ant part is the order: filter → score → fuse, never retrieve globally then filter.
+ 1 def hybrid_search(query, qvec, docs, tenant, k=5):
+scoped = [d for d in docs if d["tenant"] == tenant]
+bm = bm25_scores(query, scoped)
+dn = dense_scores(qvec, scoped)
+bm_rank = sorted(scoped, key=lambda d: -bm.get(d["id"], 0))
+dn_rank = sorted(scoped, key=lambda d: -dn.get(d["id"], 0))
+fused = {}
+for ranked in (bm_rank, dn_rank):
+for rank, d in enumerate(ranked, 1):
+fused[d["id"]] = fused.get(d["id"], 0) + 1 / (60 + rank)
+return sorted(fused.items(), key=lambda x: -x[1])[:k]
+5. Exercise 3 — retrieval metrics
+1 def retrieval_metrics(retrieved, relevant, k):
+rel = set(relevant); top = retrieved[:k]
+hits = [1 if x in rel else 0 for x in top]
+recall = sum(hits) / len(rel) if rel else 0
+precision = sum(hits) / len(top) if top else 0
+mrr = next((1 / i for i, x in enumerate(top, 1) if x in rel), 0)
+dcg = sum(h / math.log2(i + 1) for i, h in enumerate(hits, 1))
+idcg = sum(1 / math.log2(i + 1) for i in range(1, min(len(rel), k) + 1))
+return recall, precision, mrr, (dcg / idcg if idcg else 0)
+6. Exercise 4 — structured output with bounded repair
+ 1 def call_with_repair(prompt, llm, validate, attempts=3):
+for i in range(1, attempts + 1):
+raw = llm(prompt)
+try:
+text = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw.strip(), flags=re.S)
+
+data = json.loads(text)
+validate(data)
+return data
+except Exception as e:
+prompt = (f"{prompt}\n\nYour output was invalid: {e}\n"
+"Return only JSON matching the schema.")
+return None
+# caller sends to review / dead-letter
+Do not repair forever. Two attempts, then fallback. Valid JSON is not correct; validate business rules
+too.
+7. Exercise 5 — guarded agent loop
+ 1 def run_agent(goal, llm, tools, max_steps=6, max_cost=0.5, approve=lambda n, a: True):
+state, seen, cost = [goal], {}, 0.0
+for step in range(1, max_steps + 1):
+if cost + 0.05 > max_cost: return ("budget", step - 1)
+d = llm(state); cost += 0.05
+if d["action"] == "final": return ("ok", d["answer"])
+name, args = d["tool"], d.get("args", {})
+key = (name, repr(sorted(args.items())))
+seen[key] = seen.get(key, 0) + 1
+if seen[key] >= 3: return ("loop", step)
+if tools[name].side_effect and not approve(name, args):
+state.append(f"{name} not approved"); continue
+try: state.append(str(tools[name].fn(**args))[:2000])
+except Exception as e: state.append(f"{name} failed: {e}")
+return ("max_steps", None)
+8. Jargon decoder
+Term
+Plain definition
+Time complexity
+How runtime grows with input size.
+Space complexity
+How memory grows with input size.
+Edge case
+An unusual input that can break the code.
+Idempotency
+Repeating an operation has the same effect once.
+RRF
+Rank fusion using 1/(k+rank) .
+9. Interview drills
+M27.1 How do you approach an implementation round?
+P1
+· BASIC · §1
+Restate the input/output with an example, ask about scale and failure, name the data structures
+and complexity, then write the smallest correct version. Test one happy path and one edge case
+before optimising. Keep functions small so the next requirement does not force a rewrite.
+FOLLOW-UP “What if you get stuck?” → state the brute force, then improve one step; do not go silent.
+
+M27.2 Why filter by tenant before scoring in hybrid retrieval?
+P1
+· INTERMEDIATE · §4
+Security and quality: post-filtering touches unauthorized data and can return too few results.
+Pre-filtering keeps the candidate pool valid and prevents another tenant’s documents from con‐
+suming top-k slots. The filter comes from server-side identity, never a client parameter.
+FOLLOW-UP “What if the vector index cannot pre-filter?” → partition by tenant or use a separate collection.
+M27.3 How do you test a chunker?
+P1
+· INTERMEDIATE · §3
+Assert coverage (no text lost), maximum size, no empty chunks, and behavior on a single huge
+word, table and multi-language text. Check that overlap does not duplicate the whole chunk and
+that separators are preserved. Property-based tests are useful here.
+FOLLOW-UP “What is the hardest edge case?” → a table with no sentence boundaries; it needs a layout-aware parser,
+not a better regex.

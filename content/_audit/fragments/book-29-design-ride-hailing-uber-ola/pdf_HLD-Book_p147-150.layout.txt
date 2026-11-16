@@ -1,0 +1,261 @@
+DESIGN 9
+
+
+Design Ride Hailing (Uber / Ola)
+  Frequency: very high. What it really tests: ingesting high-frequency location updates, geospatial indexing for nearby
+  search, matching with no double-assignment, a trip state machine, and real-time tracking.
+
+
+   45-MINUTE PLAN
+
+   Deep dives: (1) location ingestion and the in-memory geo index, (2) matching/dispatch with atomic driver claim and
+   offer timeouts, (3) trip lifecycle, pricing/surge and live tracking. Payments are handed to a payment service.
+
+
+
+1. Requirements
+You ask                                   Assume
+
+Ride types?                               Auto, mini, sedan
+
+Location update frequency?                Drivers every 4 s while online
+
+Matching policy?                          Nearest by ETA among eligible available drivers; driver can decline
+
+Scale?                                    10M riders/day, 1M drivers online at peak, 20 cities shards
+
+Pricing?                                  Upfront fare with surge
+
+
+Functional: (1) drivers go online and stream locations, (2) rider sees nearby cars and fare estimate, (3) rider
+requests; system matches a driver who accepts, (4) live tracking during pickup and trip, (5) complete trip → fare →
+payment. Non-functional: match within ~5–10 s; location freshness ~5 s; never assign a driver to two trips; high
+availability (riders stranded otherwise); low latency for tracking.
+
+
+2. Capacity estimates
+Quantity               Calculation                                                               Result
+
+Location updates       1M drivers ÷ 4 s                                                          250K writes/s
+
+Ride requests          10M/day                                                                   ~120 /s (peak ~1K/s)
+
+Nearby-car views       riders polling map every 5 s while app open (~2M concurrent)              ~400K reads/s of geo queries
+
+Location history       250K/s × 50 B                                                             ~1 TB/day (to cold storage)
+
+
+Implication: location writes are far too frequent for a disk-indexed DB; keep current positions in memory, history in
+a stream.
+
+
+3. API design
+  API
+
+  WS      /v1/driver/stream → driver sends { "lat", "lng", "heading", "ts", "status": "AVAILABLE" } every 4 s
+                              server pushes ride offers: { "type": "offer", "tripId", "pickup", "expiresIn": 15 }
+  POST /v1/driver/offers/{tripId}/accept → 200 | 409 (offer expired / taken)
+
+  GET /v1/estimates?pickup=…&drop=…&type=MINI → { "fare": 24900, "surge": 1.3, "etaSec": 240, "quoteId": "q1" }
+  POST /v1/trips { "quoteId": "q1", "pickup", "drop", "type": "MINI" }    Idempotency-Key: …
+  → 202 { "tripId": "t5", "status": "MATCHING" }
+  WS /v1/rider/stream       → server pushes { "status": "ACCEPTED", "driver": {…}, "driverLocation": … }
+  POST /v1/trips/{id}/cancel ; POST /v1/trips/{id}/start ; POST /v1/trips/{id}/complete
+4. Data model
+Store                Content                                                                  Tech
+
+Driver locations      cell_id → {driver_id: (lat, lng, ts, status,                            In-memory geo index per city (Redis GEO /
+(current)            type)} ; driver_id → cell, last ts                                       custom H3 index), sharded by city
+
+Driver state          driver_id → status (OFFLINE/AVAILABLE/OFFERED/                          Redis + durable in SQL
+                     ON_TRIP), current_trip, version
+
+Trips                 trip_id, rider_id, driver_id, status, pickup,                           SQL (sharded by city/trip_id) — transactional
+                     drop, quote, fare, timestamps                                            state machine
+
+Quotes               quote_id → fare, surge, expiry                                           Redis (TTL)
+
+Location history     (driver_id, ts) → point                                                  Kafka → S3 / Cassandra
+
+Surge                cell → multiplier (TTL ~1 min)                                           Redis
+
+
+
+5. Architecture
+
+
+                                                 Rider app
+
+
+                                                         estimate              request trip
+
+
+                                                                                    Trip service
+                                              Pricing + surge
+                                                                                  (state machine)
+
+                                                                                               on complete
+
+
+                                                                                                                        Dispatch /
+        Driver app                           Trips DB (SQL)                     Payment service
+                                                                                                                     matching service
+
+                                                                                        offer to driver       rank by ETA
+
+
+
+                                          WebSocket                                              Routing + ETA
+                                          gateways                                                  service
+
+
+                                                                                                                            candidates (ring
+                                                               location pings
+                                                                                                                                search)
+
+
+
+                                                         Location service
+
+
+                                                                     history, surge,
+                                                                                                      update cell
+                                                                      ETA models
+
+
+                                                                                                            Geo index per
+                                                          Kafka: location
+                                                                                                            city (H3 cells,
+                                                              stream
+                                                                                                             in memory)
+
+  Drivers stream locations into a per-city in-memory geo index; matching queries it and claims drivers atomically; trip service owns the state
+                                                                    machine.
+6. Flows
+
+    Rider                          Trip service                Trips DB                  Matching                                                         Geo index                     ETA service   Driver state   Driver (WS)   Driver   Rider (WS)
+
+
+            1. POST /trips (quoteId)
+
+                                             2. trip MATCHING
+
+                                                              3. find driver
+
+                                                                                                    4. drivers in pickup cell + rings, AVAILABLE, type
+
+                                                                                                                             5. ETAs for top candidates
+
+                                                                                                                                  6. claim best (AVAILABLE → OFFERED, CAS)
+
+                                                                                                                                                            7. offer, expires in 15 s
+
+                                                                                                                                                                                   8. accept
+
+                                                  9. assign driver (OFFERED → ON_TRIP)
+
+                                                                                                                                                         10. ACCEPTED + driver details
+
+
+
+
+                                                                                         Request → match → accept, with an atomic driver claim.
+
+
+
+Decline/timeout → release claim (OFFERED → AVAILABLE) → next candidate; widen radius after N attempts; give
+up after ~60 s with “no drivers”.
+
+
+7. Deep dives
+7.1 Location ingestion and geo index
+ • Drivers keep a WebSocket; pings go to the location service of their city shard.
+ • Index: H3 hexagon cells (or geohash) at a resolution of ~1 km; on each ping move the driver between cell sets
+   only if the cell changed; store latest point. All in memory, replicated (Redis cluster or in-process with a replica).
+ • Stale drivers (no ping for 30 s) are evicted.
+ • Every ping also goes to Kafka (history for disputes, ETA model training, surge computation).
+
+7.2 Nearby search and matching
+ • Query the pickup cell, then expanding k-ring neighbours until ≥ N candidates; filter by vehicle type and status;
+   rank by road-network ETA (routing service with traffic), not straight-line distance.
+ • Atomic claim: driver state transition AVAILABLE → OFFERED via compare-and-set (Redis Lua / UPDATE … WHERE
+   status = 'AVAILABLE' ). Concurrent matchers can’t both claim one driver.
+
+ • Offer has a TTL; acceptance does OFFERED(tripId) → ON_TRIP . Expired offers revert automatically.
+ • Batch matching (optional): collect requests for a second and solve an assignment that minimises total ETA —
+   better global efficiency.
+
+7.3 Trip state machine
+MATCHING → DRIVER_ASSIGNED → ARRIVING → IN_PROGRESS → COMPLETED (→ PAID) and CANCELLED from early states.
+Transitions are conditional updates in the Trips DB (idempotent; each carries the expected current state). Events
+published (outbox) for notifications, payments, analytics.
+
+7.4 Pricing and surge
+Upfront fare = base + per-km × route distance + per-min × ETA, × surge. Surge per cell = f(open requests ÷
+available drivers over a sliding window, from the location and request streams), smoothed and capped, stored with
+short TTL; the quote is locked for a few minutes and referenced by the trip.
+
+7.5 Live tracking
+During a trip, the driver’s pings are forwarded to the rider’s WebSocket (via the rider’s gateway from the registry),
+throttled to every 2–4 s; the app interpolates movement.
+8. Scaling and failures
+Concern                                 Handling
+
+250K pings/s                            Partition by city; in-memory updates; batch writes to Kafka
+
+Geo shard failure                       Replica takes over; drivers repopulate within one ping interval (4 s)
+
+Matching service crash mid-offer        Offer TTL frees the driver; trip remains MATCHING and is retried
+
+City-wide hotspot (concert ends)        Surge raises supply; batch matching; queue requests
+
+Monitoring                              Match time p95, match rate, offer acceptance rate, ping lag, ETA error
+
+
+
+9. Wrap-up — say this
+“Driver locations stream over WebSockets into per-city in-memory H3 cell indexes — the latest position only —
+while the full stream goes to Kafka. Matching searches expanding rings around the pickup, ranks by real ETA, and
+claims a driver with an atomic AVAILABLE→OFFERED transition and an offer timeout, so no driver gets two trips.
+The trip is a state machine in a transactional store, pricing locks an upfront quote with surge per cell, and the rider
+tracks the driver through the same socket layer.”
+
+
+Interviewer follow-ups
+
+  INTERVIEWER   Why not store driver locations in PostgreSQL with PostGIS?
+
+  YO U
+
+  At 250,000 updates a second, each update rewriting a row and its spatial index would overwhelm a disk-based
+  database, and we only care about the latest position anyway. Keeping current positions in memory, partitioned by
+  city, makes updates and nearby queries microseconds; the durable record is the Kafka stream written to cheap
+  storage. PostGIS is great for static places or geofence polygons, not for a firehose of moving points.
+
+
+
+  INTERVIEWER   How do you handle a driver near a cell boundary?
+
+  YO U
+
+  Nearby search never looks at just one cell: it searches the pickup cell plus its neighbouring ring — with H3, a k-
+  ring of hexagons — and expands outward until there are enough candidates. Then exact distance or ETA decides.
+  So a driver 50 metres away across a boundary is still found.
+
+
+
+  INTERVIEWER   What if the rider’s app requests twice because of a flaky network?
+
+  YO U
+
+  Trip creation carries an idempotency key from the client, stored with a unique constraint; a second request returns
+  the existing trip instead of creating another and triggering a second matching process. The rider also can’t have
+  two active trips — enforced with a partial unique index on rider id where status is active.
+
+
+
+  HOW TO RECALL THIS DESIGN
+
+  “Pings → city geo index (latest only) + Kafka → request → ring search → rank by ETA → CAS claim + offer TTL →
+  trip state machine → track over sockets → fare from locked quote.”
+

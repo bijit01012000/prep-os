@@ -1,0 +1,295 @@
+TLS and mTLS
+
+One-line answerTerminate TLS at the edge with automated certificates, re-encrypt inside the network, and use mTLS with attested, short-lived workload identities for service-to-service authentication.
+
+Requirements
+
+Functional
+
+Encrypt all client-to-edge and service-to-service traffic with TLS 1.3 or a correctly configured TLS 1.2.
+
+Authenticate servers to clients with a certificate chain, hostname or SAN, and a valid date window.
+
+Authenticate internal workloads to each other with mTLS certificates bound to a workload identity.
+
+Issue, rotate, revoke, and inventory certificates without manual steps.
+
+Support edge termination with re-encryption, and passthrough only where true end-to-end encryption is required.
+
+Redirect HTTP to HTTPS and enforce HSTS after every subdomain is ready.
+
+Non-functional
+
+A full TLS 1.3 handshake is one round trip, and session resumption keeps repeat connections cheap.
+
+Every session uses ephemeral key exchange so forward secrecy holds.
+
+Certificate expiry is alerted with enough lead time, and renewal is automated.
+
+Internal mTLS certificates are short-lived and rotated automatically, and an issuance outage must not become a site outage.
+
+No plaintext internal hop is described as end-to-end encrypted.
+
+Handshake and certificate errors are observable by hostname rather than hidden behind a generic 502.
+
+Assume 50k concurrent edge connections and 10k new TLS handshakes/s at peak; resumption and keep-alive decide the CPU bill.
+
+TLS 1.3 saves one round trip over TLS 1.2, worth tens of milliseconds on a cross-continent connection.
+
+Public certificates can be valid for 90 days and internal workload certificates for hours to a day; both require automation, not a calendar reminder.
+
+A 4 KB certificate chain is negligible next to handshake CPU on a warm connection but matters at high new-connection rates.
+
+Assume hundreds of internal services; a manual certificate inventory stops working well before that scale.
+
+A single expired edge certificate can fail 100 percent of traffic for that hostname, so renewal is an availability control.
+
+Key entities
+
+Certificatecert_id, subject, sans, issuer, serial, not_before, not_after, key_alg, status
+
+PrivateKeykey_id, cert_id, storage, created_at, rotated_at
+
+TrustBundlebundle_id, roots, intermediates, version, published_at
+
+WorkloadIdentityspiffe_id, namespace, attestation_selector, allowed_scopes
+
+TlsPolicyhostname, min_version, cipher_suites, termination_mode, hsts_max_age
+
+RotationJobjob_id, cert_id, state, started_at, completed_at, error
+
+API design
+
+Method
+
+Path
+
+Purpose
+
+POST
+
+/internal/v1/pki/issue
+
+Issue a short-lived certificate after verifying workload attestation.
+
+POST
+
+/internal/v1/pki/rotate
+
+Rotate a certificate and hot-reload listeners without dropping connections.
+
+POST
+
+/internal/v1/pki/revoke
+
+Revoke a compromised certificate and publish the updated revocation data.
+
+GET
+
+/internal/v1/pki/certs/{id}
+
+Inspect the chain, SANs, expiry, and revocation status.
+
+GET
+
+/internal/v1/pki/trust-bundle
+
+Fetch the current versioned roots and intermediates for verifiers.
+
+GET
+
+/.well-known/acme-challenge/{token}
+
+Prove domain control so a public CA can issue or renew an edge certificate.
+
+Data modelling
+
+Decision
+
+Choice
+
+Why
+
+Public edge certificate lifecycle
+
+A 90-day domain-validated certificate per hostname, obtained through ACME and renewed automatically before two-thirds of its life
+
+Short validity limits exposure and forces automation, while the SAN list must cover every hostname the listener serves.
+
+Internal workload identity
+
+Short-lived certificates whose SAN carries a SPIFFE-style workload identity, issued only after attestation
+
+Identity is tied to what the workload is rather than its IP, and a stolen certificate expires quickly instead of remaining valid for a year.
+
+Private key custody
+
+Keys generated in or stored by an HSM or KMS, never committed to a repository, image, or shared config
+
+A leaked key plus a valid certificate allows undetectable impersonation, so the key must be non-exportable where possible.
+
+Trust bundle distribution
+
+A versioned bundle of roots and intermediates, cached by verifiers and refreshed on rotation
+
+The server sends the leaf and intermediates while clients supply the root, and a version lets operators diagnose an incomplete or stale chain.
+
+Termination boundary
+
+Terminate at the edge for L7 routing and WAF, then re-encrypt to the service; passthrough only when end-to-end encryption outweighs edge features
+
+Termination centralizes certificates, but without re-encryption the internal hop is plaintext and the system is not end-to-end encrypted.
+
+Protocol and cipher policy
+
+Prefer TLS 1.3, require TLS 1.2 as the floor, allow only AEAD suites and ephemeral key exchange, and enable HSTS with a staged max-age
+
+The policy removes downgrade paths and legacy ciphers while keeping compatibility with clients that cannot yet use TLS 1.3.
+
+Architecture
+
+flowchart LR
+  U[📱 Client] -->|TLS 1.3| E[🛡️ Edge CDN and LB]
+  E -->|re-encrypt| S[⚙️ Service A]
+  S -->|mTLS| T[⚙️ Service B]
+  S --> P[🔐 Policy Check]
+  ACME[📜 ACME and Public CA] -->|90-day cert| E
+  CA[🏛️ Internal CA] -->|short-lived cert| S
+  CA -->|short-lived cert| T
+  HSM[🗝️ HSM and KMS] --> CA
+  MON[📊 Expiry and Chain Monitor] --> E
+  MON --> CA
+  classDef client fill:#e8efff,stroke:#4d74dc,color:#17211f;
+  classDef edge fill:#e2f4ef,stroke:#0f766e,color:#17211f;
+  classDef service fill:#f0e9ff,stroke:#7c55c9,color:#17211f;
+  classDef data fill:#fff2d6,stroke:#c07a12,color:#17211f;
+  classDef ops fill:#ffe8ec,stroke:#c23a57,color:#17211f;
+  class U client;
+  class E,ACME edge;
+  class S,T,P,CA service;
+  class HSM data;
+  class MON ops;
+
+The edge presents a public certificate and re-encrypts to the backend, while internal services authenticate each other with short-lived mTLS certificates issued by an attested internal CA.
+
+TLS gives confidentiality, integrity, and authentication; encryption without authentication just encrypts traffic to an attacker.
+
+The server sends the leaf and intermediates while the client supplies the root from its trust store, so a missing intermediate breaks non-browser clients.
+
+Certificate identity is checked against the SAN and the requested hostname, not the legacy Common Name field.
+
+mTLS authenticates the connection but does not authorize the action; pair it with RBAC or a policy engine.
+
+TLS protects data in transit only; data at rest, logs, and a compromised endpoint need separate controls.
+
+Optimisation & trade-offs
+
+Decision
+
+Gain
+
+Cost / risk
+
+Edge termination
+
+Central certificate management, crypto offload, and L7 routing, WAF, and caching.
+
+Traffic is plaintext inside the network unless it is re-encrypted.
+
+Termination plus re-encryption
+
+Edge controls and an encrypted internal hop.
+
+Double cryptographic work and more certificates and debugging complexity.
+
+Passthrough
+
+True end-to-end encryption to the backend.
+
+No L7 routing, WAF, caching, or host-based inspection at the edge.
+
+mTLS for service identity
+
+Cryptographic workload authentication independent of network location.
+
+A CA, attestation, automatic rotation, and separate authorization logic.
+
+TLS 1.3 only
+
+One-round-trip handshake, AEAD only, mandatory forward secrecy, and a smaller misconfiguration surface.
+
+Old clients may be locked out, and some passive inspection becomes harder.
+
+Short-lived certificates
+
+A small compromise window and no long-lived stale credentials.
+
+An automation failure becomes a site-wide outage.
+
+HSTS with preload
+
+Downgrade and stripping attacks are blocked after the first visit.
+
+It is slow to undo and can lock users out of a misconfigured subdomain.
+
+OCSP or CRL revocation
+
+Compromised certificates can be rejected before expiry.
+
+Availability, privacy, and soft-fail ambiguity, which is why short lifetimes are also needed.
+
+Prefer TLS 1.3 and enable session resumption, keeping TLS 1.2 only for clients that need it.
+
+Terminate at the edge for certificate centralization and L7 controls, then re-encrypt to the backend.
+
+Automate ACME issuance and renewal, and alert on expiry independently of the application.
+
+Use short-lived mTLS certificates with automatic rotation and workload attestation.
+
+Serve OCSP-stapled responses and distribute a versioned trust bundle so rotation and revocation propagate.
+
+Enable HSTS with a short max-age first, then raise it and preload only after every subdomain supports HTTPS.
+
+Limit 0-RTT early data to idempotent requests because it is replayable.
+
+Cache the trust bundle, but refresh on an unknown issuer or key id with rate limiting.
+
+Follow-ups — one-line answers
+
+What three problems does TLS solve? Confidentiality, integrity, and authentication, and confidentiality without authentication is worthless because you could be encrypting to an impersonator.
+
+Walk me through the TLS handshake. The client sends a ClientHello, the server returns its parameters, key share, and certificate chain, the client validates the chain and hostname, both sides derive session keys, and Finished messages confirm the transcript before application data flows.
+
+How does a certificate prove a server's identity? It binds a public key to a hostname and is signed by a CA, so the client builds a chain to a trusted root and checks the SAN and validity window.
+
+What is the chain of trust? The path from the server's leaf through intermediates to a root CA the client already trusts, with the server sending the leaf and intermediates.
+
+What is forward secrecy and why does it matter? Ephemeral key exchange means a later compromise of the server's long-term key cannot decrypt previously recorded sessions.
+
+TLS 1.2 versus TLS 1.3? TLS 1.3 removes legacy ciphers, mandates forward secrecy, encrypts more of the handshake, and saves a round trip, while TLS 1.2 can be secure only with deliberate configuration.
+
+Where should TLS terminate in a system design? Commonly at the edge for certificate centralization and L7 controls, followed by re-encryption to the backend, with passthrough when true end-to-end encryption is required.
+
+What is the difference between termination and re-encryption? Termination decrypts at the edge and forwards plaintext, while re-encryption opens a second TLS connection from the edge to the service.
+
+What is mTLS and when would you use it? Mutual TLS has both client and server present certificates, which is useful for service-to-service identity in zero-trust networks, internal APIs, and device authentication.
+
+Does mTLS authorize an action? No, it authenticates the connection only, so authorization still requires RBAC or a policy decision on top of the verified identity.
+
+What does HSTS do? It tells the browser to use HTTPS only for a host for a period, preventing downgrade attacks after the first visit, and preload extends that to the whole domain.
+
+A service works in the browser but fails from a Java client, why? The most likely cause is an incomplete certificate chain, because browsers fetch or cache the intermediate while the Java trust store does not, so check the presented chain with openssl s_client.
+
+Traps
+
+Saying TLS provides confidentiality and forgetting authentication.
+
+Calling the design end-to-end encrypted while the backend hop is plaintext.
+
+Deploying a leaf certificate without the intermediate chain.
+
+Assuming mTLS authorizes an action rather than only authenticating the connection.
+
+Enabling HSTS preload before every subdomain supports HTTPS.
+
+Keeping TLS 1.0, TLS 1.1, or CBC cipher suites for compatibility and calling the deployment secure.

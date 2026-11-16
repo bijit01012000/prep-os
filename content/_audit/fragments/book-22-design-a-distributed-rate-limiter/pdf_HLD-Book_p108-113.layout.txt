@@ -1,0 +1,266 @@
+DESIGN 2
+
+
+Design a Distributed Rate Limiter
+  Frequency: very high. What it really tests: algorithm choice with maths, atomic shared state across many servers,
+  latency budget, and behaviour when the limiter itself fails.
+
+
+   45-MINUTE PLAN
+
+   Deep dives: (1) algorithm (token bucket vs sliding window) with exact state, (2) atomicity across gateway instances
+   (Redis + Lua), (3) failure mode and multi-region. Keep the “where does it run” decision short but explicit.
+
+
+
+1. Requirements
+You ask                     Assume                                                                     Why it matters
+
+Client-side or server-      Server-side, protecting our APIs                                           Can’t trust clients
+side?
+
+Limit by what?              API key / user id; IP for anonymous                                        Key design
+
+Rules?                      Per plan and endpoint, e.g. free 100/min on /search , premium 1,000/       Rules service
+                            min
+
+Hard or soft limit?         Hard; small inaccuracy acceptable                                          Exactness vs cost
+
+Scale?                      1M requests/s across 100 gateway instances, 50M clients                    Store throughput,
+                                                                                                       memory
+
+Multi-region?               Yes, limits per region acceptable                                          Avoid global sync
+
+
+Functional: decide allow/deny per request; configurable rules; tell clients their remaining quota. Non-functional:
+adds < 5 ms p99; highly available (a limiter outage must not take the API down); accurate within a few percent;
+scales horizontally.
+
+
+2. Capacity estimates
+Quantity                    Calculation                                                       Result
+
+Limiter checks              = request rate                                                    1M /s
+
+State per client per rule   token bucket: tokens (4–8 B) + last refill ts (8 B) + key ~40 B   ~64 B
+
+Memory                      50M clients × 2 rules × 64 B                                      ~6.4 GB → small Redis cluster
+
+Redis ops                   1M/s ÷ ~100K per shard                                            ~10–20 shards (with replicas)
+
+
+
+3. API / interface
+Internal check (library or sidecar called by the gateway):
+
+  Limiter interface and HTTP contract
+
+  allow(clientId, endpointClass) → { allowed: bool, remaining: int, resetAt: epochMs }
+
+  HTTP response headers on every API response:
+    X-RateLimit-Limit: 100
+    X-RateLimit-Remaining: 37
+    X-RateLimit-Reset: 1763092860
+  Denied:
+    429 Too Many Requests
+    Retry-After: 12
+
+
+
+Rules (config service): { match: {plan: "free", endpoint: "/search"}, algorithm: "token_bucket", capacity:
+100, refillPerSec: 1.67 } .
+
+
+
+4. Data model
+Store                    Key                         Value                          TTL
+
+Redis (hash)              rl:{clientId}:             tokens , ts                    ≈ time to refill fully (idle clients
+                         {endpointClass}                                            expire)
+
+Rules DB (SQL) + local   rule id                     match conditions, algorithm,   reloaded every 30 s / on
+cache                                                parameters                     change
+
+
+Hash tags {clientId} keep a client’s keys on one Redis Cluster slot.
+5. Architecture
+
+
+                                                           Clients
+
+
+
+
+                                                      Load balancer
+
+
+
+
+                                                      API gateways
+                                                         (limiter
+                                                         library)
+
+
+
+                                          EVALSHA                 cache rules
+                                                                                            allowed
+                                       token_bucket.lua             locally
+
+
+                  Redis cluster
+                    (buckets,
+                                                      Rules service                         Backend services
+                   sharded by
+                     clientId)
+
+
+
+
+                                                         Rules DB
+
+             Each gateway calls the limiter (in-process library) which runs one atomic Lua script on the client’s Redis shard.
+
+
+
+Where it runs: at the API gateway (one place, before any backend work). Services may also limit their own
+expensive dependencies (per-dependency limiters).
+6. Request flow
+
+
+            Client                    Gateway                                                                Redis                  Backend
+
+
+                     1. GET /search
+
+
+
+                                                2. identify client + match rule (local cache)
+
+                                                         3. EVALSHA(key, capacity, rate, now)
+
+                                                               4. allowed=1, remaining=37
+
+                                                                                   5. forward request
+
+                                                              6. 200 + X-RateLimit headers
+
+
+
+
+                              One Redis round trip per request; the script refills, checks and decrements atomically.
+
+
+
+
+7. Deep dives
+7.1 Algorithm
+Algorithm                State                  Burst behaviour            Accuracy             Verdict
+
+Fixed window             1 counter              Up to 2× at                Low                  Too coarse
+                                                boundaries
+
+Sliding log              All timestamps         Exact                      Exact                Memory O(limit) per client — only for small limits
+                                                                                                (OTP 5/hour)
+
+Sliding window           2 counters             Smooth                     ~99%                 Good alternative
+counter
+
+Token bucket             tokens +               Bursts up to               Exact                Choice — O(1), intuitive parameters
+                         timestamp              capacity                   average
+
+
+Token bucket logic (inside the Lua script):
+
+  token_bucket.lua (logic)
+
+  tokens, ts = HMGET(key)                     -- missing → tokens = capacity, ts = now
+  tokens = min(capacity, tokens + (now - ts) × rate)
+  if tokens >= 1: tokens -= 1; allowed = 1 else allowed = 0
+  HSET(key, tokens, now); PEXPIRE(key, ttl)
+  return allowed, floor(tokens)
+
+
+
+7.2 Atomicity and correctness
+Read-modify-write from many gateways races: two gateways both read 1 token and both allow. A Lua script
+executes atomically on the Redis shard, so refill+check+decrement can’t interleave. Use the Redis server time
+( TIME ) or pass gateway time with small skew tolerance.
+
+7.3 Latency and cost at very high QPS
+ • One Redis round trip (~0.3–1 ms in-region) fits the 5 ms budget; pipelining and connection pooling help.
+ • At extreme scale, local token leasing: each gateway takes a batch (e.g. 10% of a client’s limit) from Redis and
+    spends it locally, returning leftovers — orders of magnitude fewer Redis calls for slight inaccuracy.
+ • Local pre-filter: if a client is already far over its limit, deny locally for a second without asking Redis.
+7.4 When Redis fails
+Choice       Behaviour                                              Use for
+
+Fail-open    Allow traffic; local in-memory approximate limiter     Most read APIs — availability first
+             per gateway
+
+Fail-        Deny                                                   Costly/abusable endpoints: OTP/SMS, password attempts,
+closed                                                              payment creation
+
+
+Redis Cluster with replicas per shard and automatic failover; a lost replica may reset some counters — acceptable.
+
+7.5 Multi-region
+Per-region buckets (limit ÷ regions, or full limit per region) — simplest, no cross-region latency. A truly global limit
+needs async replication of counts (approximate) or a home region per client.
+
+
+8. Scaling and failures
+Concern                        Handling
+
+Hot client (abusive key)       Its key lives on one shard; local pre-filter denies without Redis; block at WAF/IP level
+
+Rules change                   Pushed via config service; gateways cache and refresh
+
+Clock skew                     Use Redis TIME inside the script
+
+Observability                  Allowed/denied rate per rule, Redis latency, fail-open events
+
+
+
+9. Wrap-up — say this
+“Limits are enforced at the gateway with a token bucket per client and endpoint class, stored in a sharded Redis
+cluster and updated by one atomic Lua script, so 100 gateways agree without races and the check costs one sub-
+millisecond round trip. Rules live in a config service cached locally. If Redis fails we fail open with a local limiter,
+except for sensitive endpoints which fail closed. At extreme scale gateways lease tokens in batches.”
+
+
+Interviewer follow-ups
+
+  INTERVIEWER       Why not keep the counters in each gateway’s memory?
+
+  YO U
+
+  Requests for one client are spread across 100 gateways by the load balancer, so each gateway would only see a
+  fraction and the client could get up to 100 times its limit. Sticky routing by client would fix that but creates hotspots
+  and breaks on rebalancing. A shared store gives one consistent view. In-memory limiting is still useful as a
+  fallback and as a cheap pre-filter.
+
+
+
+  INTERVIEWER       How would you implement a sliding window instead?
+
+  YO U
+
+  Sliding window counter: keep counts for the current and previous fixed windows, and estimate current +
+  previous × (1 − elapsed fraction of current window) ; deny when it exceeds the limit. It’s two integers per
+  key and smooths the boundary burst of fixed windows. For exact limits I’d use a sorted set of timestamps per key
+  — remove entries older than the window, count, add — inside a Lua script, but only for small limits because
+  memory grows with the limit.
+INTERVIEWER   A customer complains they were rate-limited below their quota. How do you debug?
+
+YO U
+
+Check which rule matched (plan, endpoint class), whether their traffic hit multiple regions with per-region buckets,
+whether a Redis failover reset or duplicated state, and gateway-side local leasing inaccuracies. Per-rule metrics
+with client id sampling, and logging the remaining-token value on denials, make this quick to answer.
+
+
+
+HOW TO RECALL THIS DESIGN
+
+“Identify → match rule → one atomic Lua bucket in Redis → pass or 429; Redis down → open, except OTP.”
+

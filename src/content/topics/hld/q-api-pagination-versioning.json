@@ -1,0 +1,496 @@
+{
+  "id": "hld.questions.q-api-pagination-versioning",
+  "subject": "hld",
+  "slug": "q-api-pagination-versioning",
+  "title": "API Pagination and Versioning",
+  "summary": "Use signed keyset cursors over a stable sort key, keep responses additive within a major version, and deprecate old versions with telemetry and a published timeline.",
+  "group": "HLD Questions",
+  "order": 2049,
+  "difficulty": "intermediate",
+  "estMinutes": {
+    "learn": 9,
+    "revise": 2
+  },
+  "origin": "source",
+  "tags": [
+    "hld",
+    "questions",
+    "api",
+    "pagination",
+    "versioning"
+  ],
+  "sources": [
+    {
+      "id": "site:hld/interview-course/questions/api-pagination-versioning.html",
+      "title": "API Pagination and Versioning — Interview Answer",
+      "url": "https://bijit01012000.github.io/java-full-course-notes/hld/interview-course/questions/api-pagination-versioning.html"
+    }
+  ],
+  "related": [],
+  "learn": [
+    {
+      "type": "callout",
+      "variant": "note",
+      "title": "One-line answer",
+      "md": "Use signed keyset cursors over a stable sort key, keep responses additive within a major version, and deprecate old versions with telemetry and a published timeline.",
+      "sources": [
+        "site:hld/interview-course/questions/api-pagination-versioning.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Requirements",
+      "id": "requirements",
+      "sources": [
+        "site:hld/interview-course/questions/api-pagination-versioning.html"
+      ]
+    },
+    {
+      "type": "compare",
+      "items": [
+        {
+          "label": "Functional",
+          "md": "- List resources with a bounded page size and an opaque cursor for the next page.\n- Keep ordering stable when rows are inserted, updated, or deleted between requests.\n- Allow filtering and a small set of approved sort orders, with the filters preserved across pages.\n- Expose a major API version and let old and new clients call concurrently.\n- Signal deprecation and sunset dates in responses and documentation.\n- Support deep exports without holding a database transaction open."
+        },
+        {
+          "label": "Non-functional",
+          "md": "- A page request stays within the read latency budget regardless of how deep the cursor is.\n- A client walking pages sees no duplicates or skipped rows under normal concurrent writes.\n- Cursors are opaque, tamper-evident, and expiring, so a client cannot forge another tenant's position.\n- A new minor release is backward compatible; a breaking change requires a new major version.\n- At most two major versions are supported at once, with a defined deprecation window.\n- Reads are idempotent and safe to retry, and page tokens do not leak internal SQL or primary keys."
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/questions/api-pagination-versioning.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Assume 50M orders and a page size of 50: one million pages if a client walks the whole set, so cursor cost matters.\n- An offset of 500,000 makes the database scan and discard 500,000 rows before returning 50, so deep offset cost grows with depth.\n- Assume 2k list requests/s at peak; a 50 ms p95 budget leaves little room for a COUNT star on every page.\n- Keep the default page at 25 to 50 items and cap limit at 100 so one client cannot request a 10k-row page.\n- Support at most two or three major versions; each extra version multiplies test, documentation, and on-call surface.\n- A six-to-twelve-month deprecation window is common for public APIs; internal APIs can move faster with coordinated clients.",
+      "sources": [
+        "site:hld/interview-course/questions/api-pagination-versioning.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Key entities",
+      "id": "entities",
+      "sources": [
+        "site:hld/interview-course/questions/api-pagination-versioning.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- **Order**: order_id, tenant_id, created_at, updated_at, status, version\n- **CursorPayload**: sort_key, id, direction, filter_hash, tenant_id, issued_at, signature\n- **ApiVersion**: major, status, released_at, sunset_at, changelog_url\n- **ClientApplication**: client_id, name, pinned_version, last_seen_at, owner\n- **DeprecationNotice**: version, announced_at, sunset_at, migration_guide, affected_clients",
+      "sources": [
+        "site:hld/interview-course/questions/api-pagination-versioning.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "API design",
+      "id": "api",
+      "sources": [
+        "site:hld/interview-course/questions/api-pagination-versioning.html"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Method",
+        "Path",
+        "Purpose"
+      ],
+      "rows": [
+        [
+          "`GET`",
+          "`/v1/orders?limit=50&cursor=...`",
+          "Return a keyset page in the default order with a next cursor."
+        ],
+        [
+          "`GET`",
+          "`/v1/orders?status=shipped&sort=-created_at&cursor=...`",
+          "Return a filtered and sorted page while preserving those inputs across pages."
+        ],
+        [
+          "`GET`",
+          "`/v1/orders/{id}`",
+          "Fetch one resource using the same representation and compatibility rules as the list."
+        ],
+        [
+          "`GET`",
+          "`/v2/orders`",
+          "Serve the new major shape with renamed fields and richer status values."
+        ],
+        [
+          "`GET`",
+          "`/v1/meta/versions`",
+          "List supported versions, sunset dates, and changelog links."
+        ],
+        [
+          "`POST`",
+          "`/v1/orders/export`",
+          "Start an asynchronous export for deep or full scans without walking millions of pages."
+        ]
+      ],
+      "sources": [
+        "site:hld/interview-course/questions/api-pagination-versioning.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Data modelling",
+      "id": "model",
+      "sources": [
+        "site:hld/interview-course/questions/api-pagination-versioning.html"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Decision",
+        "Choice",
+        "Why"
+      ],
+      "rows": [
+        [
+          "Pagination strategy",
+          "Keyset cursor over created_at descending plus a unique id tiebreaker; offset only for small, bounded admin sets",
+          "Keyset pagination seeks directly into the index, so cost stays flat as the cursor deepens and inserts do not shift the page boundary."
+        ],
+        [
+          "Cursor encoding",
+          "Base64url JSON containing sort key, id, direction, filter hash, tenant, and issue time, signed with HMAC",
+          "The client treats the cursor as opaque, the server can validate it cheaply, and a forged or cross-tenant cursor is rejected."
+        ],
+        [
+          "Supporting index",
+          "Composite index on tenant_id, created_at descending, and id descending, with filter columns as needed",
+          "The database can satisfy the WHERE clause and ORDER BY with one range scan instead of sorting or filtering after reading rows."
+        ],
+        [
+          "Total count",
+          "Omit it by default; return an approximate or cached count only when the product requires it",
+          "A COUNT star over a large filtered set is often more expensive than the page itself and changes on every request."
+        ],
+        [
+          "Versioning surface",
+          "Major version in the path, additive changes only within a major; header or content negotiation for internal APIs",
+          "A path version is explicit, cache-friendly, and easy to route, while additive changes avoid forcing clients to migrate for every release."
+        ],
+        [
+          "Deprecation mechanics",
+          "Sunset and Deprecation response headers plus per-version telemetry keyed by client application",
+          "Operators need to know which clients still call an old version before removal, and clients need a machine-readable deadline."
+        ]
+      ],
+      "sources": [
+        "site:hld/interview-course/questions/api-pagination-versioning.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Architecture",
+      "id": "architecture",
+      "sources": [
+        "site:hld/interview-course/questions/api-pagination-versioning.html"
+      ]
+    },
+    {
+      "type": "code",
+      "lang": "mermaid",
+      "code": "flowchart LR\n  C[📱 Client] --> G[🛡️ API Gateway]\n  G --> V[🔀 Version Router]\n  V -->|/v1| S1[⚙️ Orders v1]\n  V -->|/v2| S2[⚙️ Orders v2]\n  S1 --> K[📄 Cursor Codec]\n  S2 --> K\n  K --> DB[(🗄️ Indexed DB)]\n  S1 --> T[📊 Version Telemetry]\n  V --> D[📣 Deprecation Registry]\n  D --> T\n  T --> O[👷 Migration Owner]\n  classDef client fill:#e8efff,stroke:#4d74dc,color:#17211f;\n  classDef edge fill:#e2f4ef,stroke:#0f766e,color:#17211f;\n  classDef service fill:#f0e9ff,stroke:#7c55c9,color:#17211f;\n  classDef data fill:#fff2d6,stroke:#c07a12,color:#17211f;\n  classDef ops fill:#ffe8ec,stroke:#c23a57,color:#17211f;\n  class C client;\n  class G,V,K edge;\n  class S1,S2 service;\n  class DB data;\n  class T,D,O ops;",
+      "caption": "A version router sends each major version to its own handler, both handlers share a signed keyset cursor codec, and telemetry on the deprecation registry shows which clients still need migration.",
+      "sources": [
+        "site:hld/interview-course/questions/api-pagination-versioning.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Paginate in the database, not in the application: fetch limit plus one row to learn whether a next page exists.\n- The cursor must encode every input that changes the result set, including filters and sort direction, or page two can silently use different rules.\n- Never expose raw primary keys or SQL offsets as the cursor; sign the payload and bind it to the tenant.\n- Version the contract, not the implementation: a new database column does not require a new API version if the response stays compatible.\n- Deprecation is an operational process: announce, measure, migrate, then remove, with a named owner and a date.",
+      "sources": [
+        "site:hld/interview-course/questions/api-pagination-versioning.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Optimisation & trade-offs",
+      "id": "tradeoffs",
+      "sources": [
+        "site:hld/interview-course/questions/api-pagination-versioning.html"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Decision",
+        "Gain",
+        "Cost / risk"
+      ],
+      "rows": [
+        [
+          "Keyset pagination instead of offset",
+          "Constant cost with depth and stable pages when rows are inserted.",
+          "No random jump to page N, and the cursor must encode the sort and filters."
+        ],
+        [
+          "Return total count with every page",
+          "The UI can show a total and a page count.",
+          "An expensive COUNT on every large filtered request."
+        ],
+        [
+          "Path versioning",
+          "Visible, cache-friendly, and easy to route at the gateway.",
+          "URL churn and duplicated routes for each major version."
+        ],
+        [
+          "Header versioning",
+          "Cleaner URLs and content negotiation.",
+          "Easier for clients to omit and harder to test, share, and route."
+        ],
+        [
+          "Long deprecation window",
+          "Client goodwill and time for coordinated migrations.",
+          "Parallel maintenance, duplicated tests, and a larger security surface."
+        ],
+        [
+          "Opaque signed cursor",
+          "Tamper resistance and freedom to change the internal query shape.",
+          "Harder debugging and a server-side codec on every page request."
+        ],
+        [
+          "Snapshot export for full scans",
+          "A consistent copy without millions of interactive page calls.",
+          "Storage, job infrastructure, and data that is already stale when it finishes."
+        ]
+      ],
+      "sources": [
+        "site:hld/interview-course/questions/api-pagination-versioning.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Fetch limit plus one row and drop the extra row instead of running a separate count.\n- Match the index to the exact WHERE and ORDER BY so a cursor seek is a range scan.\n- Return only the fields the list screen needs and move heavy detail to the single-resource endpoint.\n- Cache the first page of popular filters for a short TTL and bypass the cache for deep cursors.\n- Use ETag and If-None-Match for unchanged pages and conditional single-resource reads.\n- Use an asynchronous export job for full scans instead of walking millions of pages synchronously.\n- Emit a per-version request metric and a Sunset header so migration progress is visible.\n- Cap limit, cursor age, and pages per client to protect the database from abusive walks.",
+      "sources": [
+        "site:hld/interview-course/questions/api-pagination-versioning.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Follow-ups — one-line answers",
+      "id": "followups",
+      "sources": [
+        "site:hld/interview-course/questions/api-pagination-versioning.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**Why not use offset pagination?** A deep offset scans and discards every skipped row, and concurrent inserts or deletes shift rows across page boundaries.",
+      "sources": [
+        "site:hld/interview-course/questions/api-pagination-versioning.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**How do you prevent duplicates and skips?** Seek on a stable sort key plus a unique tiebreaker, so each page starts after an exact position rather than a row count.",
+      "sources": [
+        "site:hld/interview-course/questions/api-pagination-versioning.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**How do you encode the cursor?** As an opaque, signed payload containing the sort key, id, direction, filter hash, tenant, and issue time.",
+      "sources": [
+        "site:hld/interview-course/questions/api-pagination-versioning.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**How do you support multi-column sorting?** Include every sort column plus a unique id in the cursor and create a composite index matching that order.",
+      "sources": [
+        "site:hld/interview-course/questions/api-pagination-versioning.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**Can the client jump to page 100?** Not with keyset pagination; offer filters or search, use offset for small bounded sets, or provide an export for deep scans.",
+      "sources": [
+        "site:hld/interview-course/questions/api-pagination-versioning.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**How do you return a total count?** Omit it by default and return an approximate or cached count only when the product needs it, never on every request.",
+      "sources": [
+        "site:hld/interview-course/questions/api-pagination-versioning.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**Path versus header versioning?** Path versions are explicit and cache-friendly for public APIs, while header versions keep URLs clean but are easier to omit and harder to route.",
+      "sources": [
+        "site:hld/interview-course/questions/api-pagination-versioning.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**What counts as a breaking change?** Removing or renaming a field, changing a type, tightening validation, or changing status-code semantics breaks existing clients.",
+      "sources": [
+        "site:hld/interview-course/questions/api-pagination-versioning.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**How do you deprecate an API version safely?** Announce a sunset date, add Deprecation and Sunset headers, measure per-version usage, migrate clients, then remove the version.",
+      "sources": [
+        "site:hld/interview-course/questions/api-pagination-versioning.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**How do you test backward compatibility?** Run contract tests against the published schema and replay recorded client requests in CI for every supported major version.",
+      "sources": [
+        "site:hld/interview-course/questions/api-pagination-versioning.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**Should cursors expire?** Yes, a short TTL bounds stale snapshots and the damage from a leaked token, and an expired cursor returns 400 with a restart hint.",
+      "sources": [
+        "site:hld/interview-course/questions/api-pagination-versioning.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**How do you export the full dataset?** Use a point-in-time snapshot or an asynchronous export job rather than millions of sequential page calls.",
+      "sources": [
+        "site:hld/interview-course/questions/api-pagination-versioning.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Traps",
+      "id": "traps",
+      "sources": [
+        "site:hld/interview-course/questions/api-pagination-versioning.html"
+      ]
+    },
+    {
+      "type": "callout",
+      "variant": "mistake",
+      "title": "Traps",
+      "md": "- Using a large OFFSET and calling it scalable because the first page is fast.\n- Building the next cursor from the last row without a unique tiebreaker, so rows duplicate or vanish.\n- Letting the client send a sort or filter that is not encoded in the cursor, so page two silently changes shape.\n- Running COUNT star on every list request over a large filtered table.\n- Calling a field rename a minor change and breaking clients without a new major version.\n- Keeping five major versions alive with no owner, telemetry, or sunset date.",
+      "sources": [
+        "site:hld/interview-course/questions/api-pagination-versioning.html"
+      ]
+    }
+  ],
+  "questions": [],
+  "revise": {
+    "mustKnow": [
+      "Use signed keyset cursors over a stable sort key (created_at desc plus a unique id tiebreaker); offset only for small bounded admin sets.",
+      "Offset 500,000 makes the DB scan and discard 500,000 rows before returning 50, so cost grows with depth; keyset seeks the index and stays flat.",
+      "Cursor is opaque base64url JSON (sort key, id, direction, filter hash, tenant, issued_at) signed with HMAC, so forged or cross-tenant cursors are rejected.",
+      "The cursor must encode every input that changes the result set (filters, sort direction), or page two silently uses different rules.",
+      "Fetch limit+1 rows to know if a next page exists; default page 25-50, cap limit at 100.",
+      "Back it with a composite index on tenant_id, created_at desc, id desc so WHERE and ORDER BY are one range scan.",
+      "Omit total COUNT by default (50 ms p95 at 2k req/s leaves no room); return an approximate or cached count only if the product needs it.",
+      "Version in the path (/v1, /v2); only additive changes within a major; rename/removal/type change/tighter validation needs a new major.",
+      "Support at most two or three majors; deprecate with Deprecation and Sunset headers, per-client-app telemetry, and a 6-12 month window for public APIs.",
+      "For full scans use an async export job or snapshot (POST /v1/orders/export), not millions of page calls (50M orders = 1M pages).",
+      "Cursors expire; an expired one returns 400 with a restart hint."
+    ],
+    "traps": [
+      "Large OFFSET called scalable because page one is fast.",
+      "Next cursor built without a unique tiebreaker, so rows duplicate or vanish.",
+      "Sort/filter sent by client but not encoded in the cursor.",
+      "COUNT(*) on every list request over a big filtered table.",
+      "Calling a field rename a minor change and breaking clients.",
+      "Five live major versions with no owner, telemetry or sunset date."
+    ],
+    "compare": [
+      {
+        "title": "Versioning and paging",
+        "headers": [
+          "Option",
+          "Gain",
+          "Cost"
+        ],
+        "rows": [
+          [
+            "Keyset",
+            "Flat cost, stable pages",
+            "No jump to page N"
+          ],
+          [
+            "Offset",
+            "Random page jump",
+            "Slow deep, shifts on writes"
+          ],
+          [
+            "Path version",
+            "Explicit, cache-friendly",
+            "URL churn"
+          ],
+          [
+            "Header version",
+            "Clean URLs",
+            "Easy to omit, hard to route"
+          ]
+        ]
+      }
+    ],
+    "complexity": [
+      {
+        "op": "Offset 500,000",
+        "value": "scan+discard 500k rows",
+        "note": "cost grows with depth"
+      },
+      {
+        "op": "Keyset page",
+        "value": "one index range scan",
+        "note": "constant with depth"
+      },
+      {
+        "op": "Full walk of 50M orders",
+        "value": "1M pages at 50",
+        "note": "use async export"
+      }
+    ],
+    "topQuestions": [
+      {
+        "q": "Why not offset pagination?",
+        "a": "Deep offsets scan and discard skipped rows, and concurrent inserts/deletes shift rows across page boundaries."
+      },
+      {
+        "q": "How do you avoid duplicates and skips?",
+        "a": "Seek on a stable sort key plus unique id tiebreaker so each page starts after an exact position."
+      },
+      {
+        "q": "Can the client jump to page 100?",
+        "a": "Not with keyset; offer filters/search, offset for small sets, or an export."
+      },
+      {
+        "q": "Path vs header versioning?",
+        "a": "Path is explicit and cache-friendly for public APIs; header keeps URLs clean but is easier to omit and harder to route."
+      },
+      {
+        "q": "How do you deprecate a version safely?",
+        "a": "Announce a sunset date, add Deprecation/Sunset headers, measure per-version use, migrate clients, then remove."
+      }
+    ],
+    "memoryCue": "Bookmark, not page number: the cursor is a signed bookmark (sort key + id) the DB jumps straight to, while versions sunset like a countdown clock.",
+    "sheet": [
+      "Keyset + unique id tiebreaker + signed expiring cursor; limit+1, cap 100.",
+      "No COUNT by default; export job for deep scans.",
+      "Additive within a major; path version; max 2-3 majors.",
+      "Deprecate: announce, Sunset header, telemetry, migrate, remove (6-12 months)."
+    ]
+  },
+  "subgroup": "Reliability, Architecture & Security"
+}

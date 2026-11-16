@@ -1,0 +1,653 @@
+{
+  "id": "hld.book.22-design-a-distributed-rate-limiter",
+  "subject": "hld",
+  "slug": "book-22-design-a-distributed-rate-limiter",
+  "title": "Design a Distributed Rate Limiter",
+  "summary": "Frequency: very high.",
+  "group": "HLD Questions",
+  "order": 2008,
+  "difficulty": "advanced",
+  "estMinutes": {
+    "learn": 9,
+    "revise": 2
+  },
+  "origin": "source",
+  "tags": [
+    "hld",
+    "book",
+    "part-3"
+  ],
+  "sources": [
+    {
+      "id": "pdf:HLD-Book#p108-113",
+      "title": "HLD Interview Book — Design 2 Design a Distributed Rate Limiter (pp.108–113)"
+    }
+  ],
+  "related": [],
+  "learn": [
+    {
+      "type": "callout",
+      "variant": "note",
+      "title": "Design 2",
+      "md": "Frequency: very high. What it really tests: algorithm choice with maths, atomic shared state across many servers, latency budget, and behaviour when the limiter itself fails.",
+      "sources": [
+        "pdf:HLD-Book#p108"
+      ]
+    },
+    {
+      "type": "callout",
+      "variant": "note",
+      "title": "45-minute plan",
+      "md": "**Deep dives:** (1) algorithm (token bucket vs sliding window) with exact state, (2) atomicity across gateway instances (Redis + Lua), (3) failure mode and multi-region. Keep the “where does it run” decision short but explicit.",
+      "sources": [
+        "pdf:HLD-Book#p108"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "1. Requirements",
+      "id": "1-requirements",
+      "sources": [
+        "pdf:HLD-Book#p108"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "You ask",
+        "Assume",
+        "Why it matters"
+      ],
+      "rows": [
+        [
+          "Client-side or server-side?",
+          "Server-side, protecting our APIs",
+          "Can’t trust clients"
+        ],
+        [
+          "Limit by what?",
+          "API key / user id; IP for anonymous",
+          "Key design"
+        ],
+        [
+          "Rules?",
+          "Per plan and endpoint, e.g. free 100/min on `/search` , premium 1,000/min",
+          "Rules service"
+        ],
+        [
+          "Hard or soft limit?",
+          "Hard; small inaccuracy acceptable",
+          "Exactness vs cost"
+        ],
+        [
+          "Scale?",
+          "1M requests/s across 100 gateway instances, 50M clients",
+          "Store throughput, memory"
+        ],
+        [
+          "Multi-region?",
+          "Yes, limits per region acceptable",
+          "Avoid global sync"
+        ]
+      ],
+      "sources": [
+        "pdf:HLD-Book#p108"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**Functional:** decide allow/deny per request; configurable rules; tell clients their remaining quota. **Non-functional:** adds **< 5 ms** p99; highly available (a limiter outage must not take the API down); accurate within a few percent; scales horizontally.",
+      "sources": [
+        "pdf:HLD-Book#p108"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "2. Capacity estimates",
+      "id": "2-capacity-estimates",
+      "sources": [
+        "pdf:HLD-Book#p108"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Quantity",
+        "Calculation",
+        "Result"
+      ],
+      "rows": [
+        [
+          "Limiter checks",
+          "= request rate",
+          "**1M /s**"
+        ],
+        [
+          "State per client per rule",
+          "token bucket: tokens (4–8 B) + last refill ts (8 B) + key ~40 B",
+          "~64 B"
+        ],
+        [
+          "Memory",
+          "50M clients × 2 rules × 64 B",
+          "**~6.4 GB** → small Redis cluster"
+        ],
+        [
+          "Redis ops",
+          "1M/s ÷ ~100K per shard",
+          "**~10–20 shards** (with replicas)"
+        ]
+      ],
+      "sources": [
+        "pdf:HLD-Book#p108"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "3. API / interface",
+      "id": "3-api-interface",
+      "sources": [
+        "pdf:HLD-Book#p108"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "Internal check (library or sidecar called by the gateway):",
+      "sources": [
+        "pdf:HLD-Book#p108"
+      ]
+    },
+    {
+      "type": "code",
+      "lang": "text",
+      "caption": "Limiter interface and HTTP contract",
+      "code": "allow(clientId, endpointClass) → { allowed: bool, remaining: int, resetAt: epochMs }\n\nHTTP response headers on every API response:\n  X-RateLimit-Limit: 100\n  X-RateLimit-Remaining: 37\n  X-RateLimit-Reset: 1763092860\nDenied:\n  429 Too Many Requests\n  Retry-After: 12",
+      "sources": [
+        "pdf:HLD-Book#p108"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "Rules (config service): `{ match: {plan: \"free\", endpoint: \"/search\"}, algorithm: \"token_bucket\", capacity: 100, refillPerSec: 1.67 }` .",
+      "sources": [
+        "pdf:HLD-Book#p109"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "4. Data model",
+      "id": "4-data-model",
+      "sources": [
+        "pdf:HLD-Book#p109"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Store",
+        "Key",
+        "Value",
+        "TTL"
+      ],
+      "rows": [
+        [
+          "Redis (hash)",
+          "`rl:{clientId}: {endpointClass}`",
+          "`tokens` , `ts`",
+          "≈ time to refill fully (idle clients expire)"
+        ],
+        [
+          "Rules DB (SQL) + local cache",
+          "rule id",
+          "match conditions, algorithm, parameters",
+          "reloaded every 30 s / on change"
+        ]
+      ],
+      "sources": [
+        "pdf:HLD-Book#p109"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "Hash tags `{clientId}` keep a client’s keys on one Redis Cluster slot.",
+      "sources": [
+        "pdf:HLD-Book#p109"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "5. Architecture",
+      "id": "5-architecture",
+      "sources": [
+        "pdf:HLD-Book#p110"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**Diagram** (labels as drawn): Clients · Load balancer · API gateways · (limiter · library) · Redis cluster · (buckets, · sharded by · clientId) · EVALSHA · token_bucket.lua · Rules service · cache rules · locally · Backend services · allowed · Rules DB\n\n*Each gateway calls the limiter (in-process library) which runs one atomic Lua script on the client’s Redis shard.*",
+      "sources": [
+        "pdf:HLD-Book#p110"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**Where it runs:** at the API gateway (one place, before any backend work). Services may also limit their own expensive dependencies (per-dependency limiters).",
+      "sources": [
+        "pdf:HLD-Book#p110"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "6. Request flow",
+      "id": "6-request-flow",
+      "sources": [
+        "pdf:HLD-Book#p111"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**Diagram** (labels as drawn): Client · Gateway · Redis · Backend · 1. GET /search · 2. identify client + match rule (local cache) · 3. EVALSHA(key, capacity, rate, now) · 4. allowed=1, remaining=37 · 5. forward request · 6. 200 + X-RateLimit headers\n\n*One Redis round trip per request; the script refills, checks and decrements atomically.*",
+      "sources": [
+        "pdf:HLD-Book#p111"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "7. Deep dives",
+      "id": "7-deep-dives",
+      "sources": [
+        "pdf:HLD-Book#p111"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 3,
+      "text": "7.1 Algorithm",
+      "id": "7-1-algorithm",
+      "sources": [
+        "pdf:HLD-Book#p111"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Algorithm",
+        "State",
+        "Burst behaviour",
+        "Accuracy",
+        "Verdict"
+      ],
+      "rows": [
+        [
+          "Fixed window",
+          "1 counter",
+          "Up to 2× at boundaries",
+          "Low",
+          "Too coarse"
+        ],
+        [
+          "Sliding log",
+          "All timestamps",
+          "Exact",
+          "Exact",
+          "Memory O(limit) per client — only for small limits (OTP 5/hour)"
+        ],
+        [
+          "Sliding window counter",
+          "2 counters",
+          "Smooth",
+          "~99%",
+          "Good alternative"
+        ],
+        [
+          "Token bucket",
+          "tokens + timestamp",
+          "Bursts up to capacity",
+          "Exact average",
+          "**Choice** — O(1), intuitive parameters"
+        ]
+      ],
+      "sources": [
+        "pdf:HLD-Book#p111"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "Token bucket logic (inside the Lua script):",
+      "sources": [
+        "pdf:HLD-Book#p111"
+      ]
+    },
+    {
+      "type": "code",
+      "lang": "text",
+      "caption": "token_bucket.lua (logic)",
+      "code": "tokens, ts = HMGET(key)                     -- missing → tokens = capacity, ts = now\ntokens = min(capacity, tokens + (now - ts) × rate)\nif tokens >= 1: tokens -= 1; allowed = 1 else allowed = 0\nHSET(key, tokens, now); PEXPIRE(key, ttl)\nreturn allowed, floor(tokens)",
+      "sources": [
+        "pdf:HLD-Book#p111"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 3,
+      "text": "7.2 Atomicity and correctness",
+      "id": "7-2-atomicity-and-correctness",
+      "sources": [
+        "pdf:HLD-Book#p111"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "Read-modify-write from many gateways races: two gateways both read 1 token and both allow. A **Lua script executes atomically** on the Redis shard, so refill+check+decrement can’t interleave. Use the **Redis server time** ( `TIME` ) or pass gateway time with small skew tolerance.",
+      "sources": [
+        "pdf:HLD-Book#p111"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 3,
+      "text": "7.3 Latency and cost at very high QPS",
+      "id": "7-3-latency-and-cost-at-very-high",
+      "sources": [
+        "pdf:HLD-Book#p111"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- One Redis round trip (~0.3–1 ms in-region) fits the 5 ms budget; pipelining and connection pooling help.\n- At extreme scale, **local token leasing**: each gateway takes a batch (e.g. 10% of a client’s limit) from Redis and spends it locally, returning leftovers — orders of magnitude fewer Redis calls for slight inaccuracy.\n- **Local pre-filter:** if a client is already far over its limit, deny locally for a second without asking Redis.",
+      "sources": [
+        "pdf:HLD-Book#p111"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 3,
+      "text": "7.4 When Redis fails",
+      "id": "7-4-when-redis-fails",
+      "sources": [
+        "pdf:HLD-Book#p112"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Choice",
+        "Behaviour",
+        "Use for"
+      ],
+      "rows": [
+        [
+          "Fail-open",
+          "Allow traffic; local in-memory approximate limiter per gateway",
+          "Most read APIs — availability first"
+        ],
+        [
+          "Fail-closed",
+          "Deny",
+          "Costly/abusable endpoints: OTP/SMS, password attempts, payment creation"
+        ]
+      ],
+      "sources": [
+        "pdf:HLD-Book#p112"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "Redis Cluster with replicas per shard and automatic failover; a lost replica may reset some counters — acceptable.",
+      "sources": [
+        "pdf:HLD-Book#p112"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 3,
+      "text": "7.5 Multi-region",
+      "id": "7-5-multi-region",
+      "sources": [
+        "pdf:HLD-Book#p112"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "Per-region buckets (limit ÷ regions, or full limit per region) — simplest, no cross-region latency. A truly global limit needs async replication of counts (approximate) or a home region per client.",
+      "sources": [
+        "pdf:HLD-Book#p112"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "8. Scaling and failures",
+      "id": "8-scaling-and-failures",
+      "sources": [
+        "pdf:HLD-Book#p112"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Concern",
+        "Handling"
+      ],
+      "rows": [
+        [
+          "Hot client (abusive key)",
+          "Its key lives on one shard; local pre-filter denies without Redis; block at WAF/IP level"
+        ],
+        [
+          "Rules change",
+          "Pushed via config service; gateways cache and refresh"
+        ],
+        [
+          "Clock skew",
+          "Use Redis `TIME` inside the script"
+        ],
+        [
+          "Observability",
+          "Allowed/denied rate per rule, Redis latency, fail-open events"
+        ]
+      ],
+      "sources": [
+        "pdf:HLD-Book#p112"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "9. Wrap-up — say this",
+      "id": "9-wrap-up-say-this",
+      "sources": [
+        "pdf:HLD-Book#p112"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "*“Limits are enforced at the gateway with a token bucket per client and endpoint class, stored in a sharded Redis cluster and updated by one atomic Lua script, so 100 gateways agree without races and the check costs one sub-millisecond round trip. Rules live in a config service cached locally. If Redis fails we fail open with a local limiter, except for sensitive endpoints which fail closed. At extreme scale gateways lease tokens in batches.”*",
+      "sources": [
+        "pdf:HLD-Book#p112"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Interviewer follow-ups",
+      "id": "interviewer-follow-ups",
+      "sources": [
+        "pdf:HLD-Book#p112"
+      ]
+    },
+    {
+      "type": "callout",
+      "variant": "interview",
+      "title": "Why not keep the counters in each gateway’s memory?",
+      "md": "**You:** Requests for one client are spread across 100 gateways by the load balancer, so each gateway would only see a fraction and the client could get up to 100 times its limit. Sticky routing by client would fix that but creates hotspots and breaks on rebalancing. A shared store gives one consistent view. In-memory limiting is still useful as a fallback and as a cheap pre-filter.",
+      "sources": [
+        "pdf:HLD-Book#p112"
+      ]
+    },
+    {
+      "type": "callout",
+      "variant": "interview",
+      "title": "How would you implement a sliding window instead?",
+      "md": "**You:** Sliding window counter: keep counts for the current and previous fixed windows, and estimate `current + previous × (1 − elapsed fraction of current window)` ; deny when it exceeds the limit. It’s two integers per key and smooths the boundary burst of fixed windows. For exact limits I’d use a sorted set of timestamps per key — remove entries older than the window, count, add — inside a Lua script, but only for small limits because memory grows with the limit.",
+      "sources": [
+        "pdf:HLD-Book#p112"
+      ]
+    },
+    {
+      "type": "callout",
+      "variant": "interview",
+      "title": "A customer complains they were rate-limited below their quota. How do you debug?",
+      "md": "**You:** Check which rule matched (plan, endpoint class), whether their traffic hit multiple regions with per-region buckets, whether a Redis failover reset or duplicated state, and gateway-side local leasing inaccuracies. Per-rule metrics with client id sampling, and logging the remaining-token value on denials, make this quick to answer.",
+      "sources": [
+        "pdf:HLD-Book#p113"
+      ]
+    },
+    {
+      "type": "callout",
+      "variant": "tip",
+      "title": "How to recall this design",
+      "md": "**“Identify → match rule → one atomic Lua bucket in Redis → pass or 429; Redis down → open, except OTP.”**",
+      "sources": [
+        "pdf:HLD-Book#p113"
+      ]
+    }
+  ],
+  "questions": [],
+  "revise": {
+    "mustKnow": [
+      "Requirements: server-side limits per API key or user (IP if anonymous), per plan and endpoint (free 100/min on /search); hard limit, small inaccuracy OK; under 5 ms p99; limiter outage must not kill the API.",
+      "Scale: 1M requests/s across 100 gateway instances and 50M clients; per-client state ~64 B, so 50M x 2 rules x 64 B = ~6.4 GB; at ~100K ops per shard that is ~10-20 Redis shards.",
+      "Run it at the API gateway as an in-process library, before any backend work; services may also limit their own expensive dependencies.",
+      "Pick token bucket (tokens + timestamp, O(1), bursts up to capacity); fixed window allows 2x boundary bursts; sliding log is exact but O(limit) memory; sliding window counter (2 counters, ~99%) is the alternative.",
+      "Token bucket logic: tokens = min(capacity, tokens + (now - ts) x rate); if tokens >= 1 decrement and allow; write back tokens+now with PEXPIRE.",
+      "Atomicity: many gateways doing read-modify-write race (both see 1 token, both allow), so run refill+check+decrement as one Lua script (EVALSHA) on the client's Redis shard; use Redis TIME to avoid clock skew.",
+      "Key rl:{clientId}:{endpointClass} with hash tags to keep a client on one Redis Cluster slot; TTL ~ time to refill fully; rules in SQL with a local cache refreshed every 30 s.",
+      "Per-gateway in-memory counters fail because the LB spreads a client over 100 gateways (up to 100x its limit); keep them only as fallback and pre-filter.",
+      "Contract: allow(clientId, endpointClass) returns allowed/remaining/resetAt; send X-RateLimit-Limit/Remaining/Reset headers, deny with 429 + Retry-After.",
+      "Latency at extreme QPS: one Redis round trip (~0.3-1 ms), pipelining and pooling, local token leasing (batch ~10% of a client's limit), and a local pre-filter that denies for a second when far over limit.",
+      "Redis failure: fail-open with a local approximate limiter for most read APIs; fail-closed for OTP/SMS, password attempts, payment creation; replicas with failover, lost counters acceptable.",
+      "Multi-region: per-region buckets (limit divided or full per region) is simplest; truly global needs async count replication (approximate) or a home region per client."
+    ],
+    "traps": [
+      "Counting in each gateway's memory so a client gets up to 100x the limit.",
+      "Non-atomic read-modify-write across gateways.",
+      "Fixed window letting 2x bursts at the boundary.",
+      "Failing closed on everything (outage takes API down) or open on OTP/payment endpoints.",
+      "Trusting gateway clocks instead of Redis TIME."
+    ],
+    "compare": [
+      {
+        "title": "Algorithms",
+        "headers": [
+          "Algorithm",
+          "State",
+          "Accuracy",
+          "Verdict"
+        ],
+        "rows": [
+          [
+            "Fixed window",
+            "1 counter",
+            "Low, 2x burst",
+            "Too coarse"
+          ],
+          [
+            "Sliding log",
+            "All timestamps",
+            "Exact",
+            "Only small limits"
+          ],
+          [
+            "Sliding window counter",
+            "2 counters",
+            "~99%",
+            "Good alt"
+          ],
+          [
+            "Token bucket",
+            "tokens + ts",
+            "Exact avg",
+            "Choice"
+          ]
+        ]
+      },
+      {
+        "title": "Redis failure",
+        "headers": [
+          "Mode",
+          "Use for"
+        ],
+        "rows": [
+          [
+            "Fail-open + local limiter",
+            "Most read APIs"
+          ],
+          [
+            "Fail-closed",
+            "OTP/SMS, passwords, payments"
+          ]
+        ]
+      }
+    ],
+    "complexity": [
+      {
+        "op": "Checks",
+        "value": "1M/s",
+        "note": "100 gateways, 50M clients"
+      },
+      {
+        "op": "Memory",
+        "value": "~6.4 GB",
+        "note": "50M x 2 rules x 64 B"
+      },
+      {
+        "op": "Redis shards",
+        "value": "~10-20",
+        "note": "~100K ops/s per shard"
+      },
+      {
+        "op": "Latency",
+        "value": "< 5 ms p99",
+        "note": "one ~0.3-1 ms Redis round trip"
+      }
+    ],
+    "topQuestions": [
+      {
+        "q": "Why not gateway-local counters?",
+        "a": "LB spreads a client over 100 gateways so each sees a fraction; sticky routing creates hotspots; use a shared store."
+      },
+      {
+        "q": "Implement a sliding window?",
+        "a": "Two counters: current + previous x (1 - elapsed fraction); or a sorted set of timestamps in Lua for small exact limits."
+      },
+      {
+        "q": "Customer limited below quota - debug?",
+        "a": "Check matched rule, per-region buckets, Redis failover resets, local leasing inaccuracy; log remaining tokens on denials."
+      },
+      {
+        "q": "Redis fails?",
+        "a": "Fail open with local limiter, except sensitive endpoints which fail closed."
+      },
+      {
+        "q": "Very high QPS?",
+        "a": "Local token leasing in batches plus local pre-filter for abusers."
+      }
+    ],
+    "memoryCue": "Identify -> match rule -> one atomic Lua bucket in Redis -> pass or 429; Redis down -> open, except OTP.",
+    "sheet": [
+      "Token bucket per client+endpoint in sharded Redis; one atomic Lua script (refill, check, decrement).",
+      "1M rps, ~6.4 GB, ~10-20 shards, < 5 ms p99.",
+      "429 + Retry-After + X-RateLimit-* headers.",
+      "Fail-open by default, fail-closed for OTP/payments; per-region buckets."
+    ]
+  },
+  "subgroup": "Full System Designs"
+}

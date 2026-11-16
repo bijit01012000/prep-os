@@ -1,0 +1,39 @@
+{
+"mustKnow":[
+"Requirements: one-off and recurring (cron) jobs, pause/cancel, retries with backoff, run history; 10M scheduled jobs, 100K executions/min peak, start within ~5 s of due, at-least-once and effectively once, no single point of failure.",
+"Numbers: 100K/min is ~1.7K/s; midnight spike ~1M jobs (20% of daily at 00:00); job rows ~10 GB; run history 100M runs/day x 300 B = 30 GB/day with TTL/archival.",
+"Jobs table indexed by (partition, next_run_at) WHERE status='ACTIVE'; runs table has run_id = job_id + scheduled_for (unique), status QUEUED/RUNNING/SUCCEEDED/FAILED, lease_owner, lease_expires_at; sharded SQL by partition.",
+"Scheduler instances own partitions via etcd leases/consistent hashing; each second they scan: SELECT due jobs (next_run_at <= now+5s) ... LIMIT 500 FOR UPDATE SKIP LOCKED.",
+"In one transaction: insert the run (unique run_id prevents duplicates), compute and set the job's NEXT next_run_at from cron, commit, then enqueue the run message.",
+"The unique run_id (job + scheduled time) is the final guard against duplicate runs even after failover or clock confusion.",
+"Workers take a run via conditional update QUEUED -> RUNNING with lease_owner and lease_expires_at, heartbeat to extend, call the target with runId as idempotency key.",
+"Exactly-once is impossible end to end (crash after side effect, before recording), so provide at-least-once with leases plus idempotent targets keyed by runId.",
+"Failure handling: retry with exponential backoff via delayed re-enqueue up to max then FAILED + alert/DLQ; a lease reaper requeues RUNNING runs whose lease expired.",
+"Scale: ~1,024 partitions across scheduler instances; jitter flexible jobs ('around 2 am'); a pre-fetch window (now+5 s) and execution queue absorb bursts; autoscale workers on queue depth with priority queues.",
+"For sub-second precision, hold claimed upcoming jobs in an in-memory timing wheel / delay queue.",
+"DB holds the future, queue carries the present (Kafka lacks per-message delay and cannot edit/cancel millions of future items); store cron with IANA timezone, compute next_run_at in that zone, store UTC."
+],
+"traps":[
+"Claiming exactly-once execution.",
+"Multiple schedulers creating the same occurrence (no unique run id).",
+"Using Kafka delayed messages as the schedule store.",
+"Everyone scheduled at exactly 00:00 with no jitter.",
+"Ignoring DST when computing next_run_at."
+],
+"compare":[{"title":"Failures","headers":["Failure","Outcome"],"rows":[["Scheduler dies","etcd lease expires, another takes partitions; unique run ids prevent duplicates"],["Worker dies","Lease expires, run requeued, target dedupes by runId"],["DB failover","Brief pause; jobs late, not lost"]]}],
+"complexity":[{"op":"Execution rate","value":"100K/min (~1.7K/s)","note":"10M scheduled jobs"},{"op":"Midnight burst","value":"~1M jobs","note":"20% of daily at 00:00"},{"op":"Run history","value":"~30 GB/day","note":"100M runs x 300 B"},{"op":"Partitions","value":"~1,024","note":"spread over schedulers"}],
+"topQuestions":[
+{"q":"Time zones and DST for cron?","a":"Store cron with IANA zone, compute next_run_at in it, store UTC; run id includes scheduled UTC time so no accidental duplicate."},
+{"q":"Why not Kafka delayed messages for everything?","a":"No native per-message delay and poor for millions of far-future, cancellable items; DB holds the future, queue the present."},
+{"q":"How avoid duplicate claims?","a":"Partition ownership via etcd, SKIP LOCKED scan, unique run_id as final guard."},
+{"q":"Worker dies mid-run?","a":"Lease expires, reaper requeues, target dedupes by runId."},
+{"q":"Midnight spike?","a":"Jitter, pre-fetch window, queue buffering, autoscaled workers, priority queues."}
+],
+"memoryCue":"Jobs by next_run_at -> partition owners claim with SKIP LOCKED -> unique run id -> advance next_run_at -> queue -> worker lease + heartbeat -> retry/backoff -> reaper -> idempotent target.",
+"sheet":[
+"Index (partition, next_run_at); claim with FOR UPDATE SKIP LOCKED; advance next_run_at in same txn.",
+"run_id = job_id + scheduled_for (unique) = no duplicate occurrences.",
+"At-least-once + leases + heartbeats + idempotent target (runId).",
+"Jitter + queue + autoscaling for the midnight spike."
+]
+}

@@ -1,0 +1,218 @@
+CHAPTER 29       P1                                                                                            P R OBL E M S · 3 5 M IN
+
+
+
+Logging Framework
+  Signature moves: level filtering, multiple appenders each with their own threshold (chain/observer), formatter
+  strategy, a logger registry, and async appending.
+
+
+1. Clarify
+Ask                                         Assume
+
+Levels?                                     DEBUG < INFO < WARN < ERROR
+
+Destinations?                               Console, file, in-memory; several at once
+
+Format?                                     Configurable ( [LEVEL] logger - message )
+
+Loggers?                                    Named, obtained from a registry; same name → same logger
+
+Thread safety / performance?                Must be thread-safe; async in follow-up
+
+
+
+2. Entities and patterns
+Class                     Responsibility                                         Pattern
+
+Level                     Ordered severities                                     enum
+
+LogRecord                 Level, logger, message, time                           record
+
+Appender                  Write a record somewhere, own threshold                Strategy; appenders list ≈ Observer
+
+Formatter                 Record → string                                        Strategy
+
+Logger                    Level check, fan out to appenders                      —
+
+LoggerRegistry            One logger per name                                    Singleton-ish registry / Flyweight
+
+
+
+3. Code
+  Logging.java    lld.problems.logging
+
+
+  import java.time.Instant;
+  import java.util.ArrayList;
+  import java.util.List;
+  import java.util.Map;
+  import java.util.concurrent.ConcurrentHashMap;
+  import java.util.concurrent.CopyOnWriteArrayList;
+
+  enum Level { DEBUG, INFO, WARN, ERROR }
+
+  record LogRecord(Level level, String logger, String message, Instant time) {}
+
+  interface Formatter {
+      String format(LogRecord record);
+  }
+
+  abstract class Appender {
+      private final Level threshold;
+      protected final Formatter formatter;
+
+      protected Appender(Level threshold, Formatter formatter) { this.threshold = threshold; this.formatter = fo
+  rmatter; }
+     final void append(LogRecord record) {                               // template: filter, then write
+         if (record.level().compareTo(threshold) >= 0) write(formatter.format(record));
+     }
+
+     protected abstract void write(String line);
+ }
+
+ class ConsoleAppender extends Appender {
+     ConsoleAppender(Level threshold, Formatter formatter) { super(threshold, formatter); }
+     protected void write(String line) { System.out.println(line); }
+ }
+
+ class MemoryAppender extends Appender {
+     private final List<String> lines = new ArrayList<>();
+     MemoryAppender(Level threshold, Formatter formatter) { super(threshold, formatter); }
+     protected synchronized void write(String line) { lines.add(line); }
+     synchronized List<String> lines() { return List.copyOf(lines); }
+ }
+
+ class Logger {
+     private final String name;
+     private volatile Level level;
+     private final List<Appender> appenders = new CopyOnWriteArrayList<>();
+
+     Logger(String name, Level level) { this.name = name; this.level = level; }
+
+     void addAppender(Appender appender) { appenders.add(appender); }
+     void setLevel(Level level) { this.level = level; }
+
+     void debug(String msg) { log(Level.DEBUG, msg); }
+     void info(String msg) { log(Level.INFO, msg); }
+     void warn(String msg) { log(Level.WARN, msg); }
+     void error(String msg) { log(Level.ERROR, msg); }
+
+     void log(Level messageLevel, String message) {
+         if (messageLevel.compareTo(level) < 0) return;                   // cheap early exit
+         LogRecord record = new LogRecord(messageLevel, name, message, Instant.now());
+         for (Appender appender : appenders) appender.append(record);
+     }
+ }
+
+ final class LoggerRegistry {
+     private static final Map<String, Logger> LOGGERS = new ConcurrentHashMap<>();
+     private LoggerRegistry() {}
+
+     static Logger get(String name) { return LOGGERS.computeIfAbsent(name, n -> new Logger(n, Level.INFO)); }
+ }
+
+ class LoggingDemo {
+     public static void main(String[] args) {
+         Formatter simple = r -> "[" + r.level() + "] " + r.logger() + " - " + r.message();
+         Logger log = LoggerRegistry.get("payments");
+         log.addAppender(new ConsoleAppender(Level.INFO, simple));
+         log.debug("not shown: logger level is INFO");
+         log.info("payment P-1 created");
+         log.error("gateway timeout for P-1");
+     }
+ }
+
+
+
+ OUTPUT   lld.problems.logging.LoggingDemo
+
+
+ [INFO] payments - payment P-1 created
+ [ERROR] payments - gateway timeout for P-1
+
+
+
+
+4. Tests
+ LoggerTest.java             lld.problems.logging                                                                                  J UNIT 5
+
+
+ import static org.junit.jupiter.api.Assertions.*;
+
+ import java.util.List;
+ import org.junit.jupiter.api.Test;
+
+ class LoggerTest {
+     private final Formatter fmt = r -> r.level() + ":" + r.message();
+
+          @Test
+          void loggerAndAppenderThresholdsBothApply() {
+              Logger log = new Logger("orders", Level.DEBUG);
+              MemoryAppender all = new MemoryAppender(Level.DEBUG, fmt);
+              MemoryAppender errorsOnly = new MemoryAppender(Level.ERROR, fmt);
+              log.addAppender(all);
+              log.addAppender(errorsOnly);
+              log.debug("d");
+              log.warn("w");
+              log.error("e");
+              assertEquals(List.of("DEBUG:d", "WARN:w", "ERROR:e"), all.lines());
+              assertEquals(List.of("ERROR:e"), errorsOnly.lines());
+          }
+
+          @Test
+          void registryReturnsSameLoggerPerName() {
+              assertSame(LoggerRegistry.get("x"), LoggerRegistry.get("x"));
+          }
+ }
+
+
+
+
+5. Follow-ups
+
+  Q29.1     Logging slows down request threads. Make it async.
+     P1   · A DVA N CE D
+
+
+  W H AT ' S G O I N G O N   They want you to move slow I/O off the hot path with a queue and a background thread.
+
+  MODEL ANSWER
+
+  An AsyncAppender decorator: append puts the record on a bounded BlockingQueue and returns; one
+  background thread drains it into the real appender. On a full queue choose a policy — block, drop DEBUG/INFO
+  first, or drop and count. Flush the queue on shutdown via a shutdown hook.
+
+  T R I C K TO R E M E M B E R   AsyncAppender = queue + one writer thread. Decide what to drop when full.
+
+
+
+  Q29.2     Which patterns are in a logging framework?
+     P1   · IN TE R M E DIATE
+
+
+  W H AT ' S G O I N G O N   A pattern-spotting question: can you name several patterns in one familiar system?
+
+  MODEL ANSWER
+
+  Strategy for formatters and appenders; Template Method in Appender.append (filter → format → write);
+  Observer-like fan-out to multiple appenders; Chain of Responsibility if loggers are hierarchical ( a.b.c passes
+  records to parent a.b and a ); a registry (Singleton/Flyweight) so getLogger("x") returns the same instance;
+  Decorator for async or buffered appenders; Facade if you expose SLF4J-style API over implementations.
+
+  T R I C K TO R E M E M B E R   Strategy (appender, formatter) · Template (append) · Chain (hierarchy) · Registry (getLogger) ·
+  Decorator (async).
+Q29.3     Support hierarchical loggers (“com.app.db” inherits level and appenders from “com.app”).
+ P2    · A DVA N CE D
+
+
+W H AT ' S G O I N G O N   Inheritance of settings along dotted names is Chain of Responsibility.
+
+MODEL ANSWER
+
+Each logger keeps a parent reference derived from its dotted name; an unset level resolves by walking up to the
+nearest ancestor with a level, and records propagate to parent appenders unless additivity is false. That’s
+Chain of Responsibility over the name hierarchy.
+
+T R I C K TO R E M E M B E R   Walk up the dots: com.app.db → com.app → com → root.
+

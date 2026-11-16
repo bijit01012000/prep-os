@@ -1,0 +1,299 @@
+CHAPTER 18      P1                                                                                                     P R OBL E M S · 40 M IN
+
+
+
+ATM
+  Signature moves: session states (enum is enough here — say why), a cash dispenser chain that plans before it
+  commits, and the bank behind an interface.
+
+
+1. Clarify
+Ask                          Assume
+
+Operations?                  Insert card, enter PIN, balance, withdraw, eject
+
+PIN attempts?                3 wrong → card retained
+
+Notes?                       ₹2000, ₹500, ₹200, ₹100 with finite counts
+
+Bank?                        Remote service behind an interface (adapter in production)
+
+Partial dispense?            Never: either the exact amount or nothing
+
+
+
+2. Entities and patterns
+Class                Responsibility                                                       Pattern
+
+AtmState             IDLE, CARD_INSERTED, AUTHENTICATED                                   enum state (3 states, simple guards)
+
+BankService          authenticate, balance, debit                                         interface (Adapter to real bank)
+
+NoteSlot             One denomination, links to the next                                  Chain of Responsibility
+
+CashDispenser        Plans across the chain, commits only if exact                        —
+
+Atm                  Session flow                                                         Facade
+
+
+
+
+                                                    Atm
+
+                                           - state: AtmState
+
+                                           + insertCard(card)
+                                           + enterPin(pin)
+                                           + withdraw(amount)
+
+
+
+
+                                  «interface»
+                              BankService                          CashDispenser
+
+
+
+                                                                                 head
+
+
+
+                                                                         NoteSlot
+                                                                                                          next
+                                                                    - denomination: int
+                                                                    - count: int
+
+
+                                      The dispenser is a chain of note slots; the bank is an interface.
+3. Code
+ Atm.java   lld.problems.atm
+
+
+ import java.util.LinkedHashMap;
+ import java.util.Map;
+
+ interface BankService {
+     boolean authenticate(String card, String pin);
+     long balance(String card);
+     void debit(String card, long amount);
+ }
+
+ class NoteSlot {
+     final int denomination;
+     private int count;
+     private final NoteSlot next;
+
+     NoteSlot(int denomination, int count, NoteSlot next) {
+         this.denomination = denomination;
+         this.count = count;
+         this.next = next;
+     }
+
+     boolean plan(long amount, Map<Integer, Integer> plan) {        // take what I can, pass the rest on
+         int use = (int) Math.min(amount / denomination, count);
+         if (use > 0) plan.put(denomination, use);
+         long rest = amount - (long) use * denomination;
+         if (rest == 0) return true;
+         return next != null && next.plan(rest, plan);
+     }
+
+     void commit(Map<Integer, Integer> plan) {
+         count -= plan.getOrDefault(denomination, 0);
+         if (next != null) next.commit(plan);
+     }
+ }
+
+ class CashDispenser {
+     private final NoteSlot head;
+
+     CashDispenser(NoteSlot head) { this.head = head; }
+
+     synchronized Map<Integer, Integer> dispense(long amount) {
+         Map<Integer, Integer> plan = new LinkedHashMap<>();
+         if (amount <= 0 || amount % 100 != 0 || !head.plan(amount, plan)) {
+             throw new IllegalStateException("cannot dispense " + amount);
+         }
+         head.commit(plan);                                          // commit only a complete plan
+         return plan;
+     }
+ }
+
+ enum AtmState { IDLE, CARD_INSERTED, AUTHENTICATED }
+
+ class Atm {
+     private static final int MAX_ATTEMPTS = 3;
+     private final BankService bank;
+     private final CashDispenser dispenser;
+     private AtmState state = AtmState.IDLE;
+     private String card;
+     private int failedAttempts;
+
+     Atm(BankService bank, CashDispenser dispenser) {
+         this.bank = bank;
+         this.dispenser = dispenser;
+     }
+
+     synchronized void insertCard(String card) {
+         require(AtmState.IDLE);
+         this.card = card;
+         failedAttempts = 0;
+         state = AtmState.CARD_INSERTED;
+     }
+
+     synchronized boolean enterPin(String pin) {
+         require(AtmState.CARD_INSERTED);
+         if (bank.authenticate(card, pin)) {
+             state = AtmState.AUTHENTICATED;
+             return true;
+         }
+         if (++failedAttempts >= MAX_ATTEMPTS) {
+             reset();
+             throw new IllegalStateException("card retained after " + MAX_ATTEMPTS + " wrong PINs");
+         }
+         return false;
+     }
+
+     synchronized long balance() {
+         require(AtmState.AUTHENTICATED);
+         return bank.balance(card);
+     }
+
+     synchronized Map<Integer, Integer> withdraw(long amount) {
+         require(AtmState.AUTHENTICATED);
+         if (bank.balance(card) < amount) throw new IllegalStateException("insufficient funds");
+         Map<Integer, Integer> notes = dispenser.dispense(amount);   // fails before the debit if no notes
+         bank.debit(card, amount);
+         return notes;
+     }
+
+     synchronized void eject() { reset(); }
+     synchronized AtmState state() { return state; }
+
+     private void reset() {
+         card = null;
+         state = AtmState.IDLE;
+     }
+
+     private void require(AtmState expected) {
+         if (state != expected) throw new IllegalStateException("not allowed in state " + state);
+     }
+ }
+
+
+
+
+4. Tests
+ AtmTest.java   lld.problems.atm                                                                             J UNIT 5
+
+
+ import static org.junit.jupiter.api.Assertions.*;
+
+ import java.util.HashMap;
+ import java.util.Map;
+ import org.junit.jupiter.api.BeforeEach;
+ import org.junit.jupiter.api.Test;
+
+ class AtmTest {
+     static class FakeBank implements BankService {
+         final Map<String, Long> balances = new HashMap<>(Map.of("CARD-1", 10_000L));
+         public boolean authenticate(String card, String pin) { return "1234".equals(pin); }
+         public long balance(String card) { return balances.get(card); }
+         public void debit(String card, long amount) { balances.merge(card, -amount, Long::sum); }
+     }
+
+     private FakeBank bank;
+     private Atm atm;
+          @BeforeEach
+          void setUp() {
+              bank = new FakeBank();
+              NoteSlot chain = new NoteSlot(2000, 2, new NoteSlot(500, 2, new NoteSlot(100, 5, null)));
+              atm = new Atm(bank, new CashDispenser(chain));
+              atm.insertCard("CARD-1");
+          }
+
+          @Test
+          void withdrawsUsingLargestNotesFirst() {
+              assertTrue(atm.enterPin("1234"));
+              assertEquals(Map.of(2000, 2, 500, 1, 100, 2), atm.withdraw(4_700));
+              assertEquals(5_300L, bank.balance("CARD-1"));
+          }
+
+          @Test
+          void impossibleAmountDispensesNothingAndDebitsNothing() {
+              atm.enterPin("1234");
+              assertThrows(IllegalStateException.class, () -> atm.withdraw(150));
+              assertEquals(10_000L, bank.balance("CARD-1"));
+          }
+
+          @Test
+          void threeWrongPinsRetainTheCard() {
+              assertFalse(atm.enterPin("0000"));
+              assertFalse(atm.enterPin("1111"));
+              assertThrows(IllegalStateException.class, () -> atm.enterPin("2222"));
+              assertEquals(AtmState.IDLE, atm.state());
+          }
+
+          @Test
+          void cannotWithdrawBeforeAuthenticating() {
+              assertThrows(IllegalStateException.class, () -> atm.withdraw(500));
+          }
+ }
+
+
+
+
+5. Edge cases
+ • Dispense fails → no debit. Debit fails after dispense → in production, record the dispensed notes and reverse
+     (or debit first with a hold, then dispense, then confirm). Say which order you chose and why.
+ • Greedy can fail where a solution exists (₹600 with only ₹500 and ₹200 notes: greedy takes 500, stuck; 3×200
+     works). Fix: backtracking or DP over counts.
+ • Session timeout → eject card (scheduled task resets the state).
+
+
+6. Follow-ups
+
+  Q18.1    Why enum states here, but State classes in the vending machine?
+     P1   · IN TE R M E DIATE
+
+
+  W H AT ' S G O I N G O N   A judgement question: do you pick the simplest tool that works, or always the heaviest pattern?
+
+  MODEL ANSWER
+
+  The ATM has three states with simple “only allowed in state X” guards, so an enum plus one require() keeps it
+  short and readable. If states gained real behaviour (maintenance mode, deposit flows, different menus per state),
+  I’d move to State classes. Choosing the lighter tool when it suffices is the point.
+
+  T R I C K TO R E M E M B E R   Few states + simple guards → enum. Rich behaviour per state → State classes.
+Q18.2    How does the cash dispenser use Chain of Responsibility, and what is its weakness?
+ P1    · A DVA N CE D
+
+
+W H AT ' S G O I N G O N   They want the chain mechanics and an honest limitation of greedy dispensing.
+
+MODEL ANSWER
+
+Each NoteSlot takes as many of its notes as it can and passes the remainder to the next smaller denomination;
+the dispenser commits only if the chain covers the exact amount. Weakness: greedy is not always optimal with
+limited note counts — ₹600 with ₹500 and ₹200 notes fails greedily but 3×₹200 works. Fix with backtracking or
+DP over available counts.
+
+T R I C K TO R E M E M B E R   Biggest note first, pass the rest down. Greedy can fail: ₹600 with ₹500 + ₹200 notes.
+
+
+
+Q18.3    How do you keep the bank balance and the cash consistent if the machine crashes mid-withdrawal?
+ P1    · A DVA N CE D
+
+
+W H AT ' S G O I N G O N   A failure-handling question: what happens if the machine dies between dispensing cash and debiting
+the account?
+
+MODEL ANSWER
+
+Two-phase: place a hold (pending debit) at the bank, dispense, then confirm the debit; if dispensing fails or the
+machine restarts with an unconfirmed hold, release it. Every step is logged with a transaction id so reconciliation
+can replay or reverse it, and the bank call is idempotent by that id.
+
+T R I C K TO R E M E M B E R   Hold → dispense → confirm, with a transaction id so every step can be replayed or reversed.
+

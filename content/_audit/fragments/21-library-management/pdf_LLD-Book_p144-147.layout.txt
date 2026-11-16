@@ -1,0 +1,278 @@
+CHAPTER 21      P1                                                                                               P R OBL E M S · 40 M IN
+
+
+
+Library Management
+  Signature moves: Book vs BookCopy, Loan as its own entity, borrowing limits, a fine strategy, and a reservation
+  queue that notifies when a copy returns.
+
+
+1. Clarify
+Ask                          Assume
+
+Titles vs physical copies?   One title, many copies with barcodes
+
+Limits?                      Max 3 active loans per member, 14-day loans
+
+Fines?                       Per overdue day; rule must be swappable
+
+Reservations?                Queue per title; when a copy returns, it is held for the first waiting member, who is notified
+
+Search?                      By title/author — mention, trivial Map / stream filter
+
+
+
+2. Entities and patterns
+Class                                                 Responsibility                                            Pattern
+
+Book (isbn, title) / BookCopy (barcode, status)       Title vs physical item                                    composition
+
+Member                                                Identity + active loan count                              entity
+
+Loan                                                  Member × copy × dates; the relationship has data          entity
+
+FinePolicy                                            Fine for a late return                                    Strategy
+
+ReservationListener                                   Notified when a held copy is ready                        Observer
+
+Library                                               Checkout, return, reserve                                 Service / Facade
+
+
+
+
+                                                   Library
+
+                               + checkout(memberId, barcode, today): Loan
+                               + giveBack(barcode, today): long
+                               + reserve(memberId, isbn)
+
+
+
+
+                                           0..*
+
+                                      Loan
+                                                                 «interface»
+                                                               FinePolicy                      Book
+                                - due: LocalDate
+
+
+
+
+                                                                       1             1..*
+                                       1
+                                                                               BookCopy
+                                   Member
+                                                                           - status: CopyStatus
+
+
+                                        Loan links a member to a copy and carries the dates.
+3. Code
+ Library.java   lld.problems.library
+
+
+ import java.time.LocalDate;
+ import java.time.temporal.ChronoUnit;
+ import java.util.ArrayDeque;
+ import java.util.ArrayList;
+ import java.util.Deque;
+ import java.util.HashMap;
+ import java.util.List;
+ import java.util.Map;
+
+ enum CopyStatus { AVAILABLE, ON_LOAN, ON_HOLD }
+
+ record Book(String isbn, String title) {}
+
+ class BookCopy {
+     final String barcode;
+     final Book book;
+     CopyStatus status = CopyStatus.AVAILABLE;
+     String heldFor;                                             // member id when ON_HOLD
+
+     BookCopy(String barcode, Book book) { this.barcode = barcode; this.book = book; }
+ }
+
+ class Member {
+     final String id;
+     int activeLoans;
+
+     Member(String id) { this.id = id; }
+ }
+
+ record Loan(Member member, BookCopy copy, LocalDate due) {}
+
+ interface FinePolicy {
+     long finePaise(long daysLate);
+ }
+
+ interface ReservationListener {
+     void copyReady(String memberId, BookCopy copy);
+ }
+
+ class Library {
+     static final int MAX_LOANS = 3;
+     static final int LOAN_DAYS = 14;
+
+     private final Map<String, Member> members = new HashMap<>();
+     private final Map<String, BookCopy> copies = new HashMap<>();
+     private final Map<String, Loan> loansByBarcode = new HashMap<>();
+     private final Map<String, Deque<String>> waitlist = new HashMap<>();   // isbn -> member ids
+     private final List<ReservationListener> listeners = new ArrayList<>();
+     private final FinePolicy finePolicy;
+
+     Library(FinePolicy finePolicy) { this.finePolicy = finePolicy; }
+
+     void addMember(String id) { members.put(id, new Member(id)); }
+     void addCopy(String barcode, Book book) { copies.put(barcode, new BookCopy(barcode, book)); }
+     void subscribe(ReservationListener listener) { listeners.add(listener); }
+
+     synchronized Loan checkout(String memberId, String barcode, LocalDate today) {
+         Member member = find(members, memberId);
+         BookCopy copy = find(copies, barcode);
+         if (member.activeLoans >= MAX_LOANS) throw new IllegalStateException("loan limit reached");
+         boolean heldForMe = copy.status == CopyStatus.ON_HOLD && memberId.equals(copy.heldFor);
+         if (copy.status != CopyStatus.AVAILABLE && !heldForMe) throw new IllegalStateException("copy not
+ available");
+
+         copy.status = CopyStatus.ON_LOAN;
+         copy.heldFor = null;
+         member.activeLoans++;
+         Loan loan = new Loan(member, copy, today.plusDays(LOAN_DAYS));
+         loansByBarcode.put(barcode, loan);
+         return loan;
+     }
+
+     synchronized long giveBack(String barcode, LocalDate today) {          // returns the fine
+         Loan loan = loansByBarcode.remove(barcode);
+         if (loan == null) throw new IllegalArgumentException("copy " + barcode + " is not on loan");
+         loan.member().activeLoans--;
+         long daysLate = Math.max(0, ChronoUnit.DAYS.between(loan.due(), today));
+
+         BookCopy copy = loan.copy();
+         Deque<String> queue = waitlist.getOrDefault(copy.book.isbn(), new ArrayDeque<>());
+         if (queue.isEmpty()) {
+             copy.status = CopyStatus.AVAILABLE;
+         } else {
+             copy.status = CopyStatus.ON_HOLD;
+             copy.heldFor = queue.poll();
+             listeners.forEach(l -> l.copyReady(copy.heldFor, copy));
+         }
+         return finePolicy.finePaise(daysLate);
+     }
+
+     synchronized void reserve(String memberId, String isbn) {
+         find(members, memberId);
+         waitlist.computeIfAbsent(isbn, k -> new ArrayDeque<>()).add(memberId);
+     }
+
+     private static <T> T find(Map<String, T> map, String id) {
+         T value = map.get(id);
+         if (value == null) throw new IllegalArgumentException("unknown id " + id);
+         return value;
+     }
+ }
+
+
+
+
+4. Tests
+ LibraryTest.java   lld.problems.library                                                                J UNIT 5
+
+
+ import static org.junit.jupiter.api.Assertions.*;
+
+ import java.time.LocalDate;
+ import java.util.ArrayList;
+ import java.util.List;
+ import org.junit.jupiter.api.BeforeEach;
+ import org.junit.jupiter.api.Test;
+
+ class LibraryTest {
+     private static final LocalDate DAY_1 = LocalDate.of(2026, 11, 1);
+     private Library library;
+     private final List<String> notified = new ArrayList<>();
+
+     @BeforeEach
+     void setUp() {
+         library = new Library(daysLate -> daysLate * 10_00);        // Rs 10 per day
+         library.subscribe((member, copy) -> notified.add(member + ":" + copy.barcode));
+         library.addMember("asha");
+         library.addMember("ravi");
+         library.addCopy("C1", new Book("978-1", "Clean Code"));
+     }
+
+     @Test
+     void lateReturnIsFined() {
+         library.checkout("asha", "C1", DAY_1);
+         assertEquals(3 * 10_00, library.giveBack("C1", DAY_1.plusDays(17)));
+          }
+
+          @Test
+          void returnedCopyIsHeldForFirstReserverAndOthersAreBlocked() {
+              library.checkout("asha", "C1", DAY_1);
+              library.reserve("ravi", "978-1");
+              library.giveBack("C1", DAY_1.plusDays(5));
+              assertEquals(List.of("ravi:C1"), notified);
+              assertThrows(IllegalStateException.class, () -> library.checkout("asha", "C1", DAY_1.plusDays(5)));
+              assertNotNull(library.checkout("ravi", "C1", DAY_1.plusDays(6)));
+          }
+
+          @Test
+          void loanLimitIsEnforced() {
+              for (int i = 2; i <= 5; i++) library.addCopy("C" + i, new Book("978-" + i, "Book " + i));
+              for (int i = 2; i <= 4; i++) library.checkout("asha", "C" + i, DAY_1);
+              assertThrows(IllegalStateException.class, () -> library.checkout("asha", "C5", DAY_1));
+          }
+ }
+
+
+
+
+5. Follow-ups
+
+  Q21.1       Why are Book and BookCopy separate classes, and why is Loan an entity?
+     P1   · IN TE R M E DIATE
+
+
+  W H AT ' S G O I N G O N   A modelling question: do you separate shared data from per-item data, and give relationships with data
+  their own class?
+
+  MODEL ANSWER
+
+  A title’s data (ISBN, author) is shared by all copies, while status, location and history belong to each physical copy
+  — merging them duplicates title data or loses per-copy state. Loan exists because the member–copy relationship
+  has its own data (due date, return date, fine); when a relationship has state, it deserves a class.
+
+  T R I C K TO R E M E M B E R   Title vs physical copy. When a relationship has data (dates), it becomes a class (Loan).
+
+
+
+  Q21.2       Different fines for students and staff, and a cap per book?
+     P1   · A DVA N CE D
+
+
+  W H AT ' S G O I N G O N   Another extension test: varying rules → Strategy; a limit on any rule → Decorator.
+
+  MODEL ANSWER
+
+     FinePolicy strategy chosen per member type ( Map<MemberType, FinePolicy> ), and a CappedFine decorator
+  wrapping any policy with min(inner, cap) . Library code is unchanged.
+
+  T R I C K TO R E M E M B E R   Rule per member type = Strategy; cap = Decorator.
+
+
+
+  Q21.3       Holds should expire if the member does not collect in 3 days.
+     P1   · A DVA N CE D
+
+
+  W H AT ' S G O I N G O N   Time-based rules: they want to see an injected clock and a way to move to the next person.
+
+  MODEL ANSWER
+
+  Store heldUntil on the copy. A scheduled job (or a check on access) finds expired holds and passes the copy to
+  the next member in the waitlist, or makes it available. With an injected clock this is testable.
+
+  T R I C K TO R E M E M B E R   Store heldUntil ; a scheduled check passes the copy on. Inject the clock to test it.
+

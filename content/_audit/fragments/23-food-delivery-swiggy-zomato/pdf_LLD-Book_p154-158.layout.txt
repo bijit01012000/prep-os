@@ -1,0 +1,292 @@
+CHAPTER 23     P1                                                                                      P R OBL E M S · 45 M IN
+
+
+
+Food Delivery (Swiggy / Zomato)
+  Signature moves: an order lifecycle with an explicit transition table, a delivery-partner assignment strategy with an
+  atomic claim, and status events to observers.
+
+
+1. Clarify
+Ask             Assume
+
+Actors?         Customer, restaurant, delivery partner
+
+Order flow?     PLACED → ACCEPTED → PREPARING → PICKED_UP → DELIVERED; CANCELLED before pickup
+
+Assignment?     Nearest available partner when the restaurant accepts; swappable rule
+
+Tracking?       Customer notified on each status change
+
+Out of scope    Search, ratings, payment (assume paid)
+
+
+
+2. Entities and patterns
+Class                              Responsibility                                           Pattern
+
+OrderStatus                        Lifecycle + allowed transitions ( EnumMap )              enum state machine
+
+Order                              Items, total, status, partner                            entity
+
+DeliveryPartner                    Location, atomic availability                            entity
+
+AssignmentStrategy                 Choose a partner                                         Strategy
+
+OrderListener                      React to status changes                                  Observer
+
+OrderService                       Place, accept, advance, cancel                           Service
+
+
+
+3. Code
+  FoodDelivery.java   lld.problems.food
+
+
+  import java.util.ArrayList;
+  import java.util.Comparator;
+  import java.util.EnumMap;
+  import java.util.EnumSet;
+  import java.util.List;
+  import java.util.Map;
+  import java.util.Optional;
+  import java.util.Set;
+  import java.util.concurrent.ConcurrentHashMap;
+  import java.util.concurrent.CopyOnWriteArrayList;
+  import java.util.concurrent.atomic.AtomicBoolean;
+  import java.util.concurrent.atomic.AtomicLong;
+
+  record Location(double x, double y) {
+      double distanceTo(Location o) { return Math.hypot(x - o.x, y - o.y); }
+  }
+
+  record MenuItem(String name, long pricePaise) {}
+
+  enum OrderStatus {
+      PLACED, ACCEPTED, PREPARING, PICKED_UP, DELIVERED, CANCELLED;
+    private static final Map<OrderStatus, Set<OrderStatus>> NEXT = new EnumMap<>(OrderStatus.class);
+    static {
+        NEXT.put(PLACED, EnumSet.of(ACCEPTED, CANCELLED));
+        NEXT.put(ACCEPTED, EnumSet.of(PREPARING, CANCELLED));
+        NEXT.put(PREPARING, EnumSet.of(PICKED_UP, CANCELLED));
+        NEXT.put(PICKED_UP, EnumSet.of(DELIVERED));
+        NEXT.put(DELIVERED, EnumSet.noneOf(OrderStatus.class));
+        NEXT.put(CANCELLED, EnumSet.noneOf(OrderStatus.class));
+    }
+
+    boolean canMoveTo(OrderStatus next) { return NEXT.get(this).contains(next); }
+}
+
+class DeliveryPartner {
+    final String id;
+    volatile Location location;
+    private final AtomicBoolean available = new AtomicBoolean(true);
+
+    DeliveryPartner(String id, Location location) { this.id = id; this.location = location; }
+
+    boolean tryClaim() { return available.compareAndSet(true, false); }   // atomic: one order wins
+    void release() { available.set(true); }
+    boolean isAvailable() { return available.get(); }
+}
+
+class Order {
+    final String id;
+    final String customer;
+    final Location restaurant;
+    final List<MenuItem> items;
+    private OrderStatus status = OrderStatus.PLACED;
+    private DeliveryPartner partner;
+
+    Order(String id, String customer, Location restaurant, List<MenuItem> items) {
+        if (items.isEmpty()) throw new IllegalArgumentException("empty order");
+        this.id = id;
+        this.customer = customer;
+        this.restaurant = restaurant;
+        this.items = List.copyOf(items);
+    }
+
+    synchronized void moveTo(OrderStatus next) {
+        if (!status.canMoveTo(next)) throw new IllegalStateException(status + " -> " + next + " not allowed");
+        status = next;
+    }
+
+    long totalPaise() { return items.stream().mapToLong(MenuItem::pricePaise).sum(); }
+    synchronized OrderStatus status() { return status; }
+    synchronized Optional<DeliveryPartner> partner() { return Optional.ofNullable(partner); }
+    synchronized void assign(DeliveryPartner p) { partner = p; }
+}
+
+interface AssignmentStrategy {
+    Optional<DeliveryPartner> assign(Order order, List<DeliveryPartner> partners);
+}
+
+class NearestAvailablePartner implements AssignmentStrategy {
+    public Optional<DeliveryPartner> assign(Order order, List<DeliveryPartner> partners) {
+        List<DeliveryPartner> byDistance = partners.stream().filter(DeliveryPartner::isAvailable)
+                .sorted(Comparator.comparingDouble(p -> p.location.distanceTo(order.restaurant))).toList();
+        for (DeliveryPartner p : byDistance) {
+            if (p.tryClaim()) return Optional.of(p);            // someone else may grab them first
+        }
+        return Optional.empty();
+    }
+}
+
+interface OrderListener {
+    void statusChanged(Order order, OrderStatus status);
+ }
+
+ class OrderService {
+     private final Map<String, Order> orders = new ConcurrentHashMap<>();
+     private final List<DeliveryPartner> partners = new CopyOnWriteArrayList<>();
+     private final List<OrderListener> listeners = new CopyOnWriteArrayList<>();
+     private final AssignmentStrategy assignment;
+     private final AtomicLong seq = new AtomicLong();
+
+     OrderService(AssignmentStrategy assignment) { this.assignment = assignment; }
+
+     void addPartner(DeliveryPartner p) { partners.add(p); }
+     void subscribe(OrderListener l) { listeners.add(l); }
+
+     Order place(String customer, Location restaurant, List<MenuItem> items) {
+         Order order = new Order("O-" + seq.incrementAndGet(), customer, restaurant, items);
+         orders.put(order.id, order);
+         notify(order);
+         return order;
+     }
+
+     void accept(String orderId) {
+         Order order = get(orderId);
+         order.moveTo(OrderStatus.ACCEPTED);
+         assignment.assign(order, partners).ifPresent(order::assign);   // no partner: retry later
+         notify(order);
+     }
+
+     void advance(String orderId, OrderStatus next) {
+         Order order = get(orderId);
+         order.moveTo(next);
+         if (next == OrderStatus.DELIVERED || next == OrderStatus.CANCELLED) {
+             order.partner().ifPresent(DeliveryPartner::release);
+         }
+         notify(order);
+     }
+
+     private void notify(Order order) { listeners.forEach(l -> l.statusChanged(order, order.status())); }
+
+     private Order get(String id) {
+         Order order = orders.get(id);
+         if (order == null) throw new IllegalArgumentException("unknown order " + id);
+         return order;
+     }
+ }
+
+
+
+
+4. Tests
+ OrderServiceTest.java   lld.problems.food                                                                  J UNIT 5
+
+
+ import static org.junit.jupiter.api.Assertions.*;
+
+ import java.util.ArrayList;
+ import java.util.List;
+ import org.junit.jupiter.api.BeforeEach;
+ import org.junit.jupiter.api.Test;
+
+ class OrderServiceTest {
+     private OrderService service;
+     private final List<OrderStatus> seen = new ArrayList<>();
+     private final DeliveryPartner near = new DeliveryPartner("near", new Location(1, 1));
+     private final DeliveryPartner far = new DeliveryPartner("far", new Location(9, 9));
+
+     @BeforeEach
+     void setUp() {
+         service = new OrderService(new NearestAvailablePartner());
+         service.addPartner(far);
+               service.addPartner(near);
+               service.subscribe((order, status) -> seen.add(status));
+          }
+
+          @Test
+          void fullLifecycleAssignsNearestAndReleasesPartner() {
+              Order order = service.place("asha", new Location(0, 0), List.of(new MenuItem("Dosa", 120_00)));
+              service.accept(order.id);
+              assertEquals("near", order.partner().orElseThrow().id);
+              assertFalse(near.isAvailable());
+              service.advance(order.id, OrderStatus.PREPARING);
+              service.advance(order.id, OrderStatus.PICKED_UP);
+              service.advance(order.id, OrderStatus.DELIVERED);
+              assertTrue(near.isAvailable());
+              assertEquals(List.of(OrderStatus.PLACED, OrderStatus.ACCEPTED, OrderStatus.PREPARING,
+                      OrderStatus.PICKED_UP, OrderStatus.DELIVERED), seen);
+          }
+
+          @Test
+          void secondOrderGetsNextNearestPartner() {
+              Order first = service.place("a", new Location(0, 0), List.of(new MenuItem("Idli", 60_00)));
+              Order second = service.place("b", new Location(0, 0), List.of(new MenuItem("Vada", 50_00)));
+              service.accept(first.id);
+              service.accept(second.id);
+              assertEquals("far", second.partner().orElseThrow().id);
+          }
+
+          @Test
+          void cannotCancelAfterPickup() {
+              Order order = service.place("a", new Location(0, 0), List.of(new MenuItem("Thali", 200_00)));
+              service.accept(order.id);
+              service.advance(order.id, OrderStatus.PREPARING);
+              service.advance(order.id, OrderStatus.PICKED_UP);
+              assertThrows(IllegalStateException.class, () -> service.advance(order.id, OrderStatus.CANCELLED));
+          }
+ }
+
+
+
+
+5. Follow-ups
+
+  Q23.1       How do you stop two orders being assigned the same delivery partner?
+     P1   · IN TE R M E DIATE
+
+
+  W H AT ' S G O I N G O N   Same race as double booking, in a different costume: two assignments grabbing one partner.
+
+  MODEL ANSWER
+
+  The claim must be atomic: AtomicBoolean.compareAndSet(true, false) on the partner’s availability, so of two
+  concurrent assignments exactly one succeeds and the other moves on to the next-nearest partner. Across
+  servers, the same idea is a conditional DB update ( UPDATE partner SET status='BUSY' WHERE id=? AND
+  status='FREE' ) or a per-partner lock with TTL.
+
+
+  T R I C K TO R E M E M B E R   Claim with compare-and-set: exactly one wins. Loser tries the next partner.
+Q23.2     Batch two orders from the same restaurant to one partner; prefer partners with high ratings.
+ P1    · A DVA N CE D
+
+
+W H AT ' S G O I N G O N   Assignment rules keep changing in real life; they want to see they’re pluggable.
+
+MODEL ANSWER
+
+New AssignmentStrategy implementations: BatchingStrategy checks for an in-progress pickup at the same
+restaurant within a time window; ScoredStrategy ranks by a weighted score (distance, rating, current load).
+Partner capacity becomes a counter instead of a boolean. OrderService is unchanged.
+
+T R I C K TO R E M E M B E R   New assignment rule = new AssignmentStrategy. Capacity becomes a counter.
+
+
+
+Q23.3     Customers want live location tracking.
+ P1    · A DVA N CE D
+
+
+W H AT ' S G O I N G O N   A streaming-updates requirement → Observer / Pub-Sub, plus practical throttling.
+
+MODEL ANSWER
+
+Partners push location updates; the service publishes LocationUpdated(orderId, location) to subscribers of
+that order (Observer in-process, Pub-Sub/WebSocket across services). Throttle updates (every few seconds) and
+send only for active orders.
+
+T R I C K TO R E M E M B E R   Partner publishes, customer subscribes. Throttle to every few seconds.
+

@@ -1,0 +1,474 @@
+PA R T 2 · C H A P T E R 1 4
+
+
+Scaling under load — reads, writes, hot keys, spikes
+   The four load problems behind almost every “now make it 10× bigger” question. For each, when it shows up, the
+   options in the order you should offer them, the numbers that justify each step, and the answers to the follow-ups.
+
+
+1. Scaling read traffic
+
+   WHEN IT SHOWS UP
+
+   Read:write ratios of 10:1 to 1000:1 — feeds, product pages, profiles, URL redirects, leaderboards, maps. Phrases:
+   “millions of users view…”, “read-heavy”, “low latency reads”.
+
+
+The core problem. One relational primary serves roughly 5–20K simple queries per second. A popular product
+needs 100K–1M reads per second at p99 under 100 ms. You have to stop most reads from ever reaching the
+primary.
+
+   E S C A L AT E I N T H I S O R D E R
+
+    1. Indexes and query fixes — a missing index turns a 1 ms lookup into a 500 ms scan. Always say it first; it costs
+        nothing.
+    2. Cache-aside in Redis/Memcached — hit ratio of 90–99% cuts DB load 10–100×. Sub-millisecond reads.
+    3. Read replicas — 3–10 followers behind the primary; route reads that tolerate lag.
+    4. CDN / edge caching — for public, cacheable responses and static assets; absorbs 90%+ of global traffic near
+        users.
+    5. Precomputed read models (denormalise / CQRS) — build the exact response shape ahead of time (feed
+        timelines, product page documents) so a read is one key lookup.
+    6. In-process (L1) cache — tiny, hottest keys on each app server for microsecond reads; short TTL.
+
+
+Layer                           Serves              Hit latency Staleness control                Watch out for
+
+Browser / app cache One user                        0           Cache-Control: max-age , ETag    Can’t invalidate remotely
+
+CDN                             Everyone in a region 5–30 ms    TTL, purge API, versioned URLs   Personalised data can’t be shared
+
+L1 in-process                   One server          µs          Very short TTL (1–5 s)           N copies to keep coherent
+
+Redis / Memcached               All servers         0.5–1 ms    TTL + delete on write            Stampede, hot keys, memory cost
+
+Read replica                    All servers         1–10 ms     Replication lag (ms–s)           Read-your-writes anomalies
+
+Precomputed view                All servers         1 ms        Rebuilt on write (async)         Write amplification, backfills
+                                                       Clients
+
+
+
+
+                                                  CDN (public /
+                                                    static)
+
+                                                              miss
+
+
+
+                                                  Load balancer
+
+
+
+
+                                               App servers + L1
+                                                    cache
+
+                                             delete key after
+                            1. get                                      writes
+                                                  write
+
+
+
+                      Redis cluster                          Primary (writes)                         2. on miss
+
+
+                                                                            async replication
+
+
+
+                                                                              Read replicas
+
+                  Reads are absorbed layer by layer; only misses reach the database, and writes invalidate the cache.
+
+
+
+The details interviewers probe
+
+ • Consistency between cache and DB. Write to the DB, then delete the cache key (don’t update it — two
+   concurrent updates can leave the older value cached). Add a TTL as a safety net. For stricter needs, delete
+   again after a short delay (double delete) or drive invalidation from CDC.
+ • Read-your-writes with replicas. After a user writes, route that user’s reads to the primary for a few seconds, or
+   carry the write’s log position (LSN) and only read from a replica that has caught up.
+ • Cache stampede. A hot key expires and 10K requests miss together. Fix with request coalescing (single-flight:
+   one request rebuilds, the rest wait), a lock with short TTL, or early probabilistic refresh before expiry.
+ • Cold cache after restart / deploy. Warm the top-N keys before taking traffic; never flush the whole cluster at
+   once.
+ • Sizing. Cache the hot 20% of data that serves ~80% of reads: items × size × 0.2 . If 500M items × 1 KB →
+   100 GB → a handful of Redis shards with replicas.
+  NUMBERS TO QUOTE
+
+  Redis node: ~100K+ ops/s. Postgres primary: ~10K simple QPS. 95% hit ratio → DB sees 1 in 20 reads. CDN offload
+  for static/media: 90–99%.
+
+
+
+  S AY T H I S O U T L O U D
+
+  “Reads are about 100× writes, so I’ll keep the database for the source of truth and serve reads from layers in front
+  of it. Public content goes through the CDN. Everything else is cache-aside in Redis with a TTL; on a write I update
+  the DB and delete the key. Misses go to read replicas, except the author’s own reads for a few seconds, which go to
+  the primary so they see their change. If a page needs joins across services, I’d precompute that view so the read is
+  a single key lookup.”
+
+
+
+  INTERVIEWER          Your cache hit ratio drops from 95% to 60% after a deploy. What happens and what do you do?
+
+  YO U
+
+  The database suddenly sees eight times more reads — 5% of traffic becomes 40% — so latency climbs and it
+  may tip over. Immediately I’d protect the DB: enable request coalescing, rate-limit cache rebuilds and shed non-
+  critical reads. Then find the cause: usually a changed cache key format, a serialization version bump, or a flush.
+  Prevention is to version keys so old and new code can coexist, warm the cache before cutting traffic over, and
+  canary deploys while watching hit ratio.
+
+
+
+  INTERVIEWER          Why delete the cache entry on write instead of updating it?
+
+  YO U
+
+  Because two writers can race. Writer A updates the DB to 1, writer B updates it to 2, then B sets the cache to 2 and
+  A — delayed — sets the cache to 1. The cache now holds a stale value with no expiry pressure to fix it. Deleting is
+  idempotent and order-independent: whoever reads next loads the current DB value. There’s still a smaller race
+  with a concurrent reader, which TTLs and a delayed second delete cover.
+
+
+
+2. Scaling write traffic
+
+  WHEN IT SHOWS UP
+
+  Metrics, logs, clicks, location pings, chat messages, IoT, likes, ad events. “Millions of events per second”, “ingest”,
+  “write-heavy”.
+
+
+The core problem. A single primary handles roughly 5–10K transactional writes per second, and every write has to
+be durable. Replicas don’t help — every replica must apply every write. You need to spread writes across
+machines and make each write cheaper.
+
+  E S C A L AT E I N T H I S O R D E R
+
+   1. Make writes cheaper — batch inserts, fewer indexes, append instead of update.
+   2. Buffer with a queue (Kafka) — accept fast, persist asynchronously; smooths bursts and decouples producers
+       from the database.
+   3. Shard by a well-distributed key — N primaries, each with 1/N of the writes.
+   4. Use a write-optimised store — LSM-based Cassandra/ScyllaDB/DynamoDB turn random writes into sequential
+       appends.
+   5. Pre-aggregate in the stream — don’t store 1M “+1” events; store per-second counts (Flink/Kafka Streams).
+   6. Tier the data — hot recent data in the fast store, older data compacted to S3/columnar storage.
+Technique                   Gain                                     Cost
+
+Batching (e.g. 500 rows     10–50× throughput                        A little latency; a crash can lose an unflushed batch unless it
+per insert)                                                          came from a durable queue
+
+Kafka in front              Absorbs bursts; consumers write at Eventual consistency: data isn’t queryable for seconds
+                            a steady rate
+
+Sharding                    Linear write scale                       Cross-shard queries and transactions; resharding
+
+LSM store                   High write rate per node (tens of        Read amplification, compaction tuning
+                            thousands/s)
+
+Stream pre-aggregation      100–1000× fewer writes                   Raw events lost unless also archived
+
+
+
+
+                                                      Producers (apps,
+                                                          devices)
+
+
+
+
+                                                           Ingest API
+                                                           (stateless)
+
+
+                                                                     append, ack fast
+
+
+                                                            Kafka
+                                                        (partitioned by
+                                                              key)
+
+                                                  consume in batches             archive raw
+
+
+                                         Stream
+                                                                            S3 raw archive
+                                       aggregators
+
+                                                  batched upserts
+
+
+
+                                      Sharded LSM
+                                          store
+
+
+                 Producers write to a partitioned log; consumers batch and aggregate before writing to sharded storage.
+
+
+
+The details interviewers probe
+
+ • Choosing the shard key. It must spread writes evenly and match the main read pattern. user_id is usually
+   good; timestamp alone is terrible (all current writes hit one shard). For time series, use (metric_id,
+   time_bucket) .
+
+ • Durability of the “fast ack”. Ack only after the event is in Kafka with acks=all and replication factor 3 — then
+   the queue is your durable store, and the DB write can lag.
+ • Ordering. Kafka preserves order per partition: key by the entity whose order matters (user, account, device).
+ • Back-pressure. When consumers lag, the queue grows instead of the DB falling over. Alert on consumer lag;
+   autoscale consumers up to the partition count.
+ • Write amplification. Every secondary index is another write. On write-heavy tables, keep only indexes that
+   serve real queries.
+
+  S AY T H I S O U T L O U D
+
+  “We’re at about 500K writes per second at peak, far beyond a single primary. The ingest API is stateless and
+  appends each event to Kafka, partitioned by device id, and acks once Kafka has it replicated — that’s our durability
+  point. Consumers read in batches, pre-aggregate per device per second, and write to Cassandra partitioned by
+  device and day. Raw events also go to S3 for reprocessing. If ingest spikes, Kafka absorbs it and consumer lag
+  rises instead of the database failing.”
+
+
+
+  INTERVIEWER        Why not just add more read replicas to handle more writes?
+
+  YO U
+
+  Because replication copies every write to every replica. Each replica does the same write work as the primary, so
+  adding replicas adds read capacity but zero write capacity — it actually adds replication load on the primary. To
+  scale writes you have to split them: shard so each primary takes a fraction of the writes, or reduce the number of
+  writes through batching and aggregation.
+
+
+
+  INTERVIEWER        You shard by user id and one shard is getting far more writes than the others. Why, and what do
+  you do?
+
+  YO U
+
+  Either the hash is uneven — for example range sharding on sequential ids — or a few users are extremely active.
+  For the first, use hash-based placement with many virtual shards so data spreads evenly and can be moved. For
+  heavy users, treat it as a hot key: split their writes with a suffix (user:42#0..#9) and merge on read, or give them
+  dedicated capacity. I’d also monitor per-shard write rate so we see this before it causes an outage.
+
+
+
+3. Handling hot keys
+
+  WHEN IT SHOWS UP
+
+  “A celebrity with 100M followers posts”, “one viral tweet”, “one product in a flash sale”, “the World Cup final score”,
+  “one trending hashtag”. Even a perfectly sharded system collapses when one key gets a large share of traffic.
+
+
+The core problem. Sharding spreads keys, not requests. If one key takes 200K requests per second, the single
+shard holding it saturates (a Redis node tops out around 100K+ ops/s) while the others idle.
+
+First, detect it. Track per-key request rates with a sampled Count-Min Sketch or top-K at the proxy/client, or use
+Redis --hotkeys /LFU stats. Alert when a key exceeds a fraction of a node’s capacity.
+
+Hot
+         Technique               How it works                                            Trade-off
+for…
+
+Reads    L1 local cache          Each app server keeps the hot key in memory for 1–5 s   1–5 s staleness; the shard sees one
+                                                                                         request per server per TTL
+
+Reads    Replicate the key       Store key#1..key#N on different shards; readers pick N× memory for that key; writes update
+                                 one at random                                        all copies
+
+Reads    CDN / edge              Cache the public response at the edge                   Only for public, cacheable content
+Hot
+         Technique                        How it works                                                   Trade-off
+for…
+
+Reads    Request coalescing               Collapse concurrent misses into one backend call               Only helps on misses
+
+Writes Split the key                       likes:post9#0..#15 ; each write goes to a random              Reads fan out to N keys; exact totals
+       (salting)                          sub-key; reads sum them                                        cost more
+
+Writes Buffer and batch                   Accumulate increments in memory or Kafka, flush                Counts lag by the flush interval
+                                          every second
+
+Writes Serialize through                  Route all writes for the key to one partition/actor and        Throughput capped by one consumer,
+       one owner                          process in order                                               but no contention
+
+Both     Isolate                          Move known-hot tenants/keys to dedicated shards                Operational complexity
+
+
+
+
+       Like API                     Redis shard 3          Redis shard 11          Read API                      L1 cache          Redis (all 16)
+
+
+                  1. INCR likes:post9#3
+
+                               2. INCR likes:post9#11
+
+                                                                                              3. likes:post9 ?
+
+                                                                                                  4. miss
+
+                                                                                                       5. MGET likes:post9#0..15
+
+                                                                                                            6. partial counts
+
+                                                                                           7. put sum, TTL 2 s
+
+
+
+
+                            Write-hot counter: increments spread over 16 sub-keys; reads sum (and are themselves cached).
+
+
+
+The details interviewers probe
+
+ • Known vs unknown hot keys. Celebrities are known in advance — apply the hot-path design to them
+   permanently (e.g. pull their posts at read time in a feed). Viral content is discovered live — detection plus
+   automatic L1 caching handles it.
+ • Hot partition in Kafka/DynamoDB. The same idea applies: a partition key with skew gets a random suffix, and
+   consumers merge.
+ • Lock contention is a hot key too. One row updated by thousands of transactions per second (a global counter,
+   a flash-sale stock row) needs splitting into N stock buckets or a single in-memory owner that processes
+   requests sequentially.
+
+  S AY T H I S O U T L O U D
+
+  “Hashing spreads keys, not traffic, so the celebrity’s post lands on one shard. For reads I’d add a short-lived in-
+  process cache on every app server — even a 2-second TTL turns 200K requests per second into a few hundred on
+  the shard — and for the very hottest keys replicate them across shards. For writes like likes on that post, I’d split the
+  counter into 16 sub-keys and sum on read, or batch increments through Kafka and flush every second. I’d detect
+  hot keys automatically using top-K tracking at the proxy.”
+   INTERVIEWER          How do you know a key is hot before it takes the shard down?
+
+   YO U
+
+   Sample requests at the client library or proxy and feed them into a top-K sketch — a Count-Min Sketch with a
+   small heap — over a sliding window. Any key above a threshold, say 5% of a node’s capacity, is flagged. The
+   client then automatically enables L1 caching for that key, and for writes we can switch it to the split-counter path.
+   Per-shard CPU and ops metrics confirm it, and an alert fires if one shard is far above the median.
+
+
+
+4. Absorbing traffic spikes
+
+   WHEN IT SHOWS UP
+
+   Flash sales, ticket drops (Taylor Swift), product launches, push notification blasts, New Year messages, sports
+   finals, “100× normal traffic for 10 minutes”. Also LeetCode contest start and morning login peaks.
+
+
+The core problem. Autoscaling takes minutes to add capacity; the spike arrives in seconds. Downstream systems
+(DB, payment provider) can’t scale at all. You must absorb, smooth or refuse the excess rather than fall over.
+
+   E S C A L AT E I N T H I S O R D E R
+
+    1. Serve static from the edge — the CDN takes the page, images and JS so the origin only sees API calls.
+    2. Pre-scale for known events — warm capacity, pre-warm caches and load balancers before the sale starts.
+    3. Queue the work — accept the request, return 202, process at the rate the backend can sustain.
+    4. Virtual waiting room — admit users at a controlled rate with a signed token; everyone else sees their queue
+        position.
+    5. Rate limit and shed load — per-user limits stop bots; when saturated, reject low-priority traffic early with
+        429/503.
+    6. Degrade gracefully — turn off recommendations, reviews, exact counts; keep the critical path (checkout) alive.
+
+
+Technique                           Protects             User experience                 When to use
+
+CDN + static page                   Origin bandwidth     Fast                            Always
+
+Pre-scaling                         Cold-start delay     Normal                          Known events
+
+Queue + async                       Database, partners   “Processing…” then result       Writes that can wait seconds
+
+Waiting room                        Whole system         Visible queue position, fair    Ticket drops, flash sales
+
+Rate limiting                       Fairness, bots       429 for abusers                 Always
+
+Load shedding                       Survival             Some users get errors quickly   Last resort
+
+Degradation                         Core path            Fewer features                  Under sustained overload
+                                                    Users (1M at
+                                                      10:00)
+
+                                                                     signed access
+                                                   join queue          token when                       request + token
+                                                                         admitted
+
+
+
+
+                                                                                                               API gateway
+       CDN: static sale                                   Waiting room
+                                                                                                                (rate limits,
+           page                                           (token issuer)
+                                                                                                               token check)
+
+
+
+                                                                     position                                             admitted only
+
+
+                                                         Redis queue +
+                                                                                                             Booking service
+                                                          admitted set
+
+
+
+
+                                                                                                               Inventory DB
+
+
+                       Waiting room for a sale: only admitted users reach the booking path, at a rate the backend can sustain.
+
+
+
+The details interviewers probe
+
+ • Admission rate. Set it from the bottleneck: if the inventory DB handles 2K bookings per second, admit about
+   that many users per second, not more.
+ • Fairness and bots. Randomise queue position among users who arrived before the start time; require login,
+   CAPTCHA, per-account limits.
+ • Retry storms. Clients that retry immediately double the load. Use exponential backoff with jitter and Retry-
+   After headers; the gateway enforces it.
+
+ • Protecting partners. Calls to the payment provider go through a bounded worker pool or queue so you never
+   exceed their rate limit.
+ • Cost. Keep the waiting room itself cheap: a static page polling a CDN-cached position endpoint.
+
+  S AY T H I S O U T L O U D
+
+  “At 10:00 we expect around a million users in the first minute, but the inventory database can do about 2,000
+  bookings a second. So the sale page is static on the CDN, and users join a virtual waiting room backed by Redis.
+  We admit around 2,000 users a second, each with a signed short-lived token that the gateway checks. Admitted
+  users hit the booking path. Everyone else sees their position. Per-user rate limits stop bots, and if the booking
+  service saturates anyway, the gateway sheds excess requests with a 503 and Retry-After rather than letting latency
+  explode for everyone.”
+INTERVIEWER   Why not just autoscale for the spike?
+
+YO U
+
+Autoscaling reacts to metrics, then needs minutes to launch instances, warm caches and open connections — the
+spike is over or the system has already failed by then. More importantly, the bottleneck is usually not stateless
+compute but the database, the inventory row or a payment partner, which can’t scale out on demand. Autoscaling
+is still useful for the stateless tier, ideally pre-scaled for known events, but you also need queues, admission
+control and load shedding.
+
+
+
+INTERVIEWER   A push notification to 50M users makes them all open the app at once. How do you handle it?
+
+YO U
+
+That’s a self-inflicted spike, so the first fix is not to cause it: send the push in batches spread over several minutes,
+or randomise delivery. Then make the landing screen cheap — prefetch its content into the CDN and caches
+before sending. Finally, rely on the normal defences: L1 caching for the hot content, rate limits, and degrading
+non-essential widgets if load climbs.
+

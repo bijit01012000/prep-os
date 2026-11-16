@@ -1,0 +1,111 @@
+import { getCollection, type CollectionEntry } from 'astro:content';
+import { subjects, getSubject, PRIVATE_SUBJECTS, REMOVED_SUBJECTS } from './subjects';
+
+export type TopicEntry = CollectionEntry<'topics'>;
+export type Topic = TopicEntry['data'];
+
+let cache: Topic[] | undefined;
+
+/** All topics for visible subjects, sorted by subject order → `order` → title. */
+export async function getTopics(): Promise<Topic[]> {
+  if (cache) return cache;
+  const all = await getCollection('topics');
+  const order = new Map(subjects.map((s, i) => [s.id, i]));
+  const seen = new Set<string>();
+  const out: Topic[] = [];
+  for (const e of all) {
+    const t = e.data;
+    if (!getSubject(t.subject)) {
+      if (![...PRIVATE_SUBJECTS, ...REMOVED_SUBJECTS].includes(t.subject))
+        console.warn(`[prep-os] topic ${e.id}: unknown subject "${t.subject}" — skipped`);
+      continue;
+    }
+    const key = `${t.subject}/${t.slug}`;
+    if (seen.has(key)) { console.warn(`[prep-os] duplicate route ${key} (${e.id}) — skipped`); continue; }
+    seen.add(key);
+    out.push(t);
+  }
+  // Group rank inside a subject = smallest `order` among its topics (so source order decides group order).
+  const gRank = new Map<string, number>();
+  for (const t of out) {
+    const k = `${t.subject}|${t.group ?? ''}`;
+    gRank.set(k, Math.min(gRank.get(k) ?? Infinity, t.order ?? 1e9));
+  }
+  const sRank = new Map<string, number>();
+  for (const t of out) {
+    const k = `${t.subject}|${t.group ?? ''}|${t.subgroup ?? ''}`;
+    sRank.set(k, Math.min(sRank.get(k) ?? Infinity, t.order ?? 1e9));
+  }
+  const sr = (t: Topic) => sRank.get(`${t.subject}|${t.group ?? ''}|${t.subgroup ?? ''}`)!;
+  const gr = (t: Topic) => gRank.get(`${t.subject}|${t.group ?? ''}`)!;
+  out.sort(
+    (a, b) =>
+      (order.get(a.subject)! - order.get(b.subject)!) ||
+      (gr(a) - gr(b)) ||
+      (a.group ?? '').localeCompare(b.group ?? '') ||
+      (sr(a) - sr(b)) ||
+      (a.subgroup ?? '').localeCompare(b.subgroup ?? '') ||
+      ((a.order ?? 1e9) - (b.order ?? 1e9)) ||
+      a.title.localeCompare(b.title),
+  );
+  cache = out;
+  return out;
+}
+
+export async function getTopicsBySubject(subject: string) {
+  return (await getTopics()).filter((t) => t.subject === subject);
+}
+
+export interface SubGroup { sub: string; topics: Topic[] }
+export interface TopicGroup { group: string; topics: Topic[]; subs: SubGroup[] }
+/** Topics of one subject split into groups → subgroups (sorted order). Missing group/subgroup = ''. */
+export function groupTopics(list: Topic[]): TopicGroup[] {
+  const out: TopicGroup[] = [];
+  for (const t of list) {
+    const g = t.group ?? '', sg = t.subgroup ?? '';
+    let last = out[out.length - 1];
+    if (!last || last.group !== g) out.push((last = { group: g, topics: [], subs: [] }));
+    last.topics.push(t);
+    const ls = last.subs[last.subs.length - 1];
+    if (ls && ls.sub === sg) ls.topics.push(t);
+    else last.subs.push({ sub: sg, topics: [t] });
+  }
+  return out;
+}
+
+export const slugify = (s: string) =>
+  s.toLowerCase().replace(/<[^>]+>/g, '').replace(/[`*_]/g, '').replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 64) || 'section';
+
+export interface TocItem { id: string; text: string; level: number }
+
+/** Top-level heading blocks → TOC entries; assigns unique ids in place. */
+export function buildToc(topic: Topic): TocItem[] {
+  const used = new Set<string>();
+  const toc: TocItem[] = [];
+  for (const b of topic.learn as any[]) {
+    if (b.type !== 'heading') continue;
+    let id = b.id ? slugify(String(b.id)) : slugify(String(b.text ?? ''));
+    let n = 2;
+    const baseId = id;
+    while (used.has(id) || id === 'questions' || id === 'related') id = `${baseId}-${n++}`;
+    used.add(id);
+    b.id = id;
+    toc.push({ id, text: String(b.text ?? ''), level: b.level === 3 ? 3 : 2 });
+  }
+  return toc;
+}
+
+export interface SourceInfo { id: string; title: string; url?: string }
+
+/** Resolve block/question source ids against the topic's `sources` list (exact → same file before '#'). */
+export function resolveSources(topic: Topic, ids: unknown): SourceInfo[] {
+  const list = Array.isArray(ids) ? ids : ids ? [ids] : [];
+  return list.map((raw: any) => {
+    const id = typeof raw === 'string' ? raw : raw?.id ?? String(raw);
+    const exact = topic.sources.find((s) => s.id === id);
+    const base = id.split('#')[0];
+    const near = exact ?? topic.sources.find((s) => s.id.split('#')[0] === base);
+    const title = exact?.title ?? (near ? `${near.title ?? near.id} — ${id.includes('#') ? id.slice(id.indexOf('#') + 1) : ''}` : id);
+    return { id, title: title || id, url: (exact ?? near)?.url };
+  });
+}

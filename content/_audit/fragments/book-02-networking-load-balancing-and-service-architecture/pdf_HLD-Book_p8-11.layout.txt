@@ -1,0 +1,197 @@
+PA R T 1 · C H A P T E R 2
+
+
+Networking, load balancing and service
+architecture
+   TCP/UDP, HTTP versions, TLS and DNS at the depth interviewers probe; how load balancers really work (L4/L7,
+   health checks, draining, global balancing); API gateways; and how microservices find and talk to each other
+   securely.
+
+
+   WHY INTERVIEWERS ASK THIS
+
+   Every design starts with “client → load balancer → service”. Interviewers probe whether you understand what those
+   arrows cost (latency, connections, TLS), how traffic is spread and failed over, and how you’d route users globally.
+
+
+
+1. Transport and HTTP
+                TCP                                                      UDP
+
+Delivery        Reliable, ordered, retransmits                           Best-effort, unordered
+
+Setup           3-way handshake (1 RTT)                                  None
+
+Use             HTTP/1.1, HTTP/2, databases, most APIs                   DNS, video calls, gaming, QUIC (HTTP/3)
+
+
+Version    Key property                                                  Why it matters
+
+HTTP/      One request at a time per connection (keep-alive reuses it)   Browsers open ~6 connections per host; head-of-line
+1.1                                                                      blocking
+
+HTTP/2 Multiplexes many streams over one TCP connection,                 Fewer connections; gRPC runs on it; still TCP head-of-
+       header compression, server push                                   line blocking on packet loss
+
+HTTP/3 Runs over QUIC (UDP); streams independent; 0–1 RTT                Better on lossy mobile networks
+       setup; connection migration
+
+
+TLS: encrypts and authenticates. TLS 1.3 handshake adds 1 RTT (0-RTT resumption possible). TLS termination
+usually happens at the load balancer/edge; internal hops use mTLS or private networking. Cost of a new HTTPS
+connection on a 100 ms link ≈ 2 RTTs = 200 ms → reuse connections (keep-alive, pooling) and terminate TLS
+close to users (CDN edge).
+
+
+2. DNS
+Resolution: browser cache → OS → recursive resolver (ISP / 8.8.8.8) → root → TLD ( .com ) → authoritative name
+server. Records: A/AAAA (IP), CNAME (alias), NS, MX, TXT. Each record has a TTL — clients cache it, so DNS
+changes propagate slowly (use low TTLs, e.g. 60 s, before planned failovers).
+
+DNS as a traffic tool: GeoDNS returns the nearest region’s IP; weighted records for gradual migration; health-
+checked failover removes a dead region. Anycast advertises one IP from many locations; the network routes
+users to the nearest — used by CDNs and DNS providers themselves.
+
+
+3. Load balancers in depth
+L4 vs L7
+
+             L4 (transport)                           L7 (application)
+
+Sees         IP, port, TCP/UDP                        Full HTTP: path, headers, cookies, body
+              L4 (transport)                                   L7 (application)
+
+Can           Forward connections very fast, millions Route /api vs /static , terminate TLS, rewrite, auth, rate-limit, retries,
+              of conns                                gRPC-aware balancing
+
+Cost          Lowest latency                                   More CPU per request
+
+Examples AWS NLB, LVS, Maglev                                  Nginx, Envoy, HAProxy, AWS ALB
+
+
+Algorithms: round robin, weighted round robin, least connections (uneven request times), least response time,
+power of two choices (pick 2 random backends, send to the less loaded — near-optimal, cheap), consistent
+hashing (session affinity / cache locality).
+
+Operational mechanics interviewers like: - Health checks: active (LB polls /health ) + passive (eject backends
+returning errors — outlier detection). - Connection draining: on deploy/scale-in, stop new requests to an instance,
+let in-flight ones finish. - Sticky sessions: cookie-based affinity — avoid; keep services stateless instead. - LB
+redundancy: pairs with a floating/virtual IP (VRRP), or managed LBs; multiple LBs behind DNS. - Global server
+load balancing (GSLB): GeoDNS or anycast → regional LBs → services. Combine with health checks for region
+failover.
+
+
+                     GeoDNS / anycast
+
+      Users                                                                                                              /orders      Service A pool
+                                                                                                     L7 gateway
+                        CDN edge            dynamic requests
+                                                                   L4 load balancer                 (auth, routing,
+                       (static, TLS)                                                                                         /users
+                                                                                                      rate limit)
+                                                                                                                                      Service B pool
+
+
+
+                               Typical edge: DNS/anycast to the nearest region, L4 at the edge, L7 gateway, then services.
+
+
+
+
+4. Proxies, API gateway, BFF
+Component                      Role
+
+Forward proxy                  Acts for clients (corporate egress)
+
+Reverse proxy                  Acts for servers: TLS, compression, caching, buffering slow clients
+
+API gateway                    Single entry for many services: routing, authentication, rate limiting, request validation, API keys,
+                               versioning, response aggregation, observability
+
+Backend-for-Frontend A gateway per client type (mobile, web) shaping responses for that client
+(BFF)
+
+
+
+5. Service architecture
+Monolith vs microservices: start with a modular monolith; split when teams, deploy cadence, or scaling needs
+diverge. Each service owns its data; others use its API or events.
+
+Concern                Mechanism
+
+Synchronous            REST/gRPC with timeouts, retries, circuit breakers
+calls
+
+Asynchronous           Events/commands over Kafka/SQS (decoupling, buffering)
+
+Service                Registry (Consul, etcd, Kubernetes DNS/Services); client-side (client picks an instance) or server-side (via
+discovery              LB)
+
+Service mesh           Sidecar proxy (Envoy) per pod: mTLS, retries, timeouts, traffic shifting, metrics/traces without code changes
+                       (Istio, Linkerd)
+Concern           Mechanism
+
+Configuration     Central config service / feature flags; never hard-code
+
+
+Security on the request path: users authenticate via OAuth2/OIDC; the gateway validates a short-lived JWT
+(signed claims: user id, roles, expiry) without a DB call; services authorize per request; service-to-service uses
+mTLS or signed service tokens; secrets in KMS/Vault; TLS everywhere; rate limits and WAF at the edge.
+
+
+6. Interviewer probes
+
+  INTERVIEWER   Walk me through what happens when a user opens your app’s home page.
+
+  YO U
+
+  The app resolves our domain through DNS; GeoDNS or anycast sends it to the nearest region. Static assets — JS,
+  images — come from the CDN edge, where TLS also terminates. The API call goes to our regional L4 load
+  balancer, then the L7 API gateway, which validates the JWT, applies rate limits and routes /feed to the feed
+  service. The feed service reads from Redis and falls back to its database, maybe calling a couple of other services
+  over gRPC with timeouts. The response goes back the same path; the connection stays open with keep-alive or
+  HTTP/2 so subsequent calls skip the handshakes.
+
+
+
+  INTERVIEWER   L4 or L7 load balancer — which do you use where?
+
+  YO U
+
+  Usually both. At the edge an L4 balancer handles raw connection volume very cheaply and spreads TCP
+  connections across a fleet of L7 proxies. The L7 layer — an API gateway or Envoy — does the HTTP-aware work:
+  TLS termination, routing by path or header, authentication, rate limiting, retries and per-request balancing, which
+  matters for gRPC because one long-lived HTTP/2 connection carries many requests that an L4 balancer can’t
+  spread.
+
+
+
+  INTERVIEWER   How do you route users to the nearest region and fail over if a region dies?
+
+  YO U
+
+  Global traffic management: GeoDNS returns the closest healthy region, or anycast lets the network route to the
+  nearest point of presence. Health checks per region remove a failed region from DNS answers or anycast
+  announcements. DNS TTLs are kept low so clients move within a minute or so. Behind that, the data layer has to
+  be ready — replicated to the surviving region — otherwise failover just moves the outage.
+
+
+
+  INTERVIEWER   How do your services find each other?
+
+  YO U
+
+  Through service discovery. In Kubernetes each service gets a stable DNS name backed by healthy pod endpoints;
+  outside Kubernetes, instances register with Consul or etcd with health checks and clients resolve them. Calls go
+  either through a client-side load balancer or a sidecar proxy in a service mesh, which also adds mTLS, retries,
+  timeouts and telemetry without application code.
+INTERVIEWER   How does authentication work across many microservices?
+
+YO U
+
+Users log in with an OAuth2/OIDC provider and get a short-lived signed JWT access token plus a refresh token.
+The gateway verifies the signature and expiry on every request — no database call — and forwards the identity.
+Each service enforces its own authorization rules on that identity. Because JWTs can’t easily be revoked, they
+expire in minutes, and the refresh flow checks for revoked sessions. Internal calls use mTLS so services also
+authenticate each other.
+

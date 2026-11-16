@@ -1,0 +1,175 @@
+Part 3 — Distributed Tracing
+3.1 The problem
+A single user request rarely stays inside one service. It typically crosses ten to fifteen microservices before a
+response comes back.
+When that request is slow or fails, logs tell you that something went wrong. They don't tell you where in the
+chain the time went, or which service produced the error. So an engineer correlates timestamps across four
+teams' logs, and the argument about whose service is slow starts.
+Tracing answers one question directly: for this one request, where did the time go?
+
+3.2 The 30-second explanation
+Every service runs with an OpenTelemetry agent, so every inbound call, database query and message is
+recorded as a span — service, operation, start time, duration, attributes. All the spans of one request
+share a trace ID, and they're exported to a Jaeger-compatible store.
+The UI turns that into a waterfall: the request enters at the gateway, and each downstream call is a bar
+whose width is its share of the total time. The bottleneck is the widest bar. What used to take hours of
+log correlation takes one look.
+
+3.3 The architecture
+Service A ─┐
+Service B ─┼──► OTel agent ──► Trace collector (OTLP) ──► Trace store (Jaeger)
+Service C ─┘
+│
+▼
+Tracing APIs ──► UI
+(services, operations,
+summaries, trace by ID)
+
+Five stages:
+1. Instrumentation. Each service starts with the OpenTelemetry agent — a Java agent attached at startup,
+or the equivalent for another runtime. No application code changes. The agent captures inbound and
+outbound HTTP calls, database queries and messages.
+2. Span creation. Each unit of work becomes a span: which service, which operation ( GET /orders ), the
+exact start time, the duration, and key-value attributes ( http.status_code=500 , db.operation=SELECT ).
+Errors become span events.
+3. Trace assembly. The first span is the root. Downstream calls are children linked to their parent. All spans
+of one request share one trace ID.
+4. Export. Finished spans stream over OTLP to the collector — same-cluster or cross-cluster — and into the
+trace store.
+
+
+
+5. Service mapping. The platform inventory (Domain → Vendor → Product → Service) is linked to trace
+service names, so traces are searchable through the same business hierarchy as everything else.
+Because instrumentation is automatic, a new service deployed with the agent appears in tracing with no
+extra setup. That's the "zero-effort coverage" property, and it's the main reason to use an agent rather than
+manual instrumentation.
+
+3.4 The concepts you need
+Trace. The complete journey of one request, identified by a trace ID.
+Span. One unit of work inside that trace: an operation with a start time, duration and attributes. A trace is a
+tree of spans.
+Root span. The first span — where the request entered, usually the gateway.
+Parent-child relationship. A downstream call is a child of the span that made it. That's what produces the
+indentation in the waterfall, and what makes "who called whom" visible.
+Context propagation. The trace ID and parent span ID have to travel with the request — usually in HTTP
+headers. This is the part that breaks in practice, especially across async boundaries: a thread pool, a
+message queue, a scheduled job. If context isn't carried, the downstream span starts a new trace and the
+request looks like two unrelated ones.
+Attributes / tags. Key-value metadata: status code, database statement, peer service. They're what make a
+trace searchable by "only failed requests" or "only calls to this database".
+Sampling. Recording every span is expensive at volume. Head-based sampling decides at the start of a
+request whether to record it. The trade-off: cheap and simple, but you can miss rare errors. Tail-based
+sampling decides after seeing the whole trace, which is better for errors but needs buffering.
+Cardinality. The number of distinct attribute values. A tag like user_id creates millions of combinations and
+explodes storage cost. This is the single biggest cost trap in tracing, and it's why attribute audits matter.
+
+3.5 How the UI gets its data
+The frontend never talks to the trace store. It uses four purpose-built calls:
+What the UI needs
+
+Where it comes from
+
+What it returns
+
+Services with tracing
+
+Tracing API — services
+
+Service names known to the store
+
+Operations of a service
+
+Tracing API — operations
+
+Operation names, e.g. GET /orders
+
+The trace list
+
+APM backend —
+
+One row per trace: duration, start, span count, error count — pre-
+
+summaries
+
+computed
+
+Tracing API — trace by ID
+
+Every span, parent-child links, attributes, error logs
+
+enabled
+
+The full trace
+
+
+
+Two performance decisions matter here:
+• Summaries are pre-computed, so the list loads fast even with thousands of matches.
+• The heavy payload is fetched only when you open one trace. You never pay for span-level detail you
+don't look at.
+• Pagination is cursor-based, so response time stays constant regardless of how many traces match.
+
+3.6 The user journey
+Find. Pick a service directly, or walk the hierarchy Domain → Vendor → Product → Service. Refine by
+operation, time range (five minutes to twenty-four hours), duration bounds ("slower than 500 ms"), tags
+( http.status_code=500 ), and result limit.
+Scan. Results appear in two synchronised views. A bubble chart — X is time, Y is duration, size is span
+count, colour is error — makes patterns jump out: a cluster of red at 14:05, a straggling line of slow outliers at
+the top. A table gives the precise numbers. Dragging a time window on the chart re-filters the table instantly.
+Read. Click a trace and you get a waterfall: span hierarchy on the left, proportional duration bars on the right.
+Colour shows share of total time, from negligible blue to critical red. Header shows trace ID, start time, total
+duration, services involved, depth, span count, error count. Clicking a span opens Basic Details and
+Attributes, including the error log and stack trace.
+Share. "Open Full Page" promotes the trace to /traces/{traceId} — a URL you can paste into a ticket.
+The global search accepts a pasted trace ID.
+Embedded. The same experience appears inside Service Monitoring for a workload, with the service preselected and the breadcrumb preserved. If tracing isn't enabled, it shows instrumentation instructions instead
+of an empty page — a small detail that saves a support ticket.
+Config-driven. Filters, colours, page sizes and date ranges live in database configuration, not code. A new
+environment can be tailored without a release.
+
+3.7 Follow-up questions
+"What does a trace actually look like?" A tree. Root span at the gateway, then a child for each downstream
+call, then grandchildren for what those called. Each span has a start, a duration, and attributes. The sum of
+the root's children is roughly the root's duration — if it isn't, you're missing instrumentation.
+"How do you debug a slow endpoint?" Filter to the operation, bound duration, look at the bubble cluster,
+open one trace, and read the waterfall from the widest bar down. The bottleneck is usually one downstream
+call.
+"What's the hardest part of tracing in practice?" Context propagation, not collection. The collector and
+store are commodities. Losing context at an async boundary is what silently breaks traces. I've debugged
+exactly that — a custom executor that handed work to a thread pool without propagating context, so spans
+had no parent and were dropped.
+
+
+
+"How did you find that?" Isolated first: sampled and unsampled traces both had gaps, so it wasn't
+sampling. Then bisected: instrumentation versions were consistent, which left the propagation path. Then
+followed one trace ID through every hop — context was present before the async boundary and gone after it.
+"How do you control cost?" Three levers: sampling, per-service enablement, and a cardinality audit of
+attributes. My first rollout plan ignored this — I enabled everything in one sprint, cardinality spiked,
+dashboards got noisy and cost jumped in week one. I stopped it on day four and re-planned with headbased sampling and gradual enablement.
+"Why not record everything?" Because cost scales with spans × attributes, and cardinality multiplies fast.
+Recording everything also makes the UI noisier, which costs attention as well as money.
+"Why not use Jaeger's UI directly?" Because the users aren't tracing experts. They start from a service
+they know, inside the same portal, with the same hierarchy and permissions. Jaeger is a good store and a
+good waterfall; it isn't a product surface for a multi-tenant platform.
+"How is this different from logs?" Logs are per-service events. A trace is the relationship between them.
+Logs answer "what happened in this service"; traces answer "where did the time go across services". You
+need both.
+"What about services that aren't instrumented?" They appear as gaps, not as errors. That's why the
+Service Monitoring panel shows setup instructions when tracing isn't enabled — the absence of data should
+be explained, not mysterious.
+"Can you search by trace ID?" Yes. The global search accepts a pasted trace ID and jumps straight to the
+trace. That's the most common support workflow: someone pastes an ID from a ticket.
+"What would you improve?" Tail-based sampling for errors, so rare failures are always kept. And linking
+traces to incidents automatically, so a ticket arrives with the relevant trace attached.
+
+3.8 The whiteboard version
+1. Three boxes: services. "Each has an OTel agent. No code changes."
+2. Arrow to collector, then store. "OTLP out, Jaeger-compatible store."
+3. Arrow to APIs. "Four calls: services, operations, summaries, trace by ID."
+4. Arrow to UI. "Bubble chart for scanning, waterfall for reading."
+5. Under it: context propagation. "The trace ID travels in headers. This is the part that breaks."
+Then the judgment sentence:
+"Collection is the easy part. Context propagation is the hard part, and cardinality is the cost. Those two
+decide whether tracing works in production."

@@ -1,0 +1,495 @@
+Scheduling Delayed and Recurring Jobs
+
+In one lineSome work must happen at a chosen time (send a reminder, cancel an unpaid order) and some must happen on a rhythm (nightly report, hourly cleanup). The pattern is a durable store of due times, a scheduler that decides what is due, and workers that run each job exactly once in practice.
+
+Delayed job
+
+A one-off task with a specific future execution time, such as a reminder or an order-expiry check.
+
+Recurring job (cron)
+
+A task defined by a schedule expression, executed repeatedly at matching times.
+
+Scheduler
+
+The component that determines which jobs are due and dispatches them; it should not do the work itself.
+
+Leader election
+
+Choosing one active scheduler among many so the same schedule is not fired by every node.
+
+Lease
+
+A time-bounded ownership claim on a job; if the owner dies, the lease expires and another node can take over.
+
+Misfire
+
+A scheduled execution that was missed or delayed because the system was down, overloaded, or paused.
+
+Catch-up policy
+
+The rule for what happens after a misfire: run once now, run every missed occurrence, or skip.
+
+Idempotency key
+
+A deterministic identifier per scheduled occurrence so a duplicate dispatch does not duplicate the side effect.
+
+Jitter
+
+Randomized spread added to schedules so many jobs do not fire at the same instant.
+
+Timing wheel
+
+A bucketed in-memory structure for efficiently finding due timers; fast, but usually needs a durable backing store.
+
+The problem
+
+Time is the trigger. Nothing in the request path asks for this work; a clock does. That single difference creates a set of failure modes around reliability, duplication, and missed executions.
+
+Delayed work must survive restarts and redeploys until its due time arrives.
+
+Recurring work must fire on a rhythm for months without drifting or double-firing.
+
+The system must decide what to do when it was down and the moment has passed.
+
+Multiple scheduler instances must not all fire the same job.
+
+Execution must be idempotent, because dispatch is at-least-once in practice.
+
+Schedules are expressed in human time, which brings time zones and daylight-saving transitions.
+
+This pattern appears inside almost every design: order expiry, trial reminders, report generation, cleanup, billing.
+
+Delayed jobs
+
+Each delayed job is a durable record with a run-at timestamp, payload, and status.
+
+A reminder scheduled for a future date must still exist after every server in the fleet is replaced.
+
+Cancellation matters as much as creation: a paid order must be able to cancel its expiry job.
+
+The due time should be stored in absolute UTC and interpreted with the user's time zone only for display.
+
+The delay can be long — days or months — so in-memory timers and queue visibility delays are often insufficient.
+
+A common shape is an expiry sweeper: find due records, act conditionally, mark done.
+
+Example
+
+Trigger
+
+Action if already handled
+
+Send appointment reminder
+
+Some time before the appointment
+
+Skip if cancelled or already sent
+
+Cancel unpaid order
+
+Payment window expires
+
+Skip if paid, no-op if already cancelled
+
+Trial ending notice
+
+Fixed offset from signup
+
+Skip if converted or churned
+
+Retry a failed payment
+
+Backoff schedule
+
+Skip if already succeeded
+
+Recurring jobs
+
+A recurring job is a schedule definition plus a stream of occurrences; each occurrence is a unit of work.
+
+Store the schedule expression and the last completed occurrence, not a precomputed infinite list.
+
+Compute the next occurrence from the schedule, so restarts and clock changes are handled by recomputation.
+
+Recurring does not mean overlapping: decide whether a new run may start while the previous one is still going.
+
+Separate the definition (owned by a product team) from the execution (owned by the platform).
+
+Give each occurrence a deterministic identity such as job ID plus scheduled time, so retries are safe.
+
+Cadence
+
+Typical use
+
+Watch out for
+
+Every few minutes
+
+Queue drain, sync, health sweep
+
+Overlap with the previous run
+
+Hourly
+
+Cleanup, aggregation
+
+All jobs firing on the hour
+
+Daily
+
+Reports, billing, backups
+
+Time zones, DST, month boundaries
+
+Weekly or monthly
+
+Statements, retention
+
+Long runtimes, missed windows
+
+Why naive approaches break
+
+In-process timers vanish on deploy, restart, or crash, and do not exist on other instances.
+
+Cron on every server fires the job once per instance, multiplying side effects by fleet size.
+
+Cron on one server is a single point of failure with no failover and no visibility.
+
+Sleep loops drift, consume a thread, and behave badly across restarts and clock adjustments.
+
+Queue delay features are convenient but often cap the maximum delay and may not survive migration.
+
+Polling without locking lets two schedulers pick the same due row and both dispatch it.
+
+The question is never 'can I run this on a timer?' It is 'what owns the timer when the process dies?'
+
+Core architecture
+
+Separate deciding from doing. The scheduler owns time; workers own execution.
+
+A durable job store holds the schedule, next run time, status, and locking fields.
+
+The scheduler polls for due jobs and dispatches them to a queue; it never runs long work itself.
+
+Workers consume dispatched jobs, execute them, and report completion or failure.
+
+The stored next-run time advances only after a successful dispatch or completion, depending on your semantics.
+
+All state that matters lives in the store, so any scheduler instance can take over.
+
+The queue provides retries and backpressure; the store provides durability and the source of truth.
+
+Scheduler finds due job
+
+Claim with lease
+
+Dispatch to queue
+
+Worker executes
+
+Record result
+
+Compute next run
+
+Ensuring one scheduler acts
+
+Run several scheduler instances for availability, but let only one be active at a time via leader election or a database lease.
+
+The active scheduler renews its lease; if it stalls, another instance takes over.
+
+Fencing matters: a paused old leader must not dispatch after losing the lease, so include the lease epoch in claims.
+
+Alternatively, skip the single leader and make claiming atomic per job with a conditional update; this scales better.
+
+Per-job claiming is usually preferable to global leadership because it avoids a fleet-wide single point of coordination.
+
+Whichever you choose, dispatch must be idempotent at the worker, because a claim can be lost after the side effect.
+
+Coordination
+
+How it works
+
+Trade-off
+
+Single leader
+
+One active scheduler holds a lease
+
+Simple, but failover gap and pause risk
+
+Atomic per-job claim
+
+Conditional update sets owner + lease
+
+Scales, more complex queries
+
+Partitioned ownership
+
+Each scheduler owns a hash range of jobs
+
+Even load, rebalancing work
+
+External scheduler service
+
+Managed cron/dispatch
+
+Less control, vendor limits
+
+Storing and finding due jobs
+
+The canonical design is a table with an indexed next_run_at; query for rows at or before now.
+
+Poll on a short interval, ordered by due time, with a bounded batch size.
+
+Claim rows atomically so a second scheduler cannot take the same ones.
+
+A priority queue or min-heap in memory is fast but not durable; rebuild it from the store on start.
+
+Time-bucketed queues (one queue per interval) reduce scanning but complicate late or early arrivals.
+
+Redis sorted sets give efficient due-time ordering with ZRANGEBYSCORE, but persistence and failover semantics must be understood.
+
+A timing wheel is efficient for many short timers, but long delays and durability still need the store.
+
+Mechanism
+
+Strength
+
+Limitation
+
+DB table + index
+
+Durable, queryable, transactional
+
+Polling load, index contention at scale
+
+Priority queue / heap
+
+Very fast ordering
+
+In-memory, lost on restart
+
+Redis sorted set
+
+Fast due-time queries
+
+Durability and failover must be designed
+
+Delay queue (broker)
+
+No polling, managed retries
+
+Maximum delay caps, limited visibility
+
+Timing wheel
+
+Cheap for many timers
+
+Short-horizon, memory-resident
+
+Duplicate runs and idempotency
+
+Assume every occurrence can run more than once: lease expiry, retries, and failover all produce duplicates.
+
+Give each occurrence a deterministic key such as jobId:scheduledTime.
+
+Record the key with a unique constraint when the side effect is applied, so a second run is a no-op.
+
+Make the side effect itself idempotent where possible (upsert, conditional update, provider idempotency key).
+
+Do not rely on 'the scheduler only fires once'; correctness must survive an imperfect scheduler.
+
+For non-idempotent external calls, write an intent record before calling and reconcile afterwards.
+
+Missed runs and catch-up
+
+Define the policy explicitly per job: skip, run once now, or run every missed occurrence.
+
+Skip is right for cleanup and idempotent housekeeping where only the latest state matters.
+
+Run-once-now is right for reports and reconciliations that summarize a period.
+
+Run-every-missed is right for billing or event processing where each interval carries unique work.
+
+Bound catch-up: replaying hundreds of missed runs at once can overload downstream systems.
+
+Record the last successful occurrence so a restart computes the gap deterministically.
+
+A missed run is a product decision as much as an engineering one. Choose the policy with the business owner.
+
+Time zones and calendars
+
+Store instants in UTC; convert to a zone only when interpreting a local schedule or displaying a time.
+
+A '9am local' job needs the zone attached to the schedule, not to the server running it.
+
+Daylight-saving transitions create missing and duplicated local hours; define behavior for both.
+
+Monthly schedules need rules for short months (31st in February).
+
+Calendar-based schedules (business days, holidays) belong in a calendar service, not in cron expressions.
+
+Test the transition dates explicitly; they are the classic source of off-by-one-hour incidents.
+
+Overlap, concurrency, and long runs
+
+Decide per job whether overlapping runs are allowed, forbidden, or queued.
+
+Forbid overlap with a lease or a 'running' flag that the next trigger checks.
+
+A long-running recurring job that exceeds its interval will pile up unless overlap is blocked.
+
+Set a maximum runtime and a per-job timeout so a stuck run does not block future ones forever.
+
+Limit global worker concurrency so a burst of due jobs does not exhaust the pool.
+
+For expensive recurring work, chain the next run after completion instead of scheduling on a fixed grid.
+
+Load shaping and fairness
+
+Add jitter so thousands of jobs scheduled for the same minute do not stampede.
+
+Spread tenant-specific schedules across the interval where the exact minute does not matter.
+
+Partition jobs by owner or hash so one busy scheduler does not delay everything.
+
+Prioritize time-critical jobs such as payment retries over housekeeping.
+
+Cap dispatch rate to protect downstream systems during catch-up or a backlog drain.
+
+Watch for schedules that cluster at popular times like midnight or the top of the hour.
+
+Operating and monitoring
+
+Scheduler lag: now minus the oldest due-but-undispatched job — the single most important metric.
+
+Missed-run count and catch-up backlog size per job definition.
+
+Duplicate-suppression hits, which reveal how often retries or failover occur.
+
+Per-job duration percentiles against the schedule interval.
+
+Lease-acquisition failures and leader changes.
+
+Dead-letter volume and the age of the oldest failed occurrence.
+
+Choosing a design in an interview
+
+Separate one-off delayed jobs from recurring schedules and say what each needs.
+
+Put the schedule and due time in durable storage; never rely on process memory.
+
+Show the scheduler claiming due work atomically and dispatching to a queue.
+
+Explain how you avoid double dispatch: leases, conditional claims, and idempotent workers.
+
+State the misfire and catch-up policy explicitly.
+
+Handle time zones and DST as first-class concerns.
+
+Close with scheduler lag, missed runs, and duplicate suppression as your monitoring story.
+
+Define schedule
+
+Store due time
+
+Claim atomically
+
+Dispatch
+
+Execute idempotently
+
+Advance next run
+
+Monitor lag
+
+Trade-offs to say out loud
+
+Single-leader scheduling is simple and avoids duplicate dispatch but has a failover gap and can stall if the leader pauses.
+
+Per-job atomic claims scale better and remove the global leader but require careful conditional updates and more complex queries.
+
+Frequent polling reduces dispatch lag but increases database load and contention on the due-time index.
+
+In-memory timing structures are fast but rebuild from durable storage on every restart and cannot be the source of truth.
+
+Run-every-missed catch-up preserves per-interval semantics but can flood downstream systems after an outage.
+
+Skipping missed runs protects capacity but silently loses work that had unique value.
+
+Blocking overlapping runs protects the system but can postpone a schedule indefinitely if runs are slow.
+
+Jitter and spread smooth load but make execution times less predictable for users and downstream jobs.
+
+Interview questions
+
+1. How is scheduling different from a normal background job?
+
+The trigger is time rather than a request. Nothing in the request path creates the work, so the system must own durability until the due time, decide which instance fires it, and define behavior when the moment was missed.
+
+2. Why not just use an in-process timer or sleep?
+
+It dies with the process. A deploy, crash, or scale-in loses the timer, and other instances never knew about it. The due time must live in durable storage so any instance can resume it.
+
+3. Why is cron on every server wrong?
+
+Each instance fires the same job, so the side effect happens once per server. Cron on exactly one server is the opposite problem: a single point of failure with no failover. You need either one active scheduler or atomic per-job claiming.
+
+4. How do you prevent two schedulers from running the same job?
+
+Claim the job atomically with a conditional update that sets an owner and lease, or elect a single active scheduler. Even then, assume a claim can be lost after the side effect, so the worker must also be idempotent.
+
+5. How do you store delayed jobs?
+
+As durable rows with an indexed run-at time, claimed in small atomic batches. Add a queue or sorted set for efficient due-time ordering if the table becomes a bottleneck, but keep the durable record as the source of truth.
+
+6. How do you handle a job that was missed while the system was down?
+
+Choose an explicit policy: skip, run once now, or replay every missed occurrence. Skip suits cleanup, run-once suits periodic reports, and replay suits billing where each interval has unique value. Bound the replay rate.
+
+7. How do you stop duplicate side effects from retries?
+
+A deterministic idempotency key per occurrence, such as job ID plus scheduled time, recorded with a unique constraint when the effect is applied. Plus idempotent writes or provider-side idempotency for external calls.
+
+8. What happens when a recurring job takes longer than its interval?
+
+Either block the next run with a lease or running flag, queue it, or allow overlap deliberately. Without a decision, runs pile up and can exhaust the worker pool. Also set a maximum runtime so a stuck run does not block the schedule forever.
+
+9. How do you handle time zones and daylight saving?
+
+Store instants in UTC and attach the zone to the schedule definition. Define what happens to a local time that does not exist or occurs twice during a DST transition, and test those dates explicitly.
+
+10. What is jitter and why do you need it?
+
+Jitter adds a small random offset to scheduled times so many jobs do not fire at the same instant. Without it, schedules that cluster at midnight or the top of the hour create a periodic spike that looks like a traffic attack.
+
+11. How would you schedule millions of reminders?
+
+Store each reminder with its due time, shard by time bucket or user, and claim due batches atomically with a bounded batch size. Push to a queue for delivery workers, and rely on per-reminder idempotency keys so retries and failover do not send duplicates.
+
+12. How do you cancel a scheduled job?
+
+Mark the record cancelled conditionally, and have the dispatcher re-check status at claim time. Cancellation must be checked as close to execution as possible, because the job may already be claimed or in flight.
+
+13. What should you monitor?
+
+Scheduler lag — the age of the oldest due-but-undispatched job — plus missed-run counts, catch-up backlog, duplicate suppression hits, per-job duration versus interval, and leader or lease changes.
+
+Traps
+
+Relying on in-process timers or sleep loops for durable delays.
+
+Running cron on every application server and multiplying side effects by fleet size.
+
+Using one cron server with no failover and no visibility into missed runs.
+
+Dispatching due rows without an atomic claim, so two schedulers pick the same job.
+
+Assuming the scheduler fires exactly once and skipping idempotency in workers.
+
+Ignoring daylight-saving transitions and short months in local-time schedules.
+
+Letting a slow recurring job overlap itself until the worker pool is exhausted.
+
+Having no misfire policy, so an outage silently drops work or floods the system on recovery.

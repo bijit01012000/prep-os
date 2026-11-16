@@ -1,0 +1,906 @@
+Part 1 — AutoRCA
+1.1 The problem, in plain language
+When something breaks in production, an alarm fires and a ticket opens. The ticket tells you what is wrong —
+usually in one cryptic line, like "pod not ready" or "HTTP 500 rate above threshold". It does not tell you why.
+So an engineer does the same investigation every time:
+1. Read the alarm.
+2. Open the metrics tool and look at graphs around the alarm time.
+3. Open the log tool and search for errors.
+4. Check whether the pod is crashing, restarting, out of memory, failing a health check.
+5. Look at the dependency map: what does this service talk to, and what talks to it.
+6. Check whether something else broke at the same time — a node, a disk, another service.
+7. If it's a JVM, maybe take a thread dump and read it.
+8. Write a note, in whatever format they prefer.
+That takes 30 to 90 minutes for a first diagnosis. And it has five structural problems:
+Problem
+
+Why it hurts
+
+Slow
+
+The first diagnosis takes an hour. The customer is waiting.
+
+Evidence expires
+
+Pods get replaced. Kubernetes events are kept for about an hour. Wait too long and the evidence
+is gone.
+
+Depends on the
+
+A new engineer knows less than a veteran. Night shift knows less than day shift.
+
+person
+Inconsistent notes
+
+Free text can't be searched, counted or trended.
+
+Alarm storms
+
+One ticket can hold over a thousand alarms. No human reads them all.
+
+AutoRCA attacks the first hour, not the fix. It gathers the same evidence an engineer would, at the moment
+the ticket appears, and writes a structured first draft. A human still decides and acts.
+The line to remember: it shortens time-to-first-diagnosis and makes it consistent. It does not fix anything,
+and it does not replace the engineer.
+
+1.2 The 30-second explanation
+When an alarm fires, a ticket opens, and an engineer spends thirty to ninety minutes working out why.
+AutoRCA does that investigation automatically. Within minutes it collects the evidence — alarms,
+metrics, logs, pod state, the dependency map, thread dumps — sends it to an internal language model
+under a fixed set of rules, and posts a structured analysis on the ticket: what broke, why, what else is
+affected, and what to check next.
+
+
+
+It runs every fifteen minutes, handles ten tickets in parallel, and it's read-only. Every answer carries a
+confidence score and a scope line saying which evidence it had and didn't have — and the exact
+prompt is stored, so any answer can be checked later.
+
+1.3 End-to-end architecture
+Monitoring raises alarms
+│
+▼
+┌──────────────────────────┐
+│ Alarm database (MySQL) │
+└────────────┬─────────────┘
+│ 1. poll every 15 min, look back 72 h,
+│
+mark ticket "in progress"
+▼
+┌──────────────────────────────────────────────────────┐
+│ 2. GROUP
+1,000+ alarms → a few groups
+│
+│
+(near-duplicates merged, cap 20)
+│
+├──────────────────────────────────────────────────────┤
+│ 3. EVIDENCE gathered in parallel, each optional
+│
+│
+topology · metrics · logs · pod state ·
+│
+│
+health checks · node health · infra alarms ·
+│
+│
+thread dumps · related tickets
+│
+├──────────────────────────────────────────────────────┤
+│ 4. PREPARE
+trim, dedupe, turn scores into words, │
+│
+strip filter-blocking text, cap size
+│
+├──────────────────────────────────────────────────────┤
+│ 5. ASK
+~17 rules + evidence → one structured │
+│
+call through the company AI gateway
+│
+├──────────────────────────────────────────────────────┤
+│ 6. CHECK
+schema valid? retry once if not
+│
+└────────────┬─────────────────────────────────────────┘
+│
+▼
+7. SAVE result + exact prompt → post comment on ticket
+(if posting fails, the result is still saved)
+
+Why this shape and not an agent? Because every arrow here is predictable. The same ticket produces the
+same investigation, the cost is known, the latency is known, and the stored prompt makes the answer
+auditable. An agent that decides what to look up would be better on unusual tickets and worse on all three of
+those properties. That trade-off is the single most important design decision in the system.
+
+1.4 The seven steps, and why each one exists
+Step 1 — Find work
+Every 15 minutes, query the alarm database for tickets from our applications that haven't been analysed.
+Look back up to 72 hours.
+Two details matter:
+• The lookback window exists because the scheduler can miss a cycle — a restart, a slow run, a platform
+outage. Looking back 72 hours means a missed cycle doesn't lose tickets.
+
+
+
+• The "in progress" mark exists because two runs could otherwise pick up the same ticket. It isn't a
+perfect lock — if overlapping runs are enabled and one run is slow, a ticket can be analysed twice and get
+two comments. With the normal setting (one run at a time) it can't happen.
+Why 15 minutes? It's a balance. Faster means more load on the alarm database and more model calls;
+slower means the first diagnosis arrives after the engineer has already started. Fifteen minutes plus roughly a
+minute per ticket gives a 15–30 minute time to analysis.
+Why 10 in parallel? Throughput. A load test processed 50 tickets in about 23 minutes with 10 workers —
+roughly 36% faster than doing them one at a time. The limit isn't the code, it's the load on the data sources;
+raising it needs a check on the alarm database and telemetry APIs first.
+
+Step 2 — Group the alarms
+A ticket can hold more than a thousand alarms, and most are near-duplicates: same alarm type, same
+application, almost the same text.
+Grouping does three things:
+1. Stops an alarm storm from hiding a second problem. If one broken database raises 900 alarms, a
+separate disk failure shouldn't be buried inside them.
+2. Gives each group its own time window, so evidence is gathered around the right moment.
+3. Bounds the work. If there are too many groups, only the 20 most frequent are investigated in detail; the
+rest go into a summary table.
+The trade-off: a rare alarm that appears once may only be summarised, not investigated. That's deliberate —
+frequency is a decent proxy for impact, and the summary still tells a human it exists.
+
+Step 3 — Gather evidence
+Nine sources, gathered in parallel, each optional:
+Source
+
+What it tells us
+
+If it's missing
+
+Dependency / topology
+
+What the service relies on, and what relies on it
+
+Only the service itself is examined
+
+Whether CPU, memory, errors or traffic behaved unusually
+
+The scope line says "no metrics
+
+map
+Metrics
+
+available"
+Logs
+
+The actual error messages
+
+Fall back to reading the pod's own
+log
+
+Running-software state
+
+Crash loop, OOM, failing health check, recent warnings
+
+The answer relies on alarms and
+logs only
+
+Health-check definitions
+
+What the check actually tests, and how many failures
+
+Skipped
+
+trigger "not ready"
+Machine health
+
+Whether the node hosting the pod was unhealthy
+
+Skipped
+
+Nearby infrastructure
+
+Whether a node, disk or site problem happened at the
+
+Skipped
+
+alarms
+
+same time
+
+Thread dumps
+
+What a hung program was doing
+
+Skipped
+
+
+
+Source
+
+What it tells us
+
+If it's missing
+
+Related tickets
+
+Whether this is part of a wider event
+
+Skipped
+
+Why optional? Because a required source becomes a single point of failure. If the log system is down, you
+still want an analysis based on metrics and pod state — as long as the answer says what it was missing.
+That's what the scope line is for.
+Why gather in parallel? Because they're independent, and the slowest one sets the latency. Reading pod
+state used to take 2–3 minutes per ticket; avoiding repeated lookups cut it to a few seconds.
+Why limit the dependency search to 3 steps? One broken batch job can drag in thousands of unrelated
+jobs through a shared database. Three steps is enough to find the usual culprit — the database, the queue,
+the upstream service — without turning one ticket into a map of the estate. The price: a cause more than
+three steps away can be missed.
+
+Step 4 — Prepare the prompt
+Raw evidence is far too big and too messy to send directly. Four things happen:
+1. Trim to the window. Logs are cut to the relevant time around the alarm, not the whole day.
+2. De-duplicate. Repeated log lines and repeated alarms collapse.
+3. Turn scores into words. "Deviated by 3.2 points" instead of a statistical symbol. Models reason better
+over language than over notation — and so do the humans reading the output.
+4. Clean text the gateway filter would block. Shell-style strings and code symbols inside a log line can
+look dangerous to a security filter. Known patterns are stripped before sending.
+5. Cap the size. Very large prompts fail on the AI platform, and cost grows with size. The safe target is well
+under half a megabyte.
+The trade-off: capping size means rare detail can be dropped. That's why the scope line exists — the reader
+knows what was available, not everything that was technically retrievable.
+
+Step 5 — Ask the AI
+The prompt has two parts: the rules (about 17 numbered instructions) and the evidence.
+The rules exist because a general model doesn't know your operational context. A few examples, and the
+reasoning behind them:
+Rule
+
+Why it exists
+
+Trust the alarm's own description over a
+
+The loudest log line is often a consequence, not the cause. A timeout error is
+
+side-effect error in the logs
+
+usually downstream of the real failure.
+
+Never use the pod's current state to overrule
+
+Pods get replaced. By analysis time, the failing pod may be gone and the
+
+a cause that was true at alarm time
+
+replacement healthy. The current state is misleading, not informative.
+
+Say which data you used, and which you
+
+This is what makes the answer checkable. A conclusion with no evidence list
+
+didn't
+
+is just an opinion.
+
+Say "unknown" if the evidence doesn't show
+
+The most useful thing an AI can do in an RCA tool is refuse to guess.
+
+a cause
+
+
+
+Rule
+
+Why it exists
+
+Write each fix step as one plain sentence,
+
+Engineers read this at 2 a.m. A command with no explanation is dangerous;
+
+with a reason
+
+an essay is useless.
+
+Only give a specific command when you're
+
+A wrong kubectl command can make an incident worse.
+
+certain it's valid
+
+Why not fine-tune the model instead? Because the rules are a text file that can be reloaded without a
+release, and the prompt is stored with every answer. A fine-tune gives you behaviour you can't inspect, and
+every model upgrade would silently change it. Fine-tuning is worth revisiting for a narrow sub-problem; it's a
+poor fit for the part that has to be auditable.
+
+Step 6 — Check the answer
+The model must reply in a strict format. If it doesn't, the system asks once more, reminding it to use only the
+format. The category is normalised into a short lowercase phrase.
+Why retry once and not loop? Because a model that failed the format twice is unlikely to succeed on the
+third attempt, and the ticket still needs an outcome. One retry handles the common case (a stray sentence
+before the JSON); a loop just adds cost and latency.
+
+Step 7 — Save and post
+The result is stored with the exact prompt that was sent. Then a comment titled "AutoRCA Analysis" is
+posted on the ticket.
+Three failure paths, all deliberate:
+• Posting the comment fails → the saved result is kept. The analysis isn't lost, and the ticket is still
+"done".
+• The AI platform fails → the ticket is marked FAILED and retried in a later cycle.
+• There isn't enough evidence → the ticket is marked NO_DATA, and no guess is posted.
+Why store the prompt? It converts a trust problem into an audit problem. Anyone can compare the
+conclusion against exactly what the model saw — including what it didn't see. Without that, "the AI was
+wrong" is unfalsifiable.
+
+1.5 The output schema, and why every field exists
+Field
+
+What it holds
+
+Why it's there
+
+Summary
+
+One short paragraph: what, where, when
+
+The only part many readers will
+read
+
+Category
+
+Root cause and
+
+Short free phrase: crashloopbackoff , resource
+
+Enables grouping and trend
+
+exhaustion , certificate expiry , unknown
+
+analysis
+
+The technical explanation and the logic
+
+Lets an engineer judge the
+
+reasoning
+
+conclusion, not just accept it
+
+
+
+Field
+
+What it holds
+
+Why it's there
+
+Confidence
+
+0–1, the model's own estimate
+
+A rough triage signal — not a
+calibrated probability
+
+Scope
+
+Which sources were used and which weren't
+
+The reader's basis for trusting
+the answer
+
+Affected component
+
+The application most responsible
+
+Routes the ticket to the right
+team
+
+Suggested actions
+
+Ordered steps, each with a one-line reason
+
+Turns a diagnosis into a next
+action
+
+Determinants and
+
+What the conclusion rested on; what else is affected
+
+blast radius
+
+Helps decide whether to
+escalate
+
+Impacted metrics
+
+The specific graphs that show the problem
+
+Lets a human verify in one click
+
+Related tickets
+
+Other incidents that look connected
+
+Surfaces the "this is one event,
+not five" case
+
+Why free-phrase categories and not a fixed list? A fixed list goes out of date every time a new failure
+mode appears, and then everything new lands in "other". The price is slightly less uniform reporting. That's a
+deliberate trade: coverage over tidiness.
+
+1.6 Design decisions and their price
+Choice
+
+Alternative
+
+Why we chose it
+
+What it costs
+
+AI reasons over
+
+Fixed rules per alarm type
+
+Rules can't cover failures nobody
+
+The AI can be wrong
+
+gathered evidence
+
+anticipated, and need constant
+upkeep
+
+Gather first, then one
+
+Autonomous agent
+
+Predictable cost, latency and
+
+Can't ask for more data if
+
+call
+
+choosing its own lookups
+
+behaviour; auditable
+
+the first set was thin
+
+Free-phrase categories
+
+Fixed category list
+
+No list to maintain
+
+Slightly less uniform
+reporting
+
+Scheduled and on-
+
+Only one mode
+
+Read live pod state at
+
+Keep a history of pod
+
+analysis time
+
+state
+
+Dependency search
+
+Search the whole map
+
+limited to 3 steps
+Prompt size capped
+
+Hands-off coverage plus a way to
+
+Two things to operate
+
+run it now
+
+demand
+
+Send everything
+
+Cheap and simple
+
+The pod may have
+changed or vanished
+
+Otherwise one ticket explodes into
+
+A cause further away can
+
+thousands of unrelated items
+
+be missed
+
+The platform fails on huge prompts;
+
+Rare detail can be dropped
+
+cost grows with size
+Company AI platform
+
+Call an external vendor
+
+Central control of keys, cost and
+
+Extra hops; a filter that
+
+behind a gateway
+
+directly
+
+security
+
+occasionally misbehaves
+
+
+
+1.7 Failure modes and what happens
+What goes wrong
+
+What the system does
+
+What a human sees
+
+A data source is down
+
+Continues without it
+
+The scope line names what was missing
+
+Very large ticket (1,000+
+
+Groups, investigates top 20, summarises the
+
+A summary table plus detailed groups
+
+alarms)
+
+rest
+
+Dependency map explodes
+
+Follows shared databases one way only
+
+A bounded, relevant blast radius
+
+AI reply is malformed
+
+Asks once more with a reminder
+
+A normal answer, slightly later
+
+AI platform is down
+
+Marks FAILED, retries next cycle
+
+Analysis appears in a later cycle
+
+Posting the comment fails
+
+Keeps the saved result
+
+Result visible in the database, comment
+missing
+
+Not enough evidence
+
+Marks NO_DATA
+
+No guess posted
+
+Security filter blocks the text
+
+Request fails; ticket retried
+
+A failed ticket, and an alert if it happens
+often
+
+1.8 Security and privacy
+• Read-only. It never restarts, edits or deletes anything. Recommendations are for a human to act on.
+• Limited permission. It reads through approved accounts, and some actions are explicitly not permitted
+— creating or changing resources, or running commands inside pods.
+• No credentials in the prompt. Where a settings object contains secrets, only a fixed shortlist of harmless
+settings — memory and CPU limits, for example — is read.
+• Data stays internal. Evidence goes to the company's AI platform through the company gateway. Where
+that model physically runs and what its retention policy is are platform questions, not code questions.
+• The prompt is stored. That's an audit feature and a data-handling obligation at the same time: the stored
+text can contain log content, so access to the results database needs controlling.
+The honest answer on compliance: don't say yes or no on the spot. Say: the data stays inside the internal
+environment, access is read-only, every analysis is auditable, and for formal compliance we'd map it to your
+policy.
+
+1.9 Deployment and operations
+How a release works: the program isn't baked into a large image. At start-up it downloads the current
+versioned bundle from shared storage. So a release is: build, upload, restart. That's fast, and it means a
+rollback is just pointing at the previous bundle.
+The price: shared storage becomes a dependency that must stay available and protected. If it's unreachable
+at start-up, nothing runs.
+Testing: several hundred automated tests run before each build. Every fix is verified in staging before release.
+Staging and production share the same code with different settings.
+
+
+
+Why the base-image change is blocked: the platform team is retiring the current base image, so the move
+to an image-based release is waiting on them. That's a real dependency, not a technical opinion.
+Environments: staging and production. Each has its own settings file, which is also how it would extend to
+another region.
+
+1.10 The numbers, and how they were measured
+Number
+
+What it actually means
+
+Every 15 minutes
+
+Scheduler interval — not analysis time
+
+72 hours
+
+Lookback, so a missed cycle doesn't lose tickets
+
+
+Concurrent tickets in the current setting
+
+50 tickets in ~23 minutes
+
+A load test, ~36% faster than sequential
+
+2–3 minutes → seconds
+
+Pod-state lookup after removing repeated calls
+
+1,000+
+
+Alarms that can arrive in one ticket
+
+
+Groups investigated in detail
+
+~17
+
+Rules in the prompt
+
+15–30 minutes
+
+Typical ticket-to-analysis time
+
+9 (5/2/2)
+
+Manual review: accurate, incomplete, wrong
+
+Several hundred
+
+Automated tests per build
+
+What is not measured: cost per ticket (it's logged, not summarised), daily ticket volume, and accuracy. If
+someone asks, the honest answer is "I'd pull it from the logs" — not a number you half-remember.
+
+1.11 Honest limitations
+Say these before the interviewer finds them. Each one has a reason, and reasons sound senior.
+1. No automatic accuracy number. The 9-ticket review is old. Quality is checked by periodic human review,
+and building a labelled test set is the first item on the roadmap.
+2. Confidence is the model's own estimate, not a calibrated probability. It's a triage signal.
+3. Evidence expires. Deleted pods and expired events can't be examined. The scope line reports when that
+happened.
+4. It covers our own applications only. Infrastructure alarms are supporting context, not analysed as
+incidents.
+5. Double processing is possible if overlapping runs are allowed and a run is slow. The normal single-run
+setting prevents it.
+6. Late re-runs can lose pod logs that fall outside the alarm window. Known, not fixed.
+7. Shared-database tickets are noisy. Many neighbours get pulled in; they're capped, but it's more than
+ideal.
+
+
+
+8. Gateway quirks. A valid request can occasionally get an error page. The system retries; the fix is
+infrastructure, not code.
+9. Two hard dependencies: the alarm database and the AI platform. Everything else is optional.
+10. Recent fixes may not be deployed. Always check the running version before claiming a fix is live.
+
+1.12 The concepts you need to understand
+You don't need to be an ML engineer, but you do need to be able to explain these without hand-waving.
+Tokens and context window. Models read text as tokens — roughly pieces of words. The context window is
+the maximum they can hold at once: prompt plus answer. This is why prompt size is capped. It isn't a
+formatting preference; past the limit, the request fails.
+Why the prompt matters more than the model here. The model is general. What makes the answer good is
+(a) the evidence you give it and (b) the rules that tell it how to reason over that evidence. Swapping to a
+bigger model improves wording; it doesn't fix missing evidence.
+Structured output. Asking for a fixed schema — summary, category, cause, confidence, actions — makes
+the output machine-readable and comparable across tickets. It also makes validation possible: you can reject
+a malformed answer instead of posting it.
+Hallucination. The model produces a plausible cause that the evidence doesn't support. Three mitigations:
+only give it gathered evidence, require a scope line, and store the prompt so a human can check. These
+make errors visible; they don't make them impossible.
+Confidence is not probability. The model's 0.8 means "I feel fairly sure", not "80% of these are right".
+Calibrating it would require comparing stated confidence against verified outcomes — which is exactly what
+the test set would enable.
+Why one call, not a chain. Each additional model call adds cost, latency and a new failure point. One call
+over prepared evidence is enough for a first diagnosis. A chain is justified when the task genuinely needs
+decomposition — this one doesn't.
+Why not RAG over past incidents. It's a reasonable idea, and it's on the roadmap as a "known issues"
+addition. But it introduces a new failure mode: retrieving a similar-looking ticket with a different root cause,
+and anchoring on it. The current design lists related tickets without feeding them in as context, which is the
+safer default.
+Cost drivers. Prompt size and number of calls. That's why grouping, trimming and capping matter: they're
+cost control as much as quality control.
+
+1.13 Follow-up questions
+Answers are written to be spoken. Where a question is a trap, the note explains why.
+
+A. The basics
+"What is AutoRCA in one sentence?" It automatically investigates every incident ticket and writes a firstdraft root cause analysis onto it within minutes.
+
+
+
+"Who is it for?" Engineers who handle incident tickets for our applications, and their managers, who want
+consistent notes they can search and trend.
+"Does it replace engineers?" No. It prepares the first diagnosis so the engineer starts at "check this"
+instead of "where do I look". The engineer reviews and decides.
+"Does it fix anything?" No. It's read-only. It suggests actions in words. A human performs them.
+"Is this a prototype or production?" Production. It runs every fifteen minutes against live tickets, with
+staging and production on the same code and different settings.
+"How soon do we get an analysis?" Typically fifteen to thirty minutes after the ticket appears: a fifteenminute poll, plus roughly a minute per ticket, longer for very large ones.
+"What does the user have to do?" Nothing to trigger it. They read the comment. They can also request one
+on demand.
+"What happens when it has nothing useful?" It marks the ticket NO_DATA and posts nothing. Refusing to
+guess is a feature, not a gap.
+
+B. How it works
+"Walk me through one ticket end to end." The scheduler picks it up, marks it in progress, groups the
+alarms, then fans out to the evidence sources in parallel. The prompt is assembled and trimmed, sent through
+the gateway to the internal AI platform, and the reply is validated against the schema. If it's valid, the result
+and the prompt are stored and a comment is posted. If the platform fails, the ticket is marked FAILED and
+retried next cycle. If there isn't enough evidence, NO_DATA.
+"Why group the alarms?" Because a ticket can hold a thousand near-duplicates, and an alarm storm will
+bury a second, different problem. Grouping gives each problem its own time window and its own evidence.
+"Why cap at twenty groups?" Cost and attention. Frequency is a decent proxy for impact, and the
+remaining groups are still listed in a summary table, so nothing is silently dropped.
+"Why is each evidence source optional?" Because a required source becomes a single point of failure. If
+logs are down, an analysis based on metrics and pod state is still useful — as long as it says what it was
+missing.
+"Why limit the dependency search to three steps?" One broken batch job can drag in thousands of
+unrelated jobs through a shared database. Three steps catches the usual culprit without turning the ticket
+into a map of the estate. The price is that a cause further away can be missed.
+"How do you handle a dependency map that explodes?" Follow shared databases in one direction only,
+so unrelated jobs aren't pulled in. If the shared database itself is the alarmed item, expand both ways.
+"Why is the prompt stored?" So any answer can be checked against exactly what the model saw. It turns
+"the AI was wrong" into something you can inspect.
+"What's in the scope line?" Which sources were used, which were missing, and sometimes why. It's the
+reader's basis for deciding how much to trust the answer.
+"Why free-phrase categories instead of a fixed list?" A fixed list goes stale every time a new failure mode
+appears, and everything new lands in "other". The price is slightly less uniform reporting.
+
+
+
+"What does a good answer look like?" A short summary anyone can read, a cause the evidence actually
+supports, ordered actions with reasons, a confidence number, and a scope line that admits what was
+missing.
+
+C. AI and trust
+"How do you stop it hallucinating?" Three protections, and I wouldn't overclaim. It only sees gathered
+evidence and is told to say "unknown" when the evidence doesn't support a cause. The scope line says what
+it had. And the prompt is stored, so a reviewer can check the conclusion against the evidence. Those make
+mistakes visible; they don't make them impossible.
+"How would you know a particular answer is wrong?" Check the scope line, then the reasoning, then the
+stored prompt. If the named cause isn't supported by the evidence shown, it's wrong.
+"Why not let the model decide what to look up?" We chose predictability. A fixed investigation behaves the
+same way every time, has known cost, and is easy to audit. A free-roaming agent might do better on hard
+cases, but its cost and latency vary and it's much harder to explain. It's a documented future option, not a
+rejected idea.
+"Why not fine-tune a model on your incidents?" Two reasons. The rules are a text file we can reload
+without a release, and the prompt is stored with every answer — a fine-tune gives you behaviour you can't
+inspect. Also, every model upgrade would quietly change it. It's worth revisiting for a narrow sub-problem,
+not for the part that has to be auditable.
+"Can two runs give different answers?" Slightly, yes. Wording varies. The structure is fixed and the
+conclusion is usually the same when the evidence is clear. When evidence is thin, conclusions can differ —
+which is exactly when the scope line matters.
+"Has it ever been wrong in a way that mattered?" Yes, in the early review: one answer blamed a
+permission error when the real cause was a resource limit, and another analysed a pod that no longer
+existed. Both causes were investigated and fixed — anchoring on stale data, side-effect errors outranking the
+alarm text, missing log sources. And it's read-only, so a wrong answer costs time, not damage.
+"What's the confidence score actually worth?" As a rough triage signal, yes. As a probability, no — it
+hasn't been calibrated against outcomes. I'd rather say that than let someone treat 0.8 as 80%.
+"Can we add our own known issues?" Yes — through the rules text and a per-alarm guidance table. A
+known-issues list is the natural next addition.
+
+D. Operations, scale and cost
+"How do you release a fix?" Build a versioned bundle, upload it to shared storage, restart the service. No
+image rebuild. Several hundred automated tests run before each build.
+"Why download the program at start-up?" It makes releases fast and rollbacks trivial. The price is that
+shared storage becomes a dependency that must stay available and protected.
+"How does it scale?" Ten tickets in parallel today, and evidence sources in parallel within a ticket. To go
+higher you raise concurrency, but first you check the load on the alarm database and telemetry sources —
+they're the real limit.
+"What does it cost per ticket?" The main cost is AI usage, which depends on prompt size, and it's logged
+per ticket. I don't want to quote a figure I can't defend — I'd pull it from the logs. MEASURE
+
+
+
+"What happens during a major outage with hundreds of tickets?" They're processed in parallel batches,
+oldest first within a cycle. Some may wait for the next cycle. Correlated-ticket information in each analysis
+helps readers see it's one event.
+"How do you know it's working?" Today, by checking the results table and the failure email. A dashboard —
+tickets per cycle, success/no-data/failed ratio, delay, cost, category mix — is on the roadmap.
+"What's the biggest operational risk?" Silent failure. If the filter or the platform starts rejecting requests,
+tickets just don't get analysed. That's why alerting on failure rates rather than individual failures is on the list
+— and why the twenty-ticket incident was caught by a human, not a monitor.
+
+E. Security
+"What data does it read?" Alarms, metrics, logs, pod state, the dependency map, thread dumps and related
+tickets. No user data.
+"Can it read passwords or secrets?" Not into the prompt. Where a settings object contains credentials,
+only a fixed shortlist of harmless settings is read.
+"Where does the data go?" To the internal AI platform through the company gateway. Location and
+retention are platform policy questions — I'd get a written answer rather than guess.
+"Who can see the stored analyses and prompts?" Anyone with access to the results database and the
+ticket comments. Access rules are a database-owner question. CONFIRM
+"Does it meet our compliance needs?" I wouldn't answer yes or no on the spot. I'd say: the data stays
+inside the internal environment, access is read-only, and every analysis is auditable. For formal compliance
+we'd map it to your policy.
+
+F. What if
+"What if the problem started hours before the ticket?" The evidence window is set around the alarm's
+times, using both when it first opened and when it last occurred. Anything older than the data sources'
+retention can't be recovered.
+"What if the pod has already been replaced?" Logs and metrics for the period can still be read where
+they're stored. The live state belongs to the replacement, so the model is explicitly told not to use it to
+overrule an alarm-time cause.
+"What if the alarm text is wrong?" Then the analysis can be wrong — it's only as good as the evidence. The
+model is told to prefer the alarm's wording over side-effect errors, and the scope line plus stored prompt let a
+reviewer spot it.
+"What if two incidents overlap on the same application?" Alarms are grouped by type and text, so two
+different problems normally land in different groups with their own evidence.
+"What if the same ticket is processed twice?" With the normal single-run setting, it can't be. If overlapping
+runs are enabled and one is slow, it can, and you get a duplicate comment. The fix is a real lock, which is on
+the list.
+"What if the AI platform is down?" The ticket is marked FAILED and retried in a later cycle. Nothing is
+guessed.
+
+
+
+"What if the gateway blocks a request?" The ticket fails and is retried. Known patterns are cleaned before
+sending. A brand-new pattern could still be blocked — that's the incident that taught us to test prompt
+changes against the filter.
+"Can it work in another region or environment?" Yes. Each environment has its own settings file. Staging
+and production exist today.
+
+G. Reflection
+"What would you do differently?" Build the test set before the first demo. We shipped on a manual review
+and fixed real problems, but we still can't quote an accuracy number, and that's the thing a client asks first.
+"What's the next milestone?" In order: a labelled test set with confirmed causes and automatic replay; a
+helpful/wrong feedback button; a dashboard for volume, outcomes, delay and cost; a true lock on inprogress tickets; then close the known gaps. After that, an optional "ask for more data" step for hard tickets,
+and a separate infrastructure RCA.
+"What's the hardest part of this problem?" Not the model. It's that evidence expires and the input is
+enormous. Everything else — prompting, schema, confidence — is downstream of getting the right evidence
+in time.
+"What did you learn?" That trust in an AI feature is mostly an evidence and audit problem. If you can show
+what it saw, people will forgive it being wrong. If you can't, they won't trust it even when it's right.
+"Where would you not use this approach?" Anywhere the cost of a wrong answer is an action rather than a
+suggestion. Read-only is what makes this safe. The moment it starts restarting things, the confidence bar
+changes completely.
+
+1.14 The whiteboard version
+If someone says "draw it", draw in this order — each box earns the next one.
+1. A box: alarm database. "Tickets come from here. We poll every fifteen minutes and look back three
+days."
+2. A box: grouping. "One ticket can have a thousand alarms. We merge near-duplicates and keep the top
+twenty groups."
+3. A fan of five or six arrows: evidence. "Metrics, logs, pod state, topology, thread dumps. All optional,
+gathered in parallel."
+4. A box: prompt assembly. "Trim, dedupe, turn scores into words, cap the size."
+5. A box: AI gateway → model. "One structured call. About seventeen rules. The exact prompt is stored."
+6. A box: validation. "If the format is wrong, ask once more."
+7. Two outputs: database and ticket comment. "Result plus prompt saved; comment posted."
+Then say the two sentences that show judgment:
+"The important decision is that there's no agent deciding what to look up. That's what makes cost,
+latency and audit predictable."
+
+
+
+"And it's read-only. It never fixes anything — which is why a wrong answer costs an hour, not an
+outage."
+If they ask "where does it break?", point at evidence expiry and at the filter. Those are the two real failure
+modes, and admitting them is more convincing than claiming none.

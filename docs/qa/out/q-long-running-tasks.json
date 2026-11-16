@@ -1,0 +1,39 @@
+{
+"mustKnow":[
+"Only validation, authz, quota and the durable write are synchronous: POST /jobs returns 202 with a job ID and status URL within ~200 ms p99, never doing the work inline.",
+"Persist before enqueue: write the job row and an outbox row in one transaction; the queue message carries only the job ID, the job record is the source of truth.",
+"Execution is at-least-once, so every step is idempotent: per-job idempotency key, conditional status transitions (version column) so only the first completion wins.",
+"Workers hold a lease (lease_owner + lease_expires_at) renewed by heartbeat every 10-15 s; a sweeper requeues expired leases after a crash.",
+"The scheduler decides and workers do: claim due rows atomically (index on status+run_at, conditional update with SKIP LOCKED) in batches of 100-500; scheduler lag under ~30 s.",
+"Scale: 10M jobs/day is ~116/s average and ~600/s at 5x peak; ~1 KB per job record is ~900 GB for 90 days hot, then archive terminal jobs after 30-90 days.",
+"90% of jobs finish under 30 s; long ones are split into deterministic idempotent chunks with checkpoints and a parent that counts completions.",
+"Use separate queues and worker pools for interactive, long exports and scheduled jobs; route retries to a separate queue so poison jobs do not delay fresh work.",
+"Retry transient failures with caps, then dead-letter; every failure ends in retry, dead letter or visible failed state.",
+"Cancellation is a best-effort flag checked between chunks; committed side effects are compensated.",
+"Schedules store next_run_at (not precomputed lists), key runs as jobId+scheduledTime, set overlap and catch-up policy per schedule (skip, run once, replay), add jitter, handle DST."
+],
+"traps":[
+"Doing the work inline and raising the LB timeout.",
+"Returning 200 with an empty result while still queued.",
+"Enqueueing before the job record is durable.",
+"Lease/visibility timeout shorter than the job, so two workers run it.",
+"Cron on every app server, or one server with no failover or missed-run visibility.",
+"Local-time schedules with no DST rule."
+],
+"compare":[{"title":"Missed-run policy","headers":["Policy","Use for","Risk"],"rows":[["Skip","Cleanup","Loses unique work"],["Run once now","Reports","Collapses intervals"],["Replay all","Billing","Floods downstream"]]}],
+"complexity":[{"op":"Job rate","value":"10M/day, ~116/s avg, ~600/s peak","note":"5x peak"},{"op":"Hot storage","value":"~900 GB","note":"1 KB/job x 90 days"},{"op":"Schedule claims","value":"10k due/min","note":"batches of 100-500"}],
+"topQuestions":[
+{"q":"Why not run it in the HTTP request?","a":"Timeouts, held connections, and a crash or deploy loses the work with no progress."},
+{"q":"How avoid losing an accepted job?","a":"Persist the row (with outbox) in one transaction before publishing; relay republishes after a crash."},
+{"q":"Worker crashes mid-job?","a":"Heartbeats stop, lease expires, another worker claims it; hence idempotent steps and checkpoints."},
+{"q":"Job takes hours?","a":"Split into deterministic chunks with a coordinator and checkpoints; lease covers one chunk."},
+{"q":"Recurring job overruns its interval?","a":"Choose block, queue or overlap, with a max runtime."}
+],
+"memoryCue":"Dry cleaner ticket: you hand over the clothes, get a ticket number (202 + job ID) instantly, the shop works in the back with a clock on each rack (lease), and you check status or get a call.",
+"sheet":[
+"202 + job ID; persist job + outbox in one txn; queue carries ID only.",
+"Lease + heartbeat (10-15 s) + idempotent steps + conditional transitions.",
+"Scheduler claims due rows with SKIP LOCKED; workers execute.",
+"Chunk long jobs; separate pools; DLQ; explicit missed-run policy."
+]
+}

@@ -1,0 +1,689 @@
+{
+  "id": "hld.fundamentals.time-series-databases",
+  "subject": "hld",
+  "slug": "time-series-databases",
+  "title": "Time Series Databases",
+  "summary": "A time-series database assumes every row is an append-only sample tagged with a timestamp, so it can compress time-ordered data aggressively, answer range-and-aggregate queries quickly, and expire old data cheaply.",
+  "group": "HLD Fundamentals",
+  "order": 162,
+  "difficulty": "core",
+  "estMinutes": {
+    "learn": 14,
+    "revise": 2
+  },
+  "origin": "source",
+  "tags": [
+    "hld",
+    "fundamentals",
+    "time",
+    "series",
+    "databases"
+  ],
+  "sources": [
+    {
+      "id": "site:hld/fundamentals/time-series-databases.html",
+      "title": "Time Series Databases — System Design Fundamentals",
+      "url": "https://bijit01012000.github.io/java-full-course-notes/hld/fundamentals/time-series-databases.html"
+    }
+  ],
+  "related": [],
+  "learn": [
+    {
+      "type": "callout",
+      "variant": "note",
+      "title": "In one line",
+      "md": "A time-series database assumes every row is an append-only sample tagged with a timestamp, so it can compress time-ordered data aggressively, answer range-and-aggregate queries quickly, and expire old data cheaply.",
+      "sources": [
+        "site:hld/fundamentals/time-series-databases.html"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Term",
+        "Meaning"
+      ],
+      "rows": [
+        [
+          "Sample",
+          "One measurement: a metric, a set of labels, a timestamp, and a numeric value."
+        ],
+        [
+          "Series",
+          "All samples sharing one metric name and one exact label set; the unit of storage and indexing."
+        ],
+        [
+          "Label (tag)",
+          "A key-value attribute that identifies a series, such as host, region, or endpoint."
+        ],
+        [
+          "Cardinality",
+          "The number of distinct series; high-cardinality labels multiply series and are the main scaling limit."
+        ],
+        [
+          "Head block",
+          "The in-memory, still-writable block holding the most recent samples before they are flushed."
+        ],
+        [
+          "Block",
+          "An immutable, time-bounded chunk of compressed samples written to storage."
+        ],
+        [
+          "Delta-of-delta encoding",
+          "Storing changes between consecutive timestamp gaps, which compresses regular scrape intervals to almost nothing."
+        ],
+        [
+          "Downsampling",
+          "Replacing many fine-grained samples with fewer aggregated ones so old data stays cheap to query."
+        ],
+        [
+          "Rollup",
+          "A precomputed aggregate over a time window, such as one-minute averages or hourly maximums."
+        ],
+        [
+          "Retention policy",
+          "A rule that deletes or moves data older than a defined age, usually applied per series or per block."
+        ]
+      ],
+      "sources": [
+        "site:hld/fundamentals/time-series-databases.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "The problem time-series databases solve",
+      "id": "s1",
+      "sources": [
+        "site:hld/fundamentals/time-series-databases.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "Monitoring and metering produce a very particular workload: many sources each emit one number every few seconds, forever, and almost every query asks about a time range.",
+      "sources": [
+        "site:hld/fundamentals/time-series-databases.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- The write rate is high and constant, and writes are nearly all appends of new timestamps.\n- Rows are rarely updated or deleted individually; they simply age out.\n- Queries ask for a range — last hour, last day — grouped by host, endpoint, or region.\n- A general-purpose table accumulates enormous numbers of rows, and its indexes grow with them.\n- Storing each sample with full row overhead wastes space, because timestamps and label sets repeat constantly.\n- Deleting old data through row-by-row deletes is slow and leaves bloat.\n- Every property points to a specialized layout: append-only, time-ordered, columnar, and easy to expire.",
+      "sources": [
+        "site:hld/fundamentals/time-series-databases.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "What a time-series database is",
+      "id": "s2",
+      "sources": [
+        "site:hld/fundamentals/time-series-databases.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- It stores **samples**: a metric name, a label set, a timestamp, and a value.\n- A **series** is the identity formed by the metric plus its exact label set; all its samples share that identity.\n- Writes are appends keyed by series and time, with no read-modify-write and no cross-row relationships.\n- The engine indexes series by labels, and stores samples ordered by time inside each series.\n- Queries select series by label matchers and a time range, then aggregate the values.\n- The design assumes data is *immutable once written*, which unlocks compression and cheap retention.\n- Engines differ in interface — some pull from scrape targets, others accept pushed writes — but the model is the same.",
+      "sources": [
+        "site:hld/fundamentals/time-series-databases.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Data model and cardinality",
+      "id": "s3",
+      "sources": [
+        "site:hld/fundamentals/time-series-databases.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Labels are the dimensions you filter and group by, such as `host`, `region`, or `endpoint`.\n- Every distinct label combination creates a new **series**, with its own index entry and storage stream.\n- **Cardinality** is the number of distinct series, and it is the dominant cost driver.\n- A label like user id or request id turns one metric into millions of series and overwhelms the index.\n- A label like region or status code stays small and is safe to group by.\n- So label design is the schema design of a time-series database, and it must be decided before ingest.\n- The usual failure is invisible at first: cardinality explodes when a new high-cardinality label is deployed.",
+      "sources": [
+        "site:hld/fundamentals/time-series-databases.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "The write path",
+      "id": "s4",
+      "sources": [
+        "site:hld/fundamentals/time-series-databases.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Samples are batched, because one write per sample would waste most of the effort on overhead.\n- The batch is appended to a **write-ahead log** so it survives a crash before being stored.\n- Samples are added to the in-memory **head block**, indexed by series and sorted by time.\n- When the head block reaches its size or time limit, it is written out as an immutable **block**.\n- Blocks are never edited, so later writes create new blocks rather than modifying old ones.\n- Compaction merges small blocks into larger ones, which reduces query fan-out over time.\n- Writes are cheap because the engine appends rather than searching for an existing row.",
+      "sources": [
+        "site:hld/fundamentals/time-series-databases.html"
+      ]
+    },
+    {
+      "type": "steps",
+      "items": [
+        {
+          "title": "Collect samples"
+        },
+        {
+          "title": "Batch and append to WAL"
+        },
+        {
+          "title": "Insert into in-memory head block"
+        },
+        {
+          "title": "Flush head to an immutable block"
+        },
+        {
+          "title": "Compaction merges blocks"
+        }
+      ],
+      "sources": [
+        "site:hld/fundamentals/time-series-databases.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Storage layout and compression",
+      "id": "s5",
+      "sources": [
+        "site:hld/fundamentals/time-series-databases.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Within a series, timestamps are usually regular, and values change slowly or repeat.\n- The engine stores samples **column by column** — all timestamps together, all values together — rather than as rows.\n- Timestamps are stored as **deltas**, and then deltas of deltas, so a constant scrape interval encodes as near-zero.\n- Floating-point values are stored by their bit patterns with XOR compression, which makes repeated values very cheap.\n- Labels are stored once per series rather than repeated on every sample.\n- The result is that storage grows with the number of *changes*, not with the number of samples times a row size.\n- That compression is what makes retaining fine-grained data for weeks or months practical.",
+      "sources": [
+        "site:hld/fundamentals/time-series-databases.html"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Technique",
+        "Exploits",
+        "Effect"
+      ],
+      "rows": [
+        [
+          "Columnar blocks",
+          "Queries read one column at a time",
+          "Less I/O per aggregate"
+        ],
+        [
+          "Delta-of-delta timestamps",
+          "Regular scrape intervals",
+          "Timestamps shrink to a few bits"
+        ],
+        [
+          "XOR float compression",
+          "Slowly changing values",
+          "Repeated values cost almost nothing"
+        ],
+        [
+          "Labels stored per series",
+          "Labels repeat on every sample",
+          "Row overhead disappears"
+        ]
+      ],
+      "sources": [
+        "site:hld/fundamentals/time-series-databases.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Indexing time and labels",
+      "id": "s6",
+      "sources": [
+        "site:hld/fundamentals/time-series-databases.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- The label index maps each label pair to the series that contain it, which makes matcher-based selection fast.\n- Time is handled by partitioning storage into blocks with bounded time ranges, so a range query touches only the relevant blocks.\n- Recent data lives in memory, so dashboards over the last minutes read from the head block.\n- Older blocks carry a sparse index of series and time inside the block, so a query can seek instead of scanning.\n- Queries combine a label match with a time range; both filters prune before any sample is decoded.\n- Block metadata lets the engine skip blocks entirely when their time range or label set cannot match.\n- The cost of a query grows with the number of matched series and the range width, which is why cardinality matters so much.",
+      "sources": [
+        "site:hld/fundamentals/time-series-databases.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Query patterns",
+      "id": "s7",
+      "sources": [
+        "site:hld/fundamentals/time-series-databases.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- The canonical query is: select series by labels, take a time range, aggregate the values.\n- Common aggregations are sum, average, minimum, maximum, count, and rate over a window.\n- Percentiles are computed from histograms or approximated from compressed sketches, because exact percentiles over raw samples are expensive.\n- Grouping by a label produces one result series per label value, which is how per-host or per-region charts are built.\n- A rate query converts a monotonically increasing counter into a per-second value by differencing over the window.\n- Long ranges over raw samples are costly, which is why rollups exist for historical views.\n- Query cost is dominated by matched series count and window size, not by total table size.",
+      "sources": [
+        "site:hld/fundamentals/time-series-databases.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Retention and tiered storage",
+      "id": "s8",
+      "sources": [
+        "site:hld/fundamentals/time-series-databases.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Time-series data loses value with age, so retention is a first-class feature rather than an afterthought.\n- Because storage is organized in immutable time-bounded blocks, expiry is just dropping whole blocks.\n- Policies can differ per series or per table: keep raw data briefly, keep rollups much longer.\n- Older blocks can move to cheaper object storage while remaining queryable, at higher latency.\n- Deleting a whole block is far cheaper than deleting rows and leaves no bloat.\n- Retention must be planned against query needs: if a dashboard needs a year of data, keep a rollup for it.\n- This is a large operational advantage over general-purpose databases, where aging data out is a maintenance burden.",
+      "sources": [
+        "site:hld/fundamentals/time-series-databases.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Downsampling and continuous aggregates",
+      "id": "s9",
+      "sources": [
+        "site:hld/fundamentals/time-series-databases.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- **Downsampling** replaces many fine-grained samples with a smaller number of aggregates.\n- A one-minute rollup keeps count, sum, min, max, and sometimes a histogram, so averages remain computable later.\n- Keeping count and sum rather than only the average is essential, or later re-aggregation is wrong.\n- Rollups are computed continuously as new blocks arrive, so historical queries never rescan raw samples.\n- The cost is resolution: a yearly chart cannot show second-level spikes that were averaged away.\n- Late-arriving samples can invalidate a rollup window, so recomputation or a lateness window is needed.\n- Choosing granularities — raw, minute, hour — is choosing between query cost and the detail users can still see.",
+      "sources": [
+        "site:hld/fundamentals/time-series-databases.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Late and out-of-order samples",
+      "id": "s10",
+      "sources": [
+        "site:hld/fundamentals/time-series-databases.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Sensors buffer, retry, and report late, so samples do not always arrive in timestamp order.\n- Many engines accept out-of-order writes only within a bounded window, then reject or drop them.\n- Handling them requires rewriting the affected block, which is why it is treated as an exception rather than the norm.\n- The same sample may be delivered twice; the engine must deduplicate by series and timestamp to keep sums correct.\n- Idempotent writes — same timestamp replacing the same value — make retries safe.\n- A lateness window should be documented, because it defines when a dashboard's past values stop changing.\n- Aggregations that already ran over an incomplete window will be wrong unless they are recomputed.",
+      "sources": [
+        "site:hld/fundamentals/time-series-databases.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Scaling",
+      "id": "s11",
+      "sources": [
+        "site:hld/fundamentals/time-series-databases.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Sharding is usually by series, so one series lands on one node and queries can be routed.\n- Some designs also shard by time, which helps retention and parallel range scans.\n- Replication provides availability and read capacity, with the usual staleness trade-off.\n- A query spanning many series fans out to the owning nodes and merges partial aggregates.\n- Merging partial results requires combinable aggregates: counts and sums combine, distinct counts need sketches.\n- Very long ranges over many series are the hardest query shape, and rollups are the standard mitigation.\n- Ingest scale and query scale are separate dimensions, so they are sized independently.",
+      "sources": [
+        "site:hld/fundamentals/time-series-databases.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Alternatives and comparisons",
+      "id": "s12",
+      "sources": [
+        "site:hld/fundamentals/time-series-databases.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- A relational table with an index on `(series_id, timestamp)` handles modest volumes and keeps SQL and transactions.\n- It becomes expensive at scale because each row carries overhead and retention means bulk deletes.\n- A wide-column store can hold high-volume time-ordered rows partitioned by series, but lacks the compression and rollups.\n- A search or columnar analytics engine can answer time-range aggregates, but usually at higher ingest cost.\n- Prometheus-style systems pull metrics from targets, while other engines accept pushed writes; the choice affects how targets are discovered and how gaps appear.\n- The specialized engine wins when ingest rate, retention, and range queries dominate and rows are never updated.\n- If you need relational relationships or transactions, a time-series store is the wrong tool.",
+      "sources": [
+        "site:hld/fundamentals/time-series-databases.html"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Option",
+        "Strengths",
+        "Weaknesses"
+      ],
+      "rows": [
+        [
+          "Relational with time index",
+          "SQL, transactions, one store",
+          "Row overhead, expensive retention at scale"
+        ],
+        [
+          "Wide-column",
+          "High write throughput, partition by series",
+          "No compression or rollups designed for time"
+        ],
+        [
+          "Time-series database",
+          "Compression, retention, range aggregation",
+          "Narrow model, cardinality limits"
+        ],
+        [
+          "Columnar analytics engine",
+          "Cheap large scans and group-bys",
+          "Ingest overhead, no per-series retention"
+        ]
+      ],
+      "sources": [
+        "site:hld/fundamentals/time-series-databases.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "When to use one",
+      "id": "s13",
+      "sources": [
+        "site:hld/fundamentals/time-series-databases.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Infrastructure and application monitoring: metrics per host, service, and endpoint.\n- IoT and sensor telemetry, where devices emit readings continuously.\n- Financial or trading ticks, where ordered timestamps and range aggregation dominate.\n- Any workload that is append-only, time-ordered, and queried by range and label.\n- Not for records that are updated by attributes, joined across entities, or need multi-row transactions.\n- Not for sparse, irregular events that are read one at a time; a document or relational store fits better.\n- The decisive question is whether the value of the data decays with age — if yes, retention and rollups are the core features.",
+      "sources": [
+        "site:hld/fundamentals/time-series-databases.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Trade-offs to say out loud",
+      "id": "tradeoffs",
+      "sources": [
+        "site:hld/fundamentals/time-series-databases.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- **Compression** makes long retention affordable but works because data is append-only, so updates become rewrites.\n- **High-cardinality labels** allow precise filtering but multiply series and can overwhelm the index.\n- **Small head blocks** limit memory use and data loss on crash but create many blocks for compaction to merge.\n- **Downsampling** cuts query cost for old data but permanently removes fine-grained detail.\n- **Rollups** make long-range queries fast but must store combinable aggregates and handle late data.\n- **Bounded lateness windows** keep blocks immutable but reject genuinely late samples.\n- **Sharding by series** spreads ingest and routes queries but makes cross-series comparisons a fan-out.\n- **Tiered storage** lowers cost per byte but makes historical queries slower.\n- **Deduplication** keeps aggregates correct but adds index and write overhead per sample.",
+      "sources": [
+        "site:hld/fundamentals/time-series-databases.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Interview questions",
+      "id": "questions",
+      "sources": [
+        "site:hld/fundamentals/time-series-databases.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "1. What distinguishes a time-series database from a normal one?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "It assumes every row is an append-only sample identified by a metric, labels, and a timestamp. That assumption lets it store data in time-ordered columnar blocks, compress timestamps and values heavily, and expire data by dropping whole blocks instead of deleting rows.",
+          "sources": [
+            "site:hld/fundamentals/time-series-databases.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/fundamentals/time-series-databases.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "2. What is a series and why does cardinality matter?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "A series is one metric plus one exact label set, and each one gets its own index entry and storage stream. Cardinality is how many series exist, so a high-cardinality label such as user id or request id multiplies both index size and query fan-out. It is the main scaling limit of the model.",
+          "sources": [
+            "site:hld/fundamentals/time-series-databases.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/fundamentals/time-series-databases.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "3. Why is time-series data so compressible?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "Timestamps usually arrive at a regular interval, so deltas are constant and deltas of deltas are near zero. Values often change slowly or repeat, which XOR encoding captures cheaply. Labels are stored once per series rather than on every sample. Together that removes most per-row overhead.",
+          "sources": [
+            "site:hld/fundamentals/time-series-databases.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/fundamentals/time-series-databases.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "4. Walk through a write.",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "Samples are batched, appended to a write-ahead log for durability, and inserted into the in-memory head block sorted by series and time. When the head block fills, it is flushed as an immutable block, and compaction later merges small blocks into larger ones.",
+          "sources": [
+            "site:hld/fundamentals/time-series-databases.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/fundamentals/time-series-databases.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "5. How does a range query execute?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "The engine uses the label index to select matching series, then uses block metadata to skip blocks whose time range cannot match. Within the remaining blocks it decodes only the needed columns and aggregates per series and window. Cost follows matched series count and range width.",
+          "sources": [
+            "site:hld/fundamentals/time-series-databases.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/fundamentals/time-series-databases.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "6. What is downsampling and what must it preserve?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "Downsampling replaces many samples with fewer aggregates over a window. It must keep combinable values — count, sum, min, max — rather than only the average, or later re-aggregation over a longer range becomes wrong. The cost is losing fine detail permanently.",
+          "sources": [
+            "site:hld/fundamentals/time-series-databases.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/fundamentals/time-series-databases.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "7. Why is retention cheap here?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "Because storage is organized into immutable, time-bounded blocks, expiring old data means deleting whole blocks. That is a metadata operation plus a file removal, with no row-level deletes, no index churn, and no bloat left behind.",
+          "sources": [
+            "site:hld/fundamentals/time-series-databases.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/fundamentals/time-series-databases.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "8. How should out-of-order samples be handled?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "Accept them only within a documented lateness window, write them idempotently so retries cannot double-count, and recompute affected rollups. Frequent out-of-order data means rewriting blocks, so it should be treated as an exception rather than a normal path.",
+          "sources": [
+            "site:hld/fundamentals/time-series-databases.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/fundamentals/time-series-databases.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "9. What happens if a metric gains a high-cardinality label?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "Each distinct value creates a new series, so index memory, storage streams, and query fan-out all grow with the value count. A single deployment can multiply series count dramatically. Guard against it by reviewing label choices and monitoring series count as a first-class metric.",
+          "sources": [
+            "site:hld/fundamentals/time-series-databases.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/fundamentals/time-series-databases.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "10. Why are percentiles harder than averages?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "An average is one number that combines across series, but a percentile describes a distribution and cannot be averaged. Accurate percentiles need the underlying samples or a histogram or sketch that preserves the distribution, which is also why rollups must keep that sketch.",
+          "sources": [
+            "site:hld/fundamentals/time-series-databases.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/fundamentals/time-series-databases.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "11. When is a relational database good enough?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "When ingest volume is modest, retention is short or unimportant, and you value SQL, joins, and transactions over compression. An index on series and timestamp handles range queries well at small scale, and one store is simpler to operate than two.",
+          "sources": [
+            "site:hld/fundamentals/time-series-databases.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/fundamentals/time-series-databases.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "12. How do you decide between pushing and pulling metrics?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "Pulling lets the collector discover targets and detect absence as a failed scrape, which suits service discovery. Pushing suits short-lived jobs, devices behind NAT, and high-volume producers. The decision affects gap handling and how you instrument targets, not the storage model.",
+          "sources": [
+            "site:hld/fundamentals/time-series-databases.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/fundamentals/time-series-databases.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Traps",
+      "id": "traps",
+      "sources": [
+        "site:hld/fundamentals/time-series-databases.html"
+      ]
+    },
+    {
+      "type": "callout",
+      "variant": "mistake",
+      "title": "Traps",
+      "md": "- Adding a per-user or per-request label and destroying the index with cardinality.\n- Storing only the average in a rollup, then being unable to compute an honest longer-range average.\n- Assuming a time-series store can answer joins or transactions across entities.\n- Deleting individual samples and expecting space to be reclaimed like block expiry.\n- Sending one write per sample and paying connection and batching overhead on every point.\n- Ignoring out-of-order writes until dashboards start disagreeing with each other.\n- Retaining raw data forever because compression is cheap, without planning query cost growth.",
+      "sources": [
+        "site:hld/fundamentals/time-series-databases.html"
+      ]
+    }
+  ],
+  "questions": [],
+  "revise": {
+    "mustKnow": [
+      "A time-series database treats every row as an append-only sample (metric, labels, timestamp, value), so it can compress heavily and expire data cheaply.",
+      "A series is one metric plus one exact label set; cardinality is the number of distinct series and is the main scaling limit.",
+      "A high-cardinality label such as user id or request id multiplies index size, storage streams, and query fan-out.",
+      "Timestamps compress with delta-of-delta encoding (regular intervals give near-zero values) and values with XOR encoding; labels are stored once per series.",
+      "Write path: batch samples, append to the write-ahead log, insert into the in-memory head block, flush as an immutable block, compact small blocks into larger ones.",
+      "A range query selects series via the label index, skips blocks whose time range cannot match, and decodes only needed columns; cost follows matched series and range width.",
+      "Retention is cheap because data lives in time-bounded immutable blocks, so expiry deletes whole blocks instead of rows.",
+      "Downsampling must keep combinable values (count, sum, min, max), not just the average, or longer-range re-aggregation is wrong.",
+      "Percentiles cannot be averaged; keep histograms or sketches so the distribution survives rollups.",
+      "Out-of-order samples should be accepted only within a lateness window and written idempotently."
+    ],
+    "traps": [
+      "Adding a per-user or per-request label and destroying the index with cardinality.",
+      "Storing only the average in a rollup, then being unable to compute an honest longer-range average.",
+      "Deleting individual samples and expecting space to be reclaimed like block expiry.",
+      "Sending one write per sample and paying batching and connection overhead on every point.",
+      "Ignoring out-of-order writes until dashboards start disagreeing."
+    ],
+    "topQuestions": [
+      {
+        "q": "What distinguishes a time-series database?",
+        "a": "Append-only samples with metric, labels, timestamp; stored in time-ordered compressed blocks and expired by dropping whole blocks."
+      },
+      {
+        "q": "What is a series and why does cardinality matter?",
+        "a": "A series is metric plus exact label set; each has its own index entry, so high-cardinality labels blow up index and fan-out."
+      },
+      {
+        "q": "Why is it so compressible?",
+        "a": "Regular timestamps give near-zero delta-of-delta, slow values XOR cheaply, and labels are stored once per series."
+      },
+      {
+        "q": "What must downsampling preserve?",
+        "a": "Count, sum, min, max rather than only the average, so longer-range re-aggregation stays correct."
+      },
+      {
+        "q": "Why are percentiles harder than averages?",
+        "a": "They describe a distribution and cannot be averaged; keep histograms or sketches."
+      },
+      {
+        "q": "Push or pull metrics?",
+        "a": "Pull lets the collector discover targets and detect absence; push suits short-lived jobs, devices behind NAT, high-volume producers."
+      }
+    ],
+    "memoryCue": "A heartbeat monitor tape: samples only append at the end, old tape is cut off in whole blocks, and each distinct label combo is its own tape (watch the tape count).",
+    "sheet": [
+      "Series = metric + exact label set; cardinality is the scaling limit.",
+      "Delta-of-delta for timestamps, XOR for values.",
+      "Write: WAL, head block, immutable block, compaction.",
+      "Retention drops whole blocks; downsample with count/sum/min/max.",
+      "Percentiles need histograms or sketches, not averages."
+    ]
+  },
+  "subgroup": "Databases & Storage Engines"
+}

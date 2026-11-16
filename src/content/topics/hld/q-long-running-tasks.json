@@ -1,0 +1,496 @@
+{
+  "id": "hld.questions.q-long-running-tasks",
+  "subject": "hld",
+  "slug": "q-long-running-tasks",
+  "title": "Long-Running Tasks and Scheduling",
+  "summary": "Accept the work synchronously into a durable job record, return 202 with a job ID, and let leased workers plus a scheduler execute it idempotently with retries, progress, and dead-lettering.",
+  "group": "HLD Questions",
+  "order": 2039,
+  "difficulty": "intermediate",
+  "estMinutes": {
+    "learn": 9,
+    "revise": 2
+  },
+  "origin": "source",
+  "tags": [
+    "hld",
+    "questions",
+    "long",
+    "running",
+    "tasks"
+  ],
+  "sources": [
+    {
+      "id": "site:hld/interview-course/questions/long-running-tasks.html",
+      "title": "Long-Running Tasks and Scheduling — Interview Answer",
+      "url": "https://bijit01012000.github.io/java-full-course-notes/hld/interview-course/questions/long-running-tasks.html"
+    }
+  ],
+  "related": [],
+  "learn": [
+    {
+      "type": "callout",
+      "variant": "note",
+      "title": "One-line answer",
+      "md": "Accept the work synchronously into a durable job record, return 202 with a job ID, and let leased workers plus a scheduler execute it idempotently with retries, progress, and dead-lettering.",
+      "sources": [
+        "site:hld/interview-course/questions/long-running-tasks.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Requirements",
+      "id": "requirements",
+      "sources": [
+        "site:hld/interview-course/questions/long-running-tasks.html"
+      ]
+    },
+    {
+      "type": "compare",
+      "items": [
+        {
+          "label": "Functional",
+          "md": "- Submit an asynchronous job and receive a job ID immediately.\n- Report status, coarse progress, attempt count, and a result link.\n- Cancel a queued or running job on a best-effort basis.\n- Retry transient failures and dead-letter jobs that exhaust attempts.\n- Run one-off delayed jobs and recurring schedules.\n- Notify the client on completion by polling, webhook, or push."
+        },
+        {
+          "label": "Non-functional",
+          "md": "- Return 202 within about 200 ms p99; never perform the work inline.\n- An accepted job must survive a crash or deploy, so persist before enqueue.\n- At-least-once execution; every step must be safe to run twice.\n- Scheduler lag under about 30 s for minute-level schedules.\n- Isolate job classes so a slow export cannot starve quick work.\n- No silent loss: every failure ends in a retry, a dead letter, or a visible failed state."
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/questions/long-running-tasks.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Assume 10M jobs per day: about 116/s average and roughly 600/s at a 5x peak.\n- About 90% finish under 30 s; the remaining 10% need chunking and checkpoints.\n- A job record is roughly 1 KB with a payload reference, around 900 GB for 90 days of hot retention.\n- At 10k due schedules per minute, claim in batches of 100 to 500 to keep polling cheap.\n- Worker capacity is set by downstream connection and provider limits, not by queue depth alone.",
+      "sources": [
+        "site:hld/interview-course/questions/long-running-tasks.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Key entities",
+      "id": "entities",
+      "sources": [
+        "site:hld/interview-course/questions/long-running-tasks.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- **Job**: job_id, type, owner_id, payload_ref, status, attempts, progress_pct, stage, run_at, lease_owner, lease_expires_at, result_ref, created_at, updated_at\n- **Schedule**: schedule_id, name, cron_or_interval, timezone, next_run_at, catch_up_policy, overlap_policy, enabled, last_run_at\n- **JobAttempt**: job_id, attempt_no, worker_id, started_at, ended_at, error_class, error_detail\n- **WorkerLease**: worker_id, pool, lease_epoch, expires_at, last_heartbeat_at\n- **DeadLetter**: job_id, failed_at, reason, attempts, payload_ref, replayed_at",
+      "sources": [
+        "site:hld/interview-course/questions/long-running-tasks.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "API design",
+      "id": "api",
+      "sources": [
+        "site:hld/interview-course/questions/long-running-tasks.html"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Method",
+        "Path",
+        "Purpose"
+      ],
+      "rows": [
+        [
+          "`POST`",
+          "`/jobs`",
+          "Validate the request, persist a queued job, enqueue its ID, and return 202 with a status URL."
+        ],
+        [
+          "`GET`",
+          "`/jobs/{jobId}`",
+          "Return status, stage, progress, attempts, and the result link from the stored record."
+        ],
+        [
+          "`GET`",
+          "`/jobs/{jobId}/events`",
+          "Stream progress over SSE for a UI, with polling as the fallback."
+        ],
+        [
+          "`POST`",
+          "`/jobs/{jobId}/cancel`",
+          "Set a cancel flag that the worker checks between chunks."
+        ],
+        [
+          "`POST`",
+          "`/jobs/{jobId}/retry`",
+          "Requeue a failed or dead-lettered job as a new attempt."
+        ],
+        [
+          "`POST`",
+          "`/schedules`",
+          "Create a delayed or recurring schedule with timezone, overlap, and catch-up policy."
+        ]
+      ],
+      "sources": [
+        "site:hld/interview-course/questions/long-running-tasks.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Data modelling",
+      "id": "model",
+      "sources": [
+        "site:hld/interview-course/questions/long-running-tasks.html"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Decision",
+        "Choice",
+        "Why"
+      ],
+      "rows": [
+        [
+          "Job state",
+          "One job row with a status enum and a version column; transitions are conditional updates",
+          "A late worker cannot overwrite a cancelled job or a completion that already won."
+        ],
+        [
+          "Persistence before enqueue",
+          "Write the job row and an outbox row in one transaction; a relay publishes the job ID",
+          "A crash between accepting and publishing cannot lose work the client was told about."
+        ],
+        [
+          "Due-time lookup",
+          "Index on status and run_at, claim due rows with a conditional update using SKIP LOCKED",
+          "Polling stays cheap and two schedulers cannot dispatch the same occurrence."
+        ],
+        [
+          "Lease and heartbeat",
+          "lease_owner plus lease_expires_at renewed every 10 to 15 s; a sweeper requeues expired leases",
+          "Recovers orphaned jobs quickly without one huge visibility timeout per job."
+        ],
+        [
+          "Progress writes",
+          "Coarse stage plus percent, written at most once per second",
+          "Per-item updates would add more write cost and lock contention than the work itself."
+        ],
+        [
+          "Scheduled occurrences",
+          "Store the schedule and next_run_at, not a precomputed list; key each run as jobId plus scheduledTime",
+          "Restarts recompute the next occurrence and a duplicate dispatch becomes a no-op."
+        ]
+      ],
+      "sources": [
+        "site:hld/interview-course/questions/long-running-tasks.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Architecture",
+      "id": "architecture",
+      "sources": [
+        "site:hld/interview-course/questions/long-running-tasks.html"
+      ]
+    },
+    {
+      "type": "code",
+      "lang": "mermaid",
+      "code": "flowchart LR\n  C[📱 Client] --> A[🛡️ API]\n  A -->|202 + job id| C\n  A --> J[(🗄️ Job store)]\n  J --> S[⏰ Scheduler]\n  S -->|claim due job| Q[📬 Queue]\n  Q --> W[👷 Worker pool]\n  W -->|heartbeat renews lease| J\n  W -->|large output| O[📦 Object storage]\n  W -->|retries exhausted| D[☠️ Dead-letter queue]\n  J --> N[🔔 Notifier]\n  N -->|webhook or SSE| C\n  D --> R[🛠️ Replay tool]\n  R --> Q\n  classDef client fill:#e8efff,stroke:#4d74dc,color:#17211f;\n  classDef service fill:#e2f4ef,stroke:#0f766e,color:#17211f;\n  classDef store fill:#f0e9ff,stroke:#7c55c9,color:#17211f;\n  classDef queue fill:#fff2d6,stroke:#c07a12,color:#17211f;\n  classDef danger fill:#ffe8ec,stroke:#c23a57,color:#17211f;\n  class C client;\n  class A,S,W,N,R service;\n  class J,O store;\n  class Q queue;\n  class D danger;",
+      "caption": "The API accepts and persists work, the scheduler claims due jobs, leased workers execute with heartbeats, and exhausted jobs go to a dead-letter queue for replay.",
+      "sources": [
+        "site:hld/interview-course/questions/long-running-tasks.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Only validation, authorization, quota, and the durable write are synchronous; everything else is a job.\n- The stored job record is the source of truth; the queue message carries only the job ID.\n- The scheduler decides and workers do. The scheduler claims due rows atomically and dispatches without running the work.\n- Workers are stateless and disposable, so any worker can run any job in its pool.\n- Use separate queues and pools for short interactive work, long exports, and scheduled jobs.\n- Large payloads live in object storage; the job row keeps a reference, not a megabyte blob.\n- A parent job fans out deterministic chunks, children are idempotent, and the parent counts completions before declaring success.\n- Cancellation is a flag checked between chunks; a side effect that already committed is compensated, not pretended away.",
+      "sources": [
+        "site:hld/interview-course/questions/long-running-tasks.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Optimisation & trade-offs",
+      "id": "tradeoffs",
+      "sources": [
+        "site:hld/interview-course/questions/long-running-tasks.html"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Decision",
+        "Gain",
+        "Cost / risk"
+      ],
+      "rows": [
+        [
+          "Async job instead of inline work",
+          "No client or proxy timeout risk, and bursts are absorbed",
+          "The user gets eventual completion and needs a status API"
+        ],
+        [
+          "Long lease with heartbeat",
+          "Slow jobs are not executed twice while still running",
+          "Recovery waits for lease expiry when a worker actually dies"
+        ],
+        [
+          "Coarse progress milestones",
+          "Cheap writes and an honest UI",
+          "The percentage is less precise and updates less often"
+        ],
+        [
+          "Small chunks with fan-out",
+          "Cheap retries, smooth progress, bounded leases",
+          "More job rows and per-chunk coordination overhead"
+        ],
+        [
+          "Per-job atomic claim",
+          "Scales without a global leader bottleneck",
+          "More complex conditional queries and index contention"
+        ],
+        [
+          "Skip missed runs",
+          "Protects capacity after an outage",
+          "Silently loses occurrences that carried unique work"
+        ],
+        [
+          "Replay every missed run",
+          "Preserves billing or per-interval semantics",
+          "Can flood downstream systems during recovery"
+        ],
+        [
+          "Polling the status endpoint",
+          "Simple, cache-friendly, and works everywhere",
+          "Wasted requests and slower notice than a push"
+        ]
+      ],
+      "sources": [
+        "site:hld/interview-course/questions/long-running-tasks.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Claim bounded batches with a conditional update rather than scanning the whole due-time index.\n- Add jitter to recurring schedules so a midnight cron does not create a periodic spike.\n- Checkpoint chunked jobs so a retry resumes near the failure point instead of restarting.\n- Scale workers on oldest job age and queue depth, capped by downstream connection and rate limits.\n- Cache the status response for a few seconds because progress changes slowly.\n- Archive terminal jobs to object storage after 30 to 90 days to keep the hot table small.\n- Route retries to a separate queue so poison jobs do not delay fresh work.\n- Cap dispatch rate during catch-up so recovery does not overload downstream systems.",
+      "sources": [
+        "site:hld/interview-course/questions/long-running-tasks.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Follow-ups — one-line answers",
+      "id": "followups",
+      "sources": [
+        "site:hld/interview-course/questions/long-running-tasks.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**Why not run the task inside the HTTP request?** Clients, proxies, and load balancers time out, the connection holds capacity for the whole job, and a crash or deploy loses the work with no way to report progress.",
+      "sources": [
+        "site:hld/interview-course/questions/long-running-tasks.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**What does the API return for accepted work?** 202 Accepted with a job ID and status URL, returned only after the job record is durable.",
+      "sources": [
+        "site:hld/interview-course/questions/long-running-tasks.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**How do you avoid losing an accepted job?** Persist the job row before publishing, or write the row and an outbox entry in one transaction so a relay can republish after a crash.",
+      "sources": [
+        "site:hld/interview-course/questions/long-running-tasks.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**What happens if a worker crashes mid-job?** Heartbeats stop, the lease expires, and another worker claims the job; that is why steps must be idempotent and long jobs must checkpoint.",
+      "sources": [
+        "site:hld/interview-course/questions/long-running-tasks.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**How do you prevent duplicate side effects?** Use a per-job idempotency key, a conditional transition so only the first completion wins, and provider-side idempotency keys for external calls.",
+      "sources": [
+        "site:hld/interview-course/questions/long-running-tasks.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**How do you handle a job that takes hours?** Split it into deterministic chunk jobs with a coordinator, checkpoint each chunk, and keep each lease longer than one chunk rather than the whole job.",
+      "sources": [
+        "site:hld/interview-course/questions/long-running-tasks.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**What do you do about a run missed while the system was down?** Apply an explicit per-schedule policy: skip for cleanup, run once now for reports, or replay every missed occurrence for billing, with a bounded replay rate.",
+      "sources": [
+        "site:hld/interview-course/questions/long-running-tasks.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**What if a recurring job takes longer than its interval?** Decide whether to block the next run, queue it, or allow overlap, and enforce a maximum runtime so a stuck run cannot block the schedule forever.",
+      "sources": [
+        "site:hld/interview-course/questions/long-running-tasks.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**How do you cancel a running job?** Set a cancel flag that the worker checks at safe points between chunks; committed side effects are compensated because cancellation is best effort.",
+      "sources": [
+        "site:hld/interview-course/questions/long-running-tasks.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**How does the client learn the job is done?** Poll the status endpoint, receive a signed webhook, or subscribe over SSE or WebSocket; the status record remains authoritative.",
+      "sources": [
+        "site:hld/interview-course/questions/long-running-tasks.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**How do you scale workers?** Scale on oldest job age and queue depth per queue, within downstream limits, and keep separate pools so long work cannot starve short work.",
+      "sources": [
+        "site:hld/interview-course/questions/long-running-tasks.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**What would you monitor?** Scheduler lag, oldest job age, throughput, failure and retry rates, lease expiries, dead-letter growth, and duration percentiles per job type.",
+      "sources": [
+        "site:hld/interview-course/questions/long-running-tasks.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Traps",
+      "id": "traps",
+      "sources": [
+        "site:hld/interview-course/questions/long-running-tasks.html"
+      ]
+    },
+    {
+      "type": "callout",
+      "variant": "mistake",
+      "title": "Traps",
+      "md": "- Doing the work inline and raising the load balancer timeout instead of decoupling it.\n- Returning 200 with an empty result while the job is still queued.\n- Enqueueing before the job record is durable, so a crash loses accepted work.\n- Setting the lease or visibility timeout shorter than the job, causing two workers to run it at once.\n- Running cron on every app server, or on one server with no failover and no visibility into missed runs.\n- Scheduling in local time with no rule for daylight-saving gaps and duplicated hours.",
+      "sources": [
+        "site:hld/interview-course/questions/long-running-tasks.html"
+      ]
+    }
+  ],
+  "questions": [],
+  "revise": {
+    "mustKnow": [
+      "Only validation, authz, quota and the durable write are synchronous: POST /jobs returns 202 with a job ID and status URL within ~200 ms p99, never doing the work inline.",
+      "Persist before enqueue: write the job row and an outbox row in one transaction; the queue message carries only the job ID, the job record is the source of truth.",
+      "Execution is at-least-once, so every step is idempotent: per-job idempotency key, conditional status transitions (version column) so only the first completion wins.",
+      "Workers hold a lease (lease_owner + lease_expires_at) renewed by heartbeat every 10-15 s; a sweeper requeues expired leases after a crash.",
+      "The scheduler decides and workers do: claim due rows atomically (index on status+run_at, conditional update with SKIP LOCKED) in batches of 100-500; scheduler lag under ~30 s.",
+      "Scale: 10M jobs/day is ~116/s average and ~600/s at 5x peak; ~1 KB per job record is ~900 GB for 90 days hot, then archive terminal jobs after 30-90 days.",
+      "90% of jobs finish under 30 s; long ones are split into deterministic idempotent chunks with checkpoints and a parent that counts completions.",
+      "Use separate queues and worker pools for interactive, long exports and scheduled jobs; route retries to a separate queue so poison jobs do not delay fresh work.",
+      "Retry transient failures with caps, then dead-letter; every failure ends in retry, dead letter or visible failed state.",
+      "Cancellation is a best-effort flag checked between chunks; committed side effects are compensated.",
+      "Schedules store next_run_at (not precomputed lists), key runs as jobId+scheduledTime, set overlap and catch-up policy per schedule (skip, run once, replay), add jitter, handle DST."
+    ],
+    "traps": [
+      "Doing the work inline and raising the LB timeout.",
+      "Returning 200 with an empty result while still queued.",
+      "Enqueueing before the job record is durable.",
+      "Lease/visibility timeout shorter than the job, so two workers run it.",
+      "Cron on every app server, or one server with no failover or missed-run visibility.",
+      "Local-time schedules with no DST rule."
+    ],
+    "compare": [
+      {
+        "title": "Missed-run policy",
+        "headers": [
+          "Policy",
+          "Use for",
+          "Risk"
+        ],
+        "rows": [
+          [
+            "Skip",
+            "Cleanup",
+            "Loses unique work"
+          ],
+          [
+            "Run once now",
+            "Reports",
+            "Collapses intervals"
+          ],
+          [
+            "Replay all",
+            "Billing",
+            "Floods downstream"
+          ]
+        ]
+      }
+    ],
+    "complexity": [
+      {
+        "op": "Job rate",
+        "value": "10M/day, ~116/s avg, ~600/s peak",
+        "note": "5x peak"
+      },
+      {
+        "op": "Hot storage",
+        "value": "~900 GB",
+        "note": "1 KB/job x 90 days"
+      },
+      {
+        "op": "Schedule claims",
+        "value": "10k due/min",
+        "note": "batches of 100-500"
+      }
+    ],
+    "topQuestions": [
+      {
+        "q": "Why not run it in the HTTP request?",
+        "a": "Timeouts, held connections, and a crash or deploy loses the work with no progress."
+      },
+      {
+        "q": "How avoid losing an accepted job?",
+        "a": "Persist the row (with outbox) in one transaction before publishing; relay republishes after a crash."
+      },
+      {
+        "q": "Worker crashes mid-job?",
+        "a": "Heartbeats stop, lease expires, another worker claims it; hence idempotent steps and checkpoints."
+      },
+      {
+        "q": "Job takes hours?",
+        "a": "Split into deterministic chunks with a coordinator and checkpoints; lease covers one chunk."
+      },
+      {
+        "q": "Recurring job overruns its interval?",
+        "a": "Choose block, queue or overlap, with a max runtime."
+      }
+    ],
+    "memoryCue": "Dry cleaner ticket: you hand over the clothes, get a ticket number (202 + job ID) instantly, the shop works in the back with a clock on each rack (lease), and you check status or get a call.",
+    "sheet": [
+      "202 + job ID; persist job + outbox in one txn; queue carries ID only.",
+      "Lease + heartbeat (10-15 s) + idempotent steps + conditional transitions.",
+      "Scheduler claims due rows with SKIP LOCKED; workers execute.",
+      "Chunk long jobs; separate pools; DLQ; explicit missed-run policy."
+    ]
+  },
+  "subgroup": "Real-Time, Search & Delivery"
+}

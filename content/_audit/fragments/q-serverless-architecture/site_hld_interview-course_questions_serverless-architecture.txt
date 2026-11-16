@@ -1,0 +1,294 @@
+Serverless Architecture
+
+One-line answerServerless is managed event-driven compute plus managed services: the provider handles provisioning and patching, while idempotency, concurrency limits, cold starts, peak-cost economics, and lock-in stay design problems.
+
+Requirements
+
+Functional
+
+Run handlers triggered by HTTP requests, queue or stream messages, object uploads, schedules, and database changes.
+
+Scale automatically per event without manual capacity planning, and buffer bursts through a queue where needed.
+
+Keep handlers stateless, with durable state in a managed database, cache, or object store.
+
+Deliver asynchronous events at least once, with idempotent handlers, capped retries, and a dead-letter queue.
+
+Use managed auth, storage, queues, and secrets, with least-privilege permissions per function.
+
+Support versioned deployments and a rollback or canary path for handler code and configuration.
+
+Non-functional
+
+Interactive endpoints must meet a latency budget that includes cold starts; background work should stay asynchronous.
+
+Scale-out must not overwhelm downstream databases or third-party APIs; cap concurrency and add backpressure.
+
+Cost must be modelled at both average and peak load, not only at demo traffic.
+
+One failed invocation or poison event must not block a stream or take down unrelated functions.
+
+Secrets must come from a managed secret store, never from code, logs, or plaintext environment variables.
+
+Business logic should stay portable behind thin handlers, even if the trigger wiring is provider-specific.
+
+Assume 5M invocations per day at 200 ms average and 512 MB: about 1M invocation-seconds per day, so duration and memory drive cost as much as request count.
+
+That averages about 58 invocations/s; a 10x burst at 200 ms needs roughly 116 concurrent executions, so concurrency limits and downstream connections matter more than the average.
+
+One function holding a database connection at 100 concurrency can exhaust a small pool, so cap concurrency or put a connection pooler in front.
+
+Keep event payloads small, roughly tens of KB, and pass object keys for files instead of pushing multi-MB bodies through an invoke.
+
+Set the function timeout below the caller or upstream deadline, for example a 10s handler behind a 15s API deadline, and split longer work into chunks.
+
+Keep a 7-day replay window for queue or stream events and 14 days of dead-letter retention so incidents can be investigated and replayed.
+
+Key entities
+
+Functionfunction_id, runtime, memory_mb, timeout_s, handler, concurrency_limit, version
+
+Triggertrigger_id, function_id, type, source, batch_size, retry_policy, dlq_id
+
+Invocationrequest_id, function_id, started_at, duration_ms, cold_start, status, error_type
+
+EventRecordevent_id, source, payload_ref, idempotency_key, attempt, status
+
+Deploymentversion, code_hash, environment, iam_role, traffic_percent
+
+ManagedResourceresource_id, type, connection_limit, retention, owner
+
+API design
+
+Method
+
+Path
+
+Purpose
+
+POST
+
+/v1/functions/{name}/invoke
+
+Invoke a function synchronously for internal calls and tests, or asynchronously for fire-and-forget work.
+
+POST
+
+/v1/functions
+
+Deploy or update a function with its runtime, memory, timeout, and concurrency limit.
+
+POST
+
+/v1/triggers
+
+Attach an HTTP, queue, schedule, or object-storage trigger with batch and retry settings.
+
+GET
+
+/v1/invocations
+
+Inspect invocation outcomes, durations, cold starts, and errors for a function and time range.
+
+GET
+
+/v1/functions/{name}/metrics
+
+Read concurrency, throttles, error rate, duration percentiles, and cold-start counts.
+
+POST
+
+/v1/dlq/{dlq_id}/replay
+
+Replay a failed event after the bug or configuration issue is fixed.
+
+Data modelling
+
+Decision
+
+Choice
+
+Why
+
+Function versioning
+
+Immutable code-plus-config versions, with an alias that shifts traffic between them
+
+Rollback and canary need a known artifact; mutating a live function makes both impossible.
+
+Handler state
+
+Externalize all durable state to a database, cache, or object store; memory is only a best-effort warm cache
+
+Concurrent environments are isolated and can be destroyed at any time, so in-memory state is neither shared nor durable.
+
+Idempotency
+
+A conditional write keyed by event_id or a natural business key, with a bounded TTL
+
+Asynchronous triggers retry, and a crash after the side effect but before the acknowledgement causes redelivery.
+
+Large payloads
+
+Store files in object storage and pass a key or pre-signed URL in the event
+
+Invocation payloads and local disk are limited, and moving bytes through a function adds cost and latency.
+
+Buffering and failures
+
+A managed queue in front of bursty work plus a dead-letter queue with retention
+
+The queue absorbs spikes and lets consumers retry without losing events, while the DLQ isolates poison messages.
+
+Invocation telemetry
+
+Structured logs and spans keyed by request_id and trace_id, stored outside the function
+
+Execution environments are ephemeral, so host files and local metrics disappear with them.
+
+Architecture
+
+flowchart LR
+  U[📱 Client] --> G[🌐 API Gateway]
+  G --> F[⚡ Function]
+  Q[📬 Queue] --> F
+  O[🪣 Object Store] --> F
+  S[⏰ Scheduler] --> F
+  F --> D[🗄️ Managed DB]
+  F --> K[⚡ Cache]
+  F --> X[☠️ Dead-letter Queue]
+  F --> T[📊 Logs and Traces]
+  classDef client fill:#e8efff,stroke:#4d74dc,color:#17211f;
+  classDef svc fill:#e2f4ef,stroke:#0f766e,color:#17211f;
+  classDef store fill:#fff2d6,stroke:#c07a12,color:#17211f;
+  classDef bad fill:#ffe8ec,stroke:#c23a57,color:#17211f;
+  class U client;
+  class G,Q,O,S,F svc;
+  class D,K,T store;
+  class X bad;
+
+HTTP, queue, object, and schedule triggers invoke stateless functions that use managed data services and emit telemetry, with exhausted retries isolated in a dead-letter queue.
+
+Functions are glue; the real architecture is the set of managed services around them, and each one brings its own limits and failure modes.
+
+Initialize SDK clients and configuration outside the handler and lazy-load heavy dependencies, so warm invocations skip most of the cold-start cost.
+
+Put a queue between a burst and the downstream system, then cap function concurrency so auto-scaling cannot exhaust database connections.
+
+Treat every asynchronous trigger as at-least-once: assign the event ID before the first attempt and make the side effect idempotent.
+
+Use provisioned concurrency only on latency-critical paths; asynchronous work can usually tolerate a cold start.
+
+Keep the handler thin and the business logic in a portable module so the provider-specific trigger and SDK code stays at the edge.
+
+Optimisation & trade-offs
+
+Decision
+
+Gain
+
+Cost / risk
+
+Scale to zero
+
+No idle cost and automatic capacity for spiky workloads
+
+Cold starts on scale-out and a latency tail that interactive users notice
+
+Per-use pricing
+
+Cheap for low average and unpredictable traffic
+
+At sustained high throughput, reserved containers or servers can be substantially cheaper
+
+Managed services
+
+No patching, backups, or cluster operations
+
+Per-service quotas, connection limits, and a bill that is hard to attribute
+
+Fine-grained functions
+
+Small permissions and failure domains that scale independently
+
+More invocations, more network hops, and harder end-to-end tracing
+
+Stateless handlers
+
+Any environment can serve any event, so scaling is trivial
+
+Every piece of state becomes another network call and another managed dependency
+
+Automatic scale-out
+
+Absorbs a burst without a capacity plan
+
+Can overwhelm the database or a third-party API faster than they can react
+
+Provisioned concurrency
+
+Removes cold starts from the interactive path
+
+Reintroduces paying for idle capacity and needs capacity planning after all
+
+Deep provider integration
+
+Fastest path to triggers, identity, and managed glue
+
+Higher lock-in and a larger migration cost for core business logic
+
+Shrink the deployment package, avoid heavy module-level work, and choose a fast-starting runtime to reduce cold-start time.
+
+Right-size memory, because CPU usually scales with it; measure cost per invocation instead of assuming the smallest size is cheapest.
+
+Batch queue records where the work allows it, but handle per-record failures so one bad record does not fail the batch.
+
+Reuse connections and clients within a warm environment, and use a pooler in front of the database for high concurrency.
+
+Serve large files directly from object storage with pre-signed URLs rather than proxying bytes through a function.
+
+Cache hot reads in a managed cache instead of calling the primary database on every invocation.
+
+Emit structured logs and tail-sampled traces, and track throttles and cold starts as first-class metrics.
+
+Alert on queue age, DLQ depth, and concurrency saturation rather than only on function error rate.
+
+Follow-ups — one-line answers
+
+What does serverless mean if servers still exist? It means the provider owns provisioning, patching, scaling, and availability, while you deploy code and managed services and pay per use.
+
+What is the difference between FaaS and BaaS? FaaS runs event-triggered code per invocation, while BaaS is the managed backing set such as databases, storage, queues, and auth; real systems combine both.
+
+What causes cold starts? A new execution environment must be scheduled, have code or an image pulled, start its runtime, and run module initialization, so package size and startup work dominate.
+
+How do you reduce cold starts? Use a smaller package, lazy-load dependencies, initialize clients outside the handler, pick a fast runtime, and reserve provisioned concurrency where latency matters.
+
+Why must handlers be stateless? Concurrent invocations run in isolated environments, so memory is neither shared nor durable; warm reuse is best-effort and state belongs in an external store.
+
+How do you handle duplicate events? Assume at-least-once delivery and make handlers idempotent with an event ID or natural key plus a conditional write, then cap retries and dead-letter the rest.
+
+How does automatic scaling become a problem? The platform opens concurrency as fast as events arrive, so a burst can exhaust database connections or third-party rate limits unless you queue, cap concurrency, and add backpressure.
+
+When is serverless more expensive than servers? At sustained high utilization, because per-invocation and per-duration charges plus managed-service fees can exceed reserved capacity.
+
+What are the main platform limits? Maximum duration, memory, payload size, temporary disk, and concurrency quotas; they force long jobs into chunks, large files into object storage, and bursts into queues.
+
+How do you observe a serverless system? Use structured logs with trace IDs, distributed tracing across gateway, function, queue, and database, and metrics for invocations, errors, duration, throttles, cold starts, and concurrency.
+
+How do you reduce lock-in? Keep handlers thin, put business logic behind interfaces, prefer standard protocols, and accept deliberate coupling only for commodity glue.
+
+When would you choose containers instead? For steady high throughput, long-running work, custom runtimes or networking, and predictable latency where reserved capacity beats per-request pricing.
+
+Traps
+
+Assuming function instances are reused, so an in-memory cache appears to work in testing and then silently misses in production.
+
+Writing non-idempotent handlers on an at-least-once queue or stream trigger.
+
+Ignoring concurrency limits until scale-out exhausts the database connection pool.
+
+Doing work in the request path that exceeds the execution timeout instead of moving it to a queue or a long-running compute service.
+
+Passing large files or multi-MB payloads through function arguments instead of object-storage references.
+
+Estimating cost only at low traffic and being surprised by retries, polling, and peak concurrency.

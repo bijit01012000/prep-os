@@ -1,0 +1,193 @@
+PA R T 1 · C H A P T E R 1 2
+
+
+Specialised building blocks
+   The components that unlock specific designs — object storage and uploads, CDNs, search engines, unique ID
+   generation, geospatial indexes, probabilistic data structures, batch and stream pipelines, and analytics stores.
+
+
+   WHY INTERVIEWERS ASK THIS
+
+   Many designs hinge on one specialised component: Snowflake IDs for tweets, geohash for Uber, a trie for
+   typeahead, a Bloom filter for a crawler, pre-signed uploads for YouTube. Knowing how each works lets you go deep
+   instantly.
+
+
+
+1. Object storage and uploads
+  • What: flat namespace of objects (bucket/key), virtually unlimited, ~11 nines durability via replication or erasure
+    coding (split into k data + m parity shards across devices/AZs — less overhead than 3× copies), immutable
+    objects (overwrite = new version).
+  • Uploads: client asks your API for a pre-signed URL (time-limited, scoped to one key) and uploads directly to S3
+    → your servers never carry bytes. Large files: multipart upload (parallel parts, resumable, retry only failed
+    parts). Completion triggers an event (S3 → SNS/SQS/Kafka) for processing.
+  • Downloads: through a CDN; private content via signed URLs/cookies.
+  • Lifecycle: move old objects to infrequent-access/archive tiers.
+
+
+2. CDN in depth
+Topic                  Detail
+
+Pull vs push           Pull: edge fetches on first miss (default). Push: you upload ahead (large, predictable releases)
+
+Cache key              URL (+ selected headers/cookies/query params) — keep it minimal for hit ratio
+
+Freshness               Cache-Control: max-age , s-maxage , stale-while-revalidate ; purge APIs; versioned file names for
+                       deploys
+
+Origin shield          A mid-tier cache that collapses misses from many edges into one origin request
+
+Dynamic                TLS termination near users, connection reuse to origin, edge compute, micro-caching of public API responses
+content
+
+Video                  Segment files (HLS/DASH) are ideal: immutable, cacheable
+
+
+
+3. Search engines
+  • Inverted index: term → postings list (doc ids, positions, frequencies). Documents are analysed (tokenise,
+    lowercase, stem, synonyms) at index time; queries are analysed the same way.
+  • Ranking: BM25 (term frequency × inverse document frequency, length-normalised) plus business signals
+    (popularity, recency).
+  • Elasticsearch architecture: index split into shards (each a Lucene index) with replicas; queries scatter to
+    shards and gather top results; near-real-time: documents become searchable after a refresh (~1 s).
+  • In designs: the DB is the source of truth; changes stream to the search cluster via events/CDC; search returns
+    ids; hydrate from DB/cache. Typeahead uses a trie/prefix index rather than full-text search.
+4. Unique ID generation
+Approach                Size   Sortable      Coordination      Notes
+
+DB auto-increment       64-    Yes           Central           Bottleneck, reveals volume; multi-master with offsets (1,3,5 / 2,4,6) is
+                        bit                                    fragile
+
+UUIDv4                  128-   No            None              Random inserts hurt B-tree locality
+                        bit
+
+UUIDv7 / ULID           128-   Yes           None              Good modern default if 128 bits are fine
+                        bit    (ms)
+
+Snowflake               64-    Yes           Worker id          1 sign | 41 ms timestamp (~69 years) | 10 worker id
+                        bit    (ms)          assignment        (1,024 workers) | 12 sequence (4,096/ms/worker)
+
+Ticket server /         64-    Roughly Lease per batch         Flickr-style; good for compact codes (URL shortener)
+range leasing           bit
+
+
+Snowflake details: custom epoch; if the clock moves backwards, wait or refuse; worker ids from ZooKeeper/
+config; IDs are k-sortable (roughly time-ordered) — perfect as clustering keys for feeds and messages.
+
+
+5. Geospatial indexing
+Index          How                                                Strengths                            Use
+
+Geohash        Interleave lat/lng bits → base32 string; each      Works in any KV/SQL index or         Nearby search: query own cell +
+               extra char = smaller cell; shared prefix ≈         Redis GEO; easy sharding by          8 neighbours (edge effects!)
+               nearby                                             prefix
+
+Quadtree       Recursively split a region into 4 until each       Adapts to density                    In-memory index for static
+               leaf holds ≤ N points                                                                   places (Yelp)
+
+S2 / H3        Hierarchical cells on a sphere (squares /          Uniform neighbours (H3), good        Uber (H3), Google (S2), surge
+               hexagons)                                          coverings                            zones
+
+R-tree /       Bounding-box tree                                  Arbitrary shapes, polygons           Geofencing, delivery zones
+PostGIS
+
+
+Moving objects (drivers): keep latest positions in memory (Redis GEO or in-process per-city index), update every
+few seconds, and stream history elsewhere.
+
+
+6. Probabilistic data structures
+Structure            Answers                   Memory/accuracy                             Use in designs
+
+Bloom filter         “Definitely not in        ~10 bits/item for 1% false positives; no    Crawler seen-URLs, LSM SSTable skipping,
+                     set” / “maybe in set”     false negatives; can’t delete (counting     cache penetration guard, username
+                                               Bloom can)                                  availability pre-check
+
+HyperLogLog          Count of distinct         ~12 KB for billions, ~0.8% error;           Unique visitors, distinct searches
+                     items                     mergeable
+
+Count-Min            Approximate               Fixed memory; overestimates only            Heavy hitters, trending, abuse detection
+Sketch               frequency of an item
+
+Top-K (heap +        Most frequent items       O(K) heap                                   Trending hashtags
+sketch)
+7. Data pipelines and analytics
+            Batch                                                      Stream
+
+Input       Bounded datasets (files, tables)                           Unbounded events
+
+Latency     Minutes–hours                                              Milliseconds–seconds
+
+Engines     Spark, MapReduce, warehouse SQL                            Flink, Kafka Streams, Spark Streaming
+
+Uses        Reports, ML training, backfills, reconciliation            Fraud, live counters, trending, alerting
+
+
+ • Lambda architecture: batch layer (accurate) + speed layer (fast) merged at query time — two code paths.
+   Kappa: everything is a stream; recompute by replaying the log.
+ • Storage: data lake (raw files on S3: Parquet + table formats like Iceberg/Delta) → warehouse (BigQuery,
+   Snowflake, Redshift) for SQL; OLAP stores (ClickHouse, Druid, Pinot) for sub-second aggregations on event
+   data (dashboards, ad analytics).
+ • Columnar storage reads only needed columns and compresses well → fast aggregations; row stores are for
+   OLTP.
+
+
+8. Interviewer probes
+
+  INTERVIEWER   How would you generate IDs for tweets?
+
+  YO U
+
+  I’d use Snowflake-style 64-bit IDs: 41 bits of milliseconds since a custom epoch, 10 bits of worker id and 12 bits of
+  sequence. Each ID service instance generates them locally — up to 4,096 per millisecond — with no coordination
+  except getting its worker id from ZooKeeper at startup. They fit in a long, and they’re roughly time-ordered, so I
+  can use them as clustering keys and paginate timelines by id. If the clock goes backwards I’d make the generator
+  wait until it catches up rather than risk duplicates.
+
+
+
+  INTERVIEWER   Users upload 2 GB videos. How does the upload work?
+
+  YO U
+
+  The client asks our API to start an upload; we create a metadata record and return pre-signed URLs for a multipart
+  upload directly to S3, so our servers never handle the bytes. The client uploads parts in parallel and retries only
+  failed parts, so it’s resumable on flaky networks. When it completes, S3 emits an event that triggers processing —
+  transcoding, thumbnails, scanning — and the metadata status moves from UPLOADING to PROCESSING to
+  READY. Downloads go through a CDN with signed URLs for private content.
+
+
+
+  INTERVIEWER   How do you find restaurants within 2 km of a user?
+
+  YO U
+
+  Restaurants rarely move, so I’d precompute a spatial index. With geohash, each restaurant’s location becomes a
+  string; a precision of 6 characters gives cells of roughly a kilometre. For a query I compute the user’s geohash,
+  fetch restaurants in that cell and its eight neighbours — neighbours handle the edge case where the user is near a
+  cell border — then compute exact distances, filter to 2 km and rank by distance and rating. This works on a
+  normal database index or Redis GEO. A quadtree is an alternative that adapts cell sizes to density, dense cities
+  versus empty areas.
+INTERVIEWER   Where would you use a Bloom filter?
+
+YO U
+
+Anywhere I want to avoid an expensive lookup for something that’s probably not there. In a web crawler, to check
+whether a URL has already been seen without querying a huge database for each of billions of links — a small
+false-positive rate just means we skip a few pages. In LSM databases, each file has a Bloom filter so reads skip
+files that can’t contain the key. And in front of a cache or DB to reject requests for ids that don’t exist, which stops
+cache-penetration attacks.
+
+
+
+INTERVIEWER   How does Elasticsearch fit into a design, and how do you keep it in sync?
+
+YO U
+
+It’s a secondary read store for full-text and faceted search, never the source of truth. Writes go to the primary
+database; a change event — via an outbox or CDC with Debezium — is consumed by an indexer that updates the
+search index, so search lags by around a second. Queries hit Elasticsearch, which scatters to shards and returns
+ranked ids with highlights, and details come from the database or cache. If the index is corrupted or the mapping
+changes, I rebuild it from the source of truth into a new index and switch an alias.
+

@@ -1,0 +1,516 @@
+{
+  "id": "hld.questions.q-distributed-transactions",
+  "subject": "hld",
+  "slug": "q-distributed-transactions",
+  "title": "Distributed Transactions / SAGA",
+  "summary": "Keep the work in one local transaction if you can; use 2PC only for short internal writes; otherwise run a saga of local transactions with idempotent compensations, an outbox for reliable events, and explicit recovery for stuck workflows.",
+  "group": "HLD Questions",
+  "order": 2032,
+  "difficulty": "intermediate",
+  "estMinutes": {
+    "learn": 9,
+    "revise": 2
+  },
+  "origin": "source",
+  "tags": [
+    "hld",
+    "questions",
+    "distributed",
+    "transactions"
+  ],
+  "sources": [
+    {
+      "id": "site:hld/interview-course/questions/distributed-transactions.html",
+      "title": "Distributed Transactions / SAGA — Interview Answer",
+      "url": "https://bijit01012000.github.io/java-full-course-notes/hld/interview-course/questions/distributed-transactions.html"
+    }
+  ],
+  "related": [],
+  "learn": [
+    {
+      "type": "callout",
+      "variant": "note",
+      "title": "One-line answer",
+      "md": "Keep the work in one local transaction if you can; use 2PC only for short internal writes; otherwise run a saga of local transactions with idempotent compensations, an outbox for reliable events, and explicit recovery for stuck workflows.",
+      "sources": [
+        "site:hld/interview-course/questions/distributed-transactions.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Requirements",
+      "id": "requirements",
+      "sources": [
+        "site:hld/interview-course/questions/distributed-transactions.html"
+      ]
+    },
+    {
+      "type": "compare",
+      "items": [
+        {
+          "label": "Functional",
+          "md": "- Place an order that creates the order, reserves stock, charges payment, and books shipment.\n- On any step failure, leave no charge without an order and no stock held forever.\n- Tolerate client retries and duplicate message delivery without duplicating effects.\n- Expose the workflow's current state and history to users and support.\n- Allow cancellation and a manual repair path for irrecoverable cases.\n- Publish a business event reliably whenever state changes."
+        },
+        {
+          "label": "Non-functional",
+          "md": "- No distributed lock is held across a user-facing request or a third-party call.\n- Every step and every compensation is idempotent and safe to retry.\n- Intermediate state is either invisible to unrelated readers or explicitly marked as pending.\n- A stuck workflow is detected within minutes by a deadline, not discovered later by support.\n- The consistency guarantee is stated precisely: atomic, eventually consistent, or consistent within a window.\n- Money and inventory movements are auditable and reconcilable."
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/questions/distributed-transactions.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Assume 5k orders per second at peak and four participating services, so about 20k local transactions per second across the system.\n- 2PC would hold participant locks for tens of milliseconds to seconds; at 5k orders per second that is thousands of concurrent locks and a hard throughput ceiling.\n- A saga of four steps at roughly 100 to 300 ms per step gives a p99 end-to-end around 1 to 2 seconds when everything is healthy.\n- Assume 0.1 percent of sagas need compensation, which is still about 5 per second at peak and must not page anyone.\n- An outbox at 5k rows per second needs continuous purge; keeping it under about a million rows keeps relay lag and index cost small.",
+      "sources": [
+        "site:hld/interview-course/questions/distributed-transactions.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Key entities",
+      "id": "entities",
+      "sources": [
+        "site:hld/interview-course/questions/distributed-transactions.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- **Order**: order_id, user_id, amount, status, saga_id, created_at\n- **SagaInstance**: saga_id, type, current_step, status, started_at, deadline, attempts\n- **SagaStep**: saga_id, step_no, name, status, idempotency_key, result, updated_at\n- **Reservation**: reservation_id, sku, quantity, order_id, state, expires_at\n- **Payment**: payment_id, order_id, amount, state, provider_ref, updated_at\n- **OutboxEvent**: event_id, aggregate_id, type, payload, created_at, published_at",
+      "sources": [
+        "site:hld/interview-course/questions/distributed-transactions.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "API design",
+      "id": "api",
+      "sources": [
+        "site:hld/interview-course/questions/distributed-transactions.html"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Method",
+        "Path",
+        "Purpose"
+      ],
+      "rows": [
+        [
+          "`POST`",
+          "`/orders`",
+          "Starts the workflow with an Idempotency-Key and returns 202 with the order id and saga id."
+        ],
+        [
+          "`GET`",
+          "`/orders/{id}`",
+          "Returns order status including intermediate states such as awaiting_payment or compensating."
+        ],
+        [
+          "`POST`",
+          "`/orders/{id}/cancel`",
+          "Requests cancellation, which triggers compensation of completed steps rather than a rollback."
+        ],
+        [
+          "`POST`",
+          "`/internal/reservations`",
+          "Try phase: holds stock for an order without committing it, with an expiry."
+        ],
+        [
+          "`POST`",
+          "`/internal/reservations/{id}/confirm`",
+          "Confirm phase: turns the hold into a permanent allocation, idempotently."
+        ],
+        [
+          "`GET`",
+          "`/internal/sagas/{id}`",
+          "Ops view of step state, attempts, and last error, used by dashboards and manual repair."
+        ]
+      ],
+      "sources": [
+        "site:hld/interview-course/questions/distributed-transactions.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Data modelling",
+      "id": "model",
+      "sources": [
+        "site:hld/interview-course/questions/distributed-transactions.html"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Decision",
+        "Choice",
+        "Why"
+      ],
+      "rows": [
+        [
+          "Where saga state lives",
+          "A saga_instance row plus one row per step in the database, not in orchestrator memory",
+          "A crash or deploy must resume the workflow from the current step instead of restarting or forgetting it."
+        ],
+        [
+          "Duplicate protection",
+          "Unique idempotency key per (saga_id, step) recorded in the same transaction as the effect",
+          "At-least-once delivery and retries are guaranteed, so the second attempt must be a no-op rather than a second charge."
+        ],
+        [
+          "Inventory model",
+          "A reservation row with state held, confirmed, or released and an expires_at",
+          "A hold with a timeout prevents abandoned sagas from locking stock indefinitely, and the state machine makes confirm and release safe to repeat."
+        ],
+        [
+          "Event publication",
+          "Transactional outbox written in the same local transaction as the state change, relayed afterwards",
+          "A dual write can commit the order and lose the event, so the outbox makes publication reliable at the cost of at-least-once delivery."
+        ],
+        [
+          "Intermediate visibility",
+          "A pending status or a separate pending table acting as a semantic lock",
+          "Other readers must not treat a reserved or authorised but unconfirmed record as final."
+        ],
+        [
+          "Audit trail",
+          "Append-only ledger rows for payment and inventory movements, partitioned by time",
+          "Compensations are business operations, so an immutable history is what makes reconciliation and support possible."
+        ]
+      ],
+      "sources": [
+        "site:hld/interview-course/questions/distributed-transactions.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Architecture",
+      "id": "architecture",
+      "sources": [
+        "site:hld/interview-course/questions/distributed-transactions.html"
+      ]
+    },
+    {
+      "type": "code",
+      "lang": "mermaid",
+      "code": "flowchart LR\n  C[📱 Client] --> API[⚙️ Order API]\n  API --> O[🗄️ Order DB + outbox]\n  API --> OR[🎭 Saga orchestrator]\n  OR --> S[📦 Inventory service]\n  OR --> P[💳 Payment service]\n  OR --> SH[🚚 Shipping service]\n  O --> R[📬 Outbox relay]\n  R --> B[📢 Event bus]\n  B --> S\n  B --> P\n  B --> SH\n  OR --> RC[🧯 Reconciliation + DLQ]\n  classDef client fill:#e8efff,stroke:#4d74dc,color:#17211f;\n  classDef svc fill:#e2f4ef,stroke:#0f766e,color:#17211f;\n  classDef store fill:#f0e9ff,stroke:#6d3fc4,color:#17211f;\n  classDef queue fill:#ffe8ec,stroke:#b42342,color:#17211f;\n  classDef warn fill:#fff2d6,stroke:#b26a08,color:#17211f;\n  class C client;\n  class API,S,P,SH svc;\n  class O store;\n  class R,B queue;\n  class OR,RC warn;",
+      "caption": "The orchestrator drives local transactions in each service, the outbox and relay publish events reliably, and a reconciliation path catches sagas and compensations that cannot complete.",
+      "sources": [
+        "site:hld/interview-course/questions/distributed-transactions.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- First question: can the data live in one service? A single local transaction is always simpler than any distributed protocol, so check before designing one.\n- 2PC gives atomicity but holds locks across the network and blocks when the coordinator dies, so it fits only short, internal, few-participant writes.\n- A saga trades atomicity for availability; the steps are real commits, so other readers can see intermediate state and compensations must exist for every reversible step.\n- Ordering matters: put irreversible actions such as shipping or sending last, after all fallible checks have passed.\n- The outbox is what makes the saga reliable; without it, a crash between commit and publish loses the event that drives the next step.\n- The most common real failure is not an error but a workflow that never finishes, so every step needs a timeout, a deadline, and a dead-letter or manual path.",
+      "sources": [
+        "site:hld/interview-course/questions/distributed-transactions.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Optimisation & trade-offs",
+      "id": "tradeoffs",
+      "sources": [
+        "site:hld/interview-course/questions/distributed-transactions.html"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Decision",
+        "Gain",
+        "Cost / risk"
+      ],
+      "rows": [
+        [
+          "Single local transaction",
+          "Real atomicity and isolation with the least code",
+          "Only possible when the data can live in one service and one database"
+        ],
+        [
+          "Two-phase commit",
+          "Atomic commit across participants without writing compensation logic",
+          "Locks held across the network, low throughput, and blocking if the coordinator fails"
+        ],
+        [
+          "Saga with compensations",
+          "Availability and progress across long workflows and third parties",
+          "Eventual consistency, visible intermediate states, and extra compensation code paths"
+        ],
+        [
+          "Orchestration",
+          "One place shows the flow, with explicit and testable failure logic",
+          "A central dependency that can accumulate business logic"
+        ],
+        [
+          "Choreography",
+          "Teams decouple and there is no central bottleneck",
+          "The end-to-end flow is implicit and hard to trace or change"
+        ],
+        [
+          "Try-confirm-cancel reservations",
+          "Scarce resources are protected from late failure",
+          "Holds reduce availability and need expiry handling"
+        ],
+        [
+          "Transactional outbox",
+          "Events are never lost between commit and publish",
+          "An extra table, a relay, cleanup, and at-least-once delivery"
+        ],
+        [
+          "Semantic lock or pending status",
+          "Prevents dirty reads of in-flight state",
+          "Lower concurrency and a state every reader must understand"
+        ]
+      ],
+      "sources": [
+        "site:hld/interview-course/questions/distributed-transactions.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Co-locate the steps in one service or database where the business allows it, removing the distributed transaction entirely.\n- Persist saga state and step status so recovery resumes at the current step instead of replaying from the start.\n- Give every step and compensation a stable idempotency key stored with its effect.\n- Use try-confirm-cancel reservations for scarce inventory so a late failure does not oversell.\n- Use an outbox with a relay or change data capture instead of writing the database and the broker separately.\n- Add a semantic lock or pending status so other transactions skip in-flight records.\n- Partition by order id to keep one entity's events ordered, and route poison messages to a DLQ with context.\n- Run reconciliation for the gap between orders created, charged, and fulfilled, and alert on the gap rather than on individual errors.",
+      "sources": [
+        "site:hld/interview-course/questions/distributed-transactions.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Follow-ups — one-line answers",
+      "id": "followups",
+      "sources": [
+        "site:hld/interview-course/questions/distributed-transactions.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**Why can't you use one database transaction across services?** Atomicity and isolation are enforced by one database's transaction manager, and separate services have separate databases, connections, and failure domains, while external providers cannot participate at all.",
+      "sources": [
+        "site:hld/interview-course/questions/distributed-transactions.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**What is two-phase commit and when would you use it?** A coordinator asks every participant to prepare and lock, then commits only if all vote yes; it fits short, internal, few-participant writes with a hard atomicity requirement.",
+      "sources": [
+        "site:hld/interview-course/questions/distributed-transactions.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**What is a saga?** A sequence of local transactions where each completed step has a compensating action, so a later failure triggers business-level undo in reverse order and the system settles into eventual consistency.",
+      "sources": [
+        "site:hld/interview-course/questions/distributed-transactions.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**Orchestration or choreography?** Orchestration for complex flows with timeouts and many compensations because the logic is in one testable place; choreography for simple, loosely coupled reactions where teams want independence.",
+      "sources": [
+        "site:hld/interview-course/questions/distributed-transactions.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**What makes a good compensating transaction?** It reverses the business effect rather than a row, is idempotent, can be retried, and is ordered so irreversible actions happen last.",
+      "sources": [
+        "site:hld/interview-course/questions/distributed-transactions.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**What if a compensation also fails?** Retry it, then park the saga in a dead-letter or manual review queue with full context and alert, rather than leaving silent inconsistency.",
+      "sources": [
+        "site:hld/interview-course/questions/distributed-transactions.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**What are saga isolation anomalies?** Dirty reads of uncommitted saga state, lost updates, and fuzzy reads, countered with semantic locks, pending states, and version checks.",
+      "sources": [
+        "site:hld/interview-course/questions/distributed-transactions.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**What is a semantic lock?** A pending flag or status that marks a record as part of an in-flight saga so other operations wait, reject, or handle it specially.",
+      "sources": [
+        "site:hld/interview-course/questions/distributed-transactions.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**Why do you need an outbox?** Because the database commit and the event publish are separate operations, so writing the event in the same transaction makes publication reliable.",
+      "sources": [
+        "site:hld/interview-course/questions/distributed-transactions.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**How do you avoid a double refund?** Give the compensation a stable idempotency key recorded with its effect, or move the payment through a one-way state transition that can only happen once.",
+      "sources": [
+        "site:hld/interview-course/questions/distributed-transactions.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**How do you detect a stuck saga?** Every step gets a timeout and the saga gets a deadline, and a job alerts on instances past that deadline without a terminal state.",
+      "sources": [
+        "site:hld/interview-course/questions/distributed-transactions.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**What do you monitor?** Saga completion rate and duration, stuck count, compensation rate, outbox and DLQ lag, and the gap between orders created, charged, and fulfilled.",
+      "sources": [
+        "site:hld/interview-course/questions/distributed-transactions.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Traps",
+      "id": "traps",
+      "sources": [
+        "site:hld/interview-course/questions/distributed-transactions.html"
+      ]
+    },
+    {
+      "type": "callout",
+      "variant": "mistake",
+      "title": "Traps",
+      "md": "- Proposing 2PC for a workflow that calls an external payment provider or spans regions.\n- Describing a saga as a rollback, when compensations are separate business operations with their own failure modes.\n- Forgetting that saga steps are real commits and other readers can see or act on intermediate state.\n- Assuming compensations always succeed, with no dead-letter queue or manual reconciliation path.\n- Publishing events after the commit without an outbox, then losing the event when the process crashes.\n- Making a step non-idempotent so a retry charges the card twice, or leaving the irreversible step early in the sequence.",
+      "sources": [
+        "site:hld/interview-course/questions/distributed-transactions.html"
+      ]
+    }
+  ],
+  "questions": [],
+  "revise": {
+    "mustKnow": [
+      "Keep the work in one local transaction if you can; use 2PC only for short internal writes; otherwise run a saga of local transactions with idempotent compensations, an outbox for reliable events, and explicit recovery for stuck workflows.",
+      "Example: place an order that creates the order, reserves stock, charges payment and books shipment; on failure leave no charge without an order and no stock held forever.",
+      "Scale: 5k orders/s peak across four services is ~20k local transactions/s; 2PC would hold thousands of concurrent locks for tens of ms to seconds, a hard throughput ceiling.",
+      "A four-step saga at ~100-300 ms per step gives p99 end-to-end around 1-2 s when healthy; ~0.1% of sagas need compensation, still ~5/s at peak, which must not page anyone.",
+      "2PC: the coordinator asks participants to prepare and lock, then commits only if all vote yes; it blocks if the coordinator dies, so avoid it with external providers or across regions.",
+      "A saga's steps are real commits, so compensations reverse the business effect (refund, release hold), must be idempotent and retryable, and irreversible actions like shipping go last.",
+      "Persist saga state in a saga_instance row plus one row per step so a crash or deploy resumes at the current step; give every step and compensation a unique idempotency key per (saga_id, step) stored with its effect.",
+      "Orchestration puts flow and failure logic in one testable place (a central dependency); choreography decouples teams but makes the flow implicit and hard to trace.",
+      "Reservation (try-confirm-cancel) rows with state held/confirmed/released and expires_at protect scarce stock from late failure and abandoned sagas.",
+      "Use a transactional outbox written in the same local transaction as the state change and relayed afterward (keep it under ~1M rows with continuous purge); delivery is at-least-once, so consumers are idempotent.",
+      "Handle isolation anomalies (dirty read, lost update, fuzzy read) with a semantic lock or pending status and version checks, and keep an append-only ledger for payment and inventory movements.",
+      "Detect stuck sagas with per-step timeouts and a saga deadline, route unrecoverable ones to a DLQ or manual repair, and monitor completion rate, compensation rate, outbox lag and the gap between orders created, charged and fulfilled."
+    ],
+    "traps": [
+      "Proposing 2PC for a workflow with an external payment provider or across regions.",
+      "Describing a saga as a rollback instead of separate business compensations.",
+      "Forgetting saga steps are real commits visible to other readers.",
+      "Assuming compensations always succeed, with no DLQ or manual path.",
+      "Publishing events after commit without an outbox.",
+      "Non-idempotent steps, or an irreversible step early in the sequence."
+    ],
+    "compare": [
+      {
+        "title": "Approach",
+        "headers": [
+          "Approach",
+          "Gain",
+          "Cost"
+        ],
+        "rows": [
+          [
+            "Single local transaction",
+            "True atomicity, least code",
+            "Data must live in one service"
+          ],
+          [
+            "2PC",
+            "Atomic across participants",
+            "Locks across network, blocks on coordinator failure"
+          ],
+          [
+            "Saga",
+            "Availability across long workflows",
+            "Eventual consistency, compensation code"
+          ],
+          [
+            "Orchestration",
+            "Visible, testable flow",
+            "Central dependency"
+          ],
+          [
+            "Choreography",
+            "Decoupled teams",
+            "Implicit flow"
+          ],
+          [
+            "Outbox",
+            "No lost events",
+            "Table, relay, cleanup"
+          ]
+        ]
+      }
+    ],
+    "complexity": [
+      {
+        "op": "Local transactions",
+        "value": "~20k/s",
+        "note": "5k orders/s x 4 services"
+      },
+      {
+        "op": "Saga latency",
+        "value": "~1-2 s p99",
+        "note": "4 steps at 100-300 ms"
+      },
+      {
+        "op": "Compensations",
+        "value": "~5/s at peak",
+        "note": "0.1% of sagas"
+      }
+    ],
+    "topQuestions": [
+      {
+        "q": "Why not one DB transaction across services?",
+        "a": "Separate databases and failure domains; external providers cannot participate and cross-network locks kill throughput."
+      },
+      {
+        "q": "What is 2PC and when use it?",
+        "a": "Prepare-and-lock then commit if all vote yes; only for short internal few-participant writes."
+      },
+      {
+        "q": "What makes a good compensation?",
+        "a": "Reverses the business effect, idempotent, retryable, ordered so irreversible steps are last."
+      },
+      {
+        "q": "Orchestration or choreography?",
+        "a": "Orchestration for complex flows with timeouts and compensations; choreography for simple loosely coupled reactions."
+      },
+      {
+        "q": "Why an outbox?",
+        "a": "Commit and publish are separate; writing the event in the same transaction makes publication reliable."
+      },
+      {
+        "q": "How do you detect a stuck saga?",
+        "a": "Step timeouts plus a saga deadline, with an alerting job on instances past it without a terminal state."
+      }
+    ],
+    "memoryCue": "Saga: create order -> reserve stock -> charge -> ship; on failure compensate in reverse (release, refund, cancel), with outbox events and a deadline per saga.",
+    "sheet": [
+      "One local transaction if possible; 2PC only short and internal; otherwise saga.",
+      "Compensate the business effect, idempotently; irreversible steps last.",
+      "Saga state persisted per step; unique idempotency key per (saga_id, step).",
+      "Outbox in the same transaction; reservation holds with expiry; semantic lock for in-flight state.",
+      "Deadlines, DLQ and reconciliation for stuck sagas."
+    ]
+  },
+  "subgroup": "Data, Consistency & IDs"
+}

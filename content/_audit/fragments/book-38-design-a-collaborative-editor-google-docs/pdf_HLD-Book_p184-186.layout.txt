@@ -1,0 +1,164 @@
+DESIGN 18
+
+
+Design a Collaborative Editor (Google Docs)
+  Frequency: medium (senior/staff loops). What it really tests: real-time sync of concurrent edits (OT vs CRDT), a per-
+  document ordering point, persistence of operations and snapshots, and presence.
+
+
+   45-MINUTE PLAN
+
+   Deep dives: (1) conflict resolution: OT vs CRDT and why, (2) the document session server: routing all editors of a
+   doc to one owner, ordering, persistence, (3) offline edits, history and scaling to many documents.
+
+
+
+1. Requirements
+Functional: create/open documents; multiple users edit simultaneously and see each other’s changes and cursors;
+version history; comments (out of scope); offline edits that sync later. Non-functional: remote changes visible in <
+200 ms; no lost edits; all editors converge to the same document; 10M documents edited per day, up to ~100
+concurrent editors per doc.
+
+
+2. Capacity estimates
+Quantity                      Calculation                                      Result
+
+Concurrent active docs        ~1M at peak
+
+Ops                           ~1 op/s per active editor × 3M editors           ~3M ops/s — but each op is tiny and per-doc
+
+Storage                       ops are compacted into snapshots                 modest per doc
+
+
+
+3. API design
+  API
+
+  GET /v1/docs/{id}                   → { snapshot, version }
+  WS    /v1/docs/{id}/session         → client ↔ server messages:
+     client: { "type": "op", "baseVersion": 1041, "op": { "insert": "x", "pos": 57 }, "opId": "c3-88" }
+     server: { "type": "ack", "opId": "c3-88", "version": 1042 }
+     server: { "type": "op", "version": 1043, "op": {…}, "author": "u9" }
+     both:   { "type": "presence", "cursor": 61, "selection": [61, 70] }
+  GET /v1/docs/{id}/history?before=… → versions
+
+
+
+
+4. Data model
+Store             Content
+
+documents         id, title, owner, ACL, latest snapshot pointer, latest version
+
+ops log           (doc_id, version) → op, author, ts (append-only; Cassandra/Bigtable or SQL partitioned by doc)
+
+Snapshots         document content at version N (object storage), taken every ~1,000 ops
+
+Session routing   doc_id → session server (coordination service / consistent hashing)
+5. Architecture
+
+
+                                                Editor A                    Editor B
+
+
+
+
+                                                           WebSocket
+                                                           gateways
+
+
+
+
+                                          Router (doc →                   broadcast ops
+                                             owner)
+
+
+
+
+                                                         Doc session
+                                                       server (owner of
+                                                             doc)
+
+                                             append op v+1            periodic snapshot
+
+
+                                                                                                  Presence
+                              Op log                    Snapshots (S3)
+                                                                                                 (ephemeral)
+
+       All editors of one document connect (through gateways) to the single session server that owns it; it orders, transforms, persists and
+                                                                 broadcasts ops.
+
+
+
+
+6. Flow
+1. Open: load latest snapshot + ops after it → render; connect to the doc’s session server.
+2. Type: apply locally immediately; send op with baseVersion .
+3. Session server: transform the op against ops applied since baseVersion (OT), assign the next version, append
+   to the op log (durable), ACK author, broadcast to other editors.
+4. Other clients transform incoming ops against their pending local ops and apply → everyone converges.
+
+
+7. Deep dives
+7.1 OT vs CRDT
+                     Operational Transformation                                      CRDT (e.g. RGA, Yjs, Automerge)
+
+Idea                 Server orders ops; incoming ops are transformed                 Each character has a unique, ordered id; merge is
+                     against concurrent ones (shift positions)                       commutative, so any order converges
+                  Operational Transformation                         CRDT (e.g. RGA, Yjs, Automerge)
+
+Needs central     Yes (ordering point)                               No (peer-to-peer, offline-first)
+server?
+
+Metadata          Low                                                Higher (ids/tombstones per character; compaction
+overhead                                                             needed)
+
+Complexity        Transformation functions are subtle                Data structure is subtle; merge is automatic
+
+Used by           Google Docs                                        Figma-like apps, many modern editors
+
+
+Choice for this design: OT with a per-document session server (simple ordering, compact ops) — or a CRDT if
+offline-first and peer sync are priorities. State the trade-off.
+
+7.2 One owner per document
+All editors of a document must reach the same ordering point: route by doc_id (consistent hashing / lease in a
+coordination service). The owner keeps the document state in memory, sequences ops, and writes them to the op
+log before ACK. If it dies, another server takes the lease, rebuilds state from snapshot + op log, and clients
+reconnect and resend unacknowledged ops (deduped by opId ).
+
+7.3 Offline, history, scale
+ • Offline: client queues ops with its base version; on reconnect, server transforms them against everything that
+   happened (OT) or merges (CRDT); very long offline periods may need a full rebase.
+ • History: snapshots every N ops + the op log → any version can be reconstructed; named versions are pointers.
+ • Scale: millions of docs spread across session servers; idle docs are unloaded; presence (cursors) is
+   ephemeral, broadcast but not persisted.
+
+
+8. Wrap-up — say this
+“Each document has one owning session server that every editor connects to via WebSocket gateways. Clients
+apply edits locally and send small operations with their base version; the owner transforms concurrent operations,
+assigns a sequence number, persists to an append-only op log and broadcasts, so all clients converge.
+Snapshots plus the op log give fast loading and full history. If the owner fails, another takes over from the log.
+CRDTs are the alternative when offline and peer-to-peer matter more.”
+
+
+Interviewer follow-ups
+
+  INTERVIEWER   Two users type at the same position at the same moment. What happens?
+
+  YO U
+
+  Both send an insert at position 57 based on version 1041. The server applies the first as version 1042. The second
+  arrives also based on 1041; transformation compares them, and a deterministic tie-break — for example by user id
+  — decides that the second insert lands after the first, so its position becomes 58. The server broadcasts both in
+  order, each client transforms them against its own pending ops, and all copies end up identical.
+
+
+
+  HOW TO RECALL THIS DESIGN
+
+  “Snapshot + ops load → local apply → op with base version → doc owner transforms + sequences → append op
+  log → ACK + broadcast → clients transform → converge; snapshots for history.”
+

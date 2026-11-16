@@ -1,0 +1,362 @@
+Section 6: GenAI Math, Case Studies and System
+Design
+25 deeper questions: 10 on the math behind GenAI (attention, the sqrt(d_k) scaling, softmax
+temperature, cross-entropy and perplexity, KV-cache and LoRA sizing, scaling laws, cosine
+similarity, RoPE), 5 open-ended case studies that mirror real production incidents, and 10 full
+system-design case studies.
+GenAI Math (10)
+Q1.
+MEDIUM
+GOOGLE
+Write the scaled dot-product attention formula and name each term.
+Answer
+Attention(Q, K, V) = softmax(Q K^T / sqrt(d_k)) V. Q is the query matrix (n by d_k), K the key matrix (m by
+d_k), V the value matrix (m by d_v). Q K^T is an n by m score matrix of query-key dot products, softmax
+turns each row into a probability distribution over the m keys, and multiplying by V produces a weighted
+average of value vectors. Every output row is a convex combination of value vectors, weighted by how
+much its query matches each key.
+Q2.
+HARD
+OPENAI
+Why do we divide by sqrt(d_k) in the attention score, and what breaks if we do not?
+Answer
+If query and key components are independent with zero mean and unit variance, their dot product over
+d_k dimensions has variance d_k, so its magnitude grows like sqrt(d_k). Feeding large-magnitude scores
+into softmax pushes it into a saturated regime where one entry is near 1 and the rest near 0. In that
+regime the softmax gradient is nearly zero, so learning stalls. Dividing by sqrt(d_k) rescales the scores
+back to roughly unit variance, keeping softmax in a responsive region with healthy gradients. Without it,
+deep or wide-head models train slowly or not at all.
+Q3.
+MEDIUM
+META
+Derive the memory and compute cost of self-attention in sequence length n, and explain why long
+context is expensive.
+Answer
+The score matrix Q K^T is n by n, so it takes O(n^2) memory and O(n^2 d) compute to form and apply,
+where d is the head dimension. Doubling context quadruples both. At 128k tokens the matrix has about
+16 billion entries per head per layer, which is why naive attention is the bottleneck for long context.
+FlashAttention avoids materializing the full matrix by tiling in SRAM, cutting memory to O(n) while keeping
+the same asymptotic compute.
+
+Q4.
+MEDIUM
+ANTHROPIC
+Write the softmax with temperature and explain the effect of T on the distribution.
+Answer
+softmax(z_i / T) = exp(z_i / T) / sum_j exp(z_j / T). As T approaches 0 the distribution sharpens toward a
+one-hot on the largest logit, giving greedy, deterministic output. As T grows the distribution flattens toward
+uniform, giving more diverse and random output. T = 1 is the unscaled softmax. Temperature is a
+monotonic reshaping of the same ranking, so it changes how confidently you sample, not which token is
+most likely.
+Q5.
+MEDIUM
+GOOGLE
+State the cross-entropy loss used for next-token prediction and its relationship to perplexity.
+Answer
+For a target token with true distribution as a one-hot on token t, the per-token loss is minus log p_theta(t |
+context). Averaged over a corpus of N tokens the loss is L = -(1/N) sum log p_theta(x_i | x_<i). Perplexity
+is exp(L), the exponentiated average negative log-likelihood. Perplexity of P means the model is on
+average as uncertain as a uniform choice among P tokens, so lower is better and it is the natural scale for
+comparing language models.
+Q6.
+HARD
+META
+Explain the KV-cache memory formula and why it dominates long-context serving.
+Answer
+Per token the cache stores a key and value vector for every layer and every KV head: size = 2 (K and V)
+times L layers times h_kv heads times d_head times bytes-per-element. Total cache = that times
+sequence length times batch size. It grows linearly in both context length and batch, and it is read on
+every decode step, so for long context it dominates both VRAM and memory bandwidth. This is why GQA
+and MQA, which cut h_kv, and KV quantization, which cuts bytes-per-element, matter so much for
+serving.
+Q7.
+MEDIUM
+NVIDIA
+Give the parameter count of a LoRA adapter and compare it to full fine-tuning.
+Answer
+For a weight matrix W of shape d by k, LoRA learns W plus B A where B is d by r and A is r by k, with rank
+r much smaller than d and k. Trainable parameters drop from d times k to r times (d plus k). For d = k =
+4096 and r = 8 that is about 65 thousand parameters versus about 16.8 million, roughly a 250x reduction,
+which is why many adapters fit in memory and can be swapped or merged at serving time.
+
+Q8.
+HARD
+OPENAI
+State the Chinchilla compute-optimal scaling result and what it implies for a fixed budget.
+Answer
+For a fixed training compute budget C measured in FLOPs, roughly C is about 6 N D where N is
+parameters and D is training tokens. The compute-optimal allocation grows N and D together, with the
+Chinchilla finding that tokens should scale about in proportion to parameters, near 20 tokens per
+parameter. The implication is that many early large models were undertrained: for the same budget a
+smaller model trained on more data generalizes better. It also motivates training smaller models on more
+tokens when inference cost matters.
+Q9.
+MEDIUM
+DATABRICKS
+Define cosine similarity and explain why it is preferred over Euclidean distance for embeddings.
+Answer
+cos(u, v) = (u dot v) / (norm(u) times norm(v)), the dot product of the unit-normalized vectors, ranging
+from -1 to 1. It measures the angle between vectors and ignores their magnitude, so two texts with the
+same meaning but different vector lengths still score as similar. Embedding models are typically trained
+so that semantic similarity corresponds to angle, and cosine is scale-invariant, which makes it more
+robust than raw Euclidean distance for retrieval.
+Q10.
+HARD
+META
+Walk through the RoPE rotation and why it encodes relative position.
+Answer
+Rotary Position Embedding splits each query and key into 2D pairs and rotates pair i at position m by
+angle m times theta_i, where theta_i = 10000^(-2i/d). Because a rotation by m on the query and by n on
+the key leaves their dot product depending only on the difference m minus n, the attention score becomes
+a function of relative position rather than absolute position. This gives cleaner relative-position behaviour
+and better length extrapolation than adding fixed absolute position vectors.
+Case Studies (5)
+
+Q11.
+HARD
+ATLASSIAN
+Case study: your RAG assistant in Confluence started returning outdated answers this week even
+though nothing shipped. Diagnose and fix.
+Answer
+First separate retrieval from generation using traces: check whether the retrieved chunk IDs point to stale
+documents. Since no code shipped, the likely causes are a stale or partially failed re-index, deleted or
+moved source pages that the index still holds, or a silent embedding-model change on the provider side.
+Confirm with retrieval-score and stale-document monitors and by diffing index timestamps against source
+edit times. Fix by repairing the ingestion pipeline (incremental re-index on document change, tombstones
+for deletions), pinning the embedding model version and re-embedding if it changed, adding a freshness
+field to rank recent content, and adding a monitor that alerts when index age exceeds source age. Finally
+add the failing queries to the eval set as regression cases.
+Q12.
+HARD
+STRIPE
+Case study: an agent that issues refunds occasionally refunds the wrong customer. How do you
+find the root cause and prevent recurrence?
+Answer
+Pull the traces for the bad runs and inspect the tool-call spans: the failure is almost always wrong
+arguments (a hallucinated or swapped customer or order id) rather than the wrong tool. Confirm by
+checking argument-correctness against the resolved entity. Root causes to rule out: ambiguous entity
+resolution in the prompt, context bleed between concurrent sessions, and indirect injection from ticket
+text. Prevent recurrence with strict argument validation and schema checks before execution, an
+idempotency key and a confirmation or human-approval gate for money-moving actions, per-session
+state isolation, treating ticket and tool content as untrusted, and a tool-use eval suite that scores
+argument correctness. Add every confirmed bad case to the regression set and monitor refund-tool
+argument-validation failures.
+Q13.
+HARD
+META
+Case study: after a model upgrade your support bot's cost per conversation jumped 40 percent
+with no quality gain. Investigate.
+Answer
+Break cost into input tokens, output tokens, cached tokens, and reasoning tokens per conversation from
+the spans, and compare old versus new model. Common causes: the new model emits longer or more
+verbose answers, uses more reasoning tokens, is more retry-happy on tool calls, or lost cache hits
+because the prompt format changed and broke prefix caching. Also check whether the agent now takes
+more steps per conversation. Fix by tightening max-output caps and system-prompt length, restoring
+stable prompt prefixes to regain caching, tuning the model to a cheaper tier for simple intents via a router,
+capping steps and reasoning effort, and gating the upgrade on a cost budget in CI. Re-run the eval suite
+to confirm quality is unchanged so you can justify reverting or routing.
+
+Q14.
+HARD
+NETFLIX
+Case study: p99 latency for your chat feature is 6x the p50 during peak hours, but off-peak it is
+fine. What is happening and how do you fix it?
+Answer
+The pattern points to load-driven contention rather than a code bug. Use traces to split latency into
+admission or queueing, prefill (TTFT), and decode. At peak, likely causes are KV-cache pressure forcing
+smaller effective batches or evictions, cold-start scaling that cannot keep up with the ramp, head-of-line
+blocking where long prefills stall short interactive requests, and downstream tool or retrieval timeouts
+under load. Fixes: pre-scale with warm pools ahead of the daily peak, add admission control and priority
+queues so interactive traffic is not blocked by batch or long prefills, disaggregate prefill and decode pools,
+cap max sequence length, add KV quantization to fit more sequences, and set autoscaling on
+tokens-in-flight rather than CPU. Validate with a peak-like load test.
+Q15.
+HARD
+ANTHROPIC
+Case study: your eval scores look great but users complain the assistant is unhelpful in
+production. Reconcile the gap.
+Answer
+This is the classic offline-online divergence. Likely causes: the golden eval set is stale or unrepresentative
+of real traffic, data contamination inflated scores, the judge is miscalibrated or biased toward verbosity, or
+the metrics you optimized (for example faithfulness) do not capture what users actually value (task
+completion, latency, tone). Reconcile by measuring online signals directly (thumbs, edits, retries,
+deflection, task success) and correlating them with your offline metrics; where they disagree, trust the
+user signal. Rebuild the eval set from recent production traces including the failing ones, decontaminate
+it, recalibrate the judge against fresh human labels, and add the missing dimensions as metrics. Then
+close the loop so production failures continuously feed the eval set.
+System Design Case Studies (10)
+Q16.
+HARD
+GOOGLE
+System design: design a production RAG system for 10 million enterprise documents serving
+thousands of queries per second.
+Answer
+Ingestion: pipeline that chunks documents with overlap, embeds them in batch, and writes to a sharded
+vector DB with per-document access-control metadata and incremental re-indexing on change. Retrieval:
+hybrid search (dense plus BM25) with reciprocal-rank fusion, then a cross-encoder reranker on the top
+candidates, filtered by the caller's ACLs. Generation: inject the reranked chunks with citation-enforced
+prompting behind a model gateway. Serving: vLLM with continuous batching and autoscaling, semantic
+cache for repeated queries, replicas of the vector index for QPS, and regional co-location. Reliability: rate
+limits, fallbacks, circuit breakers. Quality: online groundedness evals on sampled traffic, retrieval-score
+and drift monitors, and a golden eval set gating deploys.
+
+Q17.
+HARD
+META
+System design: design an observability and evaluation platform for all LLM traffic across a large
+company.
+Answer
+Instrument every app once with the OTel GenAI conventions and export via OTLP through a central
+Collector that applies redaction, sampling, and routing. Store traces, metrics, and logs in a scalable
+backend keyed by trace_id with tenant, feature, model, and version tags. Layer an async evaluation
+service that consumes sampled spans and writes quality and safety scores back onto them. Provide
+dashboards for latency, cost, and quality sliced by any tag; SLO and burn-rate alerting; and a dataset
+service that promotes interesting or failing traces into versioned golden sets. Add a CI integration so
+teams gate deploys on those sets. Keep it vendor-neutral so backends and providers can change without
+re-instrumentation.
+Q18.
+HARD
+AMAZON
+System design: design a multi-tenant LLM gateway that many product teams share.
+Answer
+A stateless gateway service behind a load balancer exposing a unified API. Core features: authentication
+and per-tenant API keys, per-tenant token and request rate limits with backpressure, routing and
+load-balancing across providers and models with health-based failover and fallback chains, a semantic
+cache scoped per tenant, and circuit breakers. Cross-cutting: cost tracking and budgets per tenant and
+feature, full OTel tracing with tenant and model tags, prompt-version and model-version stamping, and
+secrets in a manager with rotation. Add admission control and priority tiers so one tenant cannot starve
+others, and a config plane so routing rules and model choices change without redeploying client apps.
+Q19.
+HARD
+STRIPE
+System design: design a customer-support agent that can read orders, issue refunds, and
+escalate to humans.
+Answer
+Stateless agent runtime with external session and memory stores. Tools exposed via an internal MCP
+server over Streamable HTTP with OAuth 2.1, audience-bound tokens, and per-tool least-privilege
+scopes tied to the acting user. Money-moving tools require argument validation, idempotency keys, and a
+human-approval gate; read tools are lower risk. Guardrails: treat ticket and tool content as untrusted
+(indirect-injection defense), input and output filters, and PII redaction. Budgets: step, tool, token, and time
+caps with circuit breakers. Escalation path to a human queue when confidence is low or a gate triggers.
+Observability: full trajectory tracing, tool-argument-correctness evals, refund-error monitoring, and audit
+logs for every action.
+
+Q20.
+HARD
+NETFLIX
+System design: design an LLM serving platform that meets a strict 200ms time-to-first-token SLO
+at scale.
+Answer
+Optimize the model path first: quantize, enable KV cache, and run vLLM or TGI with PagedAttention and
+continuous batching. Disaggregate prefill and decode into separate GPU pools so long prefills do not
+block short interactive requests, and use priority queues for interactive traffic. Keep warm pools and
+pre-scale ahead of daily peaks; autoscale on tokens-in-flight and queue depth, not CPU. Put a gateway in
+front for rate limiting, semantic caching, and fallbacks, and co-locate regionally to cut network latency.
+Monitor TTFT as its own SLO with burn-rate alerts, split traces into admission, prefill, and decode phases,
+and load-test at peak concurrency to verify the tail, not just the median.
+Q21.
+HARD
+MICROSOFT
+System design: design an enterprise MCP platform so internal AI agents can safely use hundreds
+of tools.
+Answer
+A registry or catalog of approved MCP servers, each deployed as stateless Streamable HTTP behind a
+gateway on Kubernetes with autoscaling. Security: OAuth 2.1 with PKCE, per-server audience-bound
+tokens (RFC 8707), a central authorization server, and per-tool least-privilege scopes mapped to user
+roles. Governance: pin and negotiate mcp.protocol.version, review and sign tools before catalog listing,
+and treat all tool output as untrusted. Observability: trace every tools/call with W3C context,
+mcp.session.id, and per-tool latency and error SLOs, plus audit logs. Reliability: rate limits, circuit
+breakers, blue-green server upgrades, and the Tasks pattern for long-running tools. Provide a
+self-service onboarding flow with policy checks.
+Q22.
+HARD
+DATABRICKS
+System design: design an offline plus online evaluation pipeline that gates every model and
+prompt change.
+Answer
+Offline: a versioned golden dataset built from real production traces, with metrics per layer (retrieval
+precision and recall, faithfulness and relevancy, tool-argument and trajectory accuracy) run as CI tests
+with threshold assertions and significance-aware comparisons. Block merges on regressions. Online:
+sample production traffic and run async evals with a calibrated, version-pinned judge, writing scores onto
+traces; monitor score distributions with burn-rate alerts. Rollout: shadow, then canary with online eval
+gates, then progressive rollout with automated rollback. Feedback: promote failing production cases back
+into the golden set. Guard the judge itself with position-bias tests and periodic human calibration.
+
+Q23.
+HARD
+UBER
+System design: design a real-time cost-control and budgeting system for autonomous agents.
+Answer
+Per-request enforcement at the runtime: hard caps on steps, tool calls, tokens, and wall-clock, with
+interruption on breach and loop detection via repeated-span checks. A budgeting service tracks spend in
+real time per tenant, feature, and user from token and tool telemetry, with soft and hard thresholds. When
+a budget nears its limit, degrade gracefully by routing to a cheaper model, tightening caps, or refusing.
+Emit tokens-per-request and steps-per-request distributions to monitoring with tail-growth alerts. A
+gateway enforces per-tenant rate limits and admission control so one runaway agent cannot exhaust
+shared capacity. All limits are configurable per tenant without redeploying.
+Q24.
+HARD
+ATLASSIAN
+System design: design an AI feature embedded across Jira and Confluence that respects per-user
+document permissions.
+Answer
+Every retrieval must be permission-aware: store per-document ACLs as vector-DB metadata and filter
+candidates by the requesting user's permissions before reranking and generation, so the model never
+sees content the user cannot access. Stateless agent runtime with external session state keyed per
+workspace. Tools exposed via an internal MCP server scoped to the acting user with least privilege;
+writes require confirmation and are audit-logged. Guardrails against indirect injection from document
+content. Observability sliced by workspace and feature, with per-tenant quality and cost dashboards and
+anomaly detection. Rollout via canary per workspace cohort with eval gates and instant rollback, and a
+golden set drawn from real cross-permission scenarios.
+Q25.
+HARD
+OPENAI
+System design: design a safe deployment and rollback system for shipping frequent prompt and
+model changes.
+Answer
+Treat prompts, tool schemas, model choice, and parameters as one versioned artifact under source
+control with review. CI runs the eval regression suite plus safety and red-team checks and latency and
+cost budget gates; nothing ships without passing. Rollout is layered: offline gate, shadow (mirror traffic,
+compare quality, latency, and cost with no user impact), canary with online eval gates and metric-based
+ramp, then progressive rollout by region or tenant. Every request trace is stamped with the artifact version
+so regressions are attributable. Automated rollback triggers on SLO, quality, or cost burn, and blue-green
+keeps an instant revert path. Confirmed production failures feed back into the eval set to harden future
+releases.
+
+Quick Reference: What Each Section Drills
+Theme
+Section
+Signature Topics
+Observability
+1
+OTel gen_ai.* spans, token/cost/latency, RAG telemetry, execution graphs
+Traceability
+2
+trace/span IDs, W3C context, MCP tool traces, span links, replay
+Monitoring
+3
+SLOs, drift, hallucination rate, guardrails, cost anomalies, alerting
+Evals
+4
+offline/online, golden sets, LLM-judge bias, RAGAS, trajectory eval
+Serving Infra
+5A
+vLLM, PagedAttention, continuous batching, GPU autoscale, quantization
+MCP Deployment
+5B
+stdio vs Streamable HTTP, OAuth 2.1 + PKCE, stateless scaling, Tasks
+Agent Deployment
+5C
+stateless runtime, step/cost budgets, injection defense, multi-agent
+Gateways and CI/CD
+5D
+model gateway, fallbacks and circuit breakers, PromptOps, canary/shadow
+GenAI Math
+6
+attention, sqrt(d_k), softmax temp, perplexity, KV cache, LoRA, RoPE
+Case Studies
+6
+RAG staleness, agent misfire, cost spike, latency tail, offline-online gap
+System Design
+6
+RAG at scale, gateways, agents, serving SLOs, MCP platform, eval pipeline

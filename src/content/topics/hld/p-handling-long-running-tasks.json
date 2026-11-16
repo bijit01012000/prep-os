@@ -1,0 +1,910 @@
+{
+  "id": "hld.patterns.p-handling-long-running-tasks",
+  "subject": "hld",
+  "slug": "p-handling-long-running-tasks",
+  "title": "Handling Long-Running Tasks",
+  "summary": "A request that takes minutes cannot live inside a request/response cycle. The pattern is to **accept, persist, and acknowledge** the work, run it on durable workers, expose progress, and make every step retryable and resumable.",
+  "group": "HLD Interview Patterns",
+  "order": 1018,
+  "difficulty": "intermediate",
+  "estMinutes": {
+    "learn": 14,
+    "revise": 2
+  },
+  "origin": "source",
+  "tags": [
+    "hld",
+    "patterns",
+    "handling",
+    "long",
+    "running"
+  ],
+  "sources": [
+    {
+      "id": "site:hld/interview-course/patterns/handling-long-running-tasks.html",
+      "title": "Handling Long-Running Tasks — System Design Interviews",
+      "url": "https://bijit01012000.github.io/java-full-course-notes/hld/interview-course/patterns/handling-long-running-tasks.html"
+    }
+  ],
+  "related": [],
+  "learn": [
+    {
+      "type": "callout",
+      "variant": "note",
+      "title": "In one line",
+      "md": "A request that takes minutes cannot live inside a request/response cycle. The pattern is to **accept, persist, and acknowledge** the work, run it on durable workers, expose progress, and make every step retryable and resumable.",
+      "sources": [
+        "site:hld/interview-course/patterns/handling-long-running-tasks.html"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Term",
+        "Meaning"
+      ],
+      "rows": [
+        [
+          "Asynchronous job",
+          "Work accepted now and executed later by a worker, decoupled from the client connection that requested it."
+        ],
+        [
+          "Job record",
+          "The durable row describing the work: type, payload, owner, status, attempt count, progress, result location, and timestamps."
+        ],
+        [
+          "Job status API",
+          "A stable endpoint returning state (queued, running, succeeded, failed, cancelled) plus progress and result links."
+        ],
+        [
+          "Worker",
+          "A process that leases a job, executes it, and reports completion. Workers are disposable and horizontally scalable."
+        ],
+        [
+          "Visibility timeout / lease",
+          "The window during which a leased job is invisible to other workers; if the worker dies without completing, the job becomes claimable again."
+        ],
+        [
+          "Heartbeat",
+          "A periodic signal from a running worker that renews its lease and proves the job is not orphaned."
+        ],
+        [
+          "Checkpoint",
+          "A saved position in a long job so a retry resumes near the failure point instead of restarting from zero."
+        ],
+        [
+          "Idempotency",
+          "Designing each step so executing it twice produces the same result, which is required under at-least-once delivery."
+        ],
+        [
+          "Dead-letter queue",
+          "Where jobs go after exhausting retries, preserved for inspection and manual replay."
+        ],
+        [
+          "Backpressure",
+          "Limiting acceptance or slowing producers when workers cannot keep up, instead of letting the queue grow without bound."
+        ]
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/handling-long-running-tasks.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "The problem",
+      "id": "s1",
+      "sources": [
+        "site:hld/interview-course/patterns/handling-long-running-tasks.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "Normal API requests are designed to finish in milliseconds. Some work fundamentally cannot: transcoding a video, generating a year-end report, exporting a large dataset, running a model.",
+      "sources": [
+        "site:hld/interview-course/patterns/handling-long-running-tasks.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- HTTP clients, load balancers, and proxies impose timeouts well below the duration of this work.\n- Holding a connection open consumes a worker thread or socket for the entire job, which is capacity you cannot spare.\n- A network blip or a client navigating away loses the connection, and the work dies with it if it lives in that request.\n- If the process restarts mid-job, in-memory progress disappears and the work is lost.\n- Users need to know what is happening, which a single blocking response cannot express.\n- The work is usually bursty: many submissions at once, then quiet, so provisioning for the peak inline is wasteful.",
+      "sources": [
+        "site:hld/interview-course/patterns/handling-long-running-tasks.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "What counts as long-running",
+      "id": "s2",
+      "sources": [
+        "site:hld/interview-course/patterns/handling-long-running-tasks.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Anything whose p99 exceeds the client or infrastructure timeout budget is effectively long-running.\n- Work whose duration is unpredictable, even if usually fast, is a candidate because the tail will break timeouts.\n- Work that must survive a deploy or a crash cannot be held only in process memory.\n- Work with external dependencies that can be slow or unavailable (third-party APIs, file scanning) benefits from retry isolation.\n- Quick work done inline is fine; do not queue everything, because the queue adds latency and operational surface.\n- The decision is about **reliability and timeout budget**, not about a fixed number of seconds.",
+      "sources": [
+        "site:hld/interview-course/patterns/handling-long-running-tasks.html"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Criterion",
+        "Inline",
+        "Background job"
+      ],
+      "rows": [
+        [
+          "Fits timeout budget",
+          "Yes",
+          "No, or unreliable tail"
+        ],
+        [
+          "Must survive client disconnect",
+          "No",
+          "Yes"
+        ],
+        [
+          "Needs retries and progress",
+          "Rarely",
+          "Yes"
+        ],
+        [
+          "Bursty demand",
+          "Provisioned for peak",
+          "Absorbed by queue"
+        ],
+        [
+          "User expects immediate result",
+          "Yes",
+          "No, needs status"
+        ]
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/handling-long-running-tasks.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Accept, persist, acknowledge",
+      "id": "s3",
+      "sources": [
+        "site:hld/interview-course/patterns/handling-long-running-tasks.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "The API's job changes from doing the work to recording the intent to do it.",
+      "sources": [
+        "site:hld/interview-course/patterns/handling-long-running-tasks.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Validate the request and authorization synchronously; reject bad input immediately.\n- Write a **job record** to durable storage with status queued, then enqueue its ID.\n- Return `202 Accepted` with a job ID and a status URL — not a fake success.\n- Persist before enqueueing (or use an outbox) so a crash cannot lose an accepted job.\n- The payload in the queue should reference the stored record, not replace it; the record is the source of truth.\n- The client now has a handle it can poll or subscribe to, independent of the original connection.",
+      "sources": [
+        "site:hld/interview-course/patterns/handling-long-running-tasks.html"
+      ]
+    },
+    {
+      "type": "steps",
+      "items": [
+        {
+          "title": "Validate request"
+        },
+        {
+          "title": "Write job row (queued)"
+        },
+        {
+          "title": "Enqueue job ID"
+        },
+        {
+          "title": "Return 202 + job ID"
+        },
+        {
+          "title": "Worker executes"
+        },
+        {
+          "title": "Client reads status"
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/handling-long-running-tasks.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Queue and worker architecture",
+      "id": "s4",
+      "sources": [
+        "site:hld/interview-course/patterns/handling-long-running-tasks.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- A broker holds pending job IDs; workers pull rather than being pushed, so load self-balances.\n- Workers are **stateless and disposable**: any worker can run any job of a type it supports.\n- Separate queues by job type or cost so a slow export cannot starve quick thumbnail work.\n- Scale workers on **queue depth and age**, not just CPU; a backlog with idle CPU means external I/O is the limit.\n- The visibility timeout must exceed the expected job duration, or the job is redelivered while still running.\n- Concurrency per worker must respect downstream limits such as database connections or third-party rate limits.",
+      "sources": [
+        "site:hld/interview-course/patterns/handling-long-running-tasks.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Job state machine and status API",
+      "id": "s5",
+      "sources": [
+        "site:hld/interview-course/patterns/handling-long-running-tasks.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Model explicit states: queued, running, succeeded, failed, cancelled, and optionally retrying.\n- Allow only legal transitions, enforced conditionally, so a late worker cannot overwrite a cancelled job.\n- The status API returns state, progress, timestamps, attempt count, and a result reference.\n- Never block a status request; read the stored record and return immediately.\n- Include an estimated completion or at least an age, so the client can decide whether to keep waiting.\n- Store large results in object storage and return a link; do not put megabytes in the status response.",
+      "sources": [
+        "site:hld/interview-course/patterns/handling-long-running-tasks.html"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "State",
+        "Meaning",
+        "Allowed next states"
+      ],
+      "rows": [
+        [
+          "queued",
+          "Accepted, not yet leased",
+          "running, cancelled"
+        ],
+        [
+          "running",
+          "Leased by a worker",
+          "succeeded, failed, queued (lease lost)"
+        ],
+        [
+          "succeeded",
+          "Result persisted",
+          "terminal"
+        ],
+        [
+          "failed",
+          "Retries exhausted",
+          "queued (manual retry)"
+        ],
+        [
+          "cancelled",
+          "Withdrawn by user or system",
+          "terminal"
+        ]
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/handling-long-running-tasks.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Progress tracking and heartbeats",
+      "id": "s6",
+      "sources": [
+        "site:hld/interview-course/patterns/handling-long-running-tasks.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Persist progress as coarse milestones (percent, items processed, current stage), not per-item write amplification.\n- Throttle progress writes; updating the record on every unit of work can cost more than the work.\n- A **heartbeat** renews the lease, proving the worker is alive and letting the system detect orphans.\n- Without heartbeats, a long job looks stuck and gets redelivered, causing duplicate side effects.\n- Progress must be monotonic and safe to read from a replica if slight staleness is acceptable.\n- For user-facing jobs, stage labels are more useful than a precise percentage that is often wrong.",
+      "sources": [
+        "site:hld/interview-course/patterns/handling-long-running-tasks.html"
+      ]
+    },
+    {
+      "type": "callout",
+      "variant": "note",
+      "md": "A percentage that goes backwards destroys trust faster than no percentage at all.",
+      "sources": [
+        "site:hld/interview-course/patterns/handling-long-running-tasks.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Failure handling: retries, backoff, dead letters",
+      "id": "s7",
+      "sources": [
+        "site:hld/interview-course/patterns/handling-long-running-tasks.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Classify errors: **transient** (timeout, throttling) retry; **permanent** (invalid input) fail fast.\n- Use exponential backoff with jitter so retries do not synchronize into a thundering herd.\n- Cap attempts and record each failure with its reason on the job record.\n- Make every step idempotent, because at-least-once delivery means duplicates are normal.\n- After the cap, move the job to a **dead-letter queue** with full context for inspection and replay.\n- Alert on dead-letter growth and on jobs whose age exceeds the expected duration.",
+      "sources": [
+        "site:hld/interview-course/patterns/handling-long-running-tasks.html"
+      ]
+    },
+    {
+      "type": "steps",
+      "items": [
+        {
+          "title": "Attempt fails"
+        },
+        {
+          "title": "Transient?"
+        },
+        {
+          "title": "Backoff + jitter"
+        },
+        {
+          "title": "Retry"
+        },
+        {
+          "title": "Cap reached"
+        },
+        {
+          "title": "Dead letter + alert"
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/handling-long-running-tasks.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Very large jobs: chunk, checkpoint, fan out",
+      "id": "s8",
+      "sources": [
+        "site:hld/interview-course/patterns/handling-long-running-tasks.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Split the work into **chunks** that each fit comfortably inside one lease and one retry budget.\n- Persist a checkpoint per chunk so a retry resumes from the last completed unit.\n- Use a coordinator job that fans out chunk jobs and aggregates results, rather than one heroic worker.\n- Make chunk boundaries deterministic so a retry recomputes exactly the same partition.\n- Handle partial completion: define whether the final result requires all chunks or can be assembled incrementally.\n- For ordered output, aggregate by chunk index; parallel completion order is not output order.",
+      "sources": [
+        "site:hld/interview-course/patterns/handling-long-running-tasks.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 3,
+      "text": "Fan-out shape",
+      "id": "s8",
+      "sources": [
+        "site:hld/interview-course/patterns/handling-long-running-tasks.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- A parent job records total chunks and counts completed ones.\n- Child jobs are independent and idempotent, so a lost child is simply retried.\n- The parent decides success only when every child has reported, or applies a documented partial-success rule.\n- This mirrors map-reduce and is the standard answer for exports and batch transforms.",
+      "sources": [
+        "site:hld/interview-course/patterns/handling-long-running-tasks.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Cancellation and timeouts",
+      "id": "s9",
+      "sources": [
+        "site:hld/interview-course/patterns/handling-long-running-tasks.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Cancellation is a request, not a guarantee; the worker must observe a cancel flag or signal at safe points.\n- Check the flag between chunks, not mid-write, to avoid leaving inconsistent partial state.\n- A cancelled job should release resources (temp files, external sessions) and mark itself cancelled.\n- Enforce a maximum runtime so a hung job cannot hold a worker forever.\n- On timeout, treat it as a failure with a distinct reason, and decide whether it is retryable.\n- Clients must be told that cancellation is best-effort if the job already committed a side effect.",
+      "sources": [
+        "site:hld/interview-course/patterns/handling-long-running-tasks.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Isolation, priorities, and fairness",
+      "id": "s10",
+      "sources": [
+        "site:hld/interview-course/patterns/handling-long-running-tasks.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Run untrusted or expensive jobs in separate worker pools so they cannot starve interactive work.\n- Assign priorities and use weighted queues; strict priority can starve low-priority jobs indefinitely.\n- Apply per-tenant quotas so one customer's bulk export does not consume the whole pool.\n- Bound concurrency per downstream dependency, not only per worker.\n- Use separate queues for retries so poison jobs do not delay fresh work.\n- Consider dedicated capacity for jobs with hard deadlines, such as nightly reports.",
+      "sources": [
+        "site:hld/interview-course/patterns/handling-long-running-tasks.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Delivery semantics and exactly-once illusions",
+      "id": "s11",
+      "sources": [
+        "site:hld/interview-course/patterns/handling-long-running-tasks.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Most queues give **at-least-once** delivery; duplicates happen on redelivery, lease expiry, and retries.\n- Exactly-once end-to-end requires transactional coupling between queue, state, and side effects, which is rarely available.\n- The practical recipe: idempotency key per job plus a conditional state transition so only the first completion wins.\n- External side effects (email, payment, third-party API) need their own idempotency or dedupe layer.\n- Record completion before acknowledging the message; acknowledging first loses the job on a crash.\n- Design the job to be safe to run twice, and you no longer need to fear redelivery.",
+      "sources": [
+        "site:hld/interview-course/patterns/handling-long-running-tasks.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Notifying the client",
+      "id": "s12",
+      "sources": [
+        "site:hld/interview-course/patterns/handling-long-running-tasks.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- **Polling** the status endpoint is simple, cache-friendly, and works everywhere; it costs wasted requests.\n- **Webhooks** push completion to a server, but need signing, retries, and a receiver that is idempotent.\n- **Server-sent events or WebSocket** give live progress in a UI without polling storms.\n- **Email or in-app notification** suits jobs that finish long after the user leaves.\n- Whatever the channel, the status record remains the source of truth; notifications are hints to go read it.\n- Back off polling intervals and stop when the job reaches a terminal state.",
+      "sources": [
+        "site:hld/interview-course/patterns/handling-long-running-tasks.html"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Mechanism",
+        "Best for",
+        "Main cost"
+      ],
+      "rows": [
+        [
+          "Polling",
+          "Simple clients, infrequent jobs",
+          "Wasted requests, latency to notice"
+        ],
+        [
+          "Webhook",
+          "Server-to-server completion",
+          "Retries, signing, receiver idempotency"
+        ],
+        [
+          "SSE / WebSocket",
+          "Live progress in a UI",
+          "Connection management at scale"
+        ],
+        [
+          "Email / push",
+          "Long jobs the user leaves",
+          "Delivery uncertainty, no live progress"
+        ]
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/handling-long-running-tasks.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Operating the system",
+      "id": "s13",
+      "sources": [
+        "site:hld/interview-course/patterns/handling-long-running-tasks.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Monitor queue depth, **oldest job age**, throughput, failure rate, and retry rate per job type.\n- Alert on age, not depth: a deep queue draining fast is healthy, one stuck job is not.\n- Track execution duration percentiles to right-size leases and timeouts.\n- Log a correlation ID from submission through every worker attempt.\n- Watch cost per job type; transcoding and model inference can dominate spend.\n- Provide an admin path to inspect, retry, and cancel jobs without direct database edits.",
+      "sources": [
+        "site:hld/interview-course/patterns/handling-long-running-tasks.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Choosing a design in an interview",
+      "id": "s14",
+      "sources": [
+        "site:hld/interview-course/patterns/handling-long-running-tasks.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Say up front which operations are synchronous and which become jobs, and why.\n- Describe the accept-persist-acknowledge flow with the 202 and job ID.\n- Name the queue, the worker pool, and the durable job record.\n- Show the state machine and the status endpoint the client polls.\n- Handle failure explicitly: retries with backoff, idempotency, dead letters, lease expiry.\n- Scale the hard part — chunking, checkpoints, and fan-out for very large jobs.\n- Finish with monitoring: oldest job age, failure rate, and dead-letter volume.",
+      "sources": [
+        "site:hld/interview-course/patterns/handling-long-running-tasks.html"
+      ]
+    },
+    {
+      "type": "steps",
+      "items": [
+        {
+          "title": "Classify work"
+        },
+        {
+          "title": "Accept + persist"
+        },
+        {
+          "title": "Queue + workers"
+        },
+        {
+          "title": "Progress + heartbeat"
+        },
+        {
+          "title": "Retry / dead letter"
+        },
+        {
+          "title": "Notify + monitor"
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/handling-long-running-tasks.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Trade-offs to say out loud",
+      "id": "tradeoffs",
+      "sources": [
+        "site:hld/interview-course/patterns/handling-long-running-tasks.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- **Async processing** removes timeout risk and absorbs bursts but converts an immediate answer into eventual completion and a status API.\n- **Polling** is trivially reliable but wastes requests; **push channels** are efficient but add connection or webhook infrastructure.\n- **Fine-grained progress** pleases users but multiplies writes; coarse milestones are cheaper and often more honest.\n- **Long leases** avoid duplicate execution for slow jobs but delay recovery when a worker dies.\n- **Small chunks** make retries cheap and progress smooth but add coordination and per-job overhead.\n- **Aggressive retries** improve success under transient failures but amplify load on a struggling dependency.\n- **Separate worker pools** isolate noisy jobs but fragment capacity and reduce utilization.\n- **Exactly-once attempts** simplify reasoning but cost coordination; at-least-once plus idempotency is usually the better trade.",
+      "sources": [
+        "site:hld/interview-course/patterns/handling-long-running-tasks.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Interview questions",
+      "id": "questions",
+      "sources": [
+        "site:hld/interview-course/patterns/handling-long-running-tasks.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "1. Why can't a long task just run inside the HTTP request?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "Because clients, proxies, and load balancers time out, and holding the connection consumes capacity for the whole job. A disconnect or deploy loses the work, and there is no way to report progress. The request should record the intent and return immediately.",
+          "sources": [
+            "site:hld/interview-course/patterns/handling-long-running-tasks.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/handling-long-running-tasks.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "2. What does the API return for an accepted job?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "`202 Accepted` with a job ID and a status URL. The job record is already durable at that point, so a crash after the response does not lose the work.",
+          "sources": [
+            "site:hld/interview-course/patterns/handling-long-running-tasks.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/handling-long-running-tasks.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "3. How do you make sure an accepted job is not lost?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "Persist the job record before enqueueing, or write the record and an outbox entry in one transaction and let a relay publish it. Acknowledge only after durability. Then a lost message can be recovered from the record.",
+          "sources": [
+            "site:hld/interview-course/patterns/handling-long-running-tasks.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/handling-long-running-tasks.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "4. What happens if a worker crashes mid-job?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "Its lease expires because heartbeats stop, and the job becomes claimable again. Another worker retries it. That is why steps must be idempotent and why long jobs should checkpoint.",
+          "sources": [
+            "site:hld/interview-course/patterns/handling-long-running-tasks.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/handling-long-running-tasks.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "5. How do you avoid duplicate execution?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "You cannot fully avoid it under at-least-once delivery, so you contain it: a job-level idempotency key, a conditional transition from running to succeeded so only the first completion wins, and idempotent external side effects.",
+          "sources": [
+            "site:hld/interview-course/patterns/handling-long-running-tasks.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/handling-long-running-tasks.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "6. How would you track progress for a large export?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "Split the work into deterministic chunks, persist the count completed, and update progress at coarse intervals. A heartbeat renews the lease. On retry, resume from the last completed chunk rather than restarting.",
+          "sources": [
+            "site:hld/interview-course/patterns/handling-long-running-tasks.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/handling-long-running-tasks.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "7. How do you handle a job that takes hours?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "Break it into chunk jobs with a coordinator, checkpoint each chunk, and keep leases and timeouts longer than one chunk rather than the whole job. A single multi-hour lease is fragile because any deploy or pause causes a duplicate run.",
+          "sources": [
+            "site:hld/interview-course/patterns/handling-long-running-tasks.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/handling-long-running-tasks.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "8. When do you retry versus fail immediately?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "Retry transient errors such as timeouts, throttling, and temporary unavailability, with exponential backoff and jitter. Fail immediately on permanent errors like invalid input or missing authorization. Cap attempts and dead-letter the rest.",
+          "sources": [
+            "site:hld/interview-course/patterns/handling-long-running-tasks.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/handling-long-running-tasks.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "9. What is a dead-letter queue for?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "It holds jobs that exhausted retries so they do not block the main queue and can be inspected, fixed, and replayed. Growing dead-letter volume is a signal of a systemic bug or a downstream outage.",
+          "sources": [
+            "site:hld/interview-course/patterns/handling-long-running-tasks.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/handling-long-running-tasks.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "10. How do you cancel a running job?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "Set a cancel flag on the job record and have the worker check it at safe points between chunks. Cancellation is best-effort: if a side effect already committed, the system compensates instead of pretending nothing happened.",
+          "sources": [
+            "site:hld/interview-course/patterns/handling-long-running-tasks.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/handling-long-running-tasks.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "11. How do clients learn the job is done?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "Poll the status endpoint, receive a webhook, subscribe over SSE or WebSocket, or get a notification. The status record is authoritative; the notification just tells the client to read it.",
+          "sources": [
+            "site:hld/interview-course/patterns/handling-long-running-tasks.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/handling-long-running-tasks.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "12. How do you scale workers?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "Scale on queue depth and oldest job age per queue, within downstream limits. Workers should be stateless and disposable, with separate pools or queues by job type so expensive work does not starve quick work.",
+          "sources": [
+            "site:hld/interview-course/patterns/handling-long-running-tasks.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/handling-long-running-tasks.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "13. What would you monitor?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "Queue depth, oldest job age, throughput, failure and retry rates, execution duration percentiles, lease-expiry counts, dead-letter growth, and per-job cost. Alert on age and failure rate, not only depth.",
+          "sources": [
+            "site:hld/interview-course/patterns/handling-long-running-tasks.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/handling-long-running-tasks.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Traps",
+      "id": "traps",
+      "sources": [
+        "site:hld/interview-course/patterns/handling-long-running-tasks.html"
+      ]
+    },
+    {
+      "type": "callout",
+      "variant": "mistake",
+      "title": "Traps",
+      "md": "- Doing the work inline and raising the load balancer timeout instead of decoupling it.\n- Returning 200 OK with an empty result while the job is still queued.\n- Enqueueing before persisting, so a crash loses an accepted job.\n- Setting a visibility timeout shorter than the job, causing duplicate concurrent execution.\n- Writing progress on every item and doubling the cost of the job.\n- Retrying permanent errors forever and calling the resulting load a capacity problem.\n- Assuming exactly-once delivery and skipping idempotency guards.\n- Scaling workers without respecting downstream connection or rate limits.",
+      "sources": [
+        "site:hld/interview-course/patterns/handling-long-running-tasks.html"
+      ]
+    }
+  ],
+  "questions": [],
+  "revise": {
+    "mustKnow": [
+      "A request that takes minutes cannot live in request/response: accept, persist and acknowledge the work, run it on durable workers, expose progress, and make every step retryable and resumable.",
+      "Go async when p99 exceeds the timeout budget, duration is unpredictable, work must survive a deploy or disconnect, or it depends on slow externals; quick work stays inline since a queue adds latency.",
+      "Accept flow: validate and authorize synchronously, write a job record (queued) to durable storage, enqueue the job ID, and return 202 Accepted with a job ID and status URL; persist before enqueueing or use an outbox.",
+      "Workers are stateless and disposable and pull jobs from the broker; use separate queues by job type or cost, and scale on queue depth and oldest job age, not just CPU.",
+      "The visibility timeout (lease) must exceed expected job duration, otherwise the job is redelivered while still running; heartbeats renew the lease and a dead worker's job becomes claimable again.",
+      "Model states queued, running, succeeded, failed, cancelled with conditional transitions so a late worker cannot overwrite a cancelled job; the status API reads the stored record and returns a link for large results.",
+      "Persist coarse progress milestones (stage labels beat a percentage) and throttle writes; progress must be monotonic because a percentage going backwards destroys trust.",
+      "Retry transient errors (timeouts, throttling) with exponential backoff plus jitter, fail fast on permanent ones, cap attempts, record reasons, and send exhausted jobs to a dead-letter queue with an alert.",
+      "Make every step idempotent because delivery is at-least-once: job-level idempotency key, conditional running-to-succeeded transition so only the first completion wins, and idempotent external side effects.",
+      "For very large jobs use deterministic chunks with checkpoints and a coordinator that fans out child jobs and aggregates results (map-reduce style), so retries resume from the last chunk.",
+      "Cancellation is best-effort via a flag checked between chunks; enforce a max runtime, and isolate pools, priorities and per-tenant quotas so bulk work cannot starve interactive work.",
+      "Notify by polling (simple), webhooks (signed, idempotent receiver), SSE/WebSocket (live progress) or email; the status record stays the source of truth, and alert on oldest job age rather than depth."
+    ],
+    "traps": [
+      "Doing the work inline and just raising the load balancer timeout.",
+      "Returning 200 OK with an empty result while the job is still queued.",
+      "Enqueueing before persisting, so a crash loses an accepted job.",
+      "A visibility timeout shorter than the job, causing duplicate concurrent execution.",
+      "Writing progress on every item, or retrying permanent errors forever.",
+      "Assuming exactly-once delivery and skipping idempotency guards."
+    ],
+    "compare": [
+      {
+        "title": "Client notification",
+        "headers": [
+          "Mechanism",
+          "Best for",
+          "Main cost"
+        ],
+        "rows": [
+          [
+            "Polling",
+            "Simple clients",
+            "Wasted requests"
+          ],
+          [
+            "Webhook",
+            "Server-to-server",
+            "Retries, signing, idempotent receiver"
+          ],
+          [
+            "SSE / WebSocket",
+            "Live progress UI",
+            "Connection management"
+          ],
+          [
+            "Email / push",
+            "User leaves",
+            "No live progress"
+          ]
+        ]
+      },
+      {
+        "title": "Job states",
+        "headers": [
+          "State",
+          "Allowed next"
+        ],
+        "rows": [
+          [
+            "queued",
+            "running, cancelled"
+          ],
+          [
+            "running",
+            "succeeded, failed, queued (lease lost)"
+          ],
+          [
+            "failed",
+            "queued (manual retry)"
+          ],
+          [
+            "succeeded / cancelled",
+            "terminal"
+          ]
+        ]
+      }
+    ],
+    "topQuestions": [
+      {
+        "q": "Why not run a long task inside the HTTP request?",
+        "a": "Proxies time out, the connection burns capacity, and a disconnect or deploy loses the work; record the intent and return immediately."
+      },
+      {
+        "q": "What does the API return and how is the job not lost?",
+        "a": "202 with a job ID and status URL; the record is persisted before enqueueing, or via an outbox."
+      },
+      {
+        "q": "What if a worker crashes mid-job?",
+        "a": "Heartbeats stop, the lease expires, another worker retries; steps must be idempotent and long jobs checkpoint."
+      },
+      {
+        "q": "How do you avoid duplicate execution?",
+        "a": "You contain it: job idempotency key, conditional running-to-succeeded transition, idempotent side effects."
+      },
+      {
+        "q": "How do you handle a job that takes hours?",
+        "a": "Chunk with a coordinator and per-chunk checkpoints; leases cover one chunk, not the whole job."
+      },
+      {
+        "q": "What do you monitor?",
+        "a": "Oldest job age, depth, failure and retry rates, duration percentiles, lease expiries, dead-letter growth."
+      }
+    ],
+    "memoryCue": "Validate -> write job row (queued) -> enqueue ID -> return 202 + job ID -> worker leases and heartbeats -> client reads status.",
+    "sheet": [
+      "Accept, persist, acknowledge: 202 plus job ID; the job record is the source of truth.",
+      "Lease longer than the job, heartbeat to renew, expired lease means another worker retries.",
+      "Idempotent steps plus conditional state transitions; backoff with jitter; dead-letter after the cap.",
+      "Chunk, checkpoint and fan out very large jobs.",
+      "Alert on oldest job age, not just queue depth."
+    ]
+  },
+  "subgroup": "Background Work"
+}

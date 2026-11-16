@@ -1,0 +1,379 @@
+PA R T 2 · C H A P T E R 1 6
+
+
+Staying reliable — failures, duplicates, multiple
+regions
+   How a design keeps working when parts of it break, how it stays correct when messages are delivered twice, and
+   how it runs across regions — the questions that fill the last ten minutes of almost every interview.
+
+
+1. Surviving component failures
+
+   WHEN IT SHOWS UP
+
+   “What happens if this server/database/cache/queue dies?”, “Where is the single point of failure?”, “What if the
+   payment provider is slow?”. Asked about every box you draw.
+
+
+The core problem. At scale, something is always broken: a disk, a node, a zone, a dependency that got slow. The
+design must detect failures, route around them, limit the blast radius and recover without data loss — and
+slowness must be treated as failure.
+
+Walk every box with four questions: How do we notice? What takes over? What’s lost? How do clients recover?
+
+Component             Redundancy                       Detection & takeover    Data at risk             Client behaviour
+
+Stateless             N instances across 3 AZs         LB health checks        None                     Retry another instance
+service                                                remove it in seconds                             (idempotent calls)
+
+Load balancer         Managed / active-active pair     Provider / DNS health   None                     Transparent
+                                                       checks
+
+Cache (Redis)         Primary + replica, Sentinel/     Failover in ~10–30 s    Recent writes not        Fall back to DB with
+                      Cluster failover                                         replicated (acceptable   coalescing; protect DB
+                                                                               for a cache)             from stampede
+
+Relational DB         Sync/semi-sync standby in        Orchestrator promotes   ~0 with sync             Writes fail briefly, retry
+                      another AZ                       standby, fences old     replication              with backoff
+                                                       primary
+
+Cassandra /           RF=3 across AZs, quorum reads/ No failover needed —      None with QUORUM         Transparent
+Dynamo-style          writes                         any replica serves
+
+Kafka                 RF=3,                            Partition leader re-    None for acked writes    Producer retries
+                      min.insync.replicas=2 ,          elected                                          (idempotent producer)
+                      acks=all
+
+Worker                Many consumers in a group        Rebalance assigns its   In-flight messages re-   Consumers must be
+                                                       partitions to others    delivered                idempotent
+
+External              Second provider where possible   Circuit breaker opens   —                        Fallback, queue for later,
+dependency                                                                                              or degrade
+
+
+Containing failures (Ch 11 has the mechanics):
+
+  • Timeouts on every call, derived from the dependency’s p99 — a hung call is worse than a failed one.
+  • Retries with exponential backoff and jitter, only for idempotent operations, with a retry budget, at one layer.
+  • Circuit breakers fail fast when a dependency’s error rate crosses a threshold.
+  • Bulkheads — separate pools per dependency so one slow partner doesn’t consume all threads.
+  • Graceful degradation — serve cached or partial results; turn off non-critical features.
+  • Load shedding — reject early under overload instead of timing out everyone.
+                               Checkout                                                      Recommendations      Cache
+
+
+                                                   1. get recs (timeout 150 ms)
+
+                                                            2. timeout
+
+
+
+                                          3. error rate 60% → breaker OPEN
+                                                                  4. last known recs (fallback)
+
+                                                                             5. stale recs
+
+
+
+                                          6. after 30 s → HALF-OPEN, send 1 trial
+                                                          7. trial request
+
+                                                    8. OK → breaker CLOSED
+
+
+
+
+                               A dependency degrades: timeouts and the circuit breaker turn slowness into fast fallbacks.
+
+
+
+The details interviewers probe
+
+ • Split brain. After a network partition, two nodes may both think they’re primary. Use a consensus-based lock or
+   lease (ZooKeeper/etcd) for leadership and fencing tokens so storage rejects writes from the old leader.
+ • Correlated failures. Replicas in the same rack or AZ fail together; spread across AZs. A bad config pushed
+   everywhere fails everything — stage rollouts.
+ • Most outages are changes. Canary deploys, feature flags and fast rollback are reliability features.
+ • Data durability vs availability. Say what RPO (data loss) and RTO (downtime) each store has.
+
+  S AY T H I S O U T L O U D
+
+  “Let me walk the path. Services are stateless with instances in three zones behind the load balancer, so a node
+  dying just drops it from rotation. Redis has a replica with automatic failover; if the cache is briefly gone, reads fall
+  back to the database through request coalescing so we don’t stampede it. Postgres has a synchronous standby in
+  another zone, so failover loses no committed data and takes under a minute, during which clients retry idempotent
+  writes. Every external call has a timeout and a circuit breaker, so a slow dependency turns into a fast fallback
+  instead of exhausting our threads.”
+
+
+
+  INTERVIEWERYour service calls five downstream services. One of them becomes very slow, not down. What
+  happens without protection, and how do you fix it?
+
+  YO U
+
+  Without protection, requests to the slow dependency hold threads and connections for their whole duration; the
+  pool fills, and soon requests that don’t even need that dependency queue up behind them — the whole service
+  goes down, and its callers follow. That’s a cascading failure. The fix is a tight timeout based on the dependency’s
+  normal p99, a circuit breaker that fails fast once the error or timeout rate is high, a separate bulkhead pool for that
+  dependency, and a fallback — cached data or omitting that part of the response.
+  INTERVIEWER   How do you avoid two leaders after a network partition?
+
+  YO U
+
+  Leadership comes from a consensus system — a lease in etcd or ZooKeeper — which only a majority partition can
+  grant, so at most one node holds a valid lease. Leases expire, so an isolated old leader stops believing it’s leader
+  after the timeout. Because clocks and pauses can still fool it, every lease comes with a monotonically increasing
+  fencing token, and the storage layer rejects writes carrying an older token than it has already seen.
+
+
+
+2. Preventing duplicate processing
+
+  WHEN IT SHOWS UP
+
+  Payments (“never charge twice”), orders, sending notifications/emails, counting clicks, consuming from Kafka/SQS,
+  client retries after timeouts, webhooks from partners.
+
+
+The core problem. Networks lose responses, so senders retry, and queues deliver at least once. Exactly-once
+delivery is impossible across a network; what you build is exactly-once effect: duplicates arrive, but processing
+them twice has no extra effect.
+
+Where duplicates come from: client retries after a timeout, the user double-clicking, load balancer retries,
+producer retries to Kafka, consumers crashing after doing the work but before committing the offset, partner
+webhooks re-sent.
+
+Technique                   How                                                                           Scope
+
+Idempotency key (API)       Client generates a UUID per logical operation, sends Idempotency-Key ;        Client → service
+                            server stores key → result; repeats return the stored result
+
+Unique constraint           Insert with a natural or request key under a UNIQUE index; duplicate insert   Database writes
+                            fails
+
+Dedupe table in the same    Consumer inserts message_id into processed and applies the effect in one Queue
+transaction                 DB transaction                                                           consumers
+
+Conditional / versioned     UPDATE … SET status='PAID' WHERE id=? AND status='PENDING'                    State transitions
+update
+
+Naturally idempotent        SET x = 5 instead of x = x + 1 ; upserts                                      Design choice
+operations
+
+Kafka idempotent producer   Broker dedupes producer retries; read-process-write atomically within Kafka   Kafka-to-Kafka
++ transactions                                                                                            pipelines
+
+Pass the key downstream     Use the same idempotency key with the payment provider                        Across
+                                                                                                          companies
+         Client                                          Payment API                                       Idem store              PSP
+
+
+                  1. POST /payments, Idempotency-Key k1
+
+                                                                  2. insert k1 status=IN_PROGRESS (unique)
+
+                                                                                      3. charge(idempotency=k1)
+
+                                                                                           4. success, ref 77
+
+                                                                            5. k1 → 200 {ref 77}
+
+                          6. response lost (timeout)
+
+                         7. retry POST, same key k1
+
+                                                                                8. lookup k1
+
+                                                                          9. COMPLETED {ref 77}
+
+                      10. 200 {ref 77} (no new charge)
+
+
+
+
+                  Idempotent payment API: the second request with the same key returns the stored result without charging again.
+
+
+
+The details interviewers probe
+
+ • Concurrent duplicates. Two identical requests arriving together must not both pass the check. Insert the key
+   first with a unique constraint (status IN_PROGRESS); the loser waits or gets 409.
+ • What the key covers. Store a hash of the request body with the key; same key with a different body → 422.
+ • Retention. Keep keys for at least the client’s retry window (often 24 h–7 days).
+ • Side effects you can’t roll back (email, SMS): you can’t record “sent” atomically with the send itself. If you
+   record first and crash, the message is never sent; if you send first and crash, it’s sent twice. Pass the provider a
+   dedupe id where it supports one, otherwise choose “rarely twice” over “sometimes never” — and say so
+   honestly.
+ • Consumers. At-least-once delivery + idempotent consumer = effectively once. Commit the offset after
+   processing, not before (before = at-most-once, lost messages).
+ • Counting. Click and view counting dedupes by event id in a windowed store, or uses Flink’s exactly-once
+   checkpoints with transactional sinks.
+
+  S AY T H I S O U T L O U D
+
+  “Retries are unavoidable, so every write API takes an idempotency key. The server inserts the key with a unique
+  constraint before doing the work, stores the response when done, and returns the stored response for any repeat.
+  The same key goes to the payment provider. Our Kafka consumers are at-least-once: each records the event id in a
+  processed-events table in the same transaction as its database change, so a redelivered event is skipped.”
+
+
+
+  INTERVIEWER        Why can’t Kafka give you exactly-once end to end?
+
+  YO U
+
+  Kafka’s exactly-once covers reading from Kafka, processing and writing back to Kafka in one transaction. The
+  moment a consumer has an external side effect — writing to Postgres, calling a payment API, sending an email —
+  Kafka can’t include it in its transaction. If the consumer does the side effect and crashes before committing the
+  offset, the message is redelivered. So for external effects you still need idempotence: a dedupe record in the
+  same transaction as the database write, or an idempotency key at the external API.
+   INTERVIEWER   A user double-clicks “Place order”. How do you make sure only one order is created?
+
+   YO U
+
+   The client generates an idempotency key when the checkout page loads — not per click — and disables the
+   button after the first click. Both requests carry the same key. The server inserts the key with a unique constraint;
+   the first request wins and creates the order, the second either waits for the result or gets the stored response. A
+   unique constraint on something like cart id plus checkout attempt is a second safety net at the database level.
+
+
+
+3. Running across multiple regions
+
+   WHEN IT SHOWS UP
+
+   “Users worldwide”, “low latency everywhere”, “survive a region outage”, data residency (EU data stays in EU), very
+   high availability targets (99.99%+).
+
+
+The core problem. Cross-region round trips are 50–200 ms, so synchronous coordination across regions is slow,
+and asynchronous replication means regions disagree for a while. You decide, per type of data, where writes
+happen and what consistency users see.
+
+Strategy                Writes            Reads                Failover                 Consistency         Complexity
+
+Single region + CDN     One region        Static/public from   Restore elsewhere        Strong              Low
+                                          edge, rest from      (hours)
+                                          home region
+
+Active-passive          Primary region    Primary (or local    Promote standby          Strong in primary   Medium
+                                          stale replicas)      region (minutes);
+                                                               async lag = small data
+                                                               loss
+
+Active-active, home     Each user’s home Local; others’ data   Re-home users to         Strong per user,    High
+region per user         region           slightly stale        another region           eventual across
+                                                                                        users
+
+Active-active, multi-   Any region        Local                Instant                  Eventual;           Very high
+leader                                                                                  conflicts need
+                                                                                        LWW/CRDTs
+
+Globally consistent DB Any region,        Local follower reads Automatic                Strong,             Managed; writes
+(Spanner,              consensus          (bounded stale) or                            serializable        pay cross-region
+CockroachDB)           across regions     leader reads                                                      latency
+                                                                      Users worldwide
+
+
+                                                                                                 static, media
+
+
+
+                                          GeoDNS / anycast
+                                                                                                   Global CDN
+                                           + health checks
+
+
+                                          nearest healthy           nearest healthy
+
+
+                             EU region: full
+                                 stack
+
+
+                                                              US region: full
+                                                                  stack
+
+
+
+                          EU data (home of
+                             EU users)
+
+
+                                          async cross-region
+                                              replication
+
+
+
+                                           US data (home of
+                                              US users)
+
+
+        Active-active with a home region per user: users hit the nearest region; writes for a user go to their home region and replicate
+                                                               asynchronously.
+
+
+
+Decide per data type:
+
+Data                                                       Typical choice
+
+Static assets, media                                       CDN everywhere
+
+Catalogue, public profiles                                 Replicated to all regions, read locally, written in one place
+
+User-owned data (messages, documents)                      Home region per user; replicate for reads and DR
+
+Global uniqueness (usernames), inventory, money            One authoritative region or a globally consistent DB — accept latency
+
+Counters, likes, presence                                  Local counts merged across regions (CRDT-style), eventually consistent
+
+
+The details interviewers probe
+
+ • Routing. GeoDNS or anycast sends users to the nearest healthy region; health checks pull a failed region out.
+   DNS TTLs limit how fast clients move (use short TTLs or anycast).
+• Failover data loss. With async replication, the standby lags by seconds; failing over loses those writes (RPO >
+  0). Money systems use sync replication within a region and accept a slower cross-region failover with
+  reconciliation.
+• Conflict resolution for multi-leader: last-write-wins (loses data), application merge, or CRDTs. Avoid it where
+  you can by giving each record a single home.
+• Data residency (GDPR): pin EU users’ home region to the EU and keep their data from replicating outside.
+• Test it. Regional failover drills; a plan nobody has executed doesn’t work.
+
+ S AY T H I S O U T L O U D
+
+ “I’d run active-active in two or three regions with GeoDNS routing users to the nearest healthy one. Each user has a
+ home region where their writes go, replicated asynchronously to the others for reads and disaster recovery, so
+ there are no write conflicts. Media and the catalogue are served everywhere through the CDN. Things that must be
+ globally unique or exactly right — payments, inventory — have one authoritative region, and other regions call it,
+ accepting the extra latency on those paths. If a region fails, DNS moves users and we promote their data
+ elsewhere, accepting a few seconds of possible data loss for non-financial data.”
+
+
+
+ INTERVIEWER        Why not just make every region accept writes for everything?
+
+ YO U
+
+ Because two regions can then modify the same record concurrently, and with async replication you discover the
+ conflict only later. You’d need conflict resolution for every data type: last-write-wins silently drops updates, and
+ custom merges are hard to get right — think two regions both selling the last ticket. Giving each record a single
+ home region avoids conflicts while still keeping most users’ writes local. Where truly global writes are needed, a
+ consensus-based database like Spanner gives correctness but each write pays a cross-region round trip.
+
+
+
+ INTERVIEWER        A whole region fails. Walk me through what happens.
+
+ YO U
+
+ Health checks fail, and GeoDNS or the global load balancer stops routing to that region within a minute or so;
+ clients reconnect to the next nearest region. That region already has replicated copies of the failed region’s data,
+ possibly a few seconds behind. We promote those copies to be writable for the affected users — the home region
+ for those users changes. Writes that hadn’t replicated are at risk; for payments we reconcile against the provider
+ once the region returns. Capacity matters too: each surviving region must have headroom to absorb the extra
+ load, so we run at most at around 60% utilisation per region.
+

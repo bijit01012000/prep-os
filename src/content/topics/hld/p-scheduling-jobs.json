@@ -1,0 +1,901 @@
+{
+  "id": "hld.patterns.p-scheduling-jobs",
+  "subject": "hld",
+  "slug": "p-scheduling-jobs",
+  "title": "Scheduling Delayed and Recurring Jobs",
+  "summary": "Some work must happen at a chosen time (send a reminder, cancel an unpaid order) and some must happen on a rhythm (nightly report, hourly cleanup). The pattern is a **durable store of due times**, a scheduler that decides what is due, and workers that run each job exactly once in practice.",
+  "group": "HLD Interview Patterns",
+  "order": 1019,
+  "difficulty": "intermediate",
+  "estMinutes": {
+    "learn": 14,
+    "revise": 2
+  },
+  "origin": "source",
+  "tags": [
+    "hld",
+    "patterns",
+    "scheduling",
+    "jobs"
+  ],
+  "sources": [
+    {
+      "id": "site:hld/interview-course/patterns/scheduling-jobs.html",
+      "title": "Scheduling Delayed and Recurring Jobs — System Design Interviews",
+      "url": "https://bijit01012000.github.io/java-full-course-notes/hld/interview-course/patterns/scheduling-jobs.html"
+    }
+  ],
+  "related": [],
+  "learn": [
+    {
+      "type": "callout",
+      "variant": "note",
+      "title": "In one line",
+      "md": "Some work must happen at a chosen time (send a reminder, cancel an unpaid order) and some must happen on a rhythm (nightly report, hourly cleanup). The pattern is a **durable store of due times**, a scheduler that decides what is due, and workers that run each job exactly once in practice.",
+      "sources": [
+        "site:hld/interview-course/patterns/scheduling-jobs.html"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Term",
+        "Meaning"
+      ],
+      "rows": [
+        [
+          "Delayed job",
+          "A one-off task with a specific future execution time, such as a reminder or an order-expiry check."
+        ],
+        [
+          "Recurring job (cron)",
+          "A task defined by a schedule expression, executed repeatedly at matching times."
+        ],
+        [
+          "Scheduler",
+          "The component that determines which jobs are due and dispatches them; it should not do the work itself."
+        ],
+        [
+          "Leader election",
+          "Choosing one active scheduler among many so the same schedule is not fired by every node."
+        ],
+        [
+          "Lease",
+          "A time-bounded ownership claim on a job; if the owner dies, the lease expires and another node can take over."
+        ],
+        [
+          "Misfire",
+          "A scheduled execution that was missed or delayed because the system was down, overloaded, or paused."
+        ],
+        [
+          "Catch-up policy",
+          "The rule for what happens after a misfire: run once now, run every missed occurrence, or skip."
+        ],
+        [
+          "Idempotency key",
+          "A deterministic identifier per scheduled occurrence so a duplicate dispatch does not duplicate the side effect."
+        ],
+        [
+          "Jitter",
+          "Randomized spread added to schedules so many jobs do not fire at the same instant."
+        ],
+        [
+          "Timing wheel",
+          "A bucketed in-memory structure for efficiently finding due timers; fast, but usually needs a durable backing store."
+        ]
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/scheduling-jobs.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "The problem",
+      "id": "s1",
+      "sources": [
+        "site:hld/interview-course/patterns/scheduling-jobs.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "Time is the trigger. Nothing in the request path asks for this work; a clock does. That single difference creates a set of failure modes around reliability, duplication, and missed executions.",
+      "sources": [
+        "site:hld/interview-course/patterns/scheduling-jobs.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Delayed work must survive restarts and redeploys until its due time arrives.\n- Recurring work must fire on a rhythm for months without drifting or double-firing.\n- The system must decide what to do when it was down and the moment has passed.\n- Multiple scheduler instances must not all fire the same job.\n- Execution must be idempotent, because dispatch is at-least-once in practice.\n- Schedules are expressed in human time, which brings time zones and daylight-saving transitions.\n- This pattern appears inside almost every design: order expiry, trial reminders, report generation, cleanup, billing.",
+      "sources": [
+        "site:hld/interview-course/patterns/scheduling-jobs.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Delayed jobs",
+      "id": "s2",
+      "sources": [
+        "site:hld/interview-course/patterns/scheduling-jobs.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Each delayed job is a durable record with a **run-at timestamp**, payload, and status.\n- A reminder scheduled for a future date must still exist after every server in the fleet is replaced.\n- Cancellation matters as much as creation: a paid order must be able to cancel its expiry job.\n- The due time should be stored in absolute UTC and interpreted with the user's time zone only for display.\n- The delay can be long — days or months — so in-memory timers and queue visibility delays are often insufficient.\n- A common shape is an expiry sweeper: find due records, act conditionally, mark done.",
+      "sources": [
+        "site:hld/interview-course/patterns/scheduling-jobs.html"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Example",
+        "Trigger",
+        "Action if already handled"
+      ],
+      "rows": [
+        [
+          "Send appointment reminder",
+          "Some time before the appointment",
+          "Skip if cancelled or already sent"
+        ],
+        [
+          "Cancel unpaid order",
+          "Payment window expires",
+          "Skip if paid, no-op if already cancelled"
+        ],
+        [
+          "Trial ending notice",
+          "Fixed offset from signup",
+          "Skip if converted or churned"
+        ],
+        [
+          "Retry a failed payment",
+          "Backoff schedule",
+          "Skip if already succeeded"
+        ]
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/scheduling-jobs.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Recurring jobs",
+      "id": "s3",
+      "sources": [
+        "site:hld/interview-course/patterns/scheduling-jobs.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- A recurring job is a **schedule definition** plus a stream of occurrences; each occurrence is a unit of work.\n- Store the schedule expression and the last completed occurrence, not a precomputed infinite list.\n- Compute the next occurrence from the schedule, so restarts and clock changes are handled by recomputation.\n- Recurring does not mean overlapping: decide whether a new run may start while the previous one is still going.\n- Separate the definition (owned by a product team) from the execution (owned by the platform).\n- Give each occurrence a deterministic identity such as job ID plus scheduled time, so retries are safe.",
+      "sources": [
+        "site:hld/interview-course/patterns/scheduling-jobs.html"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Cadence",
+        "Typical use",
+        "Watch out for"
+      ],
+      "rows": [
+        [
+          "Every few minutes",
+          "Queue drain, sync, health sweep",
+          "Overlap with the previous run"
+        ],
+        [
+          "Hourly",
+          "Cleanup, aggregation",
+          "All jobs firing on the hour"
+        ],
+        [
+          "Daily",
+          "Reports, billing, backups",
+          "Time zones, DST, month boundaries"
+        ],
+        [
+          "Weekly or monthly",
+          "Statements, retention",
+          "Long runtimes, missed windows"
+        ]
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/scheduling-jobs.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Why naive approaches break",
+      "id": "s4",
+      "sources": [
+        "site:hld/interview-course/patterns/scheduling-jobs.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- **In-process timers** vanish on deploy, restart, or crash, and do not exist on other instances.\n- **Cron on every server** fires the job once per instance, multiplying side effects by fleet size.\n- **Cron on one server** is a single point of failure with no failover and no visibility.\n- **Sleep loops** drift, consume a thread, and behave badly across restarts and clock adjustments.\n- **Queue delay features** are convenient but often cap the maximum delay and may not survive migration.\n- **Polling without locking** lets two schedulers pick the same due row and both dispatch it.",
+      "sources": [
+        "site:hld/interview-course/patterns/scheduling-jobs.html"
+      ]
+    },
+    {
+      "type": "callout",
+      "variant": "note",
+      "md": "The question is never 'can I run this on a timer?' It is 'what owns the timer when the process dies?'",
+      "sources": [
+        "site:hld/interview-course/patterns/scheduling-jobs.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Core architecture",
+      "id": "s5",
+      "sources": [
+        "site:hld/interview-course/patterns/scheduling-jobs.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "Separate deciding from doing. The scheduler owns time; workers own execution.",
+      "sources": [
+        "site:hld/interview-course/patterns/scheduling-jobs.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- A durable **job store** holds the schedule, next run time, status, and locking fields.\n- The scheduler polls for due jobs and dispatches them to a queue; it never runs long work itself.\n- Workers consume dispatched jobs, execute them, and report completion or failure.\n- The stored next-run time advances only after a successful dispatch or completion, depending on your semantics.\n- All state that matters lives in the store, so any scheduler instance can take over.\n- The queue provides retries and backpressure; the store provides durability and the source of truth.",
+      "sources": [
+        "site:hld/interview-course/patterns/scheduling-jobs.html"
+      ]
+    },
+    {
+      "type": "steps",
+      "items": [
+        {
+          "title": "Scheduler finds due job"
+        },
+        {
+          "title": "Claim with lease"
+        },
+        {
+          "title": "Dispatch to queue"
+        },
+        {
+          "title": "Worker executes"
+        },
+        {
+          "title": "Record result"
+        },
+        {
+          "title": "Compute next run"
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/scheduling-jobs.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Ensuring one scheduler acts",
+      "id": "s6",
+      "sources": [
+        "site:hld/interview-course/patterns/scheduling-jobs.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Run several scheduler instances for availability, but let only one be **active** at a time via leader election or a database lease.\n- The active scheduler renews its lease; if it stalls, another instance takes over.\n- Fencing matters: a paused old leader must not dispatch after losing the lease, so include the lease epoch in claims.\n- Alternatively, skip the single leader and make claiming atomic per job with a conditional update; this scales better.\n- Per-job claiming is usually preferable to global leadership because it avoids a fleet-wide single point of coordination.\n- Whichever you choose, dispatch must be idempotent at the worker, because a claim can be lost after the side effect.",
+      "sources": [
+        "site:hld/interview-course/patterns/scheduling-jobs.html"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Coordination",
+        "How it works",
+        "Trade-off"
+      ],
+      "rows": [
+        [
+          "Single leader",
+          "One active scheduler holds a lease",
+          "Simple, but failover gap and pause risk"
+        ],
+        [
+          "Atomic per-job claim",
+          "Conditional update sets owner + lease",
+          "Scales, more complex queries"
+        ],
+        [
+          "Partitioned ownership",
+          "Each scheduler owns a hash range of jobs",
+          "Even load, rebalancing work"
+        ],
+        [
+          "External scheduler service",
+          "Managed cron/dispatch",
+          "Less control, vendor limits"
+        ]
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/scheduling-jobs.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Storing and finding due jobs",
+      "id": "s7",
+      "sources": [
+        "site:hld/interview-course/patterns/scheduling-jobs.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- The canonical design is a table with an indexed `next_run_at`; query for rows at or before now.\n- Poll on a short interval, ordered by due time, with a bounded batch size.\n- Claim rows atomically so a second scheduler cannot take the same ones.\n- A **priority queue or min-heap** in memory is fast but not durable; rebuild it from the store on start.\n- Time-bucketed queues (one queue per interval) reduce scanning but complicate late or early arrivals.\n- Redis sorted sets give efficient due-time ordering with `ZRANGEBYSCORE`, but persistence and failover semantics must be understood.\n- A **timing wheel** is efficient for many short timers, but long delays and durability still need the store.",
+      "sources": [
+        "site:hld/interview-course/patterns/scheduling-jobs.html"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Mechanism",
+        "Strength",
+        "Limitation"
+      ],
+      "rows": [
+        [
+          "DB table + index",
+          "Durable, queryable, transactional",
+          "Polling load, index contention at scale"
+        ],
+        [
+          "Priority queue / heap",
+          "Very fast ordering",
+          "In-memory, lost on restart"
+        ],
+        [
+          "Redis sorted set",
+          "Fast due-time queries",
+          "Durability and failover must be designed"
+        ],
+        [
+          "Delay queue (broker)",
+          "No polling, managed retries",
+          "Maximum delay caps, limited visibility"
+        ],
+        [
+          "Timing wheel",
+          "Cheap for many timers",
+          "Short-horizon, memory-resident"
+        ]
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/scheduling-jobs.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Duplicate runs and idempotency",
+      "id": "s8",
+      "sources": [
+        "site:hld/interview-course/patterns/scheduling-jobs.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Assume every occurrence can run more than once: lease expiry, retries, and failover all produce duplicates.\n- Give each occurrence a deterministic key such as `jobId:scheduledTime`.\n- Record the key with a unique constraint when the side effect is applied, so a second run is a no-op.\n- Make the side effect itself idempotent where possible (upsert, conditional update, provider idempotency key).\n- Do not rely on 'the scheduler only fires once'; correctness must survive an imperfect scheduler.\n- For non-idempotent external calls, write an intent record before calling and reconcile afterwards.",
+      "sources": [
+        "site:hld/interview-course/patterns/scheduling-jobs.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Missed runs and catch-up",
+      "id": "s9",
+      "sources": [
+        "site:hld/interview-course/patterns/scheduling-jobs.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Define the policy explicitly per job: **skip**, **run once now**, or **run every missed occurrence**.\n- Skip is right for cleanup and idempotent housekeeping where only the latest state matters.\n- Run-once-now is right for reports and reconciliations that summarize a period.\n- Run-every-missed is right for billing or event processing where each interval carries unique work.\n- Bound catch-up: replaying hundreds of missed runs at once can overload downstream systems.\n- Record the last successful occurrence so a restart computes the gap deterministically.",
+      "sources": [
+        "site:hld/interview-course/patterns/scheduling-jobs.html"
+      ]
+    },
+    {
+      "type": "callout",
+      "variant": "note",
+      "md": "A missed run is a product decision as much as an engineering one. Choose the policy with the business owner.",
+      "sources": [
+        "site:hld/interview-course/patterns/scheduling-jobs.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Time zones and calendars",
+      "id": "s10",
+      "sources": [
+        "site:hld/interview-course/patterns/scheduling-jobs.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Store instants in UTC; convert to a zone only when interpreting a local schedule or displaying a time.\n- A '9am local' job needs the zone attached to the schedule, not to the server running it.\n- **Daylight-saving transitions** create missing and duplicated local hours; define behavior for both.\n- Monthly schedules need rules for short months (31st in February).\n- Calendar-based schedules (business days, holidays) belong in a calendar service, not in cron expressions.\n- Test the transition dates explicitly; they are the classic source of off-by-one-hour incidents.",
+      "sources": [
+        "site:hld/interview-course/patterns/scheduling-jobs.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Overlap, concurrency, and long runs",
+      "id": "s11",
+      "sources": [
+        "site:hld/interview-course/patterns/scheduling-jobs.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Decide per job whether overlapping runs are allowed, forbidden, or queued.\n- Forbid overlap with a lease or a 'running' flag that the next trigger checks.\n- A long-running recurring job that exceeds its interval will pile up unless overlap is blocked.\n- Set a maximum runtime and a per-job timeout so a stuck run does not block future ones forever.\n- Limit global worker concurrency so a burst of due jobs does not exhaust the pool.\n- For expensive recurring work, chain the next run after completion instead of scheduling on a fixed grid.",
+      "sources": [
+        "site:hld/interview-course/patterns/scheduling-jobs.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Load shaping and fairness",
+      "id": "s12",
+      "sources": [
+        "site:hld/interview-course/patterns/scheduling-jobs.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Add **jitter** so thousands of jobs scheduled for the same minute do not stampede.\n- Spread tenant-specific schedules across the interval where the exact minute does not matter.\n- Partition jobs by owner or hash so one busy scheduler does not delay everything.\n- Prioritize time-critical jobs such as payment retries over housekeeping.\n- Cap dispatch rate to protect downstream systems during catch-up or a backlog drain.\n- Watch for schedules that cluster at popular times like midnight or the top of the hour.",
+      "sources": [
+        "site:hld/interview-course/patterns/scheduling-jobs.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Operating and monitoring",
+      "id": "s13",
+      "sources": [
+        "site:hld/interview-course/patterns/scheduling-jobs.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- **Scheduler lag:** now minus the oldest due-but-undispatched job — the single most important metric.\n- Missed-run count and catch-up backlog size per job definition.\n- Duplicate-suppression hits, which reveal how often retries or failover occur.\n- Per-job duration percentiles against the schedule interval.\n- Lease-acquisition failures and leader changes.\n- Dead-letter volume and the age of the oldest failed occurrence.",
+      "sources": [
+        "site:hld/interview-course/patterns/scheduling-jobs.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Choosing a design in an interview",
+      "id": "s14",
+      "sources": [
+        "site:hld/interview-course/patterns/scheduling-jobs.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Separate one-off delayed jobs from recurring schedules and say what each needs.\n- Put the schedule and due time in durable storage; never rely on process memory.\n- Show the scheduler claiming due work atomically and dispatching to a queue.\n- Explain how you avoid double dispatch: leases, conditional claims, and idempotent workers.\n- State the misfire and catch-up policy explicitly.\n- Handle time zones and DST as first-class concerns.\n- Close with scheduler lag, missed runs, and duplicate suppression as your monitoring story.",
+      "sources": [
+        "site:hld/interview-course/patterns/scheduling-jobs.html"
+      ]
+    },
+    {
+      "type": "steps",
+      "items": [
+        {
+          "title": "Define schedule"
+        },
+        {
+          "title": "Store due time"
+        },
+        {
+          "title": "Claim atomically"
+        },
+        {
+          "title": "Dispatch"
+        },
+        {
+          "title": "Execute idempotently"
+        },
+        {
+          "title": "Advance next run"
+        },
+        {
+          "title": "Monitor lag"
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/scheduling-jobs.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Trade-offs to say out loud",
+      "id": "tradeoffs",
+      "sources": [
+        "site:hld/interview-course/patterns/scheduling-jobs.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- **Single-leader scheduling** is simple and avoids duplicate dispatch but has a failover gap and can stall if the leader pauses.\n- **Per-job atomic claims** scale better and remove the global leader but require careful conditional updates and more complex queries.\n- **Frequent polling** reduces dispatch lag but increases database load and contention on the due-time index.\n- **In-memory timing structures** are fast but rebuild from durable storage on every restart and cannot be the source of truth.\n- **Run-every-missed catch-up** preserves per-interval semantics but can flood downstream systems after an outage.\n- **Skipping missed runs** protects capacity but silently loses work that had unique value.\n- **Blocking overlapping runs** protects the system but can postpone a schedule indefinitely if runs are slow.\n- **Jitter and spread** smooth load but make execution times less predictable for users and downstream jobs.",
+      "sources": [
+        "site:hld/interview-course/patterns/scheduling-jobs.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Interview questions",
+      "id": "questions",
+      "sources": [
+        "site:hld/interview-course/patterns/scheduling-jobs.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "1. How is scheduling different from a normal background job?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "The trigger is time rather than a request. Nothing in the request path creates the work, so the system must own durability until the due time, decide which instance fires it, and define behavior when the moment was missed.",
+          "sources": [
+            "site:hld/interview-course/patterns/scheduling-jobs.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/scheduling-jobs.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "2. Why not just use an in-process timer or `sleep`?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "It dies with the process. A deploy, crash, or scale-in loses the timer, and other instances never knew about it. The due time must live in durable storage so any instance can resume it.",
+          "sources": [
+            "site:hld/interview-course/patterns/scheduling-jobs.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/scheduling-jobs.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "3. Why is cron on every server wrong?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "Each instance fires the same job, so the side effect happens once per server. Cron on exactly one server is the opposite problem: a single point of failure with no failover. You need either one active scheduler or atomic per-job claiming.",
+          "sources": [
+            "site:hld/interview-course/patterns/scheduling-jobs.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/scheduling-jobs.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "4. How do you prevent two schedulers from running the same job?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "Claim the job atomically with a conditional update that sets an owner and lease, or elect a single active scheduler. Even then, assume a claim can be lost after the side effect, so the worker must also be idempotent.",
+          "sources": [
+            "site:hld/interview-course/patterns/scheduling-jobs.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/scheduling-jobs.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "5. How do you store delayed jobs?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "As durable rows with an indexed run-at time, claimed in small atomic batches. Add a queue or sorted set for efficient due-time ordering if the table becomes a bottleneck, but keep the durable record as the source of truth.",
+          "sources": [
+            "site:hld/interview-course/patterns/scheduling-jobs.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/scheduling-jobs.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "6. How do you handle a job that was missed while the system was down?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "Choose an explicit policy: skip, run once now, or replay every missed occurrence. Skip suits cleanup, run-once suits periodic reports, and replay suits billing where each interval has unique value. Bound the replay rate.",
+          "sources": [
+            "site:hld/interview-course/patterns/scheduling-jobs.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/scheduling-jobs.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "7. How do you stop duplicate side effects from retries?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "A deterministic idempotency key per occurrence, such as job ID plus scheduled time, recorded with a unique constraint when the effect is applied. Plus idempotent writes or provider-side idempotency for external calls.",
+          "sources": [
+            "site:hld/interview-course/patterns/scheduling-jobs.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/scheduling-jobs.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "8. What happens when a recurring job takes longer than its interval?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "Either block the next run with a lease or running flag, queue it, or allow overlap deliberately. Without a decision, runs pile up and can exhaust the worker pool. Also set a maximum runtime so a stuck run does not block the schedule forever.",
+          "sources": [
+            "site:hld/interview-course/patterns/scheduling-jobs.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/scheduling-jobs.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "9. How do you handle time zones and daylight saving?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "Store instants in UTC and attach the zone to the schedule definition. Define what happens to a local time that does not exist or occurs twice during a DST transition, and test those dates explicitly.",
+          "sources": [
+            "site:hld/interview-course/patterns/scheduling-jobs.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/scheduling-jobs.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "10. What is jitter and why do you need it?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "Jitter adds a small random offset to scheduled times so many jobs do not fire at the same instant. Without it, schedules that cluster at midnight or the top of the hour create a periodic spike that looks like a traffic attack.",
+          "sources": [
+            "site:hld/interview-course/patterns/scheduling-jobs.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/scheduling-jobs.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "11. How would you schedule millions of reminders?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "Store each reminder with its due time, shard by time bucket or user, and claim due batches atomically with a bounded batch size. Push to a queue for delivery workers, and rely on per-reminder idempotency keys so retries and failover do not send duplicates.",
+          "sources": [
+            "site:hld/interview-course/patterns/scheduling-jobs.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/scheduling-jobs.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "12. How do you cancel a scheduled job?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "Mark the record cancelled conditionally, and have the dispatcher re-check status at claim time. Cancellation must be checked as close to execution as possible, because the job may already be claimed or in flight.",
+          "sources": [
+            "site:hld/interview-course/patterns/scheduling-jobs.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/scheduling-jobs.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "13. What should you monitor?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "Scheduler lag — the age of the oldest due-but-undispatched job — plus missed-run counts, catch-up backlog, duplicate suppression hits, per-job duration versus interval, and leader or lease changes.",
+          "sources": [
+            "site:hld/interview-course/patterns/scheduling-jobs.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/scheduling-jobs.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Traps",
+      "id": "traps",
+      "sources": [
+        "site:hld/interview-course/patterns/scheduling-jobs.html"
+      ]
+    },
+    {
+      "type": "callout",
+      "variant": "mistake",
+      "title": "Traps",
+      "md": "- Relying on in-process timers or sleep loops for durable delays.\n- Running cron on every application server and multiplying side effects by fleet size.\n- Using one cron server with no failover and no visibility into missed runs.\n- Dispatching due rows without an atomic claim, so two schedulers pick the same job.\n- Assuming the scheduler fires exactly once and skipping idempotency in workers.\n- Ignoring daylight-saving transitions and short months in local-time schedules.\n- Letting a slow recurring job overlap itself until the worker pool is exhausted.\n- Having no misfire policy, so an outage silently drops work or floods the system on recovery.",
+      "sources": [
+        "site:hld/interview-course/patterns/scheduling-jobs.html"
+      ]
+    }
+  ],
+  "questions": [],
+  "revise": {
+    "mustKnow": [
+      "Time is the trigger, so the pattern is a durable store of due times, a scheduler that decides what is due and dispatches to a queue, and idempotent workers that do the work.",
+      "Delayed jobs are durable rows with an absolute UTC run-at timestamp, payload and status; they must survive restarts, be cancellable (a paid order cancels its expiry), and the worker must re-check state before acting.",
+      "Recurring jobs store the schedule expression and last completed occurrence, compute the next run by recomputation, and give each occurrence a deterministic identity such as jobId:scheduledTime.",
+      "Naive approaches fail: in-process timers die on deploy, cron on every server multiplies side effects by fleet size, cron on one server is a single point of failure, and sleep loops drift.",
+      "Core architecture: the scheduler polls an indexed next_run_at, claims due rows with a lease, and dispatches to a queue; a worker executes and the next run is computed. All state lives in the store.",
+      "Prevent double dispatch with leader election or a DB lease (with fencing so a paused old leader cannot dispatch), or better, an atomic per-job conditional claim setting owner and lease, which scales without a global leader.",
+      "Assume every occurrence can run twice: record the deterministic key with a unique constraint, use idempotent side effects or provider idempotency keys, and write an intent record before non-idempotent external calls.",
+      "Define a misfire policy per job: skip (cleanup), run once now (reports), or run every missed occurrence (billing), and bound catch-up so replay does not flood downstream systems.",
+      "Store instants in UTC, attach the time zone to the schedule definition, define behavior for DST missing and duplicated hours and short months, and test transition dates explicitly.",
+      "Decide overlap policy per job (forbid via lease or running flag, queue, or allow), set a max runtime, and chain the next run after completion for expensive work.",
+      "Add jitter so jobs do not all fire at midnight or the top of the hour, cap dispatch rate, and monitor scheduler lag (now minus oldest due-but-undispatched job), missed runs and duplicate suppression hits."
+    ],
+    "traps": [
+      "In-process timers or sleep loops for durable delays.",
+      "Cron on every app server, or one cron server with no failover.",
+      "Dispatching due rows without an atomic claim, so two schedulers pick the same job.",
+      "Assuming the scheduler fires exactly once and skipping worker idempotency.",
+      "Ignoring DST and short months, or letting a slow recurring job overlap itself.",
+      "No misfire policy, so an outage silently drops work or floods the system on recovery."
+    ],
+    "compare": [
+      {
+        "title": "Scheduler coordination",
+        "headers": [
+          "Coordination",
+          "How",
+          "Trade-off"
+        ],
+        "rows": [
+          [
+            "Single leader",
+            "One active scheduler holds a lease",
+            "Simple, failover gap"
+          ],
+          [
+            "Atomic per-job claim",
+            "Conditional update sets owner + lease",
+            "Scales, complex queries"
+          ],
+          [
+            "Partitioned ownership",
+            "Hash range per scheduler",
+            "Even load, rebalancing"
+          ],
+          [
+            "External scheduler service",
+            "Managed cron",
+            "Less control, vendor limits"
+          ]
+        ]
+      },
+      {
+        "title": "Catch-up policy",
+        "headers": [
+          "Policy",
+          "Right for"
+        ],
+        "rows": [
+          [
+            "Skip",
+            "Cleanup, housekeeping"
+          ],
+          [
+            "Run once now",
+            "Reports, reconciliations"
+          ],
+          [
+            "Run every missed",
+            "Billing, per-interval events"
+          ]
+        ]
+      }
+    ],
+    "topQuestions": [
+      {
+        "q": "Why not an in-process timer or sleep?",
+        "a": "It dies with the process; due times must live in durable storage so any instance can resume them."
+      },
+      {
+        "q": "Why is cron on every server wrong?",
+        "a": "Each instance fires the job, multiplying side effects; one server is a single point of failure. Use one active scheduler or atomic per-job claims."
+      },
+      {
+        "q": "How do you prevent two schedulers running the same job?",
+        "a": "Atomic conditional claim with owner and lease or a single elected leader, plus idempotent workers."
+      },
+      {
+        "q": "How do you handle missed runs?",
+        "a": "Pick skip, run once now, or replay every missed occurrence per job, and bound the replay rate."
+      },
+      {
+        "q": "How do you stop duplicate side effects?",
+        "a": "Deterministic key jobId:scheduledTime with a unique constraint and idempotent writes."
+      },
+      {
+        "q": "What do you monitor?",
+        "a": "Scheduler lag (oldest due-but-undispatched job), missed runs, duplicate suppressions, duration versus interval, leader changes."
+      }
+    ],
+    "memoryCue": "Scheduler finds due job -> claim with lease -> dispatch to queue -> worker executes idempotently -> record result -> compute next run.",
+    "sheet": [
+      "The question is 'what owns the timer when the process dies?': durable next_run_at, not memory.",
+      "Atomic per-job claim with lease beats a global leader; workers still idempotent via jobId:scheduledTime.",
+      "Choose a misfire policy per job: skip, run once, or replay all (bounded).",
+      "UTC instants, zone on the schedule, test DST; add jitter at popular times.",
+      "Alert on scheduler lag."
+    ]
+  },
+  "subgroup": "Background Work"
+}

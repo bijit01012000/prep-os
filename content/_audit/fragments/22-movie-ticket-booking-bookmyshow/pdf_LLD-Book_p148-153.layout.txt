@@ -1,0 +1,320 @@
+CHAPTER 22     P0                                                                                      P R OBL E M S · 50 M IN
+
+
+
+Movie Ticket Booking (BookMyShow)
+  The concurrency problem. Signature moves: seat states FREE → HELD → BOOKED, time-limited holds, all-or-
+  nothing multi-seat holds under one lock per show, and expired holds treated as free.
+
+
+1. Clarify
+Ask                          Assume
+
+Scope?                       Cities → cinemas → screens → shows; we design the booking core for one show
+
+Flow?                        Select seats → hold for 5 minutes → pay → confirm
+
+Many users same seat?        Exactly one wins; holds are all-or-nothing
+
+Payment failure / timeout?   Hold expires; seats free again
+
+Pricing?                     Per seat category (Strategy); out of the core code
+
+
+
+2. Entities and patterns
+Class                                       Responsibility                               Pattern
+
+Movie , Cinema , Screen , Show              Catalogue; Show owns seat states             composition
+
+SeatState                                   FREE / HELD / BOOKED                         enum state
+
+Hold                                        holdId, user, seats, expiry                  record
+
+BookingService                               hold , confirm , release                    Service; per-show lock
+
+PricingStrategy                             Price per seat category/time                 Strategy
+                                                           BookingService
+
+                                                   + hold(showId, user, seats): Hold
+                                                   + confirm(holdId): Booking
+
+
+
+                                                                                 creates
+
+                                                  1..*
+
+                                          Show
+
+                                       - seats: Map                                    «record»
+                                                                                       Booking
+                                       + tryHold(...)
+                                       + book(...)
+
+
+
+
+                                                         0..*
+                                                        «record»
+                                                         Hold
+
+                                               - expiresAt: Instant
+
+
+                                            Booking core: a show owns its seats; holds expire.
+
+
+
+
+3. Code
+ Booking.java   lld.problems.booking
+
+
+ import java.time.Clock;
+ import java.time.Duration;
+ import java.time.Instant;
+ import java.util.LinkedHashMap;
+ import java.util.List;
+ import java.util.Map;
+ import java.util.Set;
+ import java.util.UUID;
+ import java.util.concurrent.ConcurrentHashMap;
+
+ enum SeatState { FREE, HELD, BOOKED }
+
+ record Hold(String id, String showId, String user, Set<String> seats, Instant expiresAt) {}
+ record Booking(String id, String showId, String user, Set<String> seats) {}
+
+ class SeatUnavailableException extends RuntimeException {
+     SeatUnavailableException(String seat) { super("seat " + seat + " is not available"); }
+ }
+
+ class Show {
+     final String id;
+     private final Map<String, SeatState> seats = new LinkedHashMap<>();
+     private final Map<String, Hold> holdBySeat = new java.util.HashMap<>();
+
+     Show(String id, List<String> seatIds) {
+         this.id = id;
+         seatIds.forEach(s -> seats.put(s, SeatState.FREE));
+     }
+
+     synchronized void tryHold(Hold hold, Instant now) {                 // all-or-nothing
+         for (String seat : hold.seats()) {
+             if (!seats.containsKey(seat) || !isAvailable(seat, now)) throw new SeatUnavailableException(seat);
+         }
+         for (String seat : hold.seats()) {
+             seats.put(seat, SeatState.HELD);
+             holdBySeat.put(seat, hold);
+         }
+     }
+
+     synchronized void book(Hold hold, Instant now) {
+         if (now.isAfter(hold.expiresAt())) throw new IllegalStateException("hold expired");
+         for (String seat : hold.seats()) {
+             if (holdBySeat.get(seat) != hold) throw new IllegalStateException("hold no longer owns " + seat);
+         }
+         for (String seat : hold.seats()) {
+             seats.put(seat, SeatState.BOOKED);
+             holdBySeat.remove(seat);
+         }
+     }
+
+     synchronized void release(Hold hold) {
+         for (String seat : hold.seats()) {
+             if (holdBySeat.get(seat) == hold) {
+                 holdBySeat.remove(seat);
+                 seats.put(seat, SeatState.FREE);
+             }
+         }
+     }
+
+     synchronized SeatState state(String seat, Instant now) {
+         return seats.get(seat) == SeatState.HELD && isAvailable(seat, now) ? SeatState.FREE : seats.get(seat);
+     }
+
+     private boolean isAvailable(String seat, Instant now) {             // expired holds count as free
+         SeatState state = seats.get(seat);
+         if (state == SeatState.FREE) return true;
+         return state == SeatState.HELD && now.isAfter(holdBySeat.get(seat).expiresAt());
+     }
+}
+
+class BookingService {
+    static final Duration HOLD_TIME = Duration.ofMinutes(5);
+    private final Map<String, Show> shows = new ConcurrentHashMap<>();
+    private final Map<String, Hold> holds = new ConcurrentHashMap<>();
+    private final Clock clock;
+
+     BookingService(Clock clock) { this.clock = clock; }
+
+     void addShow(Show show) { shows.put(show.id, show); }
+
+     Hold hold(String showId, String user, Set<String> seats) {
+         if (seats.isEmpty()) throw new IllegalArgumentException("choose at least one seat");
+         Instant now = clock.instant();
+         Hold hold = new Hold(UUID.randomUUID().toString(), showId, user, Set.copyOf(seats), now.plus(HOLD_TIME)
+);
+         show(showId).tryHold(hold, now);
+         holds.put(hold.id(), hold);
+         return hold;
+     }
+
+     Booking confirm(String holdId) {                                     // call after payment succeeds
+         Hold hold = holds.remove(holdId);
+         if (hold == null) throw new IllegalArgumentException("unknown hold " + holdId);
+         show(hold.showId()).book(hold, clock.instant());
+         return new Booking(UUID.randomUUID().toString(), hold.showId(), hold.user(), hold.seats());
+     }
+
+     void release(String holdId) {                                        // payment failed or user left
+         Hold hold = holds.remove(holdId);
+         if (hold != null) show(hold.showId()).release(hold);
+     }
+     SeatState seatState(String showId, String seat) { return show(showId).state(seat, clock.instant()); }
+
+     private Show show(String id) {
+         Show show = shows.get(id);
+         if (show == null) throw new IllegalArgumentException("unknown show " + id);
+         return show;
+     }
+ }
+
+
+
+
+4. Tests
+ BookingServiceTest.java   lld.problems.booking                                                              J UNIT 5
+
+
+ import static org.junit.jupiter.api.Assertions.*;
+
+ import java.time.Duration;
+ import java.time.Instant;
+ import java.util.List;
+ import java.util.Set;
+ import java.util.concurrent.CountDownLatch;
+ import java.util.concurrent.ExecutorService;
+ import java.util.concurrent.Executors;
+ import java.util.concurrent.TimeUnit;
+ import java.util.concurrent.atomic.AtomicInteger;
+ import lld.problems.common.ManualClock;
+ import org.junit.jupiter.api.BeforeEach;
+ import org.junit.jupiter.api.Test;
+
+ class BookingServiceTest {
+     private ManualClock clock;
+     private BookingService service;
+
+     @BeforeEach
+     void setUp() {
+         clock = new ManualClock(Instant.parse("2026-11-14T18:00:00Z"));
+         service = new BookingService(clock);
+         service.addShow(new Show("S1", List.of("A1", "A2", "A3")));
+     }
+
+     @Test
+     void overlappingConcurrentHoldsHaveExactlyOneWinner() throws InterruptedException {
+         AtomicInteger winners = new AtomicInteger();
+         ExecutorService pool = Executors.newFixedThreadPool(8);
+         CountDownLatch done = new CountDownLatch(50);
+         for (int i = 0; i < 50; i++) {
+             String user = "u" + i;
+             pool.execute(() -> {
+                 try {
+                     service.hold("S1", user, Set.of("A1", "A2"));
+                     winners.incrementAndGet();
+                 } catch (SeatUnavailableException ignored) {
+                     // lost the race
+                 } finally {
+                     done.countDown();
+                 }
+             });
+         }
+         assertTrue(done.await(5, TimeUnit.SECONDS));
+         pool.shutdown();
+         assertEquals(1, winners.get());
+     }
+
+     @Test
+     void holdIsAllOrNothing() {
+         service.hold("S1", "asha", Set.of("A2"));
+         assertThrows(SeatUnavailableException.class, () -> service.hold("S1", "ravi", Set.of("A1", "A2")));
+         assertEquals(SeatState.FREE, service.seatState("S1", "A1"));
+          }
+
+          @Test
+          void expiredHoldFreesSeatsAndCannotBeConfirmed() {
+              Hold hold = service.hold("S1", "asha", Set.of("A1"));
+              clock.advance(Duration.ofMinutes(6));
+              assertEquals(SeatState.FREE, service.seatState("S1", "A1"));
+              Hold other = service.hold("S1", "ravi", Set.of("A1"));
+              assertThrows(IllegalStateException.class, () -> service.confirm(hold.id()));
+              assertEquals(Set.of("A1"), service.confirm(other.id()).seats());
+              assertEquals(SeatState.BOOKED, service.seatState("S1", "A1"));
+          }
+ }
+
+
+
+
+5. Edge cases and concurrency
+ • Lock granularity: one lock per Show — bookings for different shows never contend, and multi-seat holds stay
+     atomic. Per-seat locks would need sorted acquisition to avoid deadlock.
+ • Expiry without a background job: an expired HELD seat is treated as FREE on read (lazy expiry); a sweeper can
+     clean up eventually.
+ • Payment succeeded after hold expired → confirm fails; refund via payment service (idempotent by hold id).
+ • Seat doesn’t exist / empty selection → rejected.
+
+
+6. Follow-ups
+
+  Q22.1        How do you prevent double booking when the service runs on many servers?
+     P0       · A DVA N CE D
+
+
+  W H AT ' S G O I N G O N     The key senior question for booking systems: in-memory locks only protect one server, so where does
+  the guarantee come from?
+
+  MODEL ANSWER
+
+  The in-memory lock only protects one process, so the database becomes the arbiter. Seat rows per show carry
+  status and version; hold = UPDATE show_seat SET status='HELD', hold_id=?, expires_at=? WHERE show_id=?
+  AND seat_id IN (...) AND (status='FREE' OR expires_at < now) inside a transaction, and succeed only if the
+  affected row count equals the seats requested; otherwise roll back. Alternatively a unique constraint on (show_id,
+  seat_id) in a bookings table, or a distributed lock per show (e.g. Redis with TTL) — the DB condition is simplest
+  and safest.
+
+  T R I C K TO R E M E M B E R   Many servers → the database is the referee. Conditional update and check the row count.
+
+
+
+  Q22.2         Why hold seats instead of booking directly at payment time?
+     P1   · A DVA N CE D
+
+
+  W H AT ' S G O I N G O N     Tests understanding of user think-time and why you don’t lock anything while someone types their
+  card number.
+
+  MODEL ANSWER
+
+  Payment takes seconds to minutes. Without a hold, two users could both pay for the same seat and one must be
+  refunded. A short, expiring hold reserves seats while the user pays, without locking anything during think time
+  (optimistic in spirit), and expired holds self-heal.
+
+  T R I C K TO R E M E M B E R   Hold = ‘reserved for 5 minutes’. Expired holds free themselves.
+Q22.3     Add pricing by seat category and dynamic weekend surcharges.
+ P1    · A DVA N CE D
+
+
+W H AT ' S G O I N G O N   Pricing varies → you know the answer by now. Plus: lock the price the user saw.
+
+MODEL ANSWER
+
+ Seat gets a category (SILVER/GOLD/RECLINER); a PricingStrategy computes price per seat from category and
+show time, with decorators for weekend surcharge or offers. The booking total is computed at hold time and
+stored on the hold so the user pays what they saw.
+
+T R I C K TO R E M E M B E R   Pricing = Strategy, surcharges = Decorators; price fixed at hold time.
+

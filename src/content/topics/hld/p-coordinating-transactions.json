@@ -1,0 +1,985 @@
+{
+  "id": "hld.patterns.p-coordinating-transactions",
+  "subject": "hld",
+  "slug": "p-coordinating-transactions",
+  "title": "Coordinating Transactions Across Services",
+  "summary": "When one business operation spans several services, you cannot get a single ACID transaction; you choose between **two-phase commit** for short, tightly coupled writes and **sagas** for long-running work with compensations.",
+  "group": "HLD Interview Patterns",
+  "order": 1015,
+  "difficulty": "intermediate",
+  "estMinutes": {
+    "learn": 16,
+    "revise": 2
+  },
+  "origin": "source",
+  "tags": [
+    "hld",
+    "patterns",
+    "coordinating",
+    "transactions"
+  ],
+  "sources": [
+    {
+      "id": "site:hld/interview-course/patterns/coordinating-transactions.html",
+      "title": "Coordinating Transactions Across Services — System Design Interviews",
+      "url": "https://bijit01012000.github.io/java-full-course-notes/hld/interview-course/patterns/coordinating-transactions.html"
+    }
+  ],
+  "related": [],
+  "learn": [
+    {
+      "type": "callout",
+      "variant": "note",
+      "title": "In one line",
+      "md": "When one business operation spans several services, you cannot get a single ACID transaction; you choose between **two-phase commit** for short, tightly coupled writes and **sagas** for long-running work with compensations.",
+      "sources": [
+        "site:hld/interview-course/patterns/coordinating-transactions.html"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Term",
+        "Meaning"
+      ],
+      "rows": [
+        [
+          "Distributed transaction",
+          "A unit of work that must commit or abort atomically across multiple services or databases."
+        ],
+        [
+          "Two-phase commit (2PC)",
+          "A coordinator asks every participant to prepare, then commits or aborts only if all prepared."
+        ],
+        [
+          "Saga",
+          "A sequence of local transactions where each step has a compensating action that undoes it if a later step fails."
+        ],
+        [
+          "Compensating transaction",
+          "A business-level undo for a completed step, such as refunding a charge or releasing a reservation."
+        ],
+        [
+          "Orchestration",
+          "A central coordinator explicitly drives each saga step and decides what to do on failure."
+        ],
+        [
+          "Choreography",
+          "Services react to each other's events with no central controller, which is simpler to add to but harder to trace."
+        ],
+        [
+          "Semantic lock",
+          "A flag or pending state that marks work in progress so other transactions do not act on intermediate data."
+        ],
+        [
+          "Transactional outbox",
+          "Persisting the event in the same local transaction as the state change, then publishing it reliably from the outbox."
+        ],
+        [
+          "Try-confirm-cancel (TCC)",
+          "A reservation protocol: try reserves resources, confirm commits, cancel releases the reservation."
+        ],
+        [
+          "Idempotent consumer",
+          "A consumer that can safely process the same message twice, which sagas and retries depend on."
+        ]
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/coordinating-transactions.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "The problem",
+      "id": "s1",
+      "sources": [
+        "site:hld/interview-course/patterns/coordinating-transactions.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "Placing an order can involve creating the order, charging the customer, and reserving inventory. Each step may live in a different service with its own database.",
+      "sources": [
+        "site:hld/interview-course/patterns/coordinating-transactions.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- If the order is created and the charge succeeds but inventory fails, the system is left in a state no business rule intended.\n- A local transaction cannot span services, so there is no single commit that makes all three changes at once.\n- Retrying the failed step may help, but it may also duplicate a charge or double-reserve stock.\n- The failure is usually partial and temporary, which is the worst case: some data is correct and some is not.\n- Users and support staff see the inconsistency as a stuck order, a charge with no shipment, or inventory that never frees up.\n- The design must state how each intermediate state is detected, repaired, and prevented from being acted on.",
+      "sources": [
+        "site:hld/interview-course/patterns/coordinating-transactions.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Why local ACID stops at the service boundary",
+      "id": "s2",
+      "sources": [
+        "site:hld/interview-course/patterns/coordinating-transactions.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- **Atomicity** and **isolation** are enforced by one database's transaction manager; two databases cannot share that guarantee.\n- A service boundary usually means a separate schema, connection, and failure domain, so commits happen at different times.\n- Holding locks across a network call keeps rows locked for the duration of a remote request, which destroys throughput.\n- Services also call external systems — payment providers, carriers — that offer no prepare phase at all.\n- The CAP trade-off applies: during a partition you must choose consistency or availability for the affected operation.\n- The practical answer is to relax atomicity into a business process with explicit intermediate states and recovery.",
+      "sources": [
+        "site:hld/interview-course/patterns/coordinating-transactions.html"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Property",
+        "Single database",
+        "Across services"
+      ],
+      "rows": [
+        [
+          "Atomicity",
+          "Native commit or rollback",
+          "Must be simulated with 2PC or compensation"
+        ],
+        [
+          "Isolation",
+          "Locking or MVCC",
+          "Partial; intermediate states are visible"
+        ],
+        [
+          "Duration",
+          "Milliseconds",
+          "Seconds to days"
+        ],
+        [
+          "Failure handling",
+          "Rollback",
+          "Retry, compensate, or reconcile manually"
+        ]
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/coordinating-transactions.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Two-phase commit",
+      "id": "s3",
+      "sources": [
+        "site:hld/interview-course/patterns/coordinating-transactions.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "2PC uses a coordinator and a prepare phase to make all participants commit or abort together.",
+      "sources": [
+        "site:hld/interview-course/patterns/coordinating-transactions.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Phase one: the coordinator asks every participant to **prepare**, which locks resources and promises it can commit.\n- Phase two: if all participants vote yes, the coordinator sends **commit**; otherwise it sends abort everywhere.\n- It provides atomicity across databases but not partition tolerance, so it is unsuitable for long or cross-region work.\n- Participants hold locks between phases, so throughput falls and a slow participant stalls the whole transaction.\n- If the coordinator dies after prepare, participants stay blocked until it recovers, which is the classic 2PC blocking problem.\n- It fits short, internal, tightly coupled operations such as moving funds between two databases in one data center.\n- A common variant, **3PC**, adds a pre-commit phase to reduce blocking but still assumes bounded delays and is rarely used in practice.",
+      "sources": [
+        "site:hld/interview-course/patterns/coordinating-transactions.html"
+      ]
+    },
+    {
+      "type": "steps",
+      "items": [
+        {
+          "title": "Coordinator begins"
+        },
+        {
+          "title": "Prepare to all participants"
+        },
+        {
+          "title": "All vote yes?"
+        },
+        {
+          "title": "Commit to all"
+        },
+        {
+          "title": "Participants acknowledge"
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/coordinating-transactions.html"
+      ]
+    },
+    {
+      "type": "callout",
+      "variant": "note",
+      "md": "2PC is a protocol for strong atomicity, not a general-purpose integration pattern. Use it when the transaction is short and all participants are under your control.",
+      "sources": [
+        "site:hld/interview-course/patterns/coordinating-transactions.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "The saga pattern",
+      "id": "s4",
+      "sources": [
+        "site:hld/interview-course/patterns/coordinating-transactions.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "A saga splits the business operation into local transactions, each publishing an event or triggering the next step. If a step fails, previously completed steps are undone with compensations.",
+      "sources": [
+        "site:hld/interview-course/patterns/coordinating-transactions.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Each step is a real local transaction in one service, so no distributed locks are held.\n- A saga is **eventually consistent**: between steps, the system is in an intermediate state that other readers can see.\n- On failure, the saga runs compensating actions in reverse order for the steps that already completed.\n- Compensations are business operations, not rollbacks: a refund, a cancellation, a released hold.\n- Sagas are a good fit for long-running workflows such as orders, travel booking, and onboarding.\n- They trade atomicity for availability and progress, which is why the intermediate states must be designed explicitly.\n- Every step and compensation must be **idempotent**, because retries and duplicate messages are guaranteed.",
+      "sources": [
+        "site:hld/interview-course/patterns/coordinating-transactions.html"
+      ]
+    },
+    {
+      "type": "steps",
+      "items": [
+        {
+          "title": "Create order"
+        },
+        {
+          "title": "Reserve inventory"
+        },
+        {
+          "title": "Charge payment"
+        },
+        {
+          "title": "Arrange shipment"
+        },
+        {
+          "title": "Confirm order"
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/coordinating-transactions.html"
+      ]
+    },
+    {
+      "type": "code",
+      "lang": "text",
+      "code": "saga = [\n  (create_order,   cancel_order),\n  (reserve_stock,  release_stock),\n  (charge_card,    refund_card),\n  (book_shipment,  cancel_shipment),\n]\ncompleted = []\nfor step, compensate in saga:\n    try:\n        step()\n        completed.append(compensate)\n    except Retryable as e:\n        retry_with_backoff(step)\n    except Permanent as e:\n        for undo in reversed(completed):\n            undo()          # must itself be idempotent\n        raise SagaFailed(e)",
+      "sources": [
+        "site:hld/interview-course/patterns/coordinating-transactions.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Orchestration versus choreography",
+      "id": "s5",
+      "sources": [
+        "site:hld/interview-course/patterns/coordinating-transactions.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- **Orchestration** puts the sequence and failure logic in one coordinator, which is easy to read, test, and monitor.\n- The orchestrator becomes a central dependency and can accumulate business logic that belongs in the services.\n- **Choreography** lets each service react to events, which decouples teams and avoids a central bottleneck.\n- Choreography makes the end-to-end flow implicit; no single place shows the whole saga, which complicates debugging and changes.\n- Use orchestration for complex flows with many steps, timeouts, and compensations; use choreography for simple, loosely coupled reactions.\n- Hybrids are common: an orchestrator per bounded context, with events between contexts.\n- Whichever you choose, persist saga state so a crash does not lose track of where the workflow stopped.",
+      "sources": [
+        "site:hld/interview-course/patterns/coordinating-transactions.html"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "",
+        "Orchestration",
+        "Choreography"
+      ],
+      "rows": [
+        [
+          "Control",
+          "Central coordinator",
+          "Distributed via events"
+        ],
+        [
+          "Visibility",
+          "One place shows the flow",
+          "Emerges from event chains"
+        ],
+        [
+          "Coupling",
+          "Coordinator knows services",
+          "Services know events"
+        ],
+        [
+          "Failure logic",
+          "Explicit and testable",
+          "Spread across consumers"
+        ],
+        [
+          "Best for",
+          "Complex multi-step workflows",
+          "Simple, decoupled reactions"
+        ]
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/coordinating-transactions.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Designing compensations",
+      "id": "s6",
+      "sources": [
+        "site:hld/interview-course/patterns/coordinating-transactions.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- A compensation reverses the **business effect**, not the database row; it may be a refund, a release, or a cancellation notice.\n- Not every action is reversible: an email sent or a package shipped cannot be unsent, so design those steps to happen last.\n- Order steps so the least reversible actions come after all fallible checks have passed.\n- Compensations must be **idempotent**, because a failed compensation is retried just like a failed step.\n- Some compensations are only possible within a window; a refund after settlement may need a different process.\n- Record why a compensation ran so support can explain the outcome to the customer.\n- If a compensation cannot complete, the saga ends in a state that needs manual reconciliation rather than silent inconsistency.",
+      "sources": [
+        "site:hld/interview-course/patterns/coordinating-transactions.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Isolation anomalies in sagas",
+      "id": "s7",
+      "sources": [
+        "site:hld/interview-course/patterns/coordinating-transactions.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "Without global isolation, other transactions can observe or act on intermediate saga state. These anomalies have names worth using in an interview.",
+      "sources": [
+        "site:hld/interview-course/patterns/coordinating-transactions.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- **Dirty read:** another transaction reads data written by a saga step that may still be compensated.\n- **Lost update:** two sagas update the same record and one overwrites the other's change.\n- **Fuzzy read:** a transaction reads a value, the saga changes it, and a later read in the same transaction sees a different value.\n- **Semantic lock:** mark the record as pending or reserved so other operations wait or reject until the saga resolves.\n- **Version checks** and compare-and-set prevent lost updates without holding long locks.\n- Prefer designs where the intermediate state is not visible to other users, such as a separate pending table or a status field.\n- The goal is not full serializability; it is making the anomalies that matter impossible for the business rules you have.",
+      "sources": [
+        "site:hld/interview-course/patterns/coordinating-transactions.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "The transactional outbox",
+      "id": "s8",
+      "sources": [
+        "site:hld/interview-course/patterns/coordinating-transactions.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Writing the database change and publishing the event are two systems, so one can succeed while the other fails.\n- The **outbox** writes the event into a table in the same local transaction as the state change.\n- A relay process, or change data capture on the outbox table, publishes events and marks them sent.\n- If publishing fails, the event remains in the outbox and is retried; if the transaction fails, the event never exists.\n- Consumers may still see duplicates, so they must be idempotent — the outbox guarantees at-least-once, not once.\n- Change data capture avoids polling but adds a pipeline component with its own lag and failure modes.\n- Keep the outbox small and purge sent rows; an unbounded outbox becomes a performance problem.",
+      "sources": [
+        "site:hld/interview-course/patterns/coordinating-transactions.html"
+      ]
+    },
+    {
+      "type": "steps",
+      "items": [
+        {
+          "title": "Begin local transaction"
+        },
+        {
+          "title": "Update business table"
+        },
+        {
+          "title": "Insert event into outbox"
+        },
+        {
+          "title": "Commit"
+        },
+        {
+          "title": "Relay publishes event"
+        },
+        {
+          "title": "Mark sent"
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/coordinating-transactions.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Idempotent consumers and message guarantees",
+      "id": "s9",
+      "sources": [
+        "site:hld/interview-course/patterns/coordinating-transactions.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Sagas rely on retries, so every handler must tolerate the same message arriving twice.\n- Give each command or event a stable ID and record processed IDs in the same transaction as the effect.\n- Acknowledge a message only after the local transaction commits; otherwise a crash loses work.\n- Consumers should be able to resume from a checkpoint without re-applying side effects twice.\n- Ordering matters for some steps; partition by the entity key so one consumer sees that entity's events in order.\n- If a step is not naturally idempotent, wrap it in a dedupe key or a conditional state transition.\n- Duplicate protection is a prerequisite for compensation logic; otherwise a retry can refund twice.",
+      "sources": [
+        "site:hld/interview-course/patterns/coordinating-transactions.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Reservations and try-confirm-cancel",
+      "id": "s10",
+      "sources": [
+        "site:hld/interview-course/patterns/coordinating-transactions.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- **Try** reserves the resource — hold inventory, authorize a payment — without committing it.\n- The saga then does its other work while the reservation is held.\n- **Confirm** turns the reservation into a permanent change once all steps are likely to succeed.\n- **Cancel** releases the reservation if any step fails.\n- Reservations reduce the chance of a late failure but require a timeout so abandoned holds do not block inventory forever.\n- This is effectively 2PC at the business level, with explicit reservation states instead of database locks.\n- It fits high-contention resources such as seats, rooms, and limited stock, where a late failure is expensive.",
+      "sources": [
+        "site:hld/interview-course/patterns/coordinating-transactions.html"
+      ]
+    },
+    {
+      "type": "steps",
+      "items": [
+        {
+          "title": "Try: hold stock"
+        },
+        {
+          "title": "Try: authorize payment"
+        },
+        {
+          "title": "Confirm both"
+        },
+        {
+          "title": "On failure: cancel holds"
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/coordinating-transactions.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Stuck sagas and recovery",
+      "id": "s11",
+      "sources": [
+        "site:hld/interview-course/patterns/coordinating-transactions.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Every step needs a timeout; a saga waiting forever on a silent service is an outage with no error.\n- Retry transient failures with backoff, and cap attempts so one bad step cannot loop indefinitely.\n- Persist the saga state and current step, so recovery can resume rather than restart from the beginning.\n- Route unrecoverable sagas to a dead-letter queue or a manual review queue with enough context to act.\n- Compensations can fail too; retry them and escalate if the system cannot reach a consistent state.\n- Reconciliation jobs compare service state and repair mismatches, especially for money and inventory.\n- Alert on sagas that exceed a normal duration, not just on errors, because stuck is the common failure.",
+      "sources": [
+        "site:hld/interview-course/patterns/coordinating-transactions.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Choosing an approach",
+      "id": "s12",
+      "sources": [
+        "site:hld/interview-course/patterns/coordinating-transactions.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Use a **single local transaction** if the data can live in one service; that is always simpler.\n- Use **2PC** only for short, internal operations with a small number of participants and a strong atomicity requirement.\n- Use a **saga** for long-running, multi-service workflows, especially when an external provider is involved.\n- Use **TCC or reservations** when a resource is scarce and a late failure would be costly.\n- Use an **outbox** whenever a state change must reliably produce an event.\n- Whatever you choose, define the intermediate states and who may observe them.\n- State the consistency guarantee you are giving: atomic, eventually consistent, or consistent within a bounded window.",
+      "sources": [
+        "site:hld/interview-course/patterns/coordinating-transactions.html"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Approach",
+        "Guarantee",
+        "Latency",
+        "Best fit"
+      ],
+      "rows": [
+        [
+          "Local transaction",
+          "Atomic",
+          "Low",
+          "Data in one service"
+        ],
+        [
+          "2PC",
+          "Atomic across participants",
+          "High, locks held",
+          "Short internal writes"
+        ],
+        [
+          "Saga",
+          "Eventually consistent",
+          "Seconds to days",
+          "Long business workflows"
+        ],
+        [
+          "TCC / reservation",
+          "Reserved then confirmed",
+          "Medium",
+          "Scarce resources"
+        ],
+        [
+          "Outbox + events",
+          "At-least-once delivery",
+          "Low",
+          "Reliable event publication"
+        ]
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/coordinating-transactions.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "What to monitor",
+      "id": "s13",
+      "sources": [
+        "site:hld/interview-course/patterns/coordinating-transactions.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Track saga completion rate, duration percentiles, and the number stuck beyond a threshold.\n- Alert on compensation rate; a spike means a downstream step is failing consistently.\n- Monitor outbox lag, publish failures, and dead-letter depth.\n- Track duplicate and idempotency rejections, which reveal retry storms or replay issues.\n- Log the correlation ID for the whole business operation so one trace shows every step.\n- Dashboard the difference between orders created, charged, and fulfilled; the gap is your inconsistency surface.\n- Review manual reconciliations regularly; recurring ones point to a design fix, not an operational one.",
+      "sources": [
+        "site:hld/interview-course/patterns/coordinating-transactions.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Interview walkthrough",
+      "id": "s14",
+      "sources": [
+        "site:hld/interview-course/patterns/coordinating-transactions.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Name the business operation and the services it touches, then ask whether the data could be co-located.\n- If not, list each step, its local transaction, and its compensation or reservation.\n- Choose 2PC or a saga and justify it with duration, participant count, and failure tolerance.\n- Explain the intermediate states and how other readers are prevented from acting on them.\n- Explain how events are published reliably, usually with an outbox, and how consumers stay idempotent.\n- Describe failure handling: timeouts, retries, dead-letter queues, and manual reconciliation.\n- Finish with the consistency guarantee and the metrics that would show a stuck or failing saga.",
+      "sources": [
+        "site:hld/interview-course/patterns/coordinating-transactions.html"
+      ]
+    },
+    {
+      "type": "steps",
+      "items": [
+        {
+          "title": "Identify steps"
+        },
+        {
+          "title": "Pick 2PC or saga"
+        },
+        {
+          "title": "Define compensations"
+        },
+        {
+          "title": "Protect intermediate state"
+        },
+        {
+          "title": "Publish reliably"
+        },
+        {
+          "title": "Handle stuck sagas"
+        },
+        {
+          "title": "Monitor"
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/coordinating-transactions.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Trade-offs to say out loud",
+      "id": "tradeoffs",
+      "sources": [
+        "site:hld/interview-course/patterns/coordinating-transactions.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- **Two-phase commit** gives atomicity but holds locks across the network and blocks if the coordinator fails.\n- **Sagas** keep services available and independent but expose intermediate states and require compensations.\n- **Orchestration** makes complex flows visible and testable but centralizes control and becomes a dependency.\n- **Choreography** decouples teams but makes the end-to-end flow implicit and hard to debug.\n- **Reservations (TCC)** reduce late failures but hold scarce resources and need expiry handling.\n- **Semantic locks** prevent dirty reads but reduce concurrency and add states every reader must understand.\n- **Compensations** restore consistency but are extra code paths that must be idempotent and tested.\n- **Transactional outbox** guarantees event publication but adds a table, a relay, and cleanup work.\n- **Change data capture** avoids application polling but introduces pipeline lag and a new failure domain.\n- **Manual reconciliation** handles the irreducible cases but costs support time and hides design problems if overused.",
+      "sources": [
+        "site:hld/interview-course/patterns/coordinating-transactions.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Interview questions",
+      "id": "questions",
+      "sources": [
+        "site:hld/interview-course/patterns/coordinating-transactions.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "1. Why can't you just use a database transaction across services?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "Atomicity and isolation are enforced by one database's transaction manager. Separate services have separate databases and failure domains, and holding locks across network calls would destroy throughput. External providers cannot participate at all.",
+          "sources": [
+            "site:hld/interview-course/patterns/coordinating-transactions.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/coordinating-transactions.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "2. What is a distributed transaction?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "A unit of work that must commit or abort atomically across multiple services or data stores. It requires either a coordination protocol such as 2PC or a compensating workflow such as a saga.",
+          "sources": [
+            "site:hld/interview-course/patterns/coordinating-transactions.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/coordinating-transactions.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "3. How does two-phase commit work?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "A coordinator asks all participants to prepare, which locks resources and records a yes or no vote. If everyone votes yes it sends commit; otherwise abort. Participants hold locks between phases, so it is slow and can block if the coordinator fails.",
+          "sources": [
+            "site:hld/interview-course/patterns/coordinating-transactions.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/coordinating-transactions.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "4. When would you use 2PC?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "For short, internal operations with a few participants and a hard atomicity requirement, such as moving funds between two databases in the same data center. Avoid it for long workflows, external systems, or cross-region writes.",
+          "sources": [
+            "site:hld/interview-course/patterns/coordinating-transactions.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/coordinating-transactions.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "5. What is a saga?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "A sequence of local transactions where each step has a compensating action. If a step fails, the completed steps are undone in reverse order. The system is eventually consistent and intermediate states are visible.",
+          "sources": [
+            "site:hld/interview-course/patterns/coordinating-transactions.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/coordinating-transactions.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "6. Orchestration or choreography?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "Orchestration centralizes the sequence and failure logic, which is easier to reason about and monitor. Choreography reacts through events, which decouples teams but hides the overall flow. Complex sagas usually favor orchestration.",
+          "sources": [
+            "site:hld/interview-course/patterns/coordinating-transactions.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/coordinating-transactions.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "7. What makes a good compensating transaction?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "It reverses the business effect, is idempotent, and can itself be retried. Some effects cannot be undone, so irreversible steps belong at the end of the saga, after all fallible checks.",
+          "sources": [
+            "site:hld/interview-course/patterns/coordinating-transactions.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/coordinating-transactions.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "8. What are saga isolation anomalies?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "Dirty reads of uncommitted saga state, lost updates, and fuzzy reads where a value changes mid-transaction. Semantic locks, pending states, and version checks are the usual countermeasures.",
+          "sources": [
+            "site:hld/interview-course/patterns/coordinating-transactions.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/coordinating-transactions.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "9. What is a semantic lock?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "A flag or pending status that marks a record as part of an in-flight saga so other operations wait, reject, or handle it specially. It prevents others from acting on data that may still be compensated.",
+          "sources": [
+            "site:hld/interview-course/patterns/coordinating-transactions.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/coordinating-transactions.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "10. Why do you need an outbox?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "Because the database commit and the event publish are separate operations, and one can fail without the other. Writing the event in the same transaction as the state change makes publication reliable, at the cost of a relay and at-least-once delivery.",
+          "sources": [
+            "site:hld/interview-course/patterns/coordinating-transactions.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/coordinating-transactions.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "11. How do you handle a saga step that keeps failing?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "Retry transient errors with backoff and a cap, then compensate the completed steps. If a compensation also fails, park the saga in a dead-letter or manual review queue with full context and alert on it.",
+          "sources": [
+            "site:hld/interview-course/patterns/coordinating-transactions.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/coordinating-transactions.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "12. What is try-confirm-cancel?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "A reservation protocol: try holds the resource, confirm commits it, cancel releases it. It behaves like business-level 2PC and suits scarce resources where a late failure is expensive, but holds need timeouts.",
+          "sources": [
+            "site:hld/interview-course/patterns/coordinating-transactions.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/coordinating-transactions.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "13. How do you avoid double refunds during compensation?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "Give each compensation a stable idempotency key and record it with the effect, or move the entity through a one-way state transition that can only happen once. Retries then replay rather than repeat.",
+          "sources": [
+            "site:hld/interview-course/patterns/coordinating-transactions.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/coordinating-transactions.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "14. What would you monitor?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "Saga completion and duration, stuck sagas, compensation rate, outbox lag, dead-letter depth, and the gap between orders created, charged, and fulfilled. A rising gap is the earliest sign of inconsistency.",
+          "sources": [
+            "site:hld/interview-course/patterns/coordinating-transactions.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/coordinating-transactions.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Traps",
+      "id": "traps",
+      "sources": [
+        "site:hld/interview-course/patterns/coordinating-transactions.html"
+      ]
+    },
+    {
+      "type": "callout",
+      "variant": "mistake",
+      "title": "Traps",
+      "md": "- Proposing 2PC for a workflow that involves an external payment provider or spans regions.\n- Describing a saga as a rollback, when compensations are separate business operations.\n- Forgetting that saga steps are visible to other readers and can be read or modified mid-flight.\n- Assuming compensations always succeed, with no dead-letter or manual path.\n- Publishing events after the database commit without an outbox, then losing events on a crash.\n- Making a saga step non-idempotent so retries duplicate charges or reservations.\n- Leaving the irreversible step (ship, send, settle) early in the sequence.\n- Ignoring stuck sagas because there are no errors, only workflows that never finish.",
+      "sources": [
+        "site:hld/interview-course/patterns/coordinating-transactions.html"
+      ]
+    }
+  ],
+  "questions": [],
+  "revise": {
+    "mustKnow": [
+      "One business operation across services (create order, charge, reserve inventory) cannot be a single ACID transaction; choose two-phase commit for short tightly coupled writes or a saga for long-running work with compensations.",
+      "Local ACID stops at the service boundary: separate databases and failure domains, no prepare phase from external providers like payments, and locks held across network calls destroy throughput.",
+      "2PC: the coordinator asks all participants to prepare (lock and vote), then commits only if all vote yes; participants hold locks between phases and block if the coordinator dies after prepare.",
+      "Use 2PC only for short, internal, few-participant operations with a hard atomicity need; avoid it for external providers, long workflows or cross-region writes.",
+      "A saga is a sequence of local transactions, each with a compensating action run in reverse order on failure; it is eventually consistent and intermediate states are visible.",
+      "Compensations reverse the business effect (refund, release hold, cancel), not a database row, and must be idempotent; put irreversible steps (ship, send email) last, after all fallible checks.",
+      "Orchestration puts sequence and failure logic in one coordinator (easy to test and trace but a central dependency); choreography reacts to events (decoupled but the flow is implicit); persist saga state either way.",
+      "Saga isolation anomalies are dirty reads, lost updates and fuzzy reads; counter them with semantic locks (pending status), version checks and compare-and-set, aiming to block only the anomalies your business rules forbid.",
+      "The transactional outbox writes the event in the same local transaction as the state change and a relay or CDC publishes it, giving at-least-once delivery, so consumers must be idempotent.",
+      "Make handlers idempotent with stable command or event IDs recorded in the same transaction as the effect, ack only after commit, and partition by entity key where order matters.",
+      "Try-confirm-cancel reserves scarce resources (seats, stock, authorization), confirms when all steps are likely to succeed, cancels on failure, and needs hold timeouts.",
+      "Handle stuck sagas with step timeouts, capped retries with backoff, persisted progress, dead-letter or manual queues, reconciliation jobs, and alerts on saga duration, not just errors."
+    ],
+    "traps": [
+      "Proposing 2PC for a workflow with an external payment provider or across regions.",
+      "Describing a saga as a rollback when compensations are separate business operations.",
+      "Assuming compensations always succeed, with no dead-letter or manual path.",
+      "Publishing events after commit without an outbox, losing them on a crash.",
+      "Non-idempotent steps that duplicate charges, or irreversible steps early in the sequence.",
+      "Ignoring stuck sagas because there are no errors, only workflows that never finish."
+    ],
+    "compare": [
+      {
+        "title": "Choosing an approach",
+        "headers": [
+          "Approach",
+          "Guarantee",
+          "Best fit"
+        ],
+        "rows": [
+          [
+            "Local transaction",
+            "Atomic",
+            "Data in one service"
+          ],
+          [
+            "2PC",
+            "Atomic, locks held",
+            "Short internal writes"
+          ],
+          [
+            "Saga",
+            "Eventually consistent",
+            "Long business workflows"
+          ],
+          [
+            "TCC / reservation",
+            "Reserved then confirmed",
+            "Scarce resources"
+          ],
+          [
+            "Outbox + events",
+            "At-least-once publish",
+            "Reliable event emission"
+          ]
+        ]
+      },
+      {
+        "title": "Orchestration vs choreography",
+        "headers": [
+          "",
+          "Orchestration",
+          "Choreography"
+        ],
+        "rows": [
+          [
+            "Control",
+            "Central coordinator",
+            "Via events"
+          ],
+          [
+            "Visibility",
+            "One place",
+            "Emerges from chains"
+          ],
+          [
+            "Failure logic",
+            "Explicit, testable",
+            "Spread across consumers"
+          ]
+        ]
+      }
+    ],
+    "topQuestions": [
+      {
+        "q": "Why not one DB transaction across services?",
+        "a": "Atomicity and isolation belong to one database; separate services and external providers cannot share it, and cross-network locks kill throughput."
+      },
+      {
+        "q": "How does 2PC work and when use it?",
+        "a": "Prepare (lock and vote), then commit if all yes; for short internal operations only, since it blocks if the coordinator fails."
+      },
+      {
+        "q": "What is a saga and what makes a good compensation?",
+        "a": "Local transactions with compensations in reverse order; compensations reverse the business effect and are idempotent."
+      },
+      {
+        "q": "Orchestration or choreography?",
+        "a": "Orchestration for complex flows (visible, testable); choreography for simple decoupled reactions."
+      },
+      {
+        "q": "Why an outbox?",
+        "a": "DB commit and event publish are separate; writing the event in the same transaction makes publication reliable, at-least-once."
+      },
+      {
+        "q": "How do you avoid double refunds?",
+        "a": "Idempotency key per compensation, or a one-way state transition that can happen only once."
+      }
+    ],
+    "memoryCue": "Saga order: create order, reserve stock, charge card, book shipment; on failure run compensations in reverse (cancel, release, refund).",
+    "sheet": [
+      "Single DB if you can; 2PC for short internal writes; saga for long multi-service work.",
+      "Compensate the business effect, idempotently; irreversible steps go last.",
+      "Outbox in the same local transaction; consumers are idempotent.",
+      "Semantic locks and version checks handle saga isolation anomalies.",
+      "Timeouts, dead-letter queue, reconciliation, and alerts on stuck sagas."
+    ]
+  },
+  "subgroup": "Keeping Data Correct"
+}

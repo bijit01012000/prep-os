@@ -1,0 +1,522 @@
+{
+  "id": "hld.book.28-design-file-storage-and-sync-dropbox-google",
+  "subject": "hld",
+  "slug": "book-28-design-file-storage-and-sync-dropbox-google",
+  "title": "Design File Storage and Sync (Dropbox / Google Drive)",
+  "summary": "Frequency: high.",
+  "group": "HLD Questions",
+  "order": 2014,
+  "difficulty": "advanced",
+  "estMinutes": {
+    "learn": 9,
+    "revise": 2
+  },
+  "origin": "source",
+  "tags": [
+    "hld",
+    "book",
+    "part-3"
+  ],
+  "sources": [
+    {
+      "id": "pdf:HLD-Book#p142-146",
+      "title": "HLD Interview Book — Design 8 Design File Storage and Sync (Dropbox / Google Drive) (pp.142–146)"
+    }
+  ],
+  "related": [],
+  "learn": [
+    {
+      "type": "callout",
+      "variant": "note",
+      "title": "Design 8",
+      "md": "Frequency: high. What it really tests: chunking and content-addressed storage, separating metadata from blocks, efficient sync across devices, consistency of the file tree, and conflict handling.",
+      "sources": [
+        "pdf:HLD-Book#p142"
+      ]
+    },
+    {
+      "type": "callout",
+      "variant": "note",
+      "title": "45-minute plan",
+      "md": "**Deep dives:** (1) chunking + content hashes (dedupe, delta upload), (2) metadata model and the commit protocol (consistency of versions), (3) sync notifications and conflict resolution. Sharing/permissions briefly.",
+      "sources": [
+        "pdf:HLD-Book#p142"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "1. Requirements",
+      "id": "1-requirements",
+      "sources": [
+        "pdf:HLD-Book#p142"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "You ask",
+        "Assume"
+      ],
+      "rows": [
+        [
+          "File sizes?",
+          "Up to 50 GB"
+        ],
+        [
+          "Devices per user?",
+          "Several; desktop clients watch folders"
+        ],
+        [
+          "Offline edits?",
+          "Yes — conflicts possible"
+        ],
+        [
+          "Sharing?",
+          "Share files/folders with users (view/edit)"
+        ],
+        [
+          "Versioning?",
+          "Keep 30 days of versions"
+        ],
+        [
+          "Scale?",
+          "100M DAU, 500M users, average 10 GB each"
+        ]
+      ],
+      "sources": [
+        "pdf:HLD-Book#p142"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**Functional:** (1) upload/download files, (2) automatic sync across devices, (3) share with permissions, (4) version history. **Non-functional:** never lose data (high durability), metadata strongly consistent (file tree must not corrupt), sync efficient in bandwidth, changes propagate within seconds, large files resumable.",
+      "sources": [
+        "pdf:HLD-Book#p142"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "2. Capacity estimates",
+      "id": "2-capacity-estimates",
+      "sources": [
+        "pdf:HLD-Book#p142"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Quantity",
+        "Calculation",
+        "Result"
+      ],
+      "rows": [
+        [
+          "Total storage",
+          "500M × 10 GB",
+          "**5 EB** logical; dedupe saves ~30–50%"
+        ],
+        [
+          "Daily new data",
+          "100M DAU × 100 MB changed",
+          "**10 PB/day** uploads (before dedupe/delta)"
+        ],
+        [
+          "Metadata ops",
+          "100M × 200 file events/day",
+          "**~230K /s**"
+        ],
+        [
+          "Block size",
+          "4 MB",
+          "a 1 GB file = 256 blocks"
+        ]
+      ],
+      "sources": [
+        "pdf:HLD-Book#p142"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "3. API design",
+      "id": "3-api-design",
+      "sources": [
+        "pdf:HLD-Book#p142"
+      ]
+    },
+    {
+      "type": "code",
+      "lang": "text",
+      "caption": "API",
+      "code": "POST /v1/files/commit-intent  { \"path\": \"/docs/plan.docx\", \"size\": 9800000,\n                               \"blocks\": [\"sha256:ab…\", \"sha256:cd…\"], \"baseVersion\": 41 }\n→ 200 { \"missingBlocks\": [\"sha256:cd…\"], \"uploadUrls\": { \"sha256:cd…\": \"<pre-signed>\" } }\nPUT <pre-signed URL>          (block bytes → block store)\nPOST /v1/files/commit         { \"path\": \"...\", \"blocks\": [...], \"baseVersion\": 41 }\n→ 200 { \"fileId\": \"f7\", \"version\": 42 }      | 409 Conflict { \"currentVersion\": 42 }\n\nGET  /v1/files/{id}?version=42 → { \"blocks\": [ {\"hash\",\"url\"} … ] }\nGET  /v1/changes?cursor=…      → { \"entries\": [ {path, fileId, version, op} ], \"cursor\", \"hasMore\" }\nGET  /v1/changes/longpoll?cursor=… → { \"changes\": true } (held up to 60 s)\nPOST /v1/shares { \"fileId\": \"f7\", \"grantee\": \"u9\", \"role\": \"editor\" }",
+      "sources": [
+        "pdf:HLD-Book#p142"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "4. Data model",
+      "id": "4-data-model",
+      "sources": [
+        "pdf:HLD-Book#p143"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Table (metadata, SQL sharded by namespace/user)",
+        "Columns"
+      ],
+      "rows": [
+        [
+          "`files`",
+          "`file_id, namespace_id, parent_id, name, is_folder, latest_version, deleted` (unique `(parent_id, name)` )"
+        ],
+        [
+          "`file_versions`",
+          "`file_id, version, size, block_list (ordered hashes), created_by, created_at`"
+        ],
+        [
+          "`journal` **(per namespace)**",
+          "`namespace_id, seq (monotonic), file_id, version, op` → drives sync cursors"
+        ],
+        [
+          "`shares`",
+          "`file_id/namespace_id, grantee_id, role`"
+        ],
+        [
+          "`blocks` **(block index)**",
+          "`hash → storage location, ref_count`"
+        ]
+      ],
+      "sources": [
+        "pdf:HLD-Book#p143"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**Blocks** live in object storage keyed by `sha256` , immutable — content-addressed. Metadata is relational because path uniqueness, moves/renames and versions need transactions.",
+      "sources": [
+        "pdf:HLD-Book#p143"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "5. Architecture",
+      "id": "5-architecture",
+      "sources": [
+        "pdf:HLD-Book#p144"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**Diagram** (labels as drawn): Desktop client · (watcher, · chunker, local · DB) · API gateway · Block store (S3, · content-addressed) · upload missing · blocks · Other devices · GET · /changes?cursor · download missing · blocks · Metadata service · commit-intent / · commit · Metadata DB · (SQL, sharded by · namespace) · Block service · (presign, dedupe · check) · which hashes · missing? · Kafka: journal · events · journal appended · Notification · service · (long-poll / · WebSocket) · \"changes · available\"\n\n*Clients chunk and hash; metadata service commits versions transactionally; blocks go straight to object storage; a notification service wakes other devices.*",
+      "sources": [
+        "pdf:HLD-Book#p144"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "6. Flows",
+      "id": "6-flows",
+      "sources": [
+        "pdf:HLD-Book#p145"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**Diagram** (labels as drawn): Client · Metadata · Block service · Block store · Metadata DB · Notification · 1. detect change, chunk (4 MB), hash blocks · 2. commit-intent(blocks, baseVersion 41) · 3. which hashes exist? · 4. missing = [cd…] + upload URLs · 5. PUT block cd… · 6. commit(blocks, baseVersion 41) · 7. txn: new version 42 if latest == 41; append journal · 8. version 42 · 9. namespace changed\n\n*Editing a large file: only changed blocks are uploaded, then a version is committed atomically.*",
+      "sources": [
+        "pdf:HLD-Book#p145"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "7. Deep dives",
+      "id": "7-deep-dives",
+      "sources": [
+        "pdf:HLD-Book#p145"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 3,
+      "text": "7.1 Chunking and content addressing",
+      "id": "7-1-chunking-and-content-addressing",
+      "sources": [
+        "pdf:HLD-Book#p145"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Fixed 4 MB blocks are simple; **content-defined chunking** (rolling hash boundaries) keeps boundaries stable when bytes are inserted, so a small insert doesn’t change every following block.\n- Block id = SHA-256 of content → **dedupe** across versions and users (same block stored once), **integrity** check on download, safe retries (idempotent PUT by hash).\n- Delta sync: only blocks with new hashes are uploaded/downloaded. Compression per block.\n- Garbage collection: ref counts (or mark-and-sweep over versions within retention) delete unreferenced blocks.",
+      "sources": [
+        "pdf:HLD-Book#p145"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 3,
+      "text": "7.2 Commit protocol and consistency",
+      "id": "7-2-commit-protocol-and-consistency",
+      "sources": [
+        "pdf:HLD-Book#p145"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Blocks first, metadata last: a version is only visible after its blocks exist → readers never see a version with missing data.\n- Commit is a transaction with **optimistic concurrency**: `UPDATE files SET latest_version = 42 WHERE file_id = ? AND latest_version = 41` plus insert into `file_versions` and `journal` . Fails with 409 if someone committed first.\n- Namespace-level **journal with monotonic sequence numbers** gives each device a cursor (“give me everything after seq 18,203”) → no missed or reordered changes.",
+      "sources": [
+        "pdf:HLD-Book#p145"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 3,
+      "text": "7.3 Sync and conflicts",
+      "id": "7-3-sync-and-conflicts",
+      "sources": [
+        "pdf:HLD-Book#p145"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Devices hold a long-poll (or WebSocket) to the notification service per namespace; on “changed”, they pull `/ changes?cursor` , then fetch needed blocks.\n- **Conflict:** device B commits with `baseVersion 41` after A created 42 → 409 → client saves its version as **“plan (B’s conflicted copy).docx”** and keeps both; user resolves. Never silently overwrite.\n- Moves/renames are metadata-only operations (cheap); folder moves update one `parent_id` .",
+      "sources": [
+        "pdf:HLD-Book#p145"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 3,
+      "text": "7.4 Sharing and permissions",
+      "id": "7-4-sharing-and-permissions",
+      "sources": [
+        "pdf:HLD-Book#p145"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "Shared folders are separate **namespaces** mounted into each member’s tree; permission checks on every metadata operation and when issuing pre-signed URLs; links with tokens for public sharing.",
+      "sources": [
+        "pdf:HLD-Book#p145"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "8. Scaling and failures",
+      "id": "8-scaling-and-failures",
+      "sources": [
+        "pdf:HLD-Book#p146"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Concern",
+        "Handling"
+      ],
+      "rows": [
+        [
+          "Metadata hot spots (huge shared folder)",
+          "Shard by namespace; cache listings; rate-limit chatty clients"
+        ],
+        [
+          "Block store durability",
+          "S3-class durability (erasure coding, multi-AZ); cross-region replication for DR"
+        ],
+        [
+          "Upload interrupted",
+          "Blocks uploaded independently; resume by re-asking which are missing"
+        ],
+        [
+          "Notification fan-out",
+          "Notify per namespace, not per file; clients coalesce changes"
+        ],
+        [
+          "Monitoring",
+          "Commit latency, sync lag (journal seq vs device cursor), upload failure rate, storage growth, dedupe ratio"
+        ]
+      ],
+      "sources": [
+        "pdf:HLD-Book#p146"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "9. Wrap-up — say this",
+      "id": "9-wrap-up-say-this",
+      "sources": [
+        "pdf:HLD-Book#p146"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "*“Clients split files into blocks identified by SHA-256 and upload only blocks the server doesn’t have, straight to object storage. The metadata service commits a new version as an ordered block list in a transaction with optimistic concurrency, appending to a per-namespace journal. Other devices are woken by a long-poll, pull changes since their cursor and download only missing blocks. Concurrent offline edits produce a conflicted copy rather than lost data.”*",
+      "sources": [
+        "pdf:HLD-Book#p146"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Interviewer follow-ups",
+      "id": "interviewer-follow-ups",
+      "sources": [
+        "pdf:HLD-Book#p146"
+      ]
+    },
+    {
+      "type": "callout",
+      "variant": "interview",
+      "title": "Why store metadata in SQL but blocks in object storage?",
+      "md": "**You:** They have opposite needs. Metadata is small but requires transactions and constraints — unique names in a folder, atomic version commits, moves — and must be strongly consistent, which a relational database sharded by namespace handles well. Blocks are huge, immutable and addressed only by hash, so object storage gives cheap, extremely durable, effectively unlimited capacity, and clients can transfer them directly with pre-signed URLs.",
+      "sources": [
+        "pdf:HLD-Book#p146"
+      ]
+    },
+    {
+      "type": "callout",
+      "variant": "interview",
+      "title": "Two users edit the same shared document offline. What happens?",
+      "md": "**You:** Both edited based on version 41. The first to sync commits version 42. The second’s commit says its base is 41, the optimistic check fails, and the client keeps the user’s work as a conflicted copy next to the original and tells them. For formats that support it, an app-level merge could be attempted, but the storage layer’s rule is never to drop data silently.",
+      "sources": [
+        "pdf:HLD-Book#p146"
+      ]
+    },
+    {
+      "type": "callout",
+      "variant": "interview",
+      "title": "How does deduplication across users affect security?",
+      "md": "**You:** Cross-user dedupe can leak information — an attacker can test whether a specific file exists by uploading it and seeing if the upload is skipped. Mitigations are deduping only within a user or team, always performing the upload but deduping on the server side invisibly, or using convergent encryption carefully. Many products limit dedupe to within an account for this reason.",
+      "sources": [
+        "pdf:HLD-Book#p146"
+      ]
+    },
+    {
+      "type": "callout",
+      "variant": "tip",
+      "title": "How to recall this design",
+      "md": "**“Chunk → hash → ask what’s missing → upload blocks to S3 → commit version (optimistic) → journal → notify → others pull by cursor → conflicted copy if clash.”**",
+      "sources": [
+        "pdf:HLD-Book#p146"
+      ]
+    }
+  ],
+  "questions": [],
+  "revise": {
+    "mustKnow": [
+      "Requirements: upload/download up to 50 GB resumable, auto-sync across devices, sharing with view/edit, 30 days of versions; 100M DAU, 500M users x ~10 GB; never lose data, metadata strongly consistent, changes in seconds.",
+      "Numbers: 500M x 10 GB = 5 EB logical (dedupe saves 30-50%); ~10 PB/day uploads before dedupe/delta; ~230K metadata ops/s; 4 MB blocks so a 1 GB file is 256 blocks.",
+      "Split metadata from blocks: metadata in sharded SQL (path uniqueness, moves, versions need transactions); blocks immutable in object storage, content-addressed by SHA-256, transferred via pre-signed URLs.",
+      "Clients chunk (fixed 4 MB, or content-defined chunking with rolling hash so an insert does not shift all later blocks) and hash; only blocks with new hashes are uploaded or downloaded (delta sync).",
+      "Content addressing gives dedupe across versions and users, integrity checks on download, and idempotent PUT-by-hash retries; GC via ref counts or mark-and-sweep within retention.",
+      "Upload flow: commit-intent(path, block hashes, baseVersion) -> server returns missingBlocks + upload URLs -> client PUTs blocks -> commit; interrupted uploads resume by re-asking which blocks are missing.",
+      "Blocks first, metadata last: a version becomes visible only after its blocks exist, so readers never see a version with missing data.",
+      "Commit is a transaction with optimistic concurrency: UPDATE latest_version = 42 WHERE latest_version = 41, insert file_versions and journal; failure returns 409.",
+      "A per-namespace journal with monotonic seq numbers gives each device a cursor ('everything after seq 18,203'), so no change is missed or reordered.",
+      "Sync: devices long-poll (up to 60 s) or WebSocket a notification service per namespace, then pull /changes?cursor and fetch missing blocks; notify per namespace, not per file.",
+      "Conflict: B commits with baseVersion 41 after A made 42 -> 409 -> B saves 'plan (B's conflicted copy).docx' and keeps both; never silently overwrite. Moves/renames are metadata-only.",
+      "Sharing: shared folders are separate namespaces mounted in each member's tree; check permissions on every metadata op and pre-signed URL; cross-user dedupe can leak file existence, so limit dedupe to an account/team."
+    ],
+    "traps": [
+      "Committing metadata before blocks exist.",
+      "Silently overwriting on concurrent edits instead of a conflicted copy.",
+      "Cross-user dedupe leaking whether a file exists.",
+      "Fixed-size chunking where one inserted byte changes every later block.",
+      "Storing blocks in SQL or metadata in object storage."
+    ],
+    "compare": [
+      {
+        "title": "Metadata vs blocks",
+        "headers": [
+          "",
+          "Metadata",
+          "Blocks"
+        ],
+        "rows": [
+          [
+            "Store",
+            "Sharded SQL by namespace",
+            "Object storage by SHA-256"
+          ],
+          [
+            "Need",
+            "Transactions, strong consistency",
+            "Durability, capacity"
+          ],
+          [
+            "Mutability",
+            "Updated via versions",
+            "Immutable"
+          ],
+          [
+            "Transfer",
+            "API",
+            "Pre-signed URLs direct"
+          ]
+        ]
+      }
+    ],
+    "complexity": [
+      {
+        "op": "Total storage",
+        "value": "5 EB logical",
+        "note": "500M x 10 GB; dedupe saves 30-50%"
+      },
+      {
+        "op": "Uploads",
+        "value": "~10 PB/day",
+        "note": "before dedupe/delta"
+      },
+      {
+        "op": "Metadata ops",
+        "value": "~230K/s",
+        "note": "100M DAU x 200 events"
+      },
+      {
+        "op": "Block size",
+        "value": "4 MB",
+        "note": "1 GB = 256 blocks"
+      }
+    ],
+    "topQuestions": [
+      {
+        "q": "Why SQL for metadata but object storage for blocks?",
+        "a": "Metadata needs transactions and unique names; blocks are huge, immutable and hash-addressed, cheap and durable in object storage."
+      },
+      {
+        "q": "Two users edit the same doc offline?",
+        "a": "First commits v42; second's base-41 commit fails the optimistic check and becomes a conflicted copy."
+      },
+      {
+        "q": "How does cross-user dedupe affect security?",
+        "a": "Leaks file existence via skipped uploads; dedupe within account/team or server-side invisibly."
+      },
+      {
+        "q": "How do devices learn of changes?",
+        "a": "Long-poll per namespace, then pull journal entries after their cursor."
+      },
+      {
+        "q": "Why content-defined chunking?",
+        "a": "Boundaries stay stable after insertions, so only nearby blocks change."
+      }
+    ],
+    "memoryCue": "Chunk -> hash -> ask what's missing -> upload blocks to S3 -> commit version (optimistic) -> journal -> notify -> others pull by cursor -> conflicted copy if clash.",
+    "sheet": [
+      "4 MB blocks keyed by SHA-256; upload only missing blocks; blocks first, metadata last.",
+      "Commit = optimistic transaction on baseVersion, 409 on clash -> conflicted copy.",
+      "Per-namespace journal with monotonic seq = device cursor; long-poll notifications.",
+      "Metadata in sharded SQL, blocks in object storage."
+    ]
+  },
+  "subgroup": "Full System Designs"
+}

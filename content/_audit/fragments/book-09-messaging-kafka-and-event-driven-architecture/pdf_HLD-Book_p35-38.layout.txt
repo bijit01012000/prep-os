@@ -1,0 +1,218 @@
+PA R T 1 · C H A P T E R 9
+
+
+Messaging, Kafka and event-driven architecture
+   Queue vs log semantics, Kafka internals (partitions, replication, acks, ISR, consumer groups, offsets, rebalancing,
+   idempotent producers, transactions, compaction), RabbitMQ and SQS specifics, delivery guarantees, ordering,
+   retries/DLQs, back-pressure, event sourcing, CQRS and stream processing basics.
+
+
+   WHY INTERVIEWERS ASK THIS
+
+   Queues appear in most designs (fan-out, async processing, buffering spikes). Interviewers probe ordering,
+   duplicates, failure handling and partition sizing — “we’ll put it on Kafka” is the start of the conversation, not the end.
+
+
+
+1. Why asynchronous messaging
+Decoupling (producer doesn’t know consumers), buffering (absorb spikes, protect slow consumers), async work
+(respond fast, process later), fan-out (one event, many consumers), retry isolation (failures don’t propagate to the
+caller), and replay (logs).
+
+
+2. Queue vs log
+                  Message queue (RabbitMQ, SQS)                                   Distributed log (Kafka, Kinesis, Pulsar)
+
+Consumption Competing consumers; each message to one consumer; Each consumer group reads every message
+            deleted on ack                                     independently; data retained
+
+Position          Broker tracks per-message acks                                  Consumer tracks offset per partition
+
+Replay            No                                                              Yes (rewind offset)
+
+Ordering          Per queue (weakened by redelivery/parallel consumers); Strict per partition
+                  SQS FIFO per group
+
+Routing           Rich (exchanges, topics, headers)                               By topic/partition key
+
+Best for          Task queues, work distribution, per-message retries/            Event streams, many consumers, high throughput,
+                  delays                                                          CDC, analytics
+
+
+
+3. Kafka internals
+Concept                      Detail
+
+Topic → partitions           Each partition is an append-only log of segment files on disk; ordering only within a partition
+
+Producer                     hash(key) % partitions (sticky/round-robin if no key) → same key, same partition, ordered
+partitioning
+
+Replication                  Each partition has a leader and followers; followers that are caught up form the ISR (in-sync replicas)
+
+acks                          0 fire-and-forget · 1 leader persisted · all all ISR persisted (with min.insync.replicas = 2 →
+                             survives one broker loss)
+
+High watermark               Consumers only see messages replicated to all ISR
+
+Consumer group               Partitions divided among group members; one partition → one consumer in a group; parallelism ≤
+                             partitions
+
+Offsets                      Committed to __consumer_offsets ; commit after processing → at-least-once
+
+Rebalancing                  Membership change reassigns partitions (cooperative/incremental rebalancing reduces pauses)
+Concept                Detail
+
+Idempotent             Producer id + sequence numbers → broker drops duplicate retries
+producer
+
+Transactions / EOS     Atomically write to several partitions + commit consumer offsets → exactly-once within Kafka read-
+                       process-write
+
+Retention              Time/size-based delete, or log compaction (keep latest value per key — e.g. changelog of current state)
+
+Performance            Sequential disk I/O, OS page cache, batching, compression, zero-copy sendfile
+
+Coordination           KRaft (built-in Raft controller) replaced ZooKeeper
+
+
+Partition count: target throughput ÷ per-partition throughput (~10 MB/s), and ≥ max consumer parallelism you’ll
+need. Increasing later changes key → partition mapping (breaks per-key ordering for in-flight keys), so over-
+provision moderately.
+
+
+4. RabbitMQ and SQS in one table
+               RabbitMQ                                          SQS
+
+Model          Exchanges (direct, topic, fanout) route to        Managed queue
+               queues
+
+Ack            Consumer acks; unacked redelivered;               Visibility timeout: message hidden while processing, reappears
+               prefetch limits in-flight                         if not deleted
+
+Ordering       Per queue                                         Standard: best effort, at-least-once; FIFO: ordered per message
+                                                                 group, dedupe window
+
+Delays /       Plugins / dead-letter exchanges                   Delay queues; redrive to DLQ after N receives
+DLQ
+
+
+
+5. Delivery semantics
+Semantics                       When offset/ack is committed                                   Failure result
+
+At-most-once                    Before processing                                              Lost on crash
+
+At-least-once                   After processing                                               Duplicates on crash
+
+Exactly-once (effective)        Atomic with the side effect, or idempotent processing          No loss, no visible duplicates
+
+
+Practical rule: at-least-once + idempotent consumers: store processed event ids (unique constraint) in the same
+DB transaction as the side effect, or make the effect naturally idempotent ( SET status = 'SHIPPED' , upsert by
+key).
+
+
+6. Ordering, retries and poison messages
+ • Order only what must be ordered: choose the key = the entity (order id, user id, chat id).
+ • A failing message blocks its partition. Pattern: retry a few times in-line → publish to retry topics with increasing
+   delays ( orders.retry.1m , .10m ) → DLQ with alerting and a replay tool. If ordering per key matters, park the
+   key’s later messages too.
+ • Back-pressure: monitor consumer lag; scale consumers (≤ partitions), batch processing, shed or defer low-
+   priority work; producers get errors/slowdown when brokers are saturated.
+7. Event-driven patterns
+Pattern                Idea                                                       Watch out
+
+Event notification     “OrderPlaced” — consumers fetch details if needed          Chatty callbacks
+
+Event-carried state    Event contains the data consumers need                     Larger events; schema evolution
+transfer
+
+Event sourcing         Store the sequence of events as the source of truth;       Complex queries need projections; schema
+                       state = replay (with snapshots)                            evolution of old events
+
+CQRS                   Separate write model from read models (projections built   Eventual consistency between them
+                       from events)
+
+Outbox / CDC           Publish events reliably from DB changes (Ch 10)            Consumers must be idempotent
+
+
+Schema management: Avro/Protobuf with a schema registry; only backward-compatible changes (add optional
+fields).
+
+
+8. Stream processing basics
+Stateful operators (count, join, aggregate) over windows: tumbling (fixed, non-overlapping), sliding/hopping
+(overlapping), session (gaps of inactivity). Event time vs processing time; watermarks decide when a window is
+complete and how late data is handled. Engines: Flink, Kafka Streams, Spark Structured Streaming. Checkpointing
+state gives exactly-once state updates.
+
+
+9. Interviewer probes
+
+   INTERVIEWER   How do you guarantee ordering of events for each order, but still process in parallel?
+
+   YO U
+
+   I use the order id as the Kafka message key, so all events for one order land in the same partition, where Kafka
+   keeps them strictly ordered, and only one consumer in the group reads that partition at a time. Different orders
+   spread across partitions and are processed in parallel. The consumer must process a partition’s messages
+   sequentially — or at least sequentially per key if it uses internal threads. I’d size partitions for the parallelism I need
+   up front, since adding partitions later remaps keys.
+
+
+
+   INTERVIEWER   Your consumer crashed after updating the database but before committing the offset. What
+   happens?
+
+   YO U
+
+   On restart it re-reads from the last committed offset and processes that message again — that’s at-least-once
+   delivery. To make that harmless, the consumer is idempotent: in the same database transaction as the update, it
+   inserts the event id into a processed-events table with a unique constraint, so the second attempt hits the
+   constraint and is skipped. Alternatively the update itself is idempotent, like an upsert to a final state.
+INTERVIEWER   Kafka or SQS/RabbitMQ for sending emails after an order is placed?
+
+YO U
+
+If “order placed” is a domain event that several services consume — email, analytics, warehouse, loyalty — I’d
+publish it to Kafka once and give each service its own consumer group; they process independently and can
+replay. The email sending itself is task-like work where per-message retries and delays matter, so the email
+service could consume from Kafka and push jobs onto an SQS queue with a visibility timeout and DLQ. For a
+single consumer with simple job semantics, SQS alone is simpler to run.
+
+
+
+INTERVIEWER   One bad message keeps failing and the partition is stuck. What do you do?
+
+YO U
+
+After a small number of in-line retries, I move it out of the way: publish it to a retry topic with a delay, and after the
+retry budget is exhausted, to a dead-letter topic with the error attached, then commit the offset so the partition
+moves on. The DLQ is alerted on and has a replay tool once the bug is fixed. If strict per-key ordering matters, I
+also divert later messages for the same key until the bad one is resolved.
+
+
+
+INTERVIEWER   How many partitions would you give a topic?
+
+YO U
+
+Enough for throughput and for consumer parallelism. If the topic needs 200 MB/s and a partition comfortably
+handles about 10 MB/s, that’s 20; if I want up to 50 consumers working in parallel, at least 50. I’d round up with
+headroom, say 64, because increasing partitions later changes the key-to-partition mapping and breaks ordering
+for keys in flight, while too many partitions add overhead in metadata, open files and rebalancing time.
+
+
+
+INTERVIEWER   What are event sourcing and CQRS, and when would you use them?
+
+YO U
+
+Event sourcing stores every state change as an immutable event and derives current state by replaying them, with
+snapshots for speed; it gives a full audit trail and the ability to rebuild or create new views from history. CQRS
+separates the write model from one or more read models, usually projections built from those events and
+optimised for each query. I’d use them where auditability and multiple read views matter — ledgers, order
+histories, collaboration — and avoid them for simple CRUD, because they add eventual consistency between
+writes and reads and make schema evolution harder.
+

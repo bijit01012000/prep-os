@@ -1,0 +1,92 @@
+{
+ "mustKnow": [
+  "Scope: pay-in for e-commerce via external PSPs (Stripe, Razorpay, Adyen), PSP tokens only (never store card numbers); 10M payments/day (~120/s, peak ~600/s); full and partial refunds; never double-charge, never lose a payment.",
+  "Volume is modest (~20 GB/day, ledger ~500/s, peak 2.5K/s); the hard part is correctness, not throughput - a strongly consistent relational DB (PostgreSQL) is right; correctness beats latency.",
+  "Idempotency at every hop: Idempotency-Key (e.g. order-9812) stored with a unique constraint in the same txn as the payment row; repeats return the stored response; same key with different payload returns 422.",
+  "Send our payment_id to the PSP as its idempotency key/reference so retries never create a second charge; dedupe webhooks on PSP event_id (unique); consumers dedupe by event id.",
+  "State machine: CREATED -> PROCESSING -> SUCCEEDED | FAILED; SUCCEEDED -> PARTIALLY_REFUNDED -> REFUNDED; transitions are conditional updates (WHERE status='PROCESSING') so duplicate or out-of-order webhooks cannot move state backwards.",
+  "Timeout is not failure: the payment stays PROCESSING/UNKNOWN; resolve via webhook, an active status query to the PSP by our reference after a delay, and finally reconciliation; never retry with a new reference.",
+  "Double-entry ledger, append-only, in the same txn as the state change: payment debits PSP receivable and credits merchant payable; fees and refunds are balancing entries; debits equal credits per txn.",
+  "One database holds payments, attempts, ledger, idempotency keys and an outbox; an outbox relay publishes PaymentSucceeded/Failed to Kafka so the order service stays consistent even if it lags.",
+  "Daily reconciliation ingests PSP settlement files and bank statements, matches by reference, flags missing/extra/amount mismatches - the safety net for every failure not handled online.",
+  "Flow: POST /payments -> insert key + payment CREATED -> charge at PSP -> PENDING (3DS redirect) or SUCCEEDED -> signed webhook -> txn: status SUCCEEDED + ledger + outbox -> order confirms.",
+  "Resilience: PSP adapters behind one interface, route by method/cost/success rate, circuit breaker + failover for new payments only (not in-flight ones); crash after charge is recovered by webhook or status query.",
+  "Compliance: card data never touches our servers (PSP-hosted fields/SDK -> token) to minimise PCI scope; encrypt sensitive fields, audit access; payment path is CP (brief unavailability beats inconsistency)."
+ ],
+ "traps": [
+  "Treating a PSP timeout as a failure and retrying with a new reference.",
+  "Allowing duplicate or out-of-order webhooks to move state backwards.",
+  "Updating balances without a balanced ledger entry in the same transaction.",
+  "Eventual consistency for payment state or ledger.",
+  "Failing over an in-flight payment to a second PSP."
+ ],
+ "compare": [
+  {
+   "title": "Unknown outcome resolution",
+   "headers": [
+    "Step",
+    "Mechanism"
+   ],
+   "rows": [
+    [
+     "1",
+     "Webhook arrives"
+    ],
+    [
+     "2",
+     "Status query to PSP by our reference"
+    ],
+    [
+     "3",
+     "Daily reconciliation vs settlement files"
+    ]
+   ]
+  }
+ ],
+ "complexity": [
+  {
+   "op": "Payments",
+   "value": "~120/s (peak ~600/s)",
+   "note": "10M/day"
+  },
+  {
+   "op": "Ledger entries",
+   "value": "~500/s (peak 2.5K/s)",
+   "note": "~4 per payment"
+  },
+  {
+   "op": "Storage",
+   "value": "~20 GB/day",
+   "note": "~2 KB per payment incl. attempts"
+  }
+ ],
+ "topQuestions": [
+  {
+   "q": "User clicks Pay twice?",
+   "a": "Same idempotency key; unique constraint returns the same payment (or 409 in progress); one PSP call, PSP dedupes on payment id."
+  },
+  {
+   "q": "How do payouts work?",
+   "a": "Daily job computes available merchant balance from the ledger, creates idempotent payouts, writes ledger moves to payout clearing, reconciles bank returns."
+  },
+  {
+   "q": "Why not eventual consistency like the feed?",
+   "a": "Stale or conflicting reads mean real money lost or double charged; strong consistency in one relational DB, async events via outbox."
+  },
+  {
+   "q": "PSP call times out?",
+   "a": "Stays PROCESSING; resolve by webhook, status query, reconciliation; never new reference."
+  },
+  {
+   "q": "Crash after PSP charge before recording?",
+   "a": "Webhook or status query records it later."
+  }
+ ],
+ "memoryCue": "Key in -> payment CREATED (same txn) -> PSP with our id -> PROCESSING -> webhook/status query -> conditional transition + ledger + outbox -> reconcile nightly. Timeout means unknown.",
+ "sheet": [
+  "Idempotency key + payment row in one txn; our payment_id is the PSP's idempotency key.",
+  "Conditional state transitions; webhook dedupe by event_id; timeout = unknown.",
+  "Append-only double-entry ledger + outbox in the same transaction.",
+  "Daily reconciliation; PCI scope minimized with PSP tokens; CP over availability."
+ ]
+}

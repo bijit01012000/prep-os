@@ -1,0 +1,39 @@
+{
+"mustKnow":[
+"Requirements: 1:1 and groups (up to 500), media via object storage, sent/delivered/read receipts, presence, multi-device; 500M DAU x 40 msgs/day; delivery p99 under 200 ms, no message loss, per-conversation ordering.",
+"Numbers: 20B msgs/day = ~230K/s (peak ~700K); ~4 TB/day (~1.5 PB/year x3 replicas); ~150M sockets (30% of DAU) over ~1,500 gateways at ~100K connections each; receipts ~2x message rate.",
+"Clients hold WebSockets to a thin gateway tier (TLS, auth, ~30 s heartbeats, no business logic); an L4 load balancer fronts it, so gateways restart safely.",
+"A Redis connection registry maps user -> [device, gateway] with TTL refreshed by heartbeat; the chat service looks up the recipient's gateway and delivers via RPC or per-gateway pub/sub channel.",
+"Send flow: dedupe clientMsgId, assign time-ordered Snowflake messageId, persist to Cassandra (quorum) BEFORE sending 'sent' to the sender, then route to recipient, device acks produce receipts.",
+"No loss: persist-then-ACK and client retries until 'sent'; no duplicates: clientMsgId dedupe plus idempotent insert; ordering: server-assigned id, one chat-service shard per conversation_id.",
+"Offline: no registry entry -> write to inbox and send push via Kafka/APNs/FCM; on reconnect the client calls /sync with its last message id per conversation (gateway crash recovery is the same).",
+"Messages table in Cassandra: PK (conversation_id, month bucket), clustering message_id DESC, so 'latest 50' is one slice and partitions stay bounded; append-heavy workload.",
+"Receipts are per-member cursors (last_delivered_id, last_read_id) per conversation, not per message; in groups aggregate ('read by 12') to avoid a notification storm.",
+"Groups up to 500: fan-out on write via group fan-out workers (online gateways + inbox for offline); large channels use pull (fan-out on read).",
+"Presence: heartbeat updates presence:{user} in Redis with ~60 s TTL, published only to online contacts with the chat open, throttled; last-seen can be minute-coarse.",
+"E2E encryption (Signal protocol): server stores only ciphertext, cannot search or preview; multi-device means per-device encryption and keys synced from another device or backup."
+],
+"traps":[
+"Delivering before persisting, so a crash leaves no durable copy.",
+"Putting business logic in the gateway tier.",
+"Per-message-per-member receipt rows and per-member read notifications in big groups.",
+"Broadcasting presence to every contact.",
+"Letting one conversation's messages spread across shards, causing reordering."
+],
+"compare":[{"title":"Group delivery","headers":["Size","Strategy"],"rows":[["Small group (<=500)","Fan-out on write via workers"],["Large channel/broadcast","Members pull from channel partition"],["Receipts in groups","Aggregate counts"]]}],
+"complexity":[{"op":"Messages","value":"~230K/s (peak ~700K)","note":"500M DAU x 40/day"},{"op":"Connections","value":"~150M sockets / ~1,500 gateways","note":"~100K per server"},{"op":"Storage","value":"~4 TB/day","note":"~1.5 PB/year before replication"}],
+"topQuestions":[
+{"q":"Message order on a bad network?","a":"Client retries with same clientMsgId; server assigns time-ordered id; one shard per conversation; client sends sequentially."},
+{"q":"Why persist before delivering?","a":"A quorum write adds a few ms and makes the 'sent' tick a real promise; delivering first risks duplicates or no durable copy."},
+{"q":"What does E2E encryption change?","a":"Server stores only ciphertext, no search/previews; per-device encryption; new device needs keys from another device or backup."},
+{"q":"Recipient offline?","a":"Write to inbox, push notification, client /sync by cursor on reconnect."},
+{"q":"Gateway crashes?","a":"Clients reconnect with backoff+jitter and sync; nothing lost since persistence preceded ACK."}
+],
+"memoryCue":"Socket to gateway -> chat service: dedupe, id, persist -> tick -> registry lookup -> deliver -> double tick -> read; offline -> inbox + push -> sync by cursor.",
+"sheet":[
+"WebSocket gateways (~1,500) + Redis user->gateway registry; chat service persists then ACKs.",
+"Cassandra messages by (conversation_id, month), message_id DESC; Snowflake ids.",
+"Offline = inbox + push + /sync cursor; receipts = per-member cursor rows.",
+"Groups <=500 fan-out on write; presence = heartbeat TTL 60 s."
+]
+}

@@ -1,0 +1,208 @@
+DESIGN 16
+
+
+Design a Metrics Monitoring and Alerting System
+  Frequency: medium (very common for platform/observability roles). What it really tests: a high-throughput write
+  path, time-series storage and compression, retention and downsampling, querying, alert evaluation, and cardinality
+  control.
+
+
+   45-MINUTE PLAN
+
+   Deep dives: (1) ingestion path (pull vs push, buffering), (2) time-series storage (data model, compression,
+   partitioning, downsampling/retention), (3) alerting engine and avoiding alert storms; plus cardinality.
+
+
+
+1. Requirements
+You ask                               Assume
+
+What’s monitored?                     100K hosts / 5K services: infra + app metrics
+
+Resolution?                           10 s
+
+Retention?                            Raw 15 days, 1-min 90 days, 1-hour 2 years
+
+Queries?                              Dashboards (ranges, aggregations by label), ad-hoc
+
+Alerts?                               Threshold and rate rules, routed to on-call
+
+Logs/traces?                          Out of scope (mention integration by trace id)
+
+
+Functional: ingest metrics, query/aggregate over time, dashboards, alert rules and notifications. Non-functional:
+ingest millions of samples/s; query recent data in < 1 s; the monitoring system must be more available than what
+it monitors; cost-efficient long retention.
+
+
+2. Capacity estimates
+Quantity                Calculation                                                    Result
+
+Active series           100K hosts × 100 metrics + services ≈                          ~20M series
+
+Samples/s               20M ÷ 10 s                                                     2M samples/s
+
+Raw size                ~1.5 bytes/sample after Gorilla-style compression              2M × 1.5 B × 86,400 ≈ 260 GB/day
+
+15-day hot storage      ×15, ×RF 2                                                     ~8 TB
+
+
+
+3. API / interfaces
+  Interfaces
+
+  Ingest: POST /v1/write    (batch of {metric, labels{service, host, endpoint}, ts, value}) — or Prometheus
+  scrape /metrics
+  Query:   GET /v1/query_range?expr=sum by (service)(rate(http_requests_total{status=~"5.."}
+  [5m]))&start&end&step
+  Rules:   POST /v1/alert-rules { "expr": "error_ratio > 0.02", "for": "5m", "severity": "page", "route": "team-
+  payments" }
+4. Data model
+A series = metric name + sorted label set ( http_requests_total{service="pay", status="500"} ) → stream of
+(timestamp, value) .
+
+Store           Layout
+
+Series index    Inverted index: label pair → series ids (to resolve service="pay" )
+
+Chunks          Per series, 2-hour blocks of compressed samples (delta-of-delta timestamps, XOR-encoded floats)
+
+Partitioning    By series id hash across ingesters; by time blocks on disk
+
+Long-term       Compacted blocks in object storage (Thanos/Cortex/Mimir style), downsampled copies
+
+
+
+5. Architecture
+
+
+        Hosts / services
+        (agents, OTel)
+
+
+
+
+           Collectors
+         (validate, limit                            Alert evaluator                         Dashboards
+           cardinality)
+
+                                                                                  evaluate rules
+                                                                                    every 30 s
+
+
+                                                  Alert manager
+         Kafka (buffer,                                                                    Query service
+                                                 (dedupe, group,
+        by series hash)                                                                   (cache, fan-out)
+                                                      route)
+
+                                                                                                       recent
+
+
+                                                                                             Ingesters
+                   PagerDuty /                       Compactor /
+                                                                                         (in-memory head                       historical
+                     Slack                           downsampler
+                                                                                              + WAL)
+
+                                                                                                        every 2 h
+
+
+                                                                                           Object storage
+                                                                                              (blocks,
+                                                                                           downsampled)
+
+  Agents send to collectors; Kafka buffers; ingesters write recent blocks and ship compacted blocks to object storage; queriers and the alert
+                                                              engine read both.
+
+
+
+
+6. Flows
+Write: agent batches samples → collector (auth, validation, per-tenant cardinality limits) → Kafka partitioned by
+series hash → ingester appends to WAL + in-memory head block → every 2 h flushes a compressed block to
+object storage → compactor merges blocks and produces 1-min / 1-h downsampled versions. Query: query
+service parses expression → resolves series via label index → fetches recent data from ingesters and older blocks
+from object storage (with caching) → aggregates → returns. Alert: evaluator runs each rule every 30 s → condition
+true for for: 5m → alert to alert manager → dedupe/group/silence/inhibit → route to on-call.
+
+
+7. Deep dives
+7.1 Pull vs push ingestion
+                 Pull (Prometheus scrape)                               Push (agents/OTel)
+
+Liveness         Failed scrape = target down signal                     Silence is ambiguous
+
+Control          Server controls rate                                   Clients can flood (need limits)
+
+Fits             Long-lived services with discovery                     Short-lived jobs, serverless, NAT’d hosts
+
+
+Either way a Kafka buffer decouples producers from storage hiccups and allows replay.
+
+7.2 Storage efficiency
+  • Compression: timestamps at regular intervals → delta-of-delta ≈ 0 → a few bits; consecutive values similar →
+       XOR encoding → ~1–2 bytes/sample instead of 16.
+  • Write path is append-only in memory + WAL; immutable blocks on disk/object storage → cheap, cacheable.
+  • Downsampling + tiered retention keep long history affordable.
+
+7.3 Cardinality
+Every unique label combination is a new series costing memory in ingesters and index. Never use user id, request
+id, raw URL or timestamps as labels. Enforce per-tenant series limits at collectors; drop or aggregate offending
+labels; put high-cardinality details into logs/traces linked by trace id.
+
+7.4 Alerting without storms
+Alert on symptoms (SLO burn rate, error ratio, latency) rather than every cause; for: durations to ignore blips;
+grouping (one notification for 200 hosts with the same failure); inhibition (suppress downstream alerts when a
+parent fails); silences during maintenance; monitoring of the monitoring (a separate minimal watchdog).
+
+
+8. Scaling and failures
+Concern                                               Handling
+
+Ingester crash                                        WAL replay; Kafka replay; replicas (RF 2–3) of each series
+
+Query of death (huge range × high cardinality)        Query limits, timeouts, result caching, splitting by time
+
+Monitoring outage during incident                     Run in separate infrastructure/region; minimal dependencies
+
+Monitoring                                            Ingest lag, active series, rejected samples, query p99, rule evaluation delay
+
+
+
+9. Wrap-up — say this
+“Agents or scrapers send samples to collectors that validate and enforce cardinality limits, then Kafka buffers by
+series hash. Ingesters keep a WAL plus in-memory head block and flush compressed two-hour blocks to object
+storage, where a compactor downsamples for long retention. Queries combine recent data from ingesters and
+history from object storage via a label index. An alert evaluator runs rules on a schedule and an alert manager
+groups, deduplicates and routes notifications. The system runs isolated from what it monitors.”
+Interviewer follow-ups
+
+ INTERVIEWER   What’s the difference between how you’d store metrics and logs?
+
+ YO U
+
+ Metrics are numeric samples on known series — tiny, regular and aggregatable — so they go into a time-series
+ store with heavy compression and label indexes. Logs are large, irregular text events queried by search or filter, so
+ they go to a log store: an inverted index like Elasticsearch, or a cheaper columnar or label-indexed store like
+ ClickHouse or Loki that indexes only metadata and scans compressed chunks. Both are linked by trace ids, and
+ metrics can be derived from logs when needed.
+
+
+
+ INTERVIEWER   An alert fires for 500 hosts at once. How do you avoid paging someone 500 times?
+
+ YO U
+
+ The alert manager groups alerts by labels such as alertname, cluster and service into a single notification with a
+ summary, waits briefly to collect the group, and repeats only at an interval. Inhibition rules suppress host-level
+ alerts when a cluster-level or network alert explains them. And alert rules themselves should target service-level
+ symptoms, so one SLO alert fires instead of 500 host alerts.
+
+
+
+ HOW TO RECALL THIS DESIGN
+
+ “Emit → collect (limit cardinality) → Kafka → ingester (WAL + head) → compressed blocks → object storage →
+ downsample → query by labels → rules → group/route alerts.”
+

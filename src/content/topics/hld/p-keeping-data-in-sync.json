@@ -1,0 +1,879 @@
+{
+  "id": "hld.patterns.p-keeping-data-in-sync",
+  "subject": "hld",
+  "slug": "p-keeping-data-in-sync",
+  "title": "Keeping Data in Sync",
+  "summary": "Most real systems store the same fact in several places — a database, a cache, a search index, a warehouse — and every one of those copies is a chance for the data to disagree. The pattern is about choosing a **source of truth**, propagating changes from it, and repairing drift when propagation fails.",
+  "group": "HLD Interview Patterns",
+  "order": 1016,
+  "difficulty": "intermediate",
+  "estMinutes": {
+    "learn": 15,
+    "revise": 2
+  },
+  "origin": "source",
+  "tags": [
+    "hld",
+    "patterns",
+    "keeping",
+    "data",
+    "sync"
+  ],
+  "sources": [
+    {
+      "id": "site:hld/interview-course/patterns/keeping-data-in-sync.html",
+      "title": "Keeping Data in Sync — System Design Interviews",
+      "url": "https://bijit01012000.github.io/java-full-course-notes/hld/interview-course/patterns/keeping-data-in-sync.html"
+    }
+  ],
+  "related": [],
+  "learn": [
+    {
+      "type": "callout",
+      "variant": "note",
+      "title": "In one line",
+      "md": "Most real systems store the same fact in several places — a database, a cache, a search index, a warehouse — and every one of those copies is a chance for the data to disagree. The pattern is about choosing a **source of truth**, propagating changes from it, and repairing drift when propagation fails.",
+      "sources": [
+        "site:hld/interview-course/patterns/keeping-data-in-sync.html"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Term",
+        "Meaning"
+      ],
+      "rows": [
+        [
+          "Source of truth",
+          "The one store whose value is authoritative when copies disagree; every other copy is derived."
+        ],
+        [
+          "Derived store",
+          "A copy built from the source of truth for a specific access pattern: cache, search index, read model, analytics warehouse."
+        ],
+        [
+          "Dual write",
+          "Application code writing to two systems in the same request. Simple to read, but not atomic, so partial failure leaves copies divergent."
+        ],
+        [
+          "Transactional outbox",
+          "A table in the same database as the business write that records the event to publish. One local transaction makes the state change and the event atomic."
+        ],
+        [
+          "Change data capture (CDC)",
+          "Reading the database's replication log and turning committed row changes into an ordered event stream."
+        ],
+        [
+          "Reconciliation",
+          "A periodic comparison between source and copy that finds and repairs differences the streaming path missed."
+        ],
+        [
+          "Idempotency",
+          "Making a consumer safe to apply the same event more than once, usually by tracking processed event IDs or by making the write naturally repeatable."
+        ],
+        [
+          "Eventual consistency",
+          "A promise that copies converge when writes stop, not that every read sees the latest value."
+        ],
+        [
+          "Read-your-writes",
+          "A session guarantee that a user sees their own recent write, usually by routing that read to the source or by tracking a version."
+        ],
+        [
+          "Tombstone",
+          "A deletion marker kept in the event stream so consumers learn about deletes that no longer exist as rows."
+        ]
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/keeping-data-in-sync.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "The problem",
+      "id": "s1",
+      "sources": [
+        "site:hld/interview-course/patterns/keeping-data-in-sync.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "One fact, several representations. A product lives in the primary database, its document in a search index, its hot fields in a cache, its sales in a warehouse. Each copy exists because a different read pattern is too expensive against the primary.",
+      "sources": [
+        "site:hld/interview-course/patterns/keeping-data-in-sync.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- The primary database is optimized for transactional writes, not for full-text search, feed ranking, or analytics.\n- So the system **denormalizes**: the same fact is materialized into stores shaped for each query.\n- Every copy must be updated when the fact changes, and every update path can fail independently.\n- Users notice drift quickly: a renamed product still shows the old title in search, a deleted post stays visible in the feed.\n- The hard part is not the happy path; it is what happens when the second write fails, is delayed, or arrives twice.\n- This pattern appears in almost every design: search, feeds, caches, analytics, notifications, and read models.",
+      "sources": [
+        "site:hld/interview-course/patterns/keeping-data-in-sync.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Why copies drift",
+      "id": "s2",
+      "sources": [
+        "site:hld/interview-course/patterns/keeping-data-in-sync.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "Drift has a small number of root causes. Naming them makes the fix obvious in an interview.",
+      "sources": [
+        "site:hld/interview-course/patterns/keeping-data-in-sync.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- **Partial failure:** the primary write commits and the secondary write times out.\n- **Ordering:** an update and a delete are applied out of order, so the older value wins.\n- **Duplicates:** a retried message applies a non-idempotent change twice, such as incrementing a counter.\n- **Lost events:** the process crashes between committing and publishing, so the change is never propagated.\n- **Schema drift:** a new column is added but the projection code does not consume it.\n- **Consumer lag:** the copy is simply behind, and a read at the wrong moment looks like corruption.\n- Distinguish *temporary lag* from *permanent divergence*; they need different fixes and different monitoring.",
+      "sources": [
+        "site:hld/interview-course/patterns/keeping-data-in-sync.html"
+      ]
+    },
+    {
+      "type": "callout",
+      "variant": "note",
+      "md": "If you cannot name how a copy gets updated, you have not designed synchronization — you have hoped for it.",
+      "sources": [
+        "site:hld/interview-course/patterns/keeping-data-in-sync.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Choose a source of truth and a consistency promise",
+      "id": "s3",
+      "sources": [
+        "site:hld/interview-course/patterns/keeping-data-in-sync.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Declare exactly one writer-owned source of truth per fact; ambiguity here causes conflicting writes later.\n- Derived stores should be **rebuildable**: given the source and the event history, you can recreate them from scratch.\n- State the promise explicitly: strong for the primary, eventual for search and analytics, bounded staleness for caches.\n- Decide which reads must see fresh data and which can tolerate lag; do not apply one promise to every query.\n- A user editing their own profile usually needs read-your-writes; another user browsing it does not.\n- Write the promise into the API contract so clients know whether to refresh or retry.",
+      "sources": [
+        "site:hld/interview-course/patterns/keeping-data-in-sync.html"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Store",
+        "Typical role",
+        "Consistency needed"
+      ],
+      "rows": [
+        [
+          "Primary database",
+          "Source of truth, transactional writes",
+          "Strong within the transaction"
+        ],
+        [
+          "Cache",
+          "Hot reads, session data",
+          "Bounded staleness, TTL"
+        ],
+        [
+          "Search index",
+          "Full-text and faceted queries",
+          "Eventual, seconds of lag"
+        ],
+        [
+          "Read model / feed",
+          "Precomputed views",
+          "Eventual, ordered per entity"
+        ],
+        [
+          "Warehouse",
+          "Analytics and reporting",
+          "Eventual, batch is acceptable"
+        ]
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/keeping-data-in-sync.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "The dual-write problem",
+      "id": "s4",
+      "sources": [
+        "site:hld/interview-course/patterns/keeping-data-in-sync.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "The intuitive design is to write to the database and then write to the cache or index in the same request handler. It fails in a way that is easy to demonstrate.",
+      "sources": [
+        "site:hld/interview-course/patterns/keeping-data-in-sync.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- The two writes are not in one transaction, so there is no atomic commit across them.\n- If the second write fails, the request may still return success, leaving the copies divergent until someone notices.\n- Retrying the whole request can duplicate side effects unless every step is idempotent.\n- Ordering is not guaranteed when two requests write the same entity concurrently: the slower one may land last with older data.\n- Wrapping both writes in a distributed transaction is usually worse — it couples availability and adds a coordinator.\n- **Rule:** do not dual-write to systems you cannot commit atomically. Write once, then propagate.",
+      "sources": [
+        "site:hld/interview-course/patterns/keeping-data-in-sync.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 3,
+      "text": "Cache-aside still dual-writes",
+      "id": "s4",
+      "sources": [
+        "site:hld/interview-course/patterns/keeping-data-in-sync.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Updating the database then deleting the cache key is a dual write with a race: a concurrent read can repopulate the key with the stale value.\n- A common mitigation is delete-after-commit plus a short TTL, accepting a small window of staleness rather than pretending it is atomic.\n- Versioned cache values or write-through to a single owner are stronger but more invasive.",
+      "sources": [
+        "site:hld/interview-course/patterns/keeping-data-in-sync.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Transactional outbox",
+      "id": "s5",
+      "sources": [
+        "site:hld/interview-course/patterns/keeping-data-in-sync.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "The outbox removes the gap between committing state and announcing it by putting both in the same local transaction.",
+      "sources": [
+        "site:hld/interview-course/patterns/keeping-data-in-sync.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- The business write and an `outbox` row are inserted in **one database transaction**; either both commit or neither does.\n- A separate relay reads unsent outbox rows in order and publishes them to the broker.\n- After a successful publish the relay marks the row sent, or deletes it after a retention window.\n- If the relay crashes after publishing but before marking, the event is published again — so consumers must be idempotent.\n- The outbox table needs an index on status and creation time, plus a cleanup job, or it becomes an unbounded hot table.\n- It works with any broker and needs no log access, which makes it the default answer for service-to-service propagation.",
+      "sources": [
+        "site:hld/interview-course/patterns/keeping-data-in-sync.html"
+      ]
+    },
+    {
+      "type": "steps",
+      "items": [
+        {
+          "title": "Begin transaction"
+        },
+        {
+          "title": "Write business rows + outbox row"
+        },
+        {
+          "title": "Commit"
+        },
+        {
+          "title": "Relay polls unsent rows"
+        },
+        {
+          "title": "Publish event"
+        },
+        {
+          "title": "Mark sent (or retry)"
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/keeping-data-in-sync.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Change data capture",
+      "id": "s6",
+      "sources": [
+        "site:hld/interview-course/patterns/keeping-data-in-sync.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "CDC inverts the direction: instead of the application publishing, a connector tails the database log and emits every committed change.",
+      "sources": [
+        "site:hld/interview-course/patterns/keeping-data-in-sync.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Reads the **replication log** (binlog, WAL, oplog), so it captures changes made by any writer, including migrations and admin scripts.\n- Because it follows commit order, it gives a per-key ordering that application-level publishing often loses.\n- No extra write in the request path, so latency and failure surface of the API are unchanged.\n- Requires log retention long enough to survive connector downtime; a long outage can mean a full re-snapshot.\n- Row-level events are schema-coupled: a column rename must be handled by consumers, and raw events leak internal table structure.\n- Deletes must be represented explicitly, which usually means row images or an application-level tombstone.",
+      "sources": [
+        "site:hld/interview-course/patterns/keeping-data-in-sync.html"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "",
+        "Outbox",
+        "CDC"
+      ],
+      "rows": [
+        [
+          "What it watches",
+          "An application-written table",
+          "The database replication log"
+        ],
+        [
+          "Captures non-app writes",
+          "No",
+          "Yes"
+        ],
+        [
+          "Schema coupling",
+          "Event contract you control",
+          "Table structure leaks"
+        ],
+        [
+          "Extra request-path write",
+          "Yes, one insert",
+          "No"
+        ],
+        [
+          "Operational cost",
+          "Low; just a table and relay",
+          "Connector, log retention, snapshots"
+        ],
+        [
+          "Best fit",
+          "Service-owned events",
+          "Keeping external stores in sync"
+        ]
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/keeping-data-in-sync.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Consumers and derived stores",
+      "id": "s7",
+      "sources": [
+        "site:hld/interview-course/patterns/keeping-data-in-sync.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Each derived store has a consumer that translates the canonical event into its own write: index document, cache entry, feed row.\n- Consumers must be **idempotent** because delivery is usually at-least-once.\n- Keep the consumer's write and its offset/checkpoint in the same transaction where possible, so it does not skip or repeat work on restart.\n- Per-entity ordering matters more than global ordering: use a partition key derived from the entity ID.\n- A consumer that falls behind should lag visibly, not silently drop events to catch up.\n- Backfills should write through the same code path as live events, or the two will produce different shapes.",
+      "sources": [
+        "site:hld/interview-course/patterns/keeping-data-in-sync.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Idempotency, ordering, and replay",
+      "id": "s8",
+      "sources": [
+        "site:hld/interview-course/patterns/keeping-data-in-sync.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Attach a stable **event ID** (or entity ID plus version) so duplicates are detectable.\n- Prefer **last-writer-wins by version** over blind overwrite; a late older event must not clobber a newer value.\n- For counts and balances, store the source value or a delta keyed by event ID rather than applying an increment.\n- Deletes need tombstones so a replayed older update cannot resurrect a removed record.\n- Replay is a feature: you should be able to rebuild a derived store from the log after a bug or a bad deploy.\n- Replays interact badly with non-deterministic transforms (timestamps, random IDs); make those deterministic or version the output.",
+      "sources": [
+        "site:hld/interview-course/patterns/keeping-data-in-sync.html"
+      ]
+    },
+    {
+      "type": "callout",
+      "variant": "note",
+      "md": "At-least-once delivery plus a non-idempotent consumer is the single most common cause of duplicated derived data.",
+      "sources": [
+        "site:hld/interview-course/patterns/keeping-data-in-sync.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Reconciliation and repair",
+      "id": "s9",
+      "sources": [
+        "site:hld/interview-course/patterns/keeping-data-in-sync.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "Streaming is best-effort in practice. Reconciliation is the safety net that turns silent divergence into a bounded, detectable condition.",
+      "sources": [
+        "site:hld/interview-course/patterns/keeping-data-in-sync.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Periodically **compare counts and checksums** per partition or time window to detect missing or extra records.\n- Repair by re-emitting the authoritative record for the mismatched keys, not by patching the copy directly.\n- Keep a **full rebuild** path: drop the index and replay from the source or a snapshot.\n- Track the age of the oldest unreconciled window; if it grows, the repair path is not keeping up.\n- Make repairs idempotent so a reconciliation job that runs twice is harmless.\n- Reconciliation cost grows with data volume; sample or prioritize recently changed and high-value records.",
+      "sources": [
+        "site:hld/interview-course/patterns/keeping-data-in-sync.html"
+      ]
+    },
+    {
+      "type": "steps",
+      "items": [
+        {
+          "title": "Snapshot source"
+        },
+        {
+          "title": "Compare with copy"
+        },
+        {
+          "title": "Diff keys"
+        },
+        {
+          "title": "Re-emit authoritative records"
+        },
+        {
+          "title": "Verify convergence"
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/keeping-data-in-sync.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Read-path consistency",
+      "id": "s10",
+      "sources": [
+        "site:hld/interview-course/patterns/keeping-data-in-sync.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- After a write, route the user's next read to the source of truth for a short window, or until their write version is visible.\n- Expose a **version or watermark** in the write response so the client can wait for a copy that has caught up.\n- Read from a replica only when the read can tolerate lag; do not mix replicas casually inside one user flow.\n- For caches, prefer deleting after commit over updating before commit, and accept a TTL-bounded window.\n- UI-level optimism (show the value you just saved) hides lag without fixing it, and must reconcile on refresh.\n- Document which endpoints are strongly consistent; otherwise clients assume all reads are.",
+      "sources": [
+        "site:hld/interview-course/patterns/keeping-data-in-sync.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Failure modes to design for",
+      "id": "s11",
+      "sources": [
+        "site:hld/interview-course/patterns/keeping-data-in-sync.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- **Broker outage:** outbox grows; alert on row count and age, not just on publish errors.\n- **Consumer crash mid-batch:** partial application; checkpoint after the write, and make the write idempotent.\n- **Poison event:** one record fails forever and blocks the partition; route it to a dead-letter path with the original payload.\n- **Schema change:** a consumer deployed against the old contract breaks silently; version events and run consumers before producers.\n- **Replication lag:** reads look stale but data is correct; separate lag metrics from corruption metrics.\n- **Thundering rebuild:** a full reindex saturates the source; throttle reads and write in batches.",
+      "sources": [
+        "site:hld/interview-course/patterns/keeping-data-in-sync.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "What to monitor",
+      "id": "s12",
+      "sources": [
+        "site:hld/interview-course/patterns/keeping-data-in-sync.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- **Consumer lag** per partition, in events and in time — time is what users feel.\n- **Publish-to-apply latency** percentiles, not just averages, because tail lag is what shows up as bugs.\n- **Outbox depth and oldest unsent age**, which together reveal a stuck relay.\n- **Reconciliation mismatch rate** per store, with a threshold that triggers a rebuild.\n- **Dead-letter volume** and the age of the oldest message in it.\n- **Duplicate-apply rate**, to verify idempotency guards are actually working.",
+      "sources": [
+        "site:hld/interview-course/patterns/keeping-data-in-sync.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Choosing a design in an interview",
+      "id": "s13",
+      "sources": [
+        "site:hld/interview-course/patterns/keeping-data-in-sync.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Name the copies first: which stores hold this fact, and why each exists.\n- Pick one source of truth and say what consistency each derived store needs.\n- Choose the propagation mechanism: outbox for service-owned events, CDC when external writers or tables must be captured.\n- State the delivery guarantee honestly — usually at-least-once — and then make consumers idempotent.\n- Add reconciliation and a rebuild path before you are asked; that is the difference between a diagram and a design.\n- Close with what you would monitor and what you would do when a consumer falls behind.",
+      "sources": [
+        "site:hld/interview-course/patterns/keeping-data-in-sync.html"
+      ]
+    },
+    {
+      "type": "steps",
+      "items": [
+        {
+          "title": "List copies"
+        },
+        {
+          "title": "Pick source of truth"
+        },
+        {
+          "title": "Choose outbox or CDC"
+        },
+        {
+          "title": "Idempotent consumers"
+        },
+        {
+          "title": "Reconcile"
+        },
+        {
+          "title": "Monitor lag"
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/keeping-data-in-sync.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Trade-offs to say out loud",
+      "id": "tradeoffs",
+      "sources": [
+        "site:hld/interview-course/patterns/keeping-data-in-sync.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- **Outbox** gives atomic state-plus-event with no log access, but adds a table, a relay, and a cleanup job to the write path.\n- **CDC** captures every writer and preserves commit order, but couples consumers to table schema and needs log retention and re-snapshots.\n- **Synchronous propagation** keeps copies fresh but couples availability and latency to every derived store.\n- **Asynchronous propagation** isolates failures and absorbs bursts but exposes users to lag and requires reconciliation.\n- **Strong read-your-writes** removes confusing stale reads but pushes traffic back to the primary and reduces read scaling.\n- **Aggressive caching** cuts latency and load but increases the number of copies that can drift.\n- **Full reconciliation** catches everything but is expensive at volume; sampled reconciliation is cheaper but can miss divergence.\n- **Event versioning and contracts** protect consumers from breaking changes but slow down producer teams and add schema governance.",
+      "sources": [
+        "site:hld/interview-course/patterns/keeping-data-in-sync.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Interview questions",
+      "id": "questions",
+      "sources": [
+        "site:hld/interview-course/patterns/keeping-data-in-sync.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "1. Why does the same data end up in multiple systems?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "Because each access pattern wants a different physical layout. The primary database is tuned for transactional writes; search needs an inverted index, feeds need precomputed read models, analytics needs columnar scans. Denormalizing into derived stores is cheaper than making one store serve every query.",
+          "sources": [
+            "site:hld/interview-course/patterns/keeping-data-in-sync.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/keeping-data-in-sync.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "2. What is the dual-write problem?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "Writing to two independent systems in one request has no atomic commit. One write can succeed while the other fails or is delayed, and concurrent requests can apply in the wrong order, leaving the copies permanently divergent.",
+          "sources": [
+            "site:hld/interview-course/patterns/keeping-data-in-sync.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/keeping-data-in-sync.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "3. How does a transactional outbox fix it?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "The business rows and an outbox row are written in the same local transaction, so the intent to publish commits atomically with the state change. A relay then publishes the row and marks it sent. The publish may repeat, so consumers must be idempotent.",
+          "sources": [
+            "site:hld/interview-course/patterns/keeping-data-in-sync.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/keeping-data-in-sync.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "4. When would you use CDC instead of an outbox?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "When changes come from sources the application does not control — admin tools, batch scripts, other services sharing the database — or when you want zero extra writes in the request path. CDC reads the replication log, so it sees every committed change in commit order, at the cost of schema coupling and log-retention operations.",
+          "sources": [
+            "site:hld/interview-course/patterns/keeping-data-in-sync.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/keeping-data-in-sync.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "5. What delivery guarantee do these systems usually give?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "At-least-once. Exactly-once end-to-end requires transactional coordination between the broker and every sink, which is rarely worth it. The practical answer is at-least-once delivery plus idempotent consumers keyed by event ID.",
+          "sources": [
+            "site:hld/interview-course/patterns/keeping-data-in-sync.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/keeping-data-in-sync.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "6. How do you prevent an old event from overwriting a new value?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "Carry a version or timestamp per entity and apply last-writer-wins on that version, or partition by entity so events for the same key are processed in order. Blind overwrite without a version is the bug.",
+          "sources": [
+            "site:hld/interview-course/patterns/keeping-data-in-sync.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/keeping-data-in-sync.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "7. How do you handle deletes in a derived store?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "Emit an explicit tombstone event, because a deleted row produces no positive value to project. The consumer removes or marks the document, and tombstones must be retained long enough for slow consumers and replays.",
+          "sources": [
+            "site:hld/interview-course/patterns/keeping-data-in-sync.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/keeping-data-in-sync.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "8. What is reconciliation and why is it necessary?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "It is a periodic comparison between the source of truth and a derived copy, followed by repair of mismatched keys. Streaming paths lose events, have bugs, and lag; reconciliation bounds how long divergence can survive and gives you a way to detect it.",
+          "sources": [
+            "site:hld/interview-course/patterns/keeping-data-in-sync.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/keeping-data-in-sync.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "9. How would you rebuild a search index without downtime?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "Build a new index alongside the old one from a snapshot, replay recent changes to catch up, verify counts and samples, then switch reads with an alias and delete the old index. Throttle the rebuild so it does not starve the primary.",
+          "sources": [
+            "site:hld/interview-course/patterns/keeping-data-in-sync.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/keeping-data-in-sync.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "10. How do you give a user read-your-writes across copies?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "Pin that user's reads to the primary briefly, or return a version/watermark with the write and have the read wait for a replica or projection that has reached it. Reads by other users can stay on the stale copy.",
+          "sources": [
+            "site:hld/interview-course/patterns/keeping-data-in-sync.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/keeping-data-in-sync.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "11. What happens when a consumer falls behind?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "The copy is stale but correct in the end. Alert on lag in time, scale consumers or reduce per-event work, and protect the source from a catch-up storm. If the backlog exceeds retention, you need a re-snapshot instead of a replay.",
+          "sources": [
+            "site:hld/interview-course/patterns/keeping-data-in-sync.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/keeping-data-in-sync.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "12. How do you stop a poison message from blocking a partition?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "Bound the retries, then move the event and its payload to a dead-letter queue with context, and continue. A poison message left in place blocks all later events for that partition, which turns one bad record into total lag.",
+          "sources": [
+            "site:hld/interview-course/patterns/keeping-data-in-sync.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/keeping-data-in-sync.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "13. What should you monitor for data sync?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "Consumer lag in time, publish-to-apply latency percentiles, outbox depth and oldest unsent age, reconciliation mismatch rate, dead-letter volume, and duplicate-apply rate. Counts alone hide the problem until users report it.",
+          "sources": [
+            "site:hld/interview-course/patterns/keeping-data-in-sync.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/patterns/keeping-data-in-sync.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Traps",
+      "id": "traps",
+      "sources": [
+        "site:hld/interview-course/patterns/keeping-data-in-sync.html"
+      ]
+    },
+    {
+      "type": "callout",
+      "variant": "mistake",
+      "title": "Traps",
+      "md": "- Dual-writing to the database and a search index or cache and calling it consistent.\n- Assuming the message broker gives exactly-once delivery to every consumer.\n- Building a derived store with no rebuild or reconciliation path.\n- Letting raw table rows leak into event contracts, so a column rename breaks every consumer.\n- Partitioning events by something other than the entity ID and then expecting per-entity order.\n- Applying increments and other non-idempotent deltas to duplicated events.\n- Forgetting tombstones, so replayed updates resurrect deleted records.\n- Monitoring publish errors but not consumer lag, so a silently stuck relay looks healthy.",
+      "sources": [
+        "site:hld/interview-course/patterns/keeping-data-in-sync.html"
+      ]
+    }
+  ],
+  "questions": [],
+  "revise": {
+    "mustKnow": [
+      "The same fact lives in a database, cache, search index and warehouse; pick one writer-owned source of truth, propagate changes from it, and repair drift when propagation fails.",
+      "Copies drift from partial failure, out-of-order update and delete, duplicates from retries, lost events when a crash falls between commit and publish, schema drift and consumer lag; separate temporary lag from permanent divergence.",
+      "Derived stores must be rebuildable from the source and event history, and each needs a stated promise: strong for the primary, bounded staleness for caches, eventual (seconds) for search, batch for the warehouse.",
+      "Dual write (DB then cache or index in one handler) is not atomic: the second write can fail, retries duplicate, and concurrent requests can land out of order; do not dual-write, write once then propagate.",
+      "Cache-aside is still a dual write with a race; delete after commit plus a short TTL accepts a small stale window instead of pretending atomicity.",
+      "Transactional outbox: write business rows and an outbox row in one local transaction, a relay publishes and marks sent; a crash after publish repeats the event, so consumers must be idempotent.",
+      "Outbox table needs an index on status and creation time plus cleanup, and alerts on depth and oldest unsent age, or it becomes a hot unbounded table.",
+      "CDC tails the replication log (binlog, WAL, oplog), captures every writer including admin scripts, keeps commit order and adds no request-path write, but couples consumers to table schema and needs log retention.",
+      "Use the outbox for service-owned events and CDC for external writers or keeping external stores in sync; delivery is at-least-once, so make consumers idempotent by event ID.",
+      "Partition by entity ID for per-entity order, apply last-writer-wins by version so old events cannot clobber new values, store deltas keyed by event ID, and emit tombstones so replays cannot resurrect deletes.",
+      "Reconcile periodically by comparing counts and checksums, re-emit authoritative records for mismatched keys, and keep a full rebuild path (new index, replay, verify, alias switch).",
+      "Give read-your-writes by pinning that user's reads to the primary briefly or returning a version watermark; monitor consumer lag in time, outbox depth, reconciliation mismatch rate, dead-letter volume and duplicate-apply rate."
+    ],
+    "traps": [
+      "Dual-writing to the database and a search index or cache and calling it consistent.",
+      "Assuming the broker gives exactly-once delivery to every consumer.",
+      "A derived store with no rebuild or reconciliation path.",
+      "Raw table rows leaking into event contracts, or partitioning by something other than entity ID.",
+      "Non-idempotent increments on duplicated events, and forgetting tombstones.",
+      "Monitoring publish errors but not consumer lag."
+    ],
+    "compare": [
+      {
+        "title": "Outbox vs CDC",
+        "headers": [
+          "",
+          "Outbox",
+          "CDC"
+        ],
+        "rows": [
+          [
+            "Watches",
+            "Application-written table",
+            "Database replication log"
+          ],
+          [
+            "Non-app writes",
+            "No",
+            "Yes"
+          ],
+          [
+            "Schema coupling",
+            "Event contract you control",
+            "Table structure leaks"
+          ],
+          [
+            "Request-path write",
+            "Yes, one insert",
+            "No"
+          ],
+          [
+            "Ops cost",
+            "Table and relay",
+            "Connector, log retention"
+          ]
+        ]
+      }
+    ],
+    "topQuestions": [
+      {
+        "q": "What is the dual-write problem?",
+        "a": "Two independent writes have no atomic commit; one can fail or land out of order, leaving copies divergent."
+      },
+      {
+        "q": "How does the transactional outbox fix it?",
+        "a": "State and outbox row commit in one local transaction; a relay publishes later, possibly twice, so consumers are idempotent."
+      },
+      {
+        "q": "Outbox or CDC?",
+        "a": "Outbox for service-owned events; CDC when other writers or external stores must be captured, at the cost of schema coupling."
+      },
+      {
+        "q": "How do you handle deletes in a derived store?",
+        "a": "Emit tombstones so consumers remove the record and replays cannot resurrect it."
+      },
+      {
+        "q": "Why reconciliation?",
+        "a": "Streaming loses events and lags; periodic compare-and-repair bounds divergence and enables detection."
+      },
+      {
+        "q": "How do you give read-your-writes?",
+        "a": "Pin the user to the primary briefly or return a version watermark and wait for the copy to catch up."
+      }
+    ],
+    "memoryCue": "Outbox flow: begin tx -> write rows + outbox row -> commit -> relay publishes -> mark sent; idempotent consumers, reconcile, rebuild.",
+    "sheet": [
+      "One source of truth; every other copy is derived and rebuildable.",
+      "Never dual-write: use the transactional outbox (or CDC) so state and event commit together.",
+      "At-least-once delivery means idempotent consumers keyed by event ID, versioned, partitioned by entity.",
+      "Tombstones for deletes; reconciliation plus a rebuild path for repair.",
+      "Monitor consumer lag in time, outbox age, and mismatch rate."
+    ]
+  },
+  "subgroup": "Keeping Data Correct"
+}

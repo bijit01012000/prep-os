@@ -1,0 +1,359 @@
+PA R T 2 · C H A P T E R 1 7
+
+
+Keeping data correct — transactions, sync, double
+booking
+   The three correctness patterns that decide booking, commerce and payment interviews — coordinating a change
+   across services, keeping copies of data in agreement, and making sure a scarce resource is sold exactly once.
+
+
+1. Coordinating transactions across services
+
+   WHEN IT SHOWS UP
+
+   “Place an order: reserve inventory, charge payment, create shipment”, “transfer money between accounts in
+   different services”, “book flight + hotel together”. Any business action that touches more than one service or
+   database.
+
+
+The core problem. A single database transaction can’t span services. If step 2 fails after step 1 succeeded, you’re
+left in a half-done state — stock reserved but no payment, or money taken but no order.
+
+   E S C A L AT E I N T H I S O R D E R
+
+    1. Avoid it — if the data can live in one service/database, use a local ACID transaction. Often the right answer for
+        tightly coupled data (order + order items).
+    2. Saga — a sequence of local transactions, each with a compensating action that semantically undoes it if a later
+        step fails.
+    3. Outbox — make each step’s “DB change + event publish” atomic so the saga never loses a message.
+    4. Two-phase commit — only inside one trust boundary with XA-capable resources and low scale; blocks if the
+        coordinator dies.
+
+
+                                          2PC                                         Saga
+
+Atomicity                                 All-or-nothing, isolated                    Eventually all-or-compensated; intermediate
+                                                                                      states visible
+
+Availability                              Blocks while coordinator or a participant   Each step independent; progresses or
+                                          is down                                     compensates
+
+Latency                                   Locks held across network round trips       Short local transactions
+
+Works across companies / HTTP No                                                      Yes
+APIs
+
+Complexity                                In the infrastructure                       In the business logic: compensations, states
+
+
+Orchestration vs choreography.
+
+  • Orchestration: an orchestrator (order service or a workflow engine like Temporal/Step Functions) tells each
+    service what to do and tracks state. Clear flow, one place to see status — the default in interviews.
+  • Choreography: each service reacts to the previous service’s event. Loosely coupled, but the flow is implicit
+    and hard to debug beyond 3–4 steps.
+                          Orchestrator                        Order service                 Inventory            Payment
+
+
+                                     1. create order (PENDING)
+
+                                                    2. reserve items (orderId)
+
+                                                           3. reserved
+
+                                                              4. charge (idempotency = orderId)
+
+                                                                          5. declined
+
+                                              6. release reservation (compensate)
+
+                                                           7. released
+
+                                     8. mark FAILED, notify user
+
+
+
+
+                       Orchestrated checkout saga: payment fails, so the orchestrator compensates the inventory reservation.
+
+
+
+The details interviewers probe
+
+ • Order the steps by risk. Put steps that are hard to compensate (charging money, shipping) last; put cheap,
+   reversible ones (reserve inventory) first. Better still, authorise the payment early and capture it last.
+ • Compensations aren’t rollbacks. A refund is a new transaction; an email can’t be unsent. Design semantic
+   undo and make compensations idempotent and retryable.
+ • Isolation. Other requests see intermediate states (stock reserved, order pending). Use explicit states ( PENDING ,
+    RESERVED , CONFIRMED ) and avoid showing pending data as final.
+
+ • Durable saga state. The orchestrator persists the current step so it can resume after a crash; every step is
+   idempotent because it may be retried.
+ • Stuck sagas. Timeouts per step; after retries, compensate or escalate to a manual queue.
+
+  S AY T H I S O U T L O U D
+
+  “Checkout touches inventory, payment and orders, which are separate services, so I’ll use an orchestrated saga
+  rather than 2PC. The order service creates the order as pending and persists saga state. It reserves inventory, then
+  authorises payment using the order id as the idempotency key, then confirms the order and captures payment. If
+  payment fails, it runs the compensation — releasing the reservation — and marks the order failed. Each step is
+  idempotent and the saga state is durable, so a crash mid-way just resumes from the last completed step.”
+
+
+
+  INTERVIEWER        What happens if the orchestrator crashes in the middle of a saga?
+
+  YO U
+
+  Nothing is lost because the saga’s state — the current step and the results of completed steps — is persisted in
+  the database in the same transaction as the step’s local change, often via the outbox. Another instance picks up
+  incomplete sagas on restart or after a lease expires, and re-issues the current step. Because every step and
+  compensation is idempotent, keyed by the order id, re-sending a step that had actually completed is harmless.
+   INTERVIEWER   Can a compensation itself fail?
+
+   YO U
+
+   Yes — for example the inventory service is down when we try to release a reservation. Compensations are retried
+   with backoff until they succeed; they must be idempotent so retries are safe. Reservations should also have a TTL
+   as a safety net, so a hold that’s never confirmed expires on its own. If a compensation keeps failing beyond a
+   threshold, the saga moves to a needs-attention state and alerts an operator, and a reconciliation job catches
+   anything left inconsistent.
+
+
+
+2. Keeping data in sync
+
+   WHEN IT SHOWS UP
+
+   “The search index must reflect the database”, “update the cache when data changes”, “feed the data warehouse”,
+   “other services need to know when an order changes”, “sync files across a user’s devices”.
+
+
+The core problem: dual writes. Writing to the database and then publishing to Kafka (or updating Elasticsearch)
+from application code is two separate operations. A crash between them, or one failing, leaves the copies
+permanently disagreeing — and concurrent writers can apply updates in different orders to each copy.
+
+Technique           How                                                   Guarantees                    Use for
+
+Transactional       Write the business row and an outbox event row        Event published at least once Domain events to other
+outbox              in one local transaction; a relay publishes outbox    iff the change committed; per- services
+                    rows to Kafka and marks them sent                     entity order
+
+Change Data         Debezium tails the DB’s write-ahead log / binlog      Every committed change, in    Search indexes,
+Capture (CDC)       and streams every row change to Kafka                 commit order, without app     caches, warehouses,
+                                                                          changes                       replicas
+
+Event sourcing      The event log is the source of truth; all views are   Views rebuildable by replay   Ledgers, audit-heavy
+                    projections                                                                         domains
+
+Periodic            Batch job compares source and copy, repairs drift     Catches whatever the stream   Payments, inventory,
+reconciliation                                                            missed                        anything critical
+
+TTL / read-repair   Copies expire or are fixed when read                  Bounded staleness             Caches
+                                                       Order service
+
+
+                                                                   single write
+
+
+
+                                                     Postgres (source
+                                                         of truth)
+
+
+                                                                  WAL
+
+
+                                                     CDC connector
+                                                    (Debezium) reads
+                                                         WAL
+
+
+
+
+                                                           Kafka:
+                                                      orders.changes
+                                                      (key = order_id)
+
+
+
+
+                                                            Cache
+                    Search indexer                                                        Warehouse loader
+                                                          invalidator
+
+
+
+
+                    Elasticsearch                            Redis                             Warehouse
+
+                    CDC keeps derived stores in sync from the database’s own log; no dual writes in application code.
+
+
+
+The details interviewers probe
+
+ • Ordering. Partition the change stream by entity id, so changes to one order apply in order. Consumers apply
+   only if the event’s version is newer than what the target holds (version check), which also makes them
+   idempotent.
+ • Lag. Derived stores trail the source by milliseconds to seconds. Reads that must reflect the user’s own write go
+   to the source.
+ • Backfill. A new consumer (a new index) needs history: snapshot the table, then continue from the log position
+   where the snapshot was taken — Debezium does this.
+ • Schema evolution. Use a schema registry (Avro/Protobuf) with backward-compatible changes so consumers
+   don’t break.
+ • Outbox vs CDC. Outbox publishes business events you design (“OrderPlaced”); CDC publishes row changes
+   (internal schema leaks). Common combination: write the outbox table, and let CDC relay it.
+ • Device sync (Dropbox, Docs, notes apps): each change gets a monotonically increasing version per user or
+    document; devices pull changes since their last cursor; conflicts resolved by version vectors or CRDTs, or
+    saved as “conflicted copy”.
+
+   S AY T H I S O U T L O U D
+
+   “I won’t have the service write to Postgres and then to Elasticsearch, because a crash between the two leaves them
+   out of sync forever. The service writes only to Postgres. A CDC connector tails the write-ahead log and streams
+   changes into Kafka keyed by order id, and indexers consume them, applying a change only if its version is newer
+   than what the index holds. That gives ordered, at-least-once, idempotent sync with lag of about a second. A nightly
+   reconciliation job compares counts and checksums and repairs any drift.”
+
+
+
+   INTERVIEWER        Why not just publish the event to Kafka right after the database commit?
+
+   YO U
+
+   Because the two writes aren’t atomic. If the process crashes after the commit but before publishing, the event is
+   lost and downstream systems never learn about the change. If you publish first and the commit then fails,
+   downstream systems act on a change that never happened. The outbox fixes this by making the event a row in the
+   same transaction, so it exists if and only if the change committed; a separate relay — or CDC on the outbox table
+   — publishes it, retrying until it succeeds.
+
+
+
+3. Preventing double booking
+
+   WHEN IT SHOWS UP
+
+   Movie/concert tickets, hotel rooms, flights, doctor appointments, the last item in a flash sale, assigning a driver to
+   one ride, auction winners, unique usernames, meeting rooms.
+
+
+The core problem. Two requests check availability at the same time, both see “free”, both book. Check-then-act
+without protection is a race condition. Solutions make the check and the write one atomic step, or serialise access
+to the resource.
+
+Technique                How                                                                Contention behaviour Use when
+
+Atomic                    UPDATE seats SET status='HELD', hold_id=?,                        Losers get 0 rows   Default: per-item
+conditional              expires=now()+10m WHERE seat_id=? AND                              instantly           resources (seats, rooms)
+update                   status='AVAILABLE' → 1 row = success
+
+Unique                   UNIQUE(show_id, seat_id) on bookings; or                           Second insert fails Natural keys exist; date
+constraint               UNIQUE(room, date) per night                                                           ranges as one row per
+                                                                                                                night
+
+Pessimistic lock         SELECT … FOR UPDATE then write in one transaction                  Others wait         Multi-row checks in one
+                                                                                                                DB; short transactions
+
+Optimistic               Read version, write WHERE version = v ; retry on conflict          Retries under       Low contention
+concurrency                                                                                 contention
+
+Counter                   UPDATE stock SET qty = qty - 1 WHERE id=? AND qty                 Row becomes hot     Fungible inventory (N
+decrement                > 0                                                                under flash sales   identical items)
+
+Redis atomic             DECR stock or SET seat NX EX 600                                   Very fast, in-      Flash sales front-line,
+ops / Lua                                                                                   memory              holds; DB stays the
+                                                                                                                record
+
+Single writer per        Route all requests for an event/item to one partition/actor that   No locks;           Extreme contention (one
+resource                 processes sequentially                                             throughput of one   hot event)
+                                                                                            thread
+Technique               How                                                                                          Contention behaviour Use when
+
+Distributed lock        Redis/ZooKeeper lock with TTL + fencing token                                                Others wait or fail   Resource spans
+                                                                                                                                           systems; use sparingly
+
+
+The hold → confirm flow (tickets, hotels). Users need minutes to pay, so you don’t book directly — you hold with
+an expiry, then confirm after payment.
+
+
+
+       User                                  Booking                                                                                  DB                Payment
+
+
+                     1. hold seat A12
+
+                                                         2. UPDATE … WHERE status='AVAILABLE' (→ HELD, expires +10 min)
+
+                                                                                     3. 1 row updated
+
+                4. held, pay within 10 min
+
+                                                                         5. pay (idempotency = holdId)
+
+                                                                                                        6. success
+
+                                                       7. UPDATE … SET status='BOOKED' WHERE hold_id=? AND expires > now()
+
+                                                                                   8. 1 row → confirmed
+
+
+
+                                                        9. if 0 rows (hold expired) → refund
+
+
+
+
+                               Hold with TTL, then confirm after payment; an expired hold returns the seat automatically.
+
+
+
+The details interviewers probe
+
+ • Expiry. Holds carry expires_at ; availability queries treat expired holds as free, and a sweeper (or Redis key
+   TTL) releases them. Never depend only on a scheduled job firing on time.
+ • Payment vs expiry race. The confirm step checks the hold is still valid; if payment succeeded but the hold
+   expired, refund automatically (or extend holds during payment).
+ • Multi-seat bookings. Hold all seats in one transaction (one conditional update with WHERE seat_id IN (…) AND
+   status='AVAILABLE' and check the count) — all or nothing.
+
+ • Date ranges (hotel nights): one inventory row per room-type per night with a count; book by decrementing
+   each night in one transaction, or unique constraints per night.
+ • Flash sales. Millions compete for 1,000 items: the DB row is a hot key. Put a Redis counter in front (atomic
+    DECR , reject when < 0), queue the winners for the DB write, and make the DB update the final authority.
+
+ • Overbooking on purpose. Airlines and hotels sell above capacity based on no-show rates — mention it as a
+   business choice, not a bug.
+
+  S AY T H I S O U T L O U D
+
+  “Seat availability is the one thing that must be strongly consistent, so it lives in Postgres. Selecting a seat runs a
+  single conditional update that moves it from available to held only if it’s still available, with an expiry ten minutes out.
+  If the update affects one row, the user has the seat; zero rows means someone beat them to it. Payment uses the
+  hold id as its idempotency key, and confirmation is another conditional update that only succeeds if the hold hasn’t
+  expired — otherwise we refund. Expired holds are treated as free by queries and cleaned up by a sweeper.”
+INTERVIEWER   Why not use a distributed lock in Redis around the booking?
+
+YO U
+
+A Redis lock adds a second system that has to agree with the database, and it can fail in subtle ways: the lock
+expires while the holder is paused by GC, or Redis fails over and loses the lock, and two processes proceed. The
+database already gives me an atomic primitive — a conditional update or unique constraint on the seat — which is
+correct by itself and simpler. I’d only use a distributed lock where the protected resource isn’t in one database,
+and even then with fencing tokens checked by the storage.
+
+
+
+INTERVIEWER 50,000 people try to buy 500 concert tickets in the first second. The seats table becomes the
+bottleneck. What do you change?
+
+YO U
+
+First, keep them away from the database: a waiting room admits users at a rate the booking path can handle. For
+general-admission inventory, keep the remaining count in Redis and decrement atomically; requests that get a
+non-negative result proceed to create a hold in the DB, and the rest are rejected immediately. For assigned seats,
+contention is per seat, so conditional updates scale reasonably, but I’d partition by event and could route each hot
+event to a single sequential processor that assigns seats from an in-memory map backed by the DB. The database
+remains the final authority.
+

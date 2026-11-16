@@ -1,0 +1,193 @@
+PA R T 1 · C H A P T E R 8
+
+
+Consistency, consensus, time and coordination
+   CAP and PACELC stated precisely, the consistency models you will name, quorums and conflict resolution (LWW,
+   vector clocks, CRDTs), why clocks lie, how Raft elects a leader, and what ZooKeeper/etcd are used for — including
+   distributed locks done safely.
+
+
+   WHY INTERVIEWERS ASK THIS
+
+   Consistency questions separate memorised answers from understanding. “We use eventual consistency” invites
+   “what exactly can a user observe?” — you need the models, the mechanisms and the failure cases.
+
+
+
+1. CAP, precisely
+During a network partition, a replicated system must either refuse/stall some requests (to stay linearizable — CP)
+or keep answering with possibly stale data (AP). Partitions are not optional, so CAP is a statement about
+behaviour during failures. “CA” is not a real option for a distributed system.
+
+PACELC: if Partition → A or C; Else → Latency or Consistency. Even without failures, strong consistency costs
+round trips.
+
+System                                      Partition behaviour                           Normal behaviour
+
+Cassandra / DynamoDB (default)              AP                                            Low latency (EL) — tunable per request
+
+ZooKeeper / etcd                            CP (minority side unavailable)                Consistent (EC)
+
+Spanner                                     CP                                            Consistent, pays commit-wait latency
+                                                                                          (EC)
+
+Single-leader SQL with async                CP for writes; replicas may serve stale
+replicas                                    reads
+
+
+
+2. Consistency models you’ll name
+Model                    Guarantee                                            Typical mechanism
+
+Linearizable             Every read sees the latest completed write;          Single leader + sync replication, consensus, quorum
+(strong)                 behaves like one copy                                with read repair
+
+Sequential /             Causally related ops seen in order by everyone       Version vectors, same-partition writes
+causal
+
+Read-your-writes         A user sees their own writes                         Leader reads after write, session tokens
+
+Monotonic reads          No going back in time                                Sticky replica per user
+
+Bounded                  At most T seconds / K versions behind                Lag-aware replica selection
+staleness
+
+Eventual                 Replicas converge if writes stop                     Async replication, anti-entropy
+
+
+Linearizability vs serializability: linearizability is about a single object’s reads seeing the latest write in real time;
+serializability is about transactions over many objects behaving as if run one at a time. Strict serializability = both
+(Spanner).
+3. Quorums and repair (leaderless)
+N replicas, write waits for W acks, read queries R replicas. R + W > N → read and write sets overlap → read sees
+the latest acknowledged write (with caveats under concurrent writes and sloppy quorums).
+
+Mechanism                        Purpose
+
+Sloppy quorum + hinted           If home replicas are down, write to other nodes temporarily, hand off later (availability over
+handoff                          strictness)
+
+Read repair                      On read, fix stale replicas with the newest version
+
+Anti-entropy with Merkle trees Background comparison of hash trees to sync only differing ranges
+
+
+
+4. Conflict resolution
+Approach                 How                                                    Trade-off
+
+Last-write-wins          Highest timestamp wins                                 Simple; silently drops concurrent writes; depends
+(LWW)                                                                           on clocks
+
+Version vectors /        Per-replica counters detect concurrent versions →      Correct detection; app must merge
+vector clocks            keep siblings
+
+CRDTs                    Data types whose merges are commutative (G-            Automatic merge; extra metadata; used in
+                         counter, OR-set, sequence CRDTs)                       collaborative editing, carts, counters
+
+Application merge        Custom logic (union carts, conflicted copy file)       Domain-specific
+
+
+
+5. Time in distributed systems
+ • Physical clocks drift; NTP keeps them within milliseconds, but they can jump backwards. Never rely on wall
+   clocks to order events across machines.
+ • Lamport timestamps: counter incremented per event, max on receive → a total order consistent with causality
+   (but can’t detect concurrency).
+ • Vector clocks: detect concurrency.
+ • Hybrid logical clocks (CockroachDB) and TrueTime (Spanner: bounded uncertainty, commit-wait) give globally
+   meaningful timestamps.
+ • Snowflake-style IDs embed time but only roughly order events across machines.
+
+
+6. Consensus: Raft in five sentences
+Nodes are followers, candidates or a leader; time is divided into numbered terms. If a follower hears no heartbeat
+within a randomised timeout, it becomes a candidate and requests votes; a node votes once per term, and a
+candidate with a majority becomes leader. The leader appends client commands to its log and replicates them; an
+entry is committed once stored on a majority, then applied to the state machine. A candidate’s log must be at least
+as up to date as a voter’s, so committed entries are never lost. With 2f + 1 nodes Raft tolerates f failures (3 nodes
+→ 1, 5 nodes → 2), which is why clusters are odd-sized.
+
+You use consensus via: etcd (Kubernetes), ZooKeeper (Kafka legacy, HBase), Consul — for leader election,
+configuration, service discovery, distributed locks, membership and metadata (e.g. shard maps).
+
+
+7. Distributed locks — safely
+Approach                   Mechanism                                                   Caveat
+
+Redis SET key token        Expiring lock, release only if token matches (Lua)          Async replication: failover can lose the lock;
+NX PX ttl                                                                              GC pauses can outlive TTL
+Approach                  Mechanism                                             Caveat
+
+Redlock (multiple Redis   Majority of independent nodes                         Debated correctness under clock/timing
+masters)                                                                        issues
+
+ZooKeeper / etcd          Ephemeral/lease-based lock tied to session; ordered   Safer; still needs fencing
+                          waiters
+
+Fencing token             Lock service returns an increasing number; the        The real fix for paused holders
+                          protected resource rejects older tokens
+
+
+Better still: avoid locks — use conditional writes ( UPDATE … WHERE version = ? ), unique constraints, single-writer
+partitions (route all ops for a key to one consumer), or idempotent operations.
+
+
+8. Interviewer probes
+
+  INTERVIEWER   Explain CAP. Is your design CP or AP?
+
+  YO U
+
+  CAP says that when the network partitions, a replicated system can’t both answer every request and guarantee
+  every read sees the latest write; since partitions happen, the real choice is how each part behaves during one. My
+  design isn’t one or the other as a whole — I choose per data type. Seat inventory and payments are CP: if a node
+  can’t reach the quorum or leader, those requests fail rather than risk a double booking. The feed, likes and seat-
+  map display are AP: they keep serving possibly stale data and converge later. PACELC adds that even without
+  partitions, the strong paths pay extra latency, which is why I keep them small.
+
+
+
+  INTERVIEWER   What does eventual consistency mean for a user of your system?
+
+  YO U
+
+  It means after someone writes, different readers may briefly see the old value, but if writes stop, all replicas
+  converge. Concretely, a user might like a post and another user sees the old count for a second, or a new follower
+  appears in one list before another. I usually add read-your-writes on top, so the person who made a change
+  always sees it — by reading their own data from the leader or using session tokens — because users notice their
+  own missing updates far more than others’ staleness.
+
+
+
+  INTERVIEWER   Two users update the same record in different regions at the same time. What happens?
+
+  YO U
+
+  In a multi-leader or leaderless setup both writes succeed locally and conflict when replicated. With last-write-
+  wins, the later timestamp wins and the other update is silently lost, which is fine for things like profile pictures.
+  Where losing an update matters, I’d detect concurrency with version vectors and merge — for a cart, take the
+  union of items; for counters, use a CRDT counter. For money or inventory I’d avoid the situation entirely by giving
+  each record a home region that accepts its writes, so there’s a single leader per record.
+
+
+
+  INTERVIEWER   How would you implement leader election for a scheduler with three instances?
+
+  YO U
+
+  I wouldn’t build consensus myself — I’d use etcd or ZooKeeper. Each instance tries to create a lease-backed key
+  like /scheduler/leader ; the one that succeeds is leader and keeps renewing the lease with heartbeats, while
+  others watch the key. If the leader dies or is partitioned, its lease expires and another instance acquires it. The
+  lease carries a revision number that I pass as a fencing token to anything the leader writes, so a stale leader that
+  wakes up after a GC pause gets rejected.
+INTERVIEWER   Why can’t you just use timestamps to order events from different servers?
+
+YO U
+
+Because physical clocks on different machines drift and can jump, even with NTP — a few milliseconds of skew
+can reverse the order of two events, and last-write-wins would then keep the wrong one. For ordering within a
+partition I use a single sequencer — the leader or a log offset. For causality across machines I use logical clocks:
+Lamport timestamps give an order consistent with causality, vector clocks detect concurrent events. Systems that
+need true global time, like Spanner, use bounded-uncertainty clocks and wait out the uncertainty.
+

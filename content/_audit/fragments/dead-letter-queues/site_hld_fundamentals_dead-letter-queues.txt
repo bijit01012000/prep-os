@@ -1,0 +1,381 @@
+Dead Letter Queues
+
+In one lineA dead letter queue is a quarantine for messages that fail repeatedly, so one poison message cannot stall a stream or be silently thrown away.
+
+Dead letter queue
+
+A separate queue that receives messages after they fail processing a configured number of times.
+
+Poison message
+
+A message that fails every attempt, usually because of malformed data or a bug in the handler.
+
+Dead letter exchange
+
+The routing component that diverts rejected, expired, or over-limit messages to the dead letter queue.
+
+Redelivery
+
+The broker handing an unacknowledged message to a consumer again, which is how poison messages loop.
+
+Max delivery attempts
+
+The threshold of failures after which a message is moved instead of retried again.
+
+Retry queue
+
+An intermediate queue with a delay that re-injects a failed message later with an incremented attempt count.
+
+Parking lot
+
+An alternative name for the holding area where failed messages wait for human or automated triage.
+
+Replay
+
+Re-injecting messages from the DLQ into the original destination after the cause is fixed.
+
+Head-of-line blocking
+
+A single unprocessable message preventing later messages in an ordered stream from being processed.
+
+The poison message problem
+
+An order consumer reads messages that validate an order, reserve inventory, and update the database. Almost all messages succeed. One day a message arrives with a product ID that does not exist, and the handler throws.
+
+Because the message was never acknowledged, the broker delivers it again.
+
+The consumer fails again, and under at-least-once delivery the cycle repeats indefinitely.
+
+A message that consistently fails is called a poison message.
+
+It burns worker capacity that could be processing valid messages.
+
+It floods logs with identical errors, hiding unrelated problems.
+
+In ordered systems — a Kafka partition or an SQS FIFO message group — it also blocks every message behind it.
+
+One bad message can hold up an entire stream of healthy ones, which is why this needs a structural fix, not more retries.
+
+Why not simply discard it
+
+Discarding after a few attempts is easy and stops the loop, but it destroys data.
+
+The failed message may represent a real customer order that still needs fulfilment.
+
+Deleting it converts a visible error into an invisible loss, which is worse than a backlog.
+
+Retrying forever preserves the data but converts one bad message into a degraded system.
+
+The missing third option is to remove the message from the critical path without losing it.
+
+That is exactly the job a DLQ performs.
+
+What a dead letter queue is
+
+A DLQ is a separate queue that receives messages after they exceed a failure threshold.
+
+The main queue keeps processing everything else normally, so throughput recovers immediately.
+
+Failed messages wait in the DLQ where engineers can inspect them, understand the cause, fix it, and resend.
+
+It acts as a quarantine area: isolation for the bad message, preservation for the data.
+
+It also creates an audit trail of what could not be processed and when.
+
+The DLQ is not a graveyard; a DLQ nobody reads is just a slower way of losing messages.
+
+Option
+
+Data kept?
+
+Main queue healthy?
+
+Verdict
+
+Retry forever
+
+Yes
+
+No — blocked or degraded
+
+Unacceptable
+
+Discard after N tries
+
+No
+
+Yes
+
+Silent data loss
+
+Move to a DLQ
+
+Yes
+
+Yes
+
+Correct default
+
+How messages reach a DLQ
+
+Brokers divert a message when it exceeds a maximum delivery attempt count.
+
+Some also divert on a rejection without requeue: a consumer explicitly says the message is unprocessable.
+
+Message expiry — a TTL that elapses before successful processing — is another common trigger.
+
+A queue length limit can push overflow messages to the dead letter destination rather than dropping them.
+
+Routing is usually expressed as a dead letter exchange, policy, or queue attribute, not as application code.
+
+The consumer must not swallow the error and acknowledge anyway, or the message never reaches the DLQ.
+
+Consumer receives message and processing throws
+
+Negative acknowledgment or no acknowledgment at all
+
+Broker increments the delivery count
+
+Count exceeds the threshold
+
+Broker routes the message to the dead letter destination
+
+Main queue continues with the next message
+
+Designing the retry path before the DLQ
+
+Not every failure is permanent; transient failures deserve retries with delay.
+
+Separate immediate retries (in-process, tiny count) from delayed retries (via a retry queue).
+
+Use exponential backoff with jitter so a downstream outage does not produce a synchronized retry wave.
+
+Cap total attempts; beyond the cap, the message belongs in the DLQ.
+
+Distinguish retryable errors such as timeouts from permanent ones such as schema violations.
+
+Permanent errors should go straight to the DLQ instead of consuming the whole retry budget.
+
+Error class
+
+Example
+
+Action
+
+Transient
+
+Timeout, connection reset, throttling
+
+Retry with backoff and jitter
+
+Dependency outage
+
+Downstream service unavailable
+
+Delayed retry, then DLQ if it persists
+
+Permanent data error
+
+Unknown product ID, bad schema
+
+DLQ immediately with the reason recorded
+
+Code bug
+
+Null pointer in the handler
+
+DLQ, fix, then replay
+
+What to record with a dead-lettered message
+
+The original payload untouched, so replay is possible without reconstruction.
+
+The failure reason and error class, ideally as a short machine-readable code plus the message.
+
+The attempt count and timestamps of the first and last attempt.
+
+The source queue or topic, partition, offset, and the consumer group that failed.
+
+A trace ID and correlation ID so the failure can be reconstructed across services.
+
+Preserving metadata in headers or an envelope keeps the body replayable as originally produced.
+
+Monitoring and triage
+
+Alert on DLQ depth increasing, not only on absolute size; a steady trickle is still a bug.
+
+Treat a non-zero inflow rate as a signal that a producer, a schema, or a dependency changed.
+
+Group failures by error class so one dominant cause is visible instead of thousands of individual messages.
+
+Watch DLQ age as well as count: old messages mean nobody is triaging.
+
+Ownership must be explicit — a named team and a runbook, or the queue becomes an unowned dumping ground.
+
+Dashboards should show main-queue depth next to DLQ inflow to distinguish a systemic failure from an isolated bad message.
+
+Replay
+
+Replay is only safe after the root cause is fixed; otherwise the messages fail again and re-enter the DLQ.
+
+Replay tooling should support filtering so one corrected subset is re-driven rather than the whole queue.
+
+Re-inject slowly with rate limiting; a large replay is a synthetic traffic spike for downstream systems.
+
+Replay must respect idempotency, because some failed messages may have partially applied effects.
+
+Keep the DLQ message until replay is confirmed, then archive or delete deliberately.
+
+Test replay in a lower environment first when the volume or the blast radius is large.
+
+Fix the bug or the data
+
+Select affected dead-lettered messages
+
+Re-inject at a controlled rate
+
+Monitor the main queue and error rate
+
+Archive or delete the confirmed messages
+
+DLQ topology
+
+A per-consumer DLQ keeps ownership and triage clear; a shared DLQ reduces clutter but mixes causes.
+
+A per-source DLQ preserves the original routing context and makes replay straightforward.
+
+Do not point many unrelated streams at one queue unless you also carry source metadata in every message.
+
+Consider a DLQ per environment so test failures never mix with production triage.
+
+Naming should identify the source and purpose, for example orders.validated.dlq.
+
+Retention on the DLQ should be longer than the main queue, since failures are investigated later.
+
+Capacity and retention
+
+A DLQ with no retention limit grows forever and eventually becomes a storage incident.
+
+Set retention long enough for investigation, then archive older messages to cheaper storage.
+
+Size the DLQ for the worst realistic failure, such as a downstream outage dead-lettering every message.
+
+A large backlog can also be a symptom that the threshold is too low or retries are misconfigured.
+
+Include DLQ storage in capacity planning; it is usually forgotten until it fills a disk.
+
+Archiving preserves the audit trail without keeping the queue hot.
+
+Failure modes to design against
+
+DLQ recursion: a broken dead-letter route dead-letters its own failures forever.
+
+Silent DLQ: messages are moved but nobody is alerted, so loss is only deferred.
+
+Wrong threshold: too low dead-letters transient blips; too high wastes capacity on hopeless retries.
+
+Lost context: the payload is kept but the reason and attempt count are dropped, making triage guesswork.
+
+Replay without idempotency: partially applied effects are applied a second time.
+
+Ordering loss: dead-lettering one message in an ordered stream gaps the sequence for later messages.
+
+Permission errors: the consumer cannot publish to the DLQ destination, so the message loops anyway.
+
+When a DLQ is not the right answer
+
+For a bulk outage affecting every message, pausing the consumer is safer than dead-lettering the whole stream.
+
+For purely transient overload, backpressure or throttling solves the problem without moving data.
+
+For data that is genuinely disposable, dropping with a metric may be more honest than accumulating a DLQ nobody reads.
+
+For long-running human workflows, a workflow or saga engine with explicit state may fit better than a queue.
+
+If the failure is a bug in the consumer, fixing and redeploying is the remedy — the DLQ only buys time.
+
+Choose a DLQ when individual messages can fail in isolation and someone will actually triage them.
+
+Trade-offs to say out loud
+
+Isolating poison messages restores throughput, but adds a second queue and a triage process to own.
+
+Longer retention on the DLQ preserves evidence, but grows storage and cost indefinitely if unmanaged.
+
+Immediate dead-lettering of permanent errors speeds triage, but risks discarding messages that were momentarily unlucky.
+
+Generous retry budgets absorb flakiness, but delay detection and consume capacity on hopeless messages.
+
+Per-consumer DLQs clarify ownership, but multiply queues and dashboards to operate.
+
+Automatic replay restores throughput quickly, but can re-inject a bug at scale before it is understood.
+
+Dead-lettering in an ordered stream unblocks later messages, but leaves a gap in the sequence.
+
+Recording rich failure metadata improves debuggability, but grows message size and must be preserved by every hop.
+
+Interview questions
+
+1. What is a dead letter queue?
+
+A separate queue that receives messages which failed processing too many times. It removes a poison message from the main flow without deleting it, so the pipeline keeps running while the data stays available for inspection and replay.
+
+2. What is a poison message and why is it dangerous?
+
+A message that fails every attempt, typically due to bad data or a handler bug. Under at-least-once delivery it returns forever, consuming worker capacity, flooding logs, and in ordered systems blocking every message behind it.
+
+3. Why not just delete messages that keep failing?
+
+Deleting hides a real problem and can lose business-critical data, such as a customer order. Retrying forever is equally bad because it degrades the pipeline. A DLQ is the option that preserves data while protecting throughput.
+
+4. What events typically route a message to a DLQ?
+
+Exceeding a maximum delivery count, an explicit rejection without requeue, a message TTL expiring before successful processing, or a queue length limit being hit. These are usually configured as broker policy rather than application code.
+
+5. How should retries be structured?
+
+A small number of immediate in-process retries for blips, then delayed retries through a retry queue with exponential backoff and jitter. Cap the attempts, and send permanent errors such as schema violations straight to the DLQ rather than burning the budget.
+
+6. What metadata should travel with a dead-lettered message?
+
+The untouched payload, the failure reason and error class, the attempt count, timestamps, the source queue, partition and offset, and a trace ID. Without that context, triage becomes guesswork and replay becomes risky.
+
+7. How do you know a DLQ needs attention?
+
+Alert on the inflow rate and depth, and track the age of the oldest message. A steady trickle indicates a producer or schema change, while a spike usually indicates an outage or a bad deploy.
+
+8. How do you replay safely?
+
+Fix the root cause first, then replay a filtered subset at a controlled rate, because a large replay is a traffic spike. Ensure the consumer is idempotent since some messages may have partially applied effects, and archive only after replay is confirmed.
+
+9. Why does a DLQ interact badly with ordering?
+
+In an ordered partition or FIFO group, removing one message unblocks the rest but leaves a gap in the sequence. Downstream consumers may then see a state that assumes the missing message was applied, so the gap must be handled explicitly.
+
+10. What is DLQ recursion and how do you prevent it?
+
+If the dead-letter route itself fails, those failures can be dead-lettered again, creating an infinite loop. Prevent it by giving the DLQ route its own bounded handling, such as parking failures in local storage or a separate error topic with alerting.
+
+11. Should the DLQ be shared or per consumer?
+
+Per consumer is usually better: ownership is clear, causes are not mixed, and replay is straightforward. A shared DLQ is acceptable only if every message carries source metadata so it can be routed back correctly.
+
+12. When is pausing the consumer better than dead-lettering?
+
+When a systemic outage makes every message fail. Dead-lettering the entire stream just relocates the problem and can lose ordering. Pausing, applying backpressure, and resuming after recovery preserves the stream intact.
+
+Traps
+
+Building a DLQ with no alerting, so it becomes a silent data graveyard.
+
+Dropping the payload's failure metadata, making triage and replay guesswork.
+
+Replaying a full DLQ without rate limiting or idempotent consumers.
+
+Dead-lettering messages in an ordered stream without accounting for the gap.
+
+Configuring a dead-letter route that can itself fail into a recursion loop.
+
+Leaving DLQ retention unlimited and discovering it as a storage incident.
+
+Treating the DLQ as a fix for a consumer bug rather than a quarantine until the bug is fixed.

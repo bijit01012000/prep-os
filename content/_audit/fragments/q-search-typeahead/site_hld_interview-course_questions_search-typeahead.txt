@@ -1,0 +1,297 @@
+Search and Typeahead
+
+One-line answerKeep the transactional database as the source of truth, build a sharded inverted index for ranked search, and serve typeahead from cached prefix top-k with debouncing and a separate latency budget.
+
+Requirements
+
+Functional
+
+Full-text search over documents with ranked results, highlighting, filters, and facets.
+
+Prefix suggestions for typeahead, ranked by popularity, recency, and context.
+
+Near-real-time indexing of creates, updates, deletes, and permission changes.
+
+Tolerate typos and synonyms without silently rewriting high-confidence queries.
+
+Rebuild the index from the source of truth and swap it atomically.
+
+Degrade to partial results or a safe fallback when a shard or the cluster is unhealthy.
+
+Non-functional
+
+Search p95 target around 200 ms and typeahead p99 under 100 ms, measured as separate budgets.
+
+Typeahead absorbs a much higher query rate than full search and must never block the search box.
+
+Index lag is bounded and monitored; discovery tolerates seconds of staleness, permission changes do not.
+
+Relevance is evaluated offline with NDCG and online with click-through and zero-result rate.
+
+A failed shard returns partial results with a degraded signal rather than a 500 for the whole query.
+
+The index is a derived view that can be rebuilt without losing source data.
+
+Assume 50M documents at 2 KB each: 100 GB of raw text before index overhead, positions, doc values, and replicas.
+
+Assume 5k search QPS and 50k typeahead QPS at peak, so typeahead is ten times the traffic and needs its own capacity.
+
+Twenty document shards with two replicas means 40 index copies to store, operate, and reindex.
+
+A query fans out to all 20 shards, so p99 is set by the slowest shard unless requests are hedged or timed out.
+
+Cache the top 100k prefixes; the head of the query distribution is small and highly repetitive.
+
+Assume 500 document writes/s; a ten-second visibility target sets the indexing pipeline's throughput and queue-depth budget.
+
+Key entities
+
+Documentdoc_id, tenant_id, title, body, tags, updated_at, version, acl
+
+Postingterm, doc_id, frequency, positions
+
+Suggestionprefix, top_queries, top_docs, score, refreshed_at
+
+IndexShardshard_id, doc_range, replica_of, segment_count, lag_ms
+
+QueryLogquery_id, user_id, normalized_query, filters, clicked_doc, latency_ms
+
+SynonymRuleterm, synonyms, locale, status
+
+API design
+
+Method
+
+Path
+
+Purpose
+
+GET
+
+/v1/search?q=...&filter=...&cursor=...
+
+Return ranked results, facets, and a cursor for the next page.
+
+GET
+
+/v1/suggest?prefix=...&limit=8
+
+Return typeahead suggestions within a strict low-latency budget.
+
+GET
+
+/v1/documents/{id}
+
+Fetch the source-of-truth document for detail or a read-time permission check.
+
+POST
+
+/internal/v1/index/events
+
+Apply idempotent, versioned index updates from the change stream.
+
+POST
+
+/internal/v1/index/rebuild
+
+Build a new index from the source of truth and swap an alias.
+
+GET
+
+/internal/v1/index/health
+
+Report shard lag, merge pressure, and document-count drift.
+
+Data modelling
+
+Decision
+
+Choice
+
+Why
+
+Core index structure
+
+An inverted index mapping each analyzed term to posting lists with document IDs, frequencies, and positions
+
+Queries look up only their terms and intersect posting lists instead of scanning every document, and positions enable phrase queries and highlighting.
+
+Text analysis
+
+Unicode normalization, lowercasing, stemming, and curated synonyms, with the same analyzer at index and query time
+
+Matching depends on both sides producing the same normalized terms, and richer analysis trades precision and CPU for recall.
+
+Index sharding
+
+Partition by document ID; each query fans out to all shards and merges top-k results
+
+Multi-term queries stay local to a shard, and scoring is comparable across shards, at the cost of tail latency from the slowest shard.
+
+Typeahead storage
+
+Precomputed top-k suggestions per prefix in a KV cache, with a trie or finite-state transducer fallback for long-tail prefixes
+
+Most suggestions are served without traversing an index, and the fallback keeps rare prefixes useful without precomputing every string.
+
+Ingestion path
+
+Database plus outbox or change stream feeding idempotent, versioned indexing workers; full rebuild behind an alias swap
+
+The transactional store remains the source of truth, retries cannot duplicate documents, and a bad mapping can be replaced without downtime.
+
+Ranking
+
+Retrieve candidates with the inverted index, score with BM25 and field boosts, then rerank the top candidates with popularity, recency, and business signals
+
+Cheap lexical retrieval keeps recall high, while expensive signals only run on a small candidate set.
+
+Architecture
+
+flowchart LR
+  U[📱 User] --> CDN[🌐 Edge Cache]
+  CDN --> API[🛡️ Search API]
+  API --> S[🔎 Search Service]
+  API --> T[⚡ Typeahead Service]
+  S --> SH[📚 Index Shards]
+  T --> P[🌲 Prefix Cache]
+  P --> SH
+  DB[(🗄️ Source DB)] --> O[📬 Outbox and CDC]
+  O --> W[👷 Index Worker]
+  W --> SH
+  W --> P
+  L[📊 Query Logs] --> T
+  classDef client fill:#e8efff,stroke:#4d74dc,color:#17211f;
+  classDef edge fill:#e2f4ef,stroke:#0f766e,color:#17211f;
+  classDef service fill:#f0e9ff,stroke:#7c55c9,color:#17211f;
+  classDef data fill:#fff2d6,stroke:#c07a12,color:#17211f;
+  classDef ops fill:#ffe8ec,stroke:#c23a57,color:#17211f;
+  class U client;
+  class CDN,API,P edge;
+  class S,T,W service;
+  class SH,DB data;
+  class O,L ops;
+
+Search and typeahead have separate services and budgets but share derived indexes, which are fed from the source database through an outbox and idempotent indexing workers.
+
+Search is a derived read model: the transactional database owns truth, and the index can be rebuilt from it.
+
+Analyzer choice is part of the contract; index-time and query-time analysis must match or terms will not line up.
+
+Typeahead is a separate service with its own cluster, cache, and latency budget so a search outage does not break the search box.
+
+Deletes and permission changes propagate at higher priority than creates, because a stale index can leak content.
+
+Use aliases for blue-green reindexing and verify document counts and relevance before switching traffic.
+
+Optimisation & trade-offs
+
+Decision
+
+Gain
+
+Cost / risk
+
+Dedicated search index instead of database queries
+
+Relevance ranking, tokenization, facets, and fast free-text matching.
+
+A second data store to operate and keep in sync with the source of truth.
+
+Near-real-time indexing
+
+New and updated documents become searchable within seconds.
+
+More segment merges, lower indexing throughput, and visible index lag.
+
+More shards
+
+More parallelism and isolation for large corpora.
+
+Higher fan-out, worse tail latency, and expensive resharding later.
+
+More replicas
+
+More query throughput and availability during a node loss.
+
+More storage and multiplied indexing work.
+
+Precomputed typeahead lists
+
+Very low latency for the hot prefix head.
+
+Memory footprint and staleness as query popularity shifts.
+
+Fuzzy matching and synonyms
+
+Higher recall for typos and alternate wording.
+
+Lower precision, more candidate work, and surprising matches if not curated.
+
+Partial results on shard failure
+
+The query still returns something instead of failing entirely.
+
+Relevant documents can be silently missing, so the degraded state must be signalled.
+
+Aggressive result caching
+
+Protects the cluster from repeated head queries.
+
+Stale results and invalidation bugs when filters, permissions, or inventory change.
+
+Cache the head of the query distribution at the edge with normalized keys and short TTLs for volatile results.
+
+Precompute top-k suggestions per prefix and refresh them on a schedule, falling back to lexical completion for rare prefixes.
+
+Debounce on the client, require a minimum prefix length, and cancel stale in-flight requests.
+
+Fetch limit plus one candidate per shard, merge top-k, and hedge or time out slow shards.
+
+Bulk-index in batches and throttle segment merges so indexing does not destroy search latency.
+
+Use request coalescing and circuit breakers so a hot cache miss or retry storm does not stampede the cluster.
+
+Return partial results with a degraded flag when a shard is unavailable.
+
+Monitor zero-result rate and first-click rank, not just latency.
+
+Follow-ups — one-line answers
+
+Why not just use a SQL LIKE query for search? A leading-wildcard LIKE cannot use a normal index and cannot rank by relevance, and it lacks tokenization, synonyms, phrase proximity, and facet aggregation.
+
+What is an inverted index and why is it fast? It maps each analyzed term to a posting list of documents and positions, so a query intersects only the terms it contains instead of scanning every document.
+
+How do you keep the search index in sync with the database? Write to the database as the source of truth, publish changes through an outbox or change stream, and apply idempotent versioned updates with a rebuild and reconcile path.
+
+How do you handle a document update arriving out of order? Attach a monotonically increasing version or timestamp and reject older writes so retries stay idempotent and stale updates cannot overwrite newer ones.
+
+How does ranking work? Retrieve candidates with the inverted index, score them with BM25 and field boosts, then rerank the top candidates with popularity, recency, and business rules.
+
+Why is search eventually consistent, and is that acceptable? Indexing is asynchronous and search engines refresh in batches, which discovery tolerates, but a user's own new listing or a permission revocation needs a source-of-truth read.
+
+How would you design typeahead? Precompute or cache top-k completions per prefix, rank and filter them, debounce on the client, and run the service separately from full search.
+
+How do you scale a search index? Partition documents across shards, add replicas for query throughput, fan out each query, merge top results, and plan shard count for future growth.
+
+What is the tail-latency problem in search? Every query waits for every shard, so the slowest shard sets latency; hedge, time out, or return partial results to bound it.
+
+How do you deploy a new analyzer or schema? Build a new index with the new mapping, backfill from the source of truth, verify counts and relevance, then switch an alias atomically.
+
+How do you prevent a stale index from leaking deleted content? Propagate deletes and permission changes at high priority, keep tombstones until physical removal, and enforce authorization at read time.
+
+When would you not use a dedicated search engine? When the corpus is small, queries are exact or simple prefix matches, and the database can meet the latency budget without a second store to synchronize.
+
+Traps
+
+Treating the search index as the source of truth and losing data when it is rebuilt.
+
+Using LIKE with a leading wildcard and calling it search.
+
+Mismatching the analyzer at index time and query time so terms never line up.
+
+Ignoring index lag and then wondering why newly created records are missing.
+
+Putting typeahead on the full search path with no cache, debounce, or separate budget.
+
+Letting one slow shard determine the latency of every query through unbounded scatter-gather.

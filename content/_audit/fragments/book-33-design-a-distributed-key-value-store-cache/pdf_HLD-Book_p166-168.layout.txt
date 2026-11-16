@@ -1,0 +1,174 @@
+DESIGN 13
+
+
+Design a Distributed Key-Value Store / Cache
+  Frequency: medium (common at infra-heavy companies). What it really tests: assembling partitioning, replication,
+  quorum consistency, failure detection, conflict resolution and a storage engine into one coherent system.
+
+
+   45-MINUTE PLAN
+
+   Deep dives: (1) partitioning + replication (consistent hashing, preference lists), (2) consistency: tunable quorums,
+   conflicts, repair, (3) membership/failure detection and the storage engine.
+
+
+
+1. Requirements
+You ask                   Assume
+
+Operations?                get , put , delete ; optional TTL
+
+Value size?               ≤ 1 MB, typically ~1 KB
+
+Consistency?              Tunable per request; default eventual, strong when asked
+
+Availability?             Always writable (shopping-cart style)
+
+Scale?                    100 TB, 1M ops/s, hundreds of nodes
+
+
+Functional: put/get/delete by key; TTL. Non-functional: horizontal scalability, high availability (AP by default), low
+latency (p99 < 10 ms), durability, automatic recovery, tunable consistency.
+
+
+2. Capacity estimates
+Quantity               Calculation                                         Result
+
+Data                   100 TB × RF 3                                       300 TB raw
+
+Nodes                  300 TB ÷ ~4 TB usable per node                      ~75–100 nodes
+
+Ops per node           1M ÷ 100                                            ~10K ops/s each — comfortable
+
+
+
+3. API
+  Client API
+
+  put(key, value, {consistency: ONE | QUORUM | ALL, ttl?, context?}) → ok, newContext
+  get(key, {consistency}) → [values...] + context        # several values = concurrent siblings
+  delete(key, context)
+
+
+
+context carries version info (vector clock) so clients can resolve siblings on the next write.
+
+
+
+4. Data model on each node
+Key → (value, version vector, timestamp, TTL) stored in an LSM engine: commit log → memtable → SSTables +
+Bloom filters; compaction; tombstones for deletes.
+5. Architecture
+
+
+                                                                                                               Replica B
+                                                                                              write
+
+
+                 Client                     put(k)                Node A                      write
+                                                                                                              Replica C
+             (token-aware)                                     (coordinator)
+                                                                                              write
+
+
+
+                                                                                                              Replica D
+
+                     Every node is identical; any node can coordinate a request to the key’s N replicas on the ring.
+
+
+
+Components on every node: request coordinator, partitioner (ring), replication, gossip membership, failure
+detector, storage engine, hinted-handoff store, anti-entropy (Merkle trees).
+
+
+6. Flows
+Write (W = 2, N = 3): client → any node (or token-aware client straight to a replica) → coordinator hashes key →
+preference list = next 3 distinct nodes clockwise (in different racks/AZs) → send to all 3 → append commit log +
+memtable → ack when 2 respond. Read (R = 2): coordinator asks replicas (often full read from one, digests from
+others) → if versions differ, return newest (or siblings) and read-repair the stale replica.
+
+
+7. Deep dives
+7.1 Partitioning and replication
+Consistent hashing with virtual nodes (e.g. 256 per node) → even spread, smooth rebalancing (a new node takes
+many small ranges from many nodes). Replicas placed on distinct racks/AZs. Rebalancing streams SSTables for
+moved ranges in the background.
+
+7.2 Consistency, conflicts and repair
+Setting                       Effect
+
+W=1, R=1                      Fastest, eventual
+
+W=2, R=2, N=3                 R + W > N → read sees latest acked write (quorum)
+
+W=3                           Strong durability, writes fail if any replica is down
+
+
+  • Sloppy quorum + hinted handoff: if a replica is down, write to the next healthy node with a “hint”, handed back
+    on recovery → always writable.
+  • Conflicts: last-write-wins by timestamp (simple, may drop concurrent writes) or vector clocks → keep siblings
+    → client merges (e.g. cart union) and writes back.
+  • Anti-entropy: replicas compare Merkle trees per range; only differing subtrees are synced.
+
+7.3 Membership and failure detection
+Gossip: each node periodically exchanges membership/heartbeat state with random peers; failures detected by
+heartbeat staleness (phi-accrual detector adapts to network jitter). Seed nodes bootstrap membership. Permanent
+removal is an explicit admin action (avoid rebalancing storms on transient failures).
+7.4 Using it as a cache instead
+Drop durability (memory only), use LRU eviction, replicate less (RF 1–2), client-side consistent hashing
+(Memcached style) or Redis Cluster’s slot model; add hot-key replication.
+
+
+8. Scaling and failures
+Scenario                    Behaviour
+
+Node down briefly           Hinted handoff; quorum still met
+
+Node down permanently       Admin removes; ranges re-replicated from surviving replicas
+
+Network partition           Both sides keep accepting writes (AP); conflicts resolved after healing
+
+Hot key                     Client-side caching; spread reads across replicas
+
+Monitoring                  p99 by consistency level, hinted-handoff backlog, compaction backlog, Merkle repair volume
+
+
+
+9. Wrap-up — say this
+“Keys are placed on a consistent-hash ring with virtual nodes and replicated to the next three nodes across
+zones. Any node coordinates; writes and reads use tunable quorums, with R + W > N for strong reads. Sloppy
+quorums and hinted handoff keep it writable during failures; read repair and Merkle-tree anti-entropy converge
+replicas; vector clocks expose concurrent writes for merging. Nodes discover each other via gossip, and each
+stores data in an LSM engine.”
+
+
+Interviewer follow-ups
+
+   INTERVIEWER   How would you make it strongly consistent instead?
+
+   YO U
+
+   Switch from leaderless quorums to per-partition consensus: each key range is a Raft group with a leader that
+   orders writes and replicates them to a majority before acknowledging; reads go to the leader (with a lease) or use
+   read-index. That’s how etcd, TiKV and CockroachDB work. We’d lose writability on the minority side of a partition
+   and pay a bit more latency, which is the CAP trade.
+
+
+
+   INTERVIEWER   What happens to data on a node that’s added to the cluster?
+
+   YO U
+
+   It takes ownership of many small token ranges spread around the ring thanks to virtual nodes. The existing owners
+   stream the relevant SSTables to it in the background while still serving traffic; once streaming completes, the ring
+   metadata is updated through gossip and clients start routing those ranges to the new node. Old copies are
+   cleaned up afterwards.
+
+
+
+   HOW TO RECALL THIS DESIGN
+
+   “Ring + vnodes → N replicas across zones → coordinator → W/R quorums → hinted handoff → read repair +
+   Merkle → vector clocks → gossip → LSM on disk.”
+

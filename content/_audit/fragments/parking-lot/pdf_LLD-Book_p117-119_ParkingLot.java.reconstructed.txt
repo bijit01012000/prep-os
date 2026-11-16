@@ -1,0 +1,137 @@
+import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.EnumMap;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.concurrent.atomic.AtomicLong;
+
+enum VehicleType { BIKE, CAR, TRUCK }
+
+enum SpotSize {
+    SMALL, MEDIUM, LARGE;
+
+    static SpotSize minimumFor(VehicleType type) {
+        return switch (type) {
+            case BIKE -> SMALL;
+            case CAR -> MEDIUM;
+            case TRUCK -> LARGE;
+        };
+    }
+
+    boolean fits(VehicleType type) { return compareTo(minimumFor(type)) >= 0; }   // bigger spots fit too
+}
+
+record Vehicle(String plate, VehicleType type) {}
+record Ticket(String id, Vehicle vehicle, Spot spot, Instant entry) {}
+record Receipt(String ticketId, Duration stay, long feePaise) {}
+
+class Spot {
+    private final String id;
+    private final SpotSize size;
+    private Vehicle vehicle;                                  // null = free; guarded by ParkingLot's lock
+
+    Spot(String id, SpotSize size) { this.id = id; this.size = size; }
+
+    boolean isFree() { return vehicle == null; }
+    void occupy(Vehicle v) { if (!isFree()) throw new IllegalStateException(id + " is taken"); vehicle = v; }
+    void vacate() { vehicle = null; }
+    SpotSize size() { return size; }
+    String id() { return id; }
+}
+
+class Floor {
+    private final int number;
+    private final List<Spot> spots = new ArrayList<>();
+
+    Floor(int number) { this.number = number; }
+
+    Floor add(SpotSize size, int count) {
+        for (int i = 0; i < count; i++) spots.add(new Spot(number + "-" + size + "-" + i, size));
+        return this;
+    }
+
+    Optional<Spot> freeSpotFor(VehicleType type) {            // smallest compatible spot first
+        return spots.stream().filter(s -> s.isFree() && s.size().fits(type))
+                .min(Comparator.comparing(Spot::size));
+    }
+
+    long freeCount(SpotSize size) { return spots.stream().filter(s -> s.isFree() && s.size() == size).count(); }
+}
+
+interface SpotAllocationStrategy {
+    Optional<Spot> allocate(List<Floor> floors, VehicleType type);
+}
+
+class LowestFloorFirst implements SpotAllocationStrategy {
+    public Optional<Spot> allocate(List<Floor> floors, VehicleType type) {
+        for (Floor floor : floors) {
+            Optional<Spot> spot = floor.freeSpotFor(type);
+            if (spot.isPresent()) return spot;
+        }
+        return Optional.empty();
+    }
+}
+
+interface PricingStrategy {
+    long feePaise(VehicleType type, Duration stay);
+}
+
+class HourlyPricing implements PricingStrategy {
+    private final Map<VehicleType, Long> hourlyPaise;
+
+    HourlyPricing(Map<VehicleType, Long> hourlyPaise) { this.hourlyPaise = new EnumMap<>(hourlyPaise); }
+
+    public long feePaise(VehicleType type, Duration stay) {
+        long hours = Math.max(1, (stay.toMinutes() + 59) / 60);           // round up, minimum 1 hour
+        return hours * hourlyPaise.get(type);
+    }
+}
+
+class LotFullException extends RuntimeException {
+    LotFullException(VehicleType type) { super("no free spot for " + type); }
+}
+
+class ParkingLot {
+    private final List<Floor> floors;
+    private final SpotAllocationStrategy allocation;
+    private final PricingStrategy pricing;
+    private final Clock clock;
+    private final Map<String, Ticket> active = new HashMap<>();
+    private final AtomicLong ticketSeq = new AtomicLong();
+
+    ParkingLot(List<Floor> floors, SpotAllocationStrategy allocation, PricingStrategy pricing, Clock clock) {
+        this.floors = List.copyOf(floors);
+        this.allocation = allocation;
+        this.pricing = pricing;
+        this.clock = clock;
+    }
+
+    synchronized Ticket park(Vehicle vehicle) {               // find + occupy must be one atomic step
+        Spot spot = allocation.allocate(floors, vehicle.type()).orElseThrow(() -> new LotFullException(vehicle.type()));
+        spot.occupy(vehicle);
+        Ticket ticket = new Ticket("T-" + ticketSeq.incrementAndGet(), vehicle, spot, clock.instant());
+        active.put(ticket.id(), ticket);
+        return ticket;
+    }
+
+    synchronized Receipt unpark(String ticketId) {
+        Ticket ticket = active.remove(ticketId);
+        if (ticket == null) throw new IllegalArgumentException("unknown or already used ticket " + ticketId);
+        ticket.spot().vacate();
+        Duration stay = Duration.between(ticket.entry(), clock.instant());
+        return new Receipt(ticketId, stay, pricing.feePaise(ticket.vehicle().type(), stay));
+    }
+
+    synchronized Map<SpotSize, Long> availability() {
+        Map<SpotSize, Long> free = new EnumMap<>(SpotSize.class);
+        for (SpotSize size : SpotSize.values()) {
+            free.put(size, floors.stream().mapToLong(f -> f.freeCount(size)).sum());
+        }
+        return free;
+    }
+}

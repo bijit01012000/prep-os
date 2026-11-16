@@ -1,0 +1,528 @@
+{
+  "id": "hld.book.36-design-a-metrics-monitoring-and-alerting-system",
+  "subject": "hld",
+  "slug": "book-36-design-a-metrics-monitoring-and-alerting-system",
+  "title": "Design a Metrics Monitoring and Alerting System",
+  "summary": "Frequency: medium (very common for platform/observability roles).",
+  "group": "HLD Questions",
+  "order": 2022,
+  "difficulty": "advanced",
+  "estMinutes": {
+    "learn": 8,
+    "revise": 2
+  },
+  "origin": "source",
+  "tags": [
+    "hld",
+    "book",
+    "part-3"
+  ],
+  "sources": [
+    {
+      "id": "pdf:HLD-Book#p176-179",
+      "title": "HLD Interview Book — Design 16 Design a Metrics Monitoring and Alerting System (pp.176–179)"
+    }
+  ],
+  "related": [],
+  "learn": [
+    {
+      "type": "callout",
+      "variant": "note",
+      "title": "Design 16",
+      "md": "Frequency: medium (very common for platform/observability roles). What it really tests: a high-throughput write path, time-series storage and compression, retention and downsampling, querying, alert evaluation, and cardinality control.",
+      "sources": [
+        "pdf:HLD-Book#p176"
+      ]
+    },
+    {
+      "type": "callout",
+      "variant": "note",
+      "title": "45-minute plan",
+      "md": "**Deep dives:** (1) ingestion path (pull vs push, buffering), (2) time-series storage (data model, compression, partitioning, downsampling/retention), (3) alerting engine and avoiding alert storms; plus cardinality.",
+      "sources": [
+        "pdf:HLD-Book#p176"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "1. Requirements",
+      "id": "1-requirements",
+      "sources": [
+        "pdf:HLD-Book#p176"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "You ask",
+        "Assume"
+      ],
+      "rows": [
+        [
+          "What’s monitored?",
+          "100K hosts / 5K services: infra + app metrics"
+        ],
+        [
+          "Resolution?",
+          "10 s"
+        ],
+        [
+          "Retention?",
+          "Raw 15 days, 1-min 90 days, 1-hour 2 years"
+        ],
+        [
+          "Queries?",
+          "Dashboards (ranges, aggregations by label), ad-hoc"
+        ],
+        [
+          "Alerts?",
+          "Threshold and rate rules, routed to on-call"
+        ],
+        [
+          "Logs/traces?",
+          "Out of scope (mention integration by trace id)"
+        ]
+      ],
+      "sources": [
+        "pdf:HLD-Book#p176"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**Functional:** ingest metrics, query/aggregate over time, dashboards, alert rules and notifications. **Non-functional:** ingest **millions of samples/s**; query recent data in < 1 s; the monitoring system must be **more available than what it monitors**; cost-efficient long retention.",
+      "sources": [
+        "pdf:HLD-Book#p176"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "2. Capacity estimates",
+      "id": "2-capacity-estimates",
+      "sources": [
+        "pdf:HLD-Book#p176"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Quantity",
+        "Calculation",
+        "Result"
+      ],
+      "rows": [
+        [
+          "Active series",
+          "100K hosts × 100 metrics + services ≈",
+          "**~20M series**"
+        ],
+        [
+          "Samples/s",
+          "20M ÷ 10 s",
+          "**2M samples/s**"
+        ],
+        [
+          "Raw size",
+          "~1.5 bytes/sample after Gorilla-style compression",
+          "2M × 1.5 B × 86,400 ≈ **260 GB/day**"
+        ],
+        [
+          "15-day hot storage",
+          "×15, ×RF 2",
+          "**~8 TB**"
+        ]
+      ],
+      "sources": [
+        "pdf:HLD-Book#p176"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "3. API / interfaces",
+      "id": "3-api-interfaces",
+      "sources": [
+        "pdf:HLD-Book#p176"
+      ]
+    },
+    {
+      "type": "code",
+      "lang": "text",
+      "caption": "Interfaces",
+      "code": "Ingest:  POST /v1/write   (batch of {metric, labels{service, host, endpoint}, ts, value}) — or Prometheus\nscrape /metrics\nQuery:   GET  /v1/query_range?expr=sum by (service)(rate(http_requests_total{status=~\"5..\"}\n[5m]))&start&end&step\nRules:   POST /v1/alert-rules { \"expr\": \"error_ratio > 0.02\", \"for\": \"5m\", \"severity\": \"page\", \"route\": \"team-payments\" }",
+      "sources": [
+        "pdf:HLD-Book#p176"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "4. Data model",
+      "id": "4-data-model",
+      "sources": [
+        "pdf:HLD-Book#p177"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "A **series** = metric name + sorted label set ( `http_requests_total{service=\"pay\", status=\"500\"}` ) → stream of `(timestamp, value)` .",
+      "sources": [
+        "pdf:HLD-Book#p177"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Store",
+        "Layout"
+      ],
+      "rows": [
+        [
+          "Series index",
+          "Inverted index: label pair → series ids (to resolve `service=\"pay\"` )"
+        ],
+        [
+          "Chunks",
+          "Per series, 2-hour blocks of compressed samples (delta-of-delta timestamps, XOR-encoded floats)"
+        ],
+        [
+          "Partitioning",
+          "By series id hash across ingesters; by time blocks on disk"
+        ],
+        [
+          "Long-term",
+          "Compacted blocks in object storage (Thanos/Cortex/Mimir style), downsampled copies"
+        ]
+      ],
+      "sources": [
+        "pdf:HLD-Book#p177"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "5. Architecture",
+      "id": "5-architecture",
+      "sources": [
+        "pdf:HLD-Book#p177"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**Diagram** (labels as drawn): Hosts / services · (agents, OTel) · Collectors · (validate, limit · cardinality) · Kafka (buffer, · by series hash) · Ingesters · (in-memory head · + WAL) · Object storage · (blocks, · downsampled) · every 2 h · Compactor / · downsampler · Query service · (cache, fan-out) · recent · historical · Alert evaluator · evaluate rules · every 30 s · Alert manager · (dedupe, group, · route) · PagerDuty / · Slack · Dashboards\n\n*Agents send to collectors; Kafka buffers; ingesters write recent blocks and ship compacted blocks to object storage; queriers and the alert engine read both.*",
+      "sources": [
+        "pdf:HLD-Book#p177"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "6. Flows",
+      "id": "6-flows",
+      "sources": [
+        "pdf:HLD-Book#p177"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**Write:** agent batches samples → collector (auth, validation, per-tenant cardinality limits) → Kafka partitioned by series hash → ingester appends to WAL + in-memory head block → every 2 h flushes a compressed block to object storage → compactor merges blocks and produces 1-min / 1-h downsampled versions. **Query:** query service parses expression → resolves series via label index → fetches recent data from ingesters and older blocks from object storage (with caching) → aggregates → returns. **Alert:** evaluator runs each rule every 30 s → condition true for `for: 5m` → alert to alert manager → dedupe/group/silence/inhibit → route to on-call.",
+      "sources": [
+        "pdf:HLD-Book#p178"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "7. Deep dives",
+      "id": "7-deep-dives",
+      "sources": [
+        "pdf:HLD-Book#p178"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 3,
+      "text": "7.1 Pull vs push ingestion",
+      "id": "7-1-pull-vs-push-ingestion",
+      "sources": [
+        "pdf:HLD-Book#p178"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "",
+        "Pull (Prometheus scrape)",
+        "Push (agents/OTel)"
+      ],
+      "rows": [
+        [
+          "Liveness",
+          "Failed scrape = target down signal",
+          "Silence is ambiguous"
+        ],
+        [
+          "Control",
+          "Server controls rate",
+          "Clients can flood (need limits)"
+        ],
+        [
+          "Fits",
+          "Long-lived services with discovery",
+          "Short-lived jobs, serverless, NAT’d hosts"
+        ]
+      ],
+      "sources": [
+        "pdf:HLD-Book#p178"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "Either way a **Kafka buffer** decouples producers from storage hiccups and allows replay.",
+      "sources": [
+        "pdf:HLD-Book#p178"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 3,
+      "text": "7.2 Storage efficiency",
+      "id": "7-2-storage-efficiency",
+      "sources": [
+        "pdf:HLD-Book#p178"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Compression: timestamps at regular intervals → delta-of-delta ≈ 0 → a few bits; consecutive values similar → XOR encoding → **~1–2 bytes/sample** instead of 16.\n- Write path is append-only in memory + WAL; immutable blocks on disk/object storage → cheap, cacheable.\n- Downsampling + tiered retention keep long history affordable.",
+      "sources": [
+        "pdf:HLD-Book#p178"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 3,
+      "text": "7.3 Cardinality",
+      "id": "7-3-cardinality",
+      "sources": [
+        "pdf:HLD-Book#p178"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "Every unique label combination is a new series costing memory in ingesters and index. **Never** use user id, request id, raw URL or timestamps as labels. Enforce per-tenant series limits at collectors; drop or aggregate offending labels; put high-cardinality details into logs/traces linked by trace id.",
+      "sources": [
+        "pdf:HLD-Book#p178"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 3,
+      "text": "7.4 Alerting without storms",
+      "id": "7-4-alerting-without-storms",
+      "sources": [
+        "pdf:HLD-Book#p178"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "Alert on symptoms (SLO burn rate, error ratio, latency) rather than every cause; `for:` durations to ignore blips; **grouping** (one notification for 200 hosts with the same failure); **inhibition** (suppress downstream alerts when a parent fails); silences during maintenance; monitoring of the monitoring (a separate minimal watchdog).",
+      "sources": [
+        "pdf:HLD-Book#p178"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "8. Scaling and failures",
+      "id": "8-scaling-and-failures",
+      "sources": [
+        "pdf:HLD-Book#p178"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Concern",
+        "Handling"
+      ],
+      "rows": [
+        [
+          "Ingester crash",
+          "WAL replay; Kafka replay; replicas (RF 2–3) of each series"
+        ],
+        [
+          "Query of death (huge range × high cardinality)",
+          "Query limits, timeouts, result caching, splitting by time"
+        ],
+        [
+          "Monitoring outage during incident",
+          "Run in separate infrastructure/region; minimal dependencies"
+        ],
+        [
+          "Monitoring",
+          "Ingest lag, active series, rejected samples, query p99, rule evaluation delay"
+        ]
+      ],
+      "sources": [
+        "pdf:HLD-Book#p178"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "9. Wrap-up — say this",
+      "id": "9-wrap-up-say-this",
+      "sources": [
+        "pdf:HLD-Book#p178"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "*“Agents or scrapers send samples to collectors that validate and enforce cardinality limits, then Kafka buffers by series hash. Ingesters keep a WAL plus in-memory head block and flush compressed two-hour blocks to object storage, where a compactor downsamples for long retention. Queries combine recent data from ingesters and history from object storage via a label index. An alert evaluator runs rules on a schedule and an alert manager groups, deduplicates and routes notifications. The system runs isolated from what it monitors.”*",
+      "sources": [
+        "pdf:HLD-Book#p178"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Interviewer follow-ups",
+      "id": "interviewer-follow-ups",
+      "sources": [
+        "pdf:HLD-Book#p179"
+      ]
+    },
+    {
+      "type": "callout",
+      "variant": "interview",
+      "title": "What’s the difference between how you’d store metrics and logs?",
+      "md": "**You:** Metrics are numeric samples on known series — tiny, regular and aggregatable — so they go into a time-series store with heavy compression and label indexes. Logs are large, irregular text events queried by search or filter, so they go to a log store: an inverted index like Elasticsearch, or a cheaper columnar or label-indexed store like ClickHouse or Loki that indexes only metadata and scans compressed chunks. Both are linked by trace ids, and metrics can be derived from logs when needed.",
+      "sources": [
+        "pdf:HLD-Book#p179"
+      ]
+    },
+    {
+      "type": "callout",
+      "variant": "interview",
+      "title": "An alert fires for 500 hosts at once. How do you avoid paging someone 500 times?",
+      "md": "**You:** The alert manager groups alerts by labels such as alertname, cluster and service into a single notification with a summary, waits briefly to collect the group, and repeats only at an interval. Inhibition rules suppress host-level alerts when a cluster-level or network alert explains them. And alert rules themselves should target service-level symptoms, so one SLO alert fires instead of 500 host alerts.",
+      "sources": [
+        "pdf:HLD-Book#p179"
+      ]
+    },
+    {
+      "type": "callout",
+      "variant": "tip",
+      "title": "How to recall this design",
+      "md": "**“Emit → collect (limit cardinality) → Kafka → ingester (WAL + head) → compressed blocks → object storage → downsample → query by labels → rules → group/route alerts.”**",
+      "sources": [
+        "pdf:HLD-Book#p179"
+      ]
+    }
+  ],
+  "questions": [],
+  "revise": {
+    "mustKnow": [
+      "Requirements: 100K hosts / 5K services at 10 s resolution; retention raw 15 days, 1-min 90 days, 1-hour 2 years; dashboards, threshold/rate alerts routed to on-call; millions of samples/s, recent queries under 1 s.",
+      "The monitoring system must be more available than what it monitors: run on separate infrastructure/region with minimal dependencies, plus a minimal watchdog.",
+      "Numbers: ~20M active series, 2M samples/s, ~1.5 B/sample compressed = ~260 GB/day; 15-day hot storage x RF 2 = ~8 TB.",
+      "A series = metric name + sorted label set (http_requests_total{service=pay,status=500}) -> stream of (timestamp, value); an inverted label index maps label pairs to series ids.",
+      "Gorilla-style compression: delta-of-delta timestamps (~0 for regular intervals) and XOR-encoded floats give ~1-2 bytes/sample instead of 16.",
+      "Write path: agent batches -> collector (auth, validation, per-tenant cardinality limits) -> Kafka partitioned by series hash -> ingester appends to WAL + in-memory head -> flush compressed 2-hour block to object storage.",
+      "A compactor merges blocks and produces 1-min and 1-hour downsampled copies (Thanos/Cortex/Mimir style), keeping long history affordable.",
+      "Pull (scrape) gives a liveness signal and server-side rate control; push suits short-lived jobs, serverless, NAT'd hosts but silence is ambiguous; either way Kafka buffers for replay.",
+      "Cardinality: every unique label combination is a new series; never use user id, request id, raw URL or timestamp as labels; enforce per-tenant series limits, move detail to logs/traces via trace id.",
+      "Query: parse expression, resolve series via label index, fetch recent from ingesters and older from object-storage blocks with caching, aggregate; guard against queries of death with limits, timeouts, time-splitting.",
+      "Alerting: evaluator runs rules every 30 s, condition must hold for the 'for' duration (e.g. 5m), alert manager dedupes, groups, silences and inhibits then routes to PagerDuty/Slack.",
+      "Avoid alert storms: alert on symptoms (SLO burn rate, error ratio), group 500 host alerts into one notification, inhibit downstream alerts when a parent fails, silence during maintenance."
+    ],
+    "traps": [
+      "High-cardinality labels (user id, request id, URL).",
+      "Monitoring hosted on the same infrastructure it monitors.",
+      "Paging per host instead of grouping and alerting on symptoms.",
+      "Alert rules without a for-duration, firing on every blip.",
+      "Unbounded range x high-cardinality queries."
+    ],
+    "compare": [
+      {
+        "title": "Pull vs push",
+        "headers": [
+          "",
+          "Pull",
+          "Push"
+        ],
+        "rows": [
+          [
+            "Liveness",
+            "Failed scrape = down",
+            "Silence ambiguous"
+          ],
+          [
+            "Control",
+            "Server sets rate",
+            "Clients can flood"
+          ],
+          [
+            "Fits",
+            "Long-lived services",
+            "Short-lived jobs, serverless, NAT"
+          ]
+        ]
+      }
+    ],
+    "complexity": [
+      {
+        "op": "Active series",
+        "value": "~20M",
+        "note": "100K hosts x 100 metrics + services"
+      },
+      {
+        "op": "Ingest",
+        "value": "2M samples/s",
+        "note": "20M series / 10 s"
+      },
+      {
+        "op": "Raw size",
+        "value": "~260 GB/day",
+        "note": "~1.5 B per sample"
+      },
+      {
+        "op": "Hot storage",
+        "value": "~8 TB",
+        "note": "15 days x RF 2"
+      }
+    ],
+    "topQuestions": [
+      {
+        "q": "Metrics vs logs storage?",
+        "a": "Metrics: compressed time-series with label index; logs: search/filter store (Elasticsearch, ClickHouse, Loki); linked by trace id."
+      },
+      {
+        "q": "Alert fires for 500 hosts?",
+        "a": "Group by alertname/cluster/service into one notification, inhibit host alerts explained by a cluster alert, alert on service-level symptoms."
+      },
+      {
+        "q": "Pull vs push?",
+        "a": "Pull gives liveness and rate control; push for short-lived/NAT'd; Kafka buffer either way."
+      },
+      {
+        "q": "How control cardinality?",
+        "a": "Per-tenant series limits at collectors, drop offending labels, details to logs/traces."
+      },
+      {
+        "q": "Ingester crash?",
+        "a": "WAL replay, Kafka replay, RF 2-3 replicas."
+      }
+    ],
+    "memoryCue": "Emit -> collect (limit cardinality) -> Kafka -> ingester (WAL + head) -> compressed blocks -> object storage -> downsample -> query by labels -> rules -> group/route alerts.",
+    "sheet": [
+      "20M series, 2M samples/s, ~1.5 B/sample (Gorilla) = ~260 GB/day.",
+      "Collector -> Kafka by series hash -> ingester WAL + 2h blocks -> object storage + downsampling.",
+      "Never user/request id labels; per-tenant series limits.",
+      "Alert on symptoms with for:, grouping, inhibition; run monitoring in isolation."
+    ]
+  },
+  "subgroup": "Full System Designs"
+}

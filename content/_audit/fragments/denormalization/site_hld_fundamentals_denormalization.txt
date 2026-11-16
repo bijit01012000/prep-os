@@ -1,0 +1,430 @@
+In one lineDenormalization intentionally stores duplicate or precomputed data so reads avoid expensive joins — trading write complexity and consistency risk for faster, simpler read paths.
+
+Normalization
+
+Organizing tables so each fact is stored once, removing redundancy and update anomalies.
+
+Single source of truth
+
+The principle that a fact lives in exactly one place, so every part of the system agrees on its value.
+
+Denormalization
+
+Deliberately duplicating a value or precomputing a result to make reads cheaper.
+
+Join
+
+A query operation that combines rows from multiple tables using a matching key.
+
+Read model
+
+A copy of data shaped for a particular query or screen rather than for normalized storage.
+
+Materialized view
+
+A stored query result that is refreshed periodically or incrementally instead of computed per request.
+
+Data duplication
+
+Storing the same fact in more than one place, which requires every copy to be kept in sync.
+
+Write amplification
+
+The extra writes and work required to update all copies of a denormalized fact.
+
+Staleness
+
+The window in which a duplicated copy disagrees with the source of truth.
+
+Change data capture (CDC)
+
+Streaming a database's change log so derived copies can be updated from committed writes.
+
+Starting from a normalized schema
+
+Relational design usually begins normalized: each entity gets a table and each fact is stored once.
+
+An e-commerce schema might use users(id, name, email), products(id, name, price), orders(id, user_id, created_at, total), and order_items(id, order_id, product_id, quantity).
+
+The customer's name lives only in users; an order stores just user_id.
+
+The product's name and price live only in products; an item stores just product_id and quantity.
+
+Each fact has exactly one home, which is the definition of a single source of truth.
+
+The schema models the domain, not any particular screen or API response.
+
+Normalization is the correct default because it keeps writes simple and unambiguous.
+
+users(id, name, email)
+products(id, name, price)
+orders(id, user_id, created_at, total)
+order_items(id, order_id, product_id, quantity)
+
+Why normalization helps
+
+One update, everywhere correct: if a customer changes their name, one row changes and every reader sees the new value.
+
+No disagreement between tables: two tables cannot hold conflicting versions of the same fact.
+
+Less storage: a value is not repeated across millions of rows.
+
+Simpler write path: a write touches one row in one table rather than several copies.
+
+Clear ownership: it is obvious which table is authoritative for each field.
+
+These benefits are why normalized schemas remain the right starting point for transactional systems.
+
+The cost of joins
+
+Normalization moves work from writes to reads. The bill arrives when a page needs data from several tables.
+
+An order history page shows order date, total, customer name, and product names — data spread across four tables.
+
+The database must join orders to users, then order_items, then products.
+
+On a small dataset that is fast; on a table with hundreds of millions of rows it is repeated work on every request.
+
+Each join may require index lookups per row, consuming CPU, memory, and disk reads.
+
+The same expensive assembly runs again for every user who loads the same page.
+
+Cost grows with result-set size, join depth, and request rate, not just with the size of one table.
+
+Why joins get worse when data is distributed
+
+If users and orders live on different shards, a join may require fetching data across the network.
+
+Many distributed databases do not support joins across nodes at all, or support them only with heavy restrictions.
+
+A cross-node join turns one query into several round trips plus application-side merging.
+
+Network latency and partial failure become part of a query that used to be local.
+
+Sharding by one key makes joins on any other key expensive, which pushes teams toward pre-joined copies.
+
+This is why denormalization is closely tied to sharding and to read-optimized stores.
+
+The question denormalization answers: what if data were stored in the shape the page needs, so the database did not have to assemble it on every read?
+
+What denormalization is
+
+Denormalization deliberately introduces redundancy or precomputation into the schema to make reads cheaper.
+
+It stores a copy of a fact — such as customer_name on orders — so a read avoids joining users.
+
+It may store a derived value, such as item_count or order_total, that could otherwise be aggregated at read time.
+
+It may maintain a separate table or document shaped exactly for one screen or API response.
+
+The trade is explicit: fewer joins and less read work in exchange for duplicated data and a harder write path.
+
+It does not remove the normalized source of truth; it adds derived copies beside it.
+
+Denormalization is a performance decision, not a modeling accident — the duplication must be intentional and owned.
+
+Common forms of denormalization
+
+Duplicated column: copy customer_name onto orders so order history needs no join.
+
+Precomputed aggregate: keep order_total or review_count instead of summing child rows on every read.
+
+Summary or rollup table: store daily totals or per-category counts for dashboards.
+
+Materialized view: persist a query result and refresh it periodically or incrementally.
+
+Embedded document: store order items inside the order document in a document database to read them in one fetch.
+
+Read model / projection: maintain a store shaped for a specific query, updated from events or change logs.
+
+Denormalized search index: copy fields into a search engine so filtering and sorting avoid the primary database.
+
+Choosing what to duplicate
+
+Duplicate data on the hot read path, not everywhere; the goal is to remove joins that run constantly.
+
+Prefer fields that are read far more often than they change, such as a product name or a customer's display name.
+
+Be careful with values that change often or must be exact, such as price, balance, or inventory count.
+
+Prefer precomputing aggregates that are expensive to derive and cheap to maintain incrementally.
+
+Consider whether the copy can be rebuilt from the source of truth; if not, it is a new source of truth, not a cache.
+
+Keep the number of copies small — every additional copy is another place that can drift.
+
+Data
+
+Good candidate?
+
+Reason
+
+Customer display name on orders
+
+Often yes
+
+Read constantly, changes rarely
+
+Product name on order items
+
+Often yes, but snapshot semantics
+
+Historical orders should show what was bought
+
+Current product price
+
+Careful
+
+Changes often; historical price may differ from current price
+
+Account balance
+
+Usually no
+
+Must be exact and is read on a critical path
+
+Order total
+
+Yes
+
+Expensive to recompute, cheap to maintain with the order
+
+Live inventory count
+
+Careful
+
+High write rate and strong correctness requirements
+
+Keeping copies consistent
+
+Once a fact exists twice, every write must update both copies correctly. This is the real cost of denormalization.
+
+Same transaction: update the source row and the duplicate in one database transaction, which keeps them atomic when both live in the same database.
+
+Application logic: update copies in the write path; simple, but easy to miss a path and hard to keep ordered.
+
+Triggers: let the database maintain derived columns; reliable but can hide logic and add write overhead.
+
+Change data capture: stream committed changes to derived stores, which decouples the write path but introduces lag.
+
+Events: publish a domain event and let consumers update their read models; powerful but needs idempotency and ordering handling.
+
+Periodic rebuild: recompute the copy on a schedule; simple, but the copy can be stale between runs.
+
+Mechanism
+
+Freshness
+
+Main risk
+
+Same transaction
+
+Immediate
+
+Only works when copies share a database
+
+Application dual-write
+
+Near-immediate
+
+Missed paths and ordering races
+
+Database trigger
+
+Immediate
+
+Hidden logic and extra write cost
+
+CDC stream
+
+Small lag
+
+Consumer lag and replay complexity
+
+Domain events
+
+Eventual
+
+Duplicates, ordering, and schema evolution
+
+Scheduled rebuild
+
+Periodic
+
+Stale between rebuilds
+
+Handling drift and repair
+
+Any duplicated value will eventually drift, so assume repair is needed rather than hoping it never happens.
+
+Keep an authoritative source and a way to recompute every derived copy from it.
+
+Run reconciliation jobs that compare copies and report or fix mismatches.
+
+Make consumers idempotent so a replayed change does not double-apply an increment.
+
+Version derived schemas so a format change can rebuild a copy rather than patch it in place.
+
+Alert on lag and mismatch rates; silent drift is worse than a visible failure because it corrupts decisions quietly.
+
+A denormalized copy that cannot be rebuilt is not a copy — it is a second source of truth with no owner.
+
+When denormalization helps
+
+Read-heavy workloads where the same expensive join runs thousands of times per second.
+
+Dashboards and feeds that aggregate large child sets on every request.
+
+Sharded or distributed databases where cross-node joins are slow or unsupported.
+
+APIs with a fixed response shape that would otherwise assemble many entities per call.
+
+Systems where a small amount of staleness is acceptable in exchange for predictable latency.
+
+Cases where the read path must be simple enough to scale horizontally without a complex query layer.
+
+When not to denormalize
+
+Write-heavy systems, where every write would have to update several copies.
+
+Data that must always be exact, such as balances, ledgers, and inventory reservations.
+
+Values that change constantly, which makes copies stale almost immediately.
+
+Small datasets where the join is already cheap and the duplication adds risk without measurable benefit.
+
+Teams without a reliable mechanism to propagate changes, since manual dual-writes will drift.
+
+Schemas still in flux, where duplicated fields multiply the cost of every model change.
+
+Measuring whether it was worth it
+
+Measure the read path before and after: latency percentiles and database CPU, not just a single query plan.
+
+Track how often the denormalized copy is read versus how often it must be updated.
+
+Watch write latency and write amplification after adding copies to the write path.
+
+Monitor staleness or replication lag if the copy is updated asynchronously.
+
+Count reconciliation mismatches to see whether the maintenance mechanism is actually working.
+
+Account for storage growth and backup cost; duplication is not free even when reads get faster.
+
+Re-evaluate after access patterns change — a copy that helped last year may now be pure overhead.
+
+A decision checklist
+
+Is there a measured read problem caused by joins or aggregation, rather than an assumed one?
+
+Which exact query or screen is slow, and which fields does it actually need?
+
+How often does each duplicated field change, and who owns updating it?
+
+Can the copy be updated atomically with the source, or does it require asynchronous propagation?
+
+How much staleness can the feature tolerate, and what does the user see when the copy is behind?
+
+Is there a rebuild and reconciliation path if the copy is lost or corrupted?
+
+What is the cost in write latency, storage, and operational complexity, and is the read gain larger?
+
+Measure the read
+
+Identify the join or aggregate
+
+Check change frequency
+
+Choose a sync mechanism
+
+Add reconciliation
+
+Re-measure
+
+Trade-offs to say out loud
+
+Denormalization removes joins from the read path but adds duplicate data that must be kept correct on every write.
+
+Precomputed aggregates make dashboards fast but turn a read-time calculation into a write-time maintenance burden.
+
+Duplicated columns simplify common queries but risk drift whenever a writer forgets one copy.
+
+Materialized views give fast reads with managed refresh, but the data is stale between refreshes.
+
+Event-driven projections decouple read and write models, but introduce lag, ordering problems, and replay complexity.
+
+Same-transaction updates give immediate consistency, but only work when all copies live in the same database.
+
+Read-optimized stores scale reads independently, but add another system to operate, monitor, and rebuild.
+
+Snapshot fields such as the price at purchase time preserve history, but intentionally disagree with the current value.
+
+Interview questions
+
+1. What is denormalization?
+
+Intentionally storing duplicate or precomputed data so reads can avoid joins or aggregation. The normalized source of truth remains, but a derived copy is kept in the shape a read path needs. The cost is that every write must maintain the copy, and the copy can become stale.
+
+2. Why does normalization make reads expensive?
+
+Normalization stores each fact once, so a single screen may need data from four tables. The database must join them on every request, often with multiple index lookups per row. At high request rates and large table sizes, that repeated assembly dominates read cost.
+
+3. Give an example of denormalization in an e-commerce schema.
+
+Store customer_name on orders so the order history page does not join users. Or store order_total on the order instead of summing order_items on every read. In both cases the value is derived and must be updated when the source changes.
+
+4. How do you keep duplicated data consistent?
+
+Use the strongest mechanism the architecture allows: update both copies in one transaction when they share a database, or use triggers, CDC, or domain events when they do not. Whatever the mechanism, make consumers idempotent, monitor lag, and run reconciliation so drift is detected rather than discovered by a user.
+
+5. When is denormalization a bad idea?
+
+When writes are frequent, when the data must be exact such as balances or inventory, when values change constantly, or when no reliable propagation mechanism exists. It is also premature on small datasets where the join is already cheap; duplication adds risk without a measurable read gain.
+
+6. Denormalization vs caching — what is the difference?
+
+A cache is a transient copy that can be lost and rebuilt, usually with a TTL and no guarantee of presence. Denormalization is part of the stored schema: the duplicate is durable, queryable, and must be maintained like any other column. Caching is easier to add and remove; denormalization changes the data model.
+
+7. How does sharding push teams toward denormalization?
+
+Once data is split across shards, joins on a non-shard key may require cross-node fetches or may be unsupported entirely. Storing the needed fields alongside the row keeps the query single-shard. That is why shard keys are often copied onto child tables and why pre-joined read models become common.
+
+8. What is a materialized view, and how is it different from a regular view?
+
+A regular view is a saved query that runs every time it is referenced. A materialized view stores the result physically, so reads are fast, but it must be refreshed periodically or incrementally. The trade-off is freshness: the stored result can lag the base tables.
+
+9. How would you decide which fields to duplicate?
+
+Pick fields on the hottest read path that change rarely and are expensive to join or aggregate. Avoid frequently changing or correctness-critical values unless you can propagate updates reliably. For each candidate, ask who owns the copy, how it is updated, and whether it can be rebuilt from the source.
+
+10. What is write amplification in this context?
+
+One logical change now requires writing the source row plus every duplicated copy, and possibly updating indexes and derived stores. That increases write latency, lock contention, and failure surface. It is the main reason denormalization hurts write-heavy systems.
+
+11. How do you repair a denormalized copy that has drifted?
+
+Recompute it from the authoritative source, either in bulk or per record, and verify with a reconciliation job. The copy must be rebuildable by design, which means the source of truth and the derivation rule are explicit. Versioning the derived schema makes format changes a rebuild rather than a manual patch.
+
+12. Does denormalization violate normalization theory?
+
+It deliberately introduces redundancy that normalization would remove, so yes at the schema level. The justification is performance: the redundant copy serves a specific read path and is maintained by an explicit mechanism. It is a considered trade-off, not an argument that normalization was wrong.
+
+13. How would you measure whether denormalization helped?
+
+Compare read latency percentiles and database CPU before and after, along with the cost added to writes and storage. Track how often the copy is read versus updated, and monitor staleness or mismatch counts. If the read gain is small relative to the maintenance burden, revert it.
+
+Traps
+
+Denormalizing before measuring that joins are actually the bottleneck.
+
+Duplicating a frequently changing value such as price or inventory and assuming it will stay correct.
+
+Updating the source table but forgetting one of the duplicated copies in a less common write path.
+
+Treating a denormalized copy as the source of truth, so it can no longer be rebuilt.
+
+Using asynchronous propagation without monitoring lag or handling duplicate and out-of-order events.
+
+Ignoring write amplification and discovering that write latency and contention increased.
+
+Forgetting that historical snapshots, such as the price at purchase time, are supposed to differ from current values.

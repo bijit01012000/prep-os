@@ -1,0 +1,283 @@
+{
+  "id": "lld.book.25-notification-service",
+  "subject": "lld",
+  "slug": "25-notification-service",
+  "title": "Notification Service",
+  "summary": "Signature moves: channels behind one interface chosen by a registry, user preferences, a retry decorator, and per-channel results instead of all-or-nothing.",
+  "group": "LLD Interview Book",
+  "order": 349,
+  "difficulty": "intermediate",
+  "estMinutes": {
+    "learn": 40,
+    "revise": 2
+  },
+  "origin": "source",
+  "tags": [
+    "lld",
+    "book"
+  ],
+  "sources": [
+    {
+      "id": "pdf:LLD-Book#p164-168",
+      "title": "LLD Interview Book — Chapter 25 Notification Service (pp.164–168)"
+    }
+  ],
+  "related": [],
+  "learn": [
+    {
+      "type": "callout",
+      "variant": "note",
+      "title": "Chapter 25 · P0 · Problems · 40 min",
+      "md": "Signature moves: channels behind one interface chosen by a registry, user preferences, a retry decorator, and per-channel results instead of all-or-nothing.",
+      "sources": [
+        "pdf:LLD-Book#p164"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "1. Clarify",
+      "id": "1-clarify",
+      "sources": [
+        "pdf:LLD-Book#p164"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Ask",
+        "Assume"
+      ],
+      "rows": [
+        [
+          "Channels?",
+          "Email, SMS, push; more later (WhatsApp)"
+        ],
+        [
+          "Who decides channels?",
+          "User preferences per notification type (OTP → SMS, PROMO → email)"
+        ],
+        [
+          "Failures?",
+          "Retry transient failures up to N times; report per-channel outcome"
+        ],
+        [
+          "Templates?",
+          "Message already rendered (follow-up)"
+        ],
+        [
+          "Sync/async?",
+          "Sync in code; queue + workers in follow-up"
+        ]
+      ],
+      "sources": [
+        "pdf:LLD-Book#p164"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "2. Entities and patterns",
+      "id": "2-entities-and-patterns",
+      "sources": [
+        "pdf:LLD-Book#p164"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Class",
+        "Responsibility",
+        "Pattern"
+      ],
+      "rows": [
+        [
+          "`Channel` **/** `ChannelType`",
+          "Send on one medium",
+          "**Strategy** (+ registry/Factory)"
+        ],
+        [
+          "`RetryingChannel`",
+          "Retry any channel",
+          "**Decorator**"
+        ],
+        [
+          "`Notification`",
+          "Recipient, type, message",
+          "record"
+        ],
+        [
+          "`PreferenceStore`",
+          "Channels per (user, type)",
+          "Repository"
+        ],
+        [
+          "`NotificationService`",
+          "Resolve channels, send, collect results",
+          "Facade"
+        ]
+      ],
+      "sources": [
+        "pdf:LLD-Book#p164"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**Diagram** (labels as drawn): NotificationService · + send(n): Map · «interface» · Channel · + send(to, message) · 1..\\* · PreferenceStore · EmailChannel · SmsChannel · RetryingChannel · - inner: Channel · wraps\n\n*Channels are interchangeable; retry is a wrapper, not a subclass.*",
+      "sources": [
+        "pdf:LLD-Book#p164"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "3. Code",
+      "id": "3-code",
+      "sources": [
+        "pdf:LLD-Book#p165"
+      ]
+    },
+    {
+      "type": "code",
+      "lang": "java",
+      "caption": "Notifications.java — lld.problems.notify",
+      "code": "import java.util.EnumMap;\nimport java.util.EnumSet;\nimport java.util.HashMap;\nimport java.util.Map;\nimport java.util.Set;\n\nenum ChannelType { EMAIL, SMS, PUSH }\nenum NotificationType { OTP, ORDER_UPDATE, PROMO }\nenum DeliveryResult { SENT, FAILED, NO_CHANNEL }\n\nrecord Notification(String userId, NotificationType type, String message) {}\n\nclass TransientDeliveryException extends RuntimeException {\n    TransientDeliveryException(String message) { super(message); }\n}\n\ninterface Channel {\n    void send(String userId, String message);              // throws TransientDeliveryException on failure\n}\n\nclass RetryingChannel implements Channel {                 // decorator: works for any channel\n    private final Channel inner;\n    private final int maxAttempts;\n\n    RetryingChannel(Channel inner, int maxAttempts) { this.inner = inner; this.maxAttempts = maxAttempts; }\n\n    public void send(String userId, String message) {\n        for (int attempt = 1; ; attempt++) {\n            try {\n                inner.send(userId, message);\n                return;\n            } catch (TransientDeliveryException e) {\n                if (attempt >= maxAttempts) throw e;\n                // production: sleep with exponential backoff + jitter, or re-enqueue with a delay\n            }\n        }\n    }\n}\n\nclass PreferenceStore {\n    private final Map<String, Map<NotificationType, Set<ChannelType>>> prefs = new HashMap<>();\n    private final Map<NotificationType, Set<ChannelType>> defaults = new EnumMap<>(Map.of(\n            NotificationType.OTP, EnumSet.of(ChannelType.SMS),\n            NotificationType.ORDER_UPDATE, EnumSet.of(ChannelType.PUSH, ChannelType.EMAIL),\n            NotificationType.PROMO, EnumSet.of(ChannelType.EMAIL)));\n\n    void set(String userId, NotificationType type, Set<ChannelType> channels) {\n        prefs.computeIfAbsent(userId, u -> new EnumMap<>(NotificationType.class)).put(type,\nSet.copyOf(channels));\n    }\n\n    Set<ChannelType> channelsFor(String userId, NotificationType type) {\n        return prefs.getOrDefault(userId, Map.of()).getOrDefault(type, defaults.get(type));\n    }\n}\n\nclass NotificationService {\n    private final Map<ChannelType, Channel> channels;\n    private final PreferenceStore preferences;\n\n    NotificationService(Map<ChannelType, Channel> channels, PreferenceStore preferences) {\n        this.channels = new EnumMap<>(channels);\n        this.preferences = preferences;\n    }\n    Map<ChannelType, DeliveryResult> send(Notification n) {\n        Map<ChannelType, DeliveryResult> results = new EnumMap<>(ChannelType.class);\n        for (ChannelType type : preferences.channelsFor(n.userId(), n.type())) {\n            Channel channel = channels.get(type);\n            if (channel == null) { results.put(type, DeliveryResult.NO_CHANNEL); continue; }\n            try {\n                channel.send(n.userId(), n.message());\n                results.put(type, DeliveryResult.SENT);\n            } catch (RuntimeException e) {                  // one channel failing must not stop the others\n                results.put(type, DeliveryResult.FAILED);\n            }\n        }\n        return results;\n    }\n}",
+      "sources": [
+        "pdf:LLD-Book#p165"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "4. Tests",
+      "id": "4-tests",
+      "sources": [
+        "pdf:LLD-Book#p166"
+      ]
+    },
+    {
+      "type": "code",
+      "lang": "java",
+      "caption": "NotificationServiceTest.java — lld.problems.notify — JUnit 5",
+      "code": "import static org.junit.jupiter.api.Assertions.*;\n\nimport java.util.ArrayList;\nimport java.util.List;\nimport java.util.Map;\nimport java.util.Set;\nimport org.junit.jupiter.api.Test;\n\nclass NotificationServiceTest {\n    static class FlakyChannel implements Channel {\n        final List<String> delivered = new ArrayList<>();\n        int failuresLeft;\n        FlakyChannel(int failures) { this.failuresLeft = failures; }\n\n        public void send(String userId, String message) {\n            if (failuresLeft-- > 0) throw new TransientDeliveryException(\"gateway timeout\");\n            delivered.add(userId + \":\" + message);\n        }\n    }\n\n    @Test\n    void retryDecoratorRecoversFromTransientFailures() {\n        FlakyChannel sms = new FlakyChannel(2);\n        NotificationService service = new NotificationService(\n                Map.of(ChannelType.SMS, new RetryingChannel(sms, 3)), new PreferenceStore());\n        Map<ChannelType, DeliveryResult> result = service.send(new Notification(\"u1\", NotificationType.OTP, \"481516\"));\n        assertEquals(Map.of(ChannelType.SMS, DeliveryResult.SENT), result);\n        assertEquals(List.of(\"u1:481516\"), sms.delivered);\n    }\n\n    @Test\n    void oneFailingChannelDoesNotBlockOthers() {\n        FlakyChannel push = new FlakyChannel(5);\n        FlakyChannel email = new FlakyChannel(0);\n        NotificationService service = new NotificationService(\n                Map.of(ChannelType.PUSH, new RetryingChannel(push, 2), ChannelType.EMAIL, email), new PreferenceStore());\n        Map<ChannelType, DeliveryResult> result =\n                service.send(new Notification(\"u1\", NotificationType.ORDER_UPDATE, \"shipped\"));\n        assertEquals(DeliveryResult.FAILED, result.get(ChannelType.PUSH));\n        assertEquals(DeliveryResult.SENT, result.get(ChannelType.EMAIL));\n    }\n\n    @Test\n    void userPreferenceOverridesDefaults() {\n        PreferenceStore prefs = new PreferenceStore();\n        prefs.set(\"u1\", NotificationType.PROMO, Set.of());                 // opted out\n        NotificationService service = new NotificationService(Map.of(ChannelType.EMAIL, new FlakyChannel(0)), prefs);\n        assertTrue(service.send(new Notification(\"u1\", NotificationType.PROMO, \"sale\")).isEmpty());\n    }\n}",
+      "sources": [
+        "pdf:LLD-Book#p166"
+      ]
+    }
+  ],
+  "questions": [
+    {
+      "id": "q-25-notification-service-q25-1",
+      "number": "Q25.1",
+      "q": "Make it handle millions of notifications without blocking callers.",
+      "a": "**What's going on:** A scale question: don’t do slow vendor calls on the caller’s thread — queue them.\n\n**Model answer:** `send` only validates and enqueues a `NotificationRequest` (Pub-Sub / message queue, one topic per channel or priority). Channel workers consume, call the vendor, and on transient failure re-enqueue with exponential backoff; after N attempts the message goes to a dead-letter queue. Priority queues keep OTPs ahead of promos. Each request carries an idempotency key so retries never double-send.\n\n**Trick to remember:** **Enqueue, don’t send.** Workers + retries with backoff + dead-letter queue + idempotency key.",
+      "difficulty": "advanced",
+      "priority": "P0",
+      "sources": [
+        "pdf:LLD-Book#Q25.1",
+        "pdf:LLD-Book#p167"
+      ],
+      "origin": "source"
+    },
+    {
+      "id": "q-25-notification-service-q25-2",
+      "number": "Q25.2",
+      "q": "Add WhatsApp. What changes?",
+      "a": "**What's going on:** The extension test again; the expected answer is ‘one new class’.\n\n**Model answer:** A `WhatsAppChannel` implementing `Channel` (an adapter over the vendor SDK), one new `ChannelType` constant, and one registry entry at wiring time. `NotificationService` and existing channels are untouched — Strategy + registry gives OCP.\n\n**Trick to remember:** **New channel = one adapter class + one registry entry.**",
+      "difficulty": "intermediate",
+      "priority": "P0",
+      "sources": [
+        "pdf:LLD-Book#Q25.2",
+        "pdf:LLD-Book#p167"
+      ],
+      "origin": "source"
+    },
+    {
+      "id": "q-25-notification-service-q25-3",
+      "number": "Q25.3",
+      "q": "Add rate limiting (max 3 promos per user per day) and quiet hours.",
+      "a": "**What's going on:** Rules that decide whether/when to send are policies; chaining them keeps each rule separate.\n\n**Model answer:** Policies that wrap or precede sending: a `NotificationPolicy` chain (Chain of Responsibility) — `OptOutPolicy` , `RateLimitPolicy` (per user/type counters, Chapter 28), `QuietHoursPolicy` (defer to morning) — each can allow, drop or delay. New policies plug into the chain without touching channels.\n\n**Trick to remember:** **Policies in a chain: opt-out → rate limit → quiet hours.** Each can allow, drop or delay.",
+      "difficulty": "advanced",
+      "priority": "P1",
+      "sources": [
+        "pdf:LLD-Book#Q25.3",
+        "pdf:LLD-Book#p167"
+      ],
+      "origin": "source"
+    },
+    {
+      "id": "q-25-notification-service-q25-4",
+      "number": "Q25.4",
+      "q": "Where do templates fit?",
+      "a": "**What's going on:** Tests separation of concerns: rendering content vs delivering it.\n\n**Model answer:** A `TemplateRenderer` turns (template id, locale, parameters) into channel-specific content before sending: subject + HTML for email, 160-char text for SMS. Template Method fits the per-channel pipeline (render → validate length → send → record), or a `Formatter` strategy per channel.\n\n**Trick to remember:** **Render first, send second.** Template per channel.",
+      "difficulty": "intermediate",
+      "priority": "P1",
+      "sources": [
+        "pdf:LLD-Book#Q25.4",
+        "pdf:LLD-Book#p168"
+      ],
+      "origin": "source"
+    }
+  ],
+  "revise": {
+    "mustKnow": [
+      "Clarify: channels email, SMS, push (WhatsApp later); the user's preferences per notification type decide channels (OTP to SMS, PROMO to email).",
+      "Retry transient failures up to N times and report per-channel outcome; synchronous in code, queue + workers as follow-up.",
+      "Enums: ChannelType {EMAIL, SMS, PUSH}, NotificationType {OTP, ORDER_UPDATE, PROMO}, DeliveryResult {SENT, FAILED, NO_CHANNEL}; record Notification(userId, type, message).",
+      "Channel is the Strategy interface with send(userId, message) throwing TransientDeliveryException on failure; EmailChannel, SmsChannel and others implement it, chosen through a registry Map<ChannelType, Channel> (Factory).",
+      "RetryingChannel is a Decorator wrapping any Channel with maxAttempts: it calls inner.send, catches TransientDeliveryException and rethrows once attempt >= maxAttempts (production adds backoff sleep).",
+      "PreferenceStore is a Repository holding the channels per (user, notification type), e.g. EnumMap/EnumSet.",
+      "NotificationService (Facade) API: send(Notification) returns Map<ChannelType, DeliveryResult>; it resolves channels from preferences, sends on each and collects results.",
+      "Results are per channel, not all-or-nothing: one failing channel does not block the others, and a user with no preferred channel gets NO_CHANNEL.",
+      "Scale: send only validates and enqueues a NotificationRequest (Pub-Sub / message queue, a topic per channel or priority).",
+      "Channel workers call the vendor, re-enqueue transient failures with exponential backoff, and send to a dead-letter queue after N attempts.",
+      "Priority queues keep OTPs ahead of promos, and each request carries an idempotency key so retries never double-send.",
+      "Add WhatsApp: a WhatsAppChannel implementing Channel (an adapter over the vendor SDK), one new ChannelType constant and one registry entry; NotificationService and existing channels are untouched."
+    ],
+    "traps": [
+      "All-or-nothing delivery where one failing channel fails the whole notification.",
+      "Doing slow vendor calls on the caller's thread instead of enqueueing.",
+      "Retrying without backoff, a limit or an idempotency key, leading to double sends.",
+      "Putting retry inside each channel subclass instead of a Decorator.",
+      "Hard-coding channels in NotificationService instead of a registry."
+    ],
+    "codePatterns": [
+      {
+        "lang": "java",
+        "code": "class RetryingChannel implements Channel {                 // decorator: works for any channel\n    private final Channel inner;\n    private final int maxAttempts;\n    RetryingChannel(Channel inner, int maxAttempts) { this.inner = inner; this.maxAttempts = maxAttempts; }\n    public void send(String userId, String message) {\n        for (int attempt = 1; ; attempt++) {\n            try {\n                inner.send(userId, message);\n                return;\n            } catch (TransientDeliveryException e) {\n                if (attempt >= maxAttempts) throw e;",
+        "caption": "Retry decorator start: wraps any Channel and gives up after maxAttempts transient failures."
+      }
+    ],
+    "topQuestions": [
+      {
+        "q": "Handle millions of notifications without blocking callers.",
+        "a": "Enqueue, don't send: workers per channel, exponential backoff retries, dead-letter queue, priority queues, idempotency key."
+      },
+      {
+        "q": "Add WhatsApp. What changes?",
+        "a": "One WhatsAppChannel adapter class, one ChannelType constant and one registry entry."
+      },
+      {
+        "q": "Add rate limiting (3 promos per user per day) and quiet hours.",
+        "a": "A NotificationPolicy chain: opt-out, rate limit, quiet hours; each can allow, drop or delay."
+      },
+      {
+        "q": "Where do templates fit?",
+        "a": "TemplateRenderer renders per channel before send; Template Method pipeline render, validate length, send, record."
+      },
+      {
+        "q": "Which patterns?",
+        "a": "Strategy + registry (channels), Decorator (retry), Repository (preferences), Facade (service), Chain (policies), Observer/Pub-Sub."
+      }
+    ],
+    "memoryCue": "Notification -> preferences pick channels -> registry gives each Channel (wrapped in RetryingChannel) -> per-channel SENT/FAILED/NO_CHANNEL result; at scale: enqueue, don't send.",
+    "sheet": [
+      "Channel = Strategy behind a registry; RetryingChannel = Decorator; PreferenceStore = Repository; NotificationService = Facade.",
+      "send returns Map<ChannelType, DeliveryResult>: SENT, FAILED, NO_CHANNEL per channel, not all-or-nothing.",
+      "New channel = one adapter class + one enum constant + one registry entry.",
+      "Scale: enqueue, workers, exponential backoff, dead-letter queue, priority for OTP, idempotency key.",
+      "Policy chain: opt-out, rate limit, quiet hours."
+    ]
+  },
+  "subgroup": "Machine-Coding Problems"
+}

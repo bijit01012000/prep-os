@@ -1,0 +1,579 @@
+{
+  "id": "hld.book.31-design-a-payment-system",
+  "subject": "hld",
+  "slug": "book-31-design-a-payment-system",
+  "title": "Design a Payment System",
+  "summary": "Frequency: high (especially fintech/e-commerce).",
+  "group": "HLD Questions",
+  "order": 2017,
+  "difficulty": "advanced",
+  "estMinutes": {
+    "learn": 10,
+    "revise": 2
+  },
+  "origin": "source",
+  "tags": [
+    "hld",
+    "book",
+    "part-3"
+  ],
+  "sources": [
+    {
+      "id": "pdf:HLD-Book#p156-161",
+      "title": "HLD Interview Book — Design 11 Design a Payment System (pp.156–161)"
+    }
+  ],
+  "related": [],
+  "learn": [
+    {
+      "type": "callout",
+      "variant": "note",
+      "title": "Design 11",
+      "md": "Frequency: high (especially fintech/e-commerce). What it really tests: correctness under retries and partial failures — idempotency, a payment state machine, PSP integration with webhooks, a double-entry ledger, and reconciliation.",
+      "sources": [
+        "pdf:HLD-Book#p156"
+      ]
+    },
+    {
+      "type": "callout",
+      "variant": "note",
+      "title": "45-minute plan",
+      "md": "**Deep dives:** (1) exactly-once effect: idempotency keys at every hop, (2) state machine + handling unknown outcomes (timeouts, webhooks), (3) ledger and reconciliation. Mention PCI scope and payouts briefly.",
+      "sources": [
+        "pdf:HLD-Book#p156"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "1. Requirements",
+      "id": "1-requirements",
+      "sources": [
+        "pdf:HLD-Book#p156"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "You ask",
+        "Assume"
+      ],
+      "rows": [
+        [
+          "What are we building?",
+          "Pay-in for an e-commerce site (customers pay merchants); payouts as follow-up"
+        ],
+        [
+          "Methods?",
+          "Cards, UPI, wallets via external PSPs (Stripe, Razorpay, Adyen)"
+        ],
+        [
+          "Do we store card numbers?",
+          "No — PSP tokens only"
+        ],
+        [
+          "Scale?",
+          "10M payments/day; peak 5× during sales"
+        ],
+        [
+          "Refunds?",
+          "Full and partial"
+        ]
+      ],
+      "sources": [
+        "pdf:HLD-Book#p156"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**Functional:** (1) create and execute a payment for an order, (2) report status to the order service, (3) refunds, (4) record every money movement for accounting. **Non-functional: never double-charge, never lose a payment** (correctness > latency); strong consistency for payment state; auditability; high availability; PCI-DSS compliance by design.",
+      "sources": [
+        "pdf:HLD-Book#p156"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "2. Capacity estimates",
+      "id": "2-capacity-estimates",
+      "sources": [
+        "pdf:HLD-Book#p156"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Quantity",
+        "Calculation",
+        "Result"
+      ],
+      "rows": [
+        [
+          "Payments",
+          "10M/day",
+          "**~120 /s**, peak ~600/s"
+        ],
+        [
+          "Ledger entries",
+          "~4 per payment (+ refunds, fees)",
+          "~500 /s peak 2.5K/s"
+        ],
+        [
+          "Storage",
+          "10M × ~2 KB (payment + attempts + entries)",
+          "~20 GB/day"
+        ]
+      ],
+      "sources": [
+        "pdf:HLD-Book#p156"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**Implication:** volume is modest; the hard part is correctness, not throughput — a well-tuned relational database handles this.",
+      "sources": [
+        "pdf:HLD-Book#p156"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "3. API design",
+      "id": "3-api-design",
+      "sources": [
+        "pdf:HLD-Book#p156"
+      ]
+    },
+    {
+      "type": "code",
+      "lang": "text",
+      "caption": "API",
+      "code": "POST /v1/payments                                    Idempotency-Key: order-9812\n{ \"orderId\": \"9812\", \"amount\": 129900, \"currency\": \"INR\",\n  \"method\": { \"type\": \"card\", \"token\": \"tok_psp_…\" }, \"customerId\": \"c42\" }\n→ 201 { \"paymentId\": \"pay_77\", \"status\": \"PROCESSING\", \"nextAction\": { \"redirectUrl\": \"…3DS…\" } }\nGET  /v1/payments/pay_77               → { \"status\": \"SUCCEEDED\", \"attempts\": [...] }\nPOST /v1/payments/pay_77/refunds       Idempotency-Key: refund-9812-1   { \"amount\": 50000 } → 201\nPOST /v1/webhooks/psp/{provider}       (PSP → us; signature verified; idempotent by event id)",
+      "sources": [
+        "pdf:HLD-Book#p156"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "4. Data model (PostgreSQL, sharded by merchant or payment id when needed)",
+      "id": "4-data-model-postgresql-sharded-by-merchant-or",
+      "sources": [
+        "pdf:HLD-Book#p157"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Table",
+        "Columns"
+      ],
+      "rows": [
+        [
+          "`idempotency_keys`",
+          "`key` (PK, scoped by client), `request_hash` , `status` , `response` , `created_at`"
+        ],
+        [
+          "`payments`",
+          "`payment_id` , `order_id` , `amount` , `currency` , `status` , `psp` , `psp_reference` , `version`"
+        ],
+        [
+          "`payment_attempts`",
+          "`attempt_id` , `payment_id` , `psp` , `request` , `response` , `status` , timestamps"
+        ],
+        [
+          "`ledger_entries` **(append-only)**",
+          "`entry_id` , `txn_id` , `account_id` , `direction (DEBIT/CREDIT)` , `amount` , `currency` , `created_at`"
+        ],
+        [
+          "`accounts`",
+          "`account_id` , `type` (customer_clearing, merchant_payable, psp_receivable, fees, refunds)"
+        ],
+        [
+          "`outbox`",
+          "events to publish ( `PaymentSucceeded` , …)"
+        ],
+        [
+          "`psp_events`",
+          "`event_id` (unique), payload, processed"
+        ]
+      ],
+      "sources": [
+        "pdf:HLD-Book#p157"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "5. Architecture",
+      "id": "5-architecture",
+      "sources": [
+        "pdf:HLD-Book#p158"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**Diagram** (labels as drawn): Checkout / order · service · Payment service · create payment · (idempotency key) · Payments DB · (state + ledger · + outbox) · Routing + PSP · adapters (retry, · circuit breaker) · PSPs (Stripe / · Razorpay / · Adyen) · authorize / · capture (our · reference) · Webhook handler · webhook (signed) · Outbox relay · Kafka: payment · events · PaymentSucceeded / · Failed · Reconciliation · (daily) · compare ledger · PSP settlement · files\n\n*The payment service owns state, ledger and outbox in one database; PSP calls go through adapters; reconciliation compares with PSP reports.*",
+      "sources": [
+        "pdf:HLD-Book#p158"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "6. Flow",
+      "id": "6-flow",
+      "sources": [
+        "pdf:HLD-Book#p159"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**Diagram** (labels as drawn): Checkout · Payment · DB · PSP adapter · PSP · Webhook handler · Outbox relay · Kafka · 1. POST /payments (key = order-9812) · 2. insert idempotency key + payment CREATED (one txn) · 3. charge(amount, token, reference = pay_77) · 4. authorize/capture (PSP idempotency key = pay_77) · 5. PENDING (3DS) or SUCCEEDED · 6. 201 PROCESSING (+ 3DS redirect) · 7. payment.succeeded (signed) · 8. txn: status →SUCCEEDED, ledger entries, outbox event · 9. PaymentSucceeded →order confirms\n\n*Card payment with an asynchronous confirmation.*",
+      "sources": [
+        "pdf:HLD-Book#p159"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "7. Deep dives",
+      "id": "7-deep-dives",
+      "sources": [
+        "pdf:HLD-Book#p159"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 3,
+      "text": "7.1 Idempotency at every hop",
+      "id": "7-1-idempotency-at-every-hop",
+      "sources": [
+        "pdf:HLD-Book#p159"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Hop",
+        "Mechanism"
+      ],
+      "rows": [
+        [
+          "Checkout → payment service",
+          "`Idempotency-Key` stored with unique constraint in the same txn as the payment row; repeats return the stored response; different payload with same key → 422"
+        ],
+        [
+          "Payment service → PSP",
+          "Send our `payment_id` as the PSP’s idempotency key/reference; retries never create a second charge"
+        ],
+        [
+          "PSP → webhook",
+          "Dedupe on PSP `event_id` (unique); handlers check current state before transitioning"
+        ],
+        [
+          "Payment events → order service",
+          "Consumers dedupe by event id"
+        ]
+      ],
+      "sources": [
+        "pdf:HLD-Book#p159"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 3,
+      "text": "7.2 State machine and unknown outcomes",
+      "id": "7-2-state-machine-and-unknown-outcomes",
+      "sources": [
+        "pdf:HLD-Book#p159"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "`CREATED → PROCESSING → SUCCEEDED | FAILED` ; `SUCCEEDED → PARTIALLY_REFUNDED → REFUNDED` . Transitions are conditional updates ( `WHERE status = 'PROCESSING'` ), so duplicate or out-of-order webhooks can’t move state backwards.\n\n**Timeout ≠ failure.** If the PSP call times out, the payment stays `PROCESSING` / `UNKNOWN` . Resolve by: webhook arrival, an active **status query** to the PSP by our reference after a delay, and finally reconciliation. Never retry with a new reference (risk of double charge).",
+      "sources": [
+        "pdf:HLD-Book#p159"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 3,
+      "text": "7.3 Double-entry ledger",
+      "id": "7-3-double-entry-ledger",
+      "sources": [
+        "pdf:HLD-Book#p159"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "Every movement writes balanced entries in one transaction with the state change:",
+      "sources": [
+        "pdf:HLD-Book#p159"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Event",
+        "Debit",
+        "Credit"
+      ],
+      "rows": [
+        [
+          "Customer pays ₹1,299",
+          "PSP receivable 1,299",
+          "Merchant payable 1,299"
+        ],
+        [
+          "Platform fee ₹30",
+          "Merchant payable 30",
+          "Fee revenue 30"
+        ],
+        [
+          "Refund ₹500",
+          "Merchant payable 500",
+          "PSP receivable 500"
+        ]
+      ],
+      "sources": [
+        "pdf:HLD-Book#p159"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "Append-only; corrections are new entries; balances = sum of entries (cached with versioned updates). Sum of debits = sum of credits per transaction — a built-in consistency check.",
+      "sources": [
+        "pdf:HLD-Book#p159"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 3,
+      "text": "7.4 Reconciliation",
+      "id": "7-4-reconciliation",
+      "sources": [
+        "pdf:HLD-Book#p159"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "Daily job ingests PSP settlement files and bank statements, matches them to ledger entries by reference, and flags mismatches (missing in ours, missing in theirs, amount differences) for automated fixes or ops review. It is the safety net for every failure mode not handled online.",
+      "sources": [
+        "pdf:HLD-Book#p159"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 3,
+      "text": "7.5 Routing, resilience, compliance",
+      "id": "7-5-routing-resilience-compliance",
+      "sources": [
+        "pdf:HLD-Book#p160"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "PSP adapters behind one interface; routing by method, cost and current success rate; circuit breaker + failover to a secondary PSP for new payments (not retries of an in-flight one). Card data never touches our servers (PSP-hosted fields/SDK → token) to minimise PCI scope; encrypt sensitive fields; strict access audit.",
+      "sources": [
+        "pdf:HLD-Book#p160"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "8. Scaling and failures",
+      "id": "8-scaling-and-failures",
+      "sources": [
+        "pdf:HLD-Book#p160"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Failure",
+        "Outcome"
+      ],
+      "rows": [
+        [
+          "Our service crashes after PSP charge, before recording",
+          "Webhook or status query records it later; payment stays PROCESSING until then"
+        ],
+        [
+          "Webhook delivered twice / out of order",
+          "Event-id dedupe + conditional transitions"
+        ],
+        [
+          "PSP outage",
+          "Breaker opens, new payments routed to backup PSP; in-flight ones resolved by query/reconciliation"
+        ],
+        [
+          "DB primary failure",
+          "Sync replica in another AZ (no committed loss); brief unavailability preferred over inconsistency (CP)"
+        ],
+        [
+          "Monitoring",
+          "Success rate per PSP/method, time in PROCESSING, reconciliation mismatches, refund rate"
+        ]
+      ],
+      "sources": [
+        "pdf:HLD-Book#p160"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "9. Wrap-up — say this",
+      "id": "9-wrap-up-say-this",
+      "sources": [
+        "pdf:HLD-Book#p160"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "*“Correctness drives everything: an idempotency key per payment stored atomically with the payment, our payment id passed to the PSP as its idempotency key, deduplicated webhooks, and a state machine with conditional transitions so retries and duplicates can’t double-charge or move backwards. Timeouts are treated as unknown and resolved by status queries, webhooks and reconciliation. Every state change writes balanced double-entry ledger rows and an outbox event in the same transaction. Volume is modest, so a strongly consistent relational store is the right foundation.”*",
+      "sources": [
+        "pdf:HLD-Book#p160"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Interviewer follow-ups",
+      "id": "interviewer-follow-ups",
+      "sources": [
+        "pdf:HLD-Book#p160"
+      ]
+    },
+    {
+      "type": "callout",
+      "variant": "interview",
+      "title": "The user clicks Pay twice. Walk me through what happens.",
+      "md": "**You:** Both requests carry the same idempotency key, derived from the order id. The first inserts the key row and the payment in one transaction; the second hits the unique constraint, sees the existing key and returns the same payment and status — or a 409 “in progress” if the first hasn’t finished. Only one PSP call is made, and even if we retried it, the PSP dedupes on our payment id. So the customer is charged once.",
+      "sources": [
+        "pdf:HLD-Book#p160"
+      ]
+    },
+    {
+      "type": "callout",
+      "variant": "interview",
+      "title": "How do payouts to merchants work?",
+      "md": "**You:** Merchant balances come from the ledger: payable accounts credited by captured payments minus fees and refunds. A scheduled payout job, say daily, computes each merchant’s available balance after holding periods, creates payout records idempotently, sends them to the bank or payout provider with our reference, and writes ledger entries moving money from merchant payable to a payout clearing account. Bank confirmations and returns are reconciled the next day.",
+      "sources": [
+        "pdf:HLD-Book#p160"
+      ]
+    },
+    {
+      "type": "callout",
+      "variant": "interview",
+      "title": "Why not use eventual consistency here like in the feed?",
+      "md": "**You:** Because a stale or conflicting read here means real money lost or charged twice, and auditors need exact records. Payment state and ledger writes are strongly consistent in one relational database with transactions. We do use asynchronous events to notify other services — orders, emails — but those are driven by the committed state via the outbox, so they can lag without ever being wrong.",
+      "sources": [
+        "pdf:HLD-Book#p161"
+      ]
+    },
+    {
+      "type": "callout",
+      "variant": "tip",
+      "title": "How to recall this design",
+      "md": "**“Key in → payment CREATED (same txn) → PSP with our id → PROCESSING → webhook/status query → conditional transition + ledger + outbox → reconcile nightly. Timeout means unknown.”**",
+      "sources": [
+        "pdf:HLD-Book#p161"
+      ]
+    }
+  ],
+  "questions": [],
+  "revise": {
+    "mustKnow": [
+      "Scope: pay-in for e-commerce via external PSPs (Stripe, Razorpay, Adyen), PSP tokens only (never store card numbers); 10M payments/day (~120/s, peak ~600/s); full and partial refunds; never double-charge, never lose a payment.",
+      "Volume is modest (~20 GB/day, ledger ~500/s, peak 2.5K/s); the hard part is correctness, not throughput - a strongly consistent relational DB (PostgreSQL) is right; correctness beats latency.",
+      "Idempotency at every hop: Idempotency-Key (e.g. order-9812) stored with a unique constraint in the same txn as the payment row; repeats return the stored response; same key with different payload returns 422.",
+      "Send our payment_id to the PSP as its idempotency key/reference so retries never create a second charge; dedupe webhooks on PSP event_id (unique); consumers dedupe by event id.",
+      "State machine: CREATED -> PROCESSING -> SUCCEEDED | FAILED; SUCCEEDED -> PARTIALLY_REFUNDED -> REFUNDED; transitions are conditional updates (WHERE status='PROCESSING') so duplicate or out-of-order webhooks cannot move state backwards.",
+      "Timeout is not failure: the payment stays PROCESSING/UNKNOWN; resolve via webhook, an active status query to the PSP by our reference after a delay, and finally reconciliation; never retry with a new reference.",
+      "Double-entry ledger, append-only, in the same txn as the state change: payment debits PSP receivable and credits merchant payable; fees and refunds are balancing entries; debits equal credits per txn.",
+      "One database holds payments, attempts, ledger, idempotency keys and an outbox; an outbox relay publishes PaymentSucceeded/Failed to Kafka so the order service stays consistent even if it lags.",
+      "Daily reconciliation ingests PSP settlement files and bank statements, matches by reference, flags missing/extra/amount mismatches - the safety net for every failure not handled online.",
+      "Flow: POST /payments -> insert key + payment CREATED -> charge at PSP -> PENDING (3DS redirect) or SUCCEEDED -> signed webhook -> txn: status SUCCEEDED + ledger + outbox -> order confirms.",
+      "Resilience: PSP adapters behind one interface, route by method/cost/success rate, circuit breaker + failover for new payments only (not in-flight ones); crash after charge is recovered by webhook or status query.",
+      "Compliance: card data never touches our servers (PSP-hosted fields/SDK -> token) to minimise PCI scope; encrypt sensitive fields, audit access; payment path is CP (brief unavailability beats inconsistency)."
+    ],
+    "traps": [
+      "Treating a PSP timeout as a failure and retrying with a new reference.",
+      "Allowing duplicate or out-of-order webhooks to move state backwards.",
+      "Updating balances without a balanced ledger entry in the same transaction.",
+      "Eventual consistency for payment state or ledger.",
+      "Failing over an in-flight payment to a second PSP."
+    ],
+    "compare": [
+      {
+        "title": "Unknown outcome resolution",
+        "headers": [
+          "Step",
+          "Mechanism"
+        ],
+        "rows": [
+          [
+            "1",
+            "Webhook arrives"
+          ],
+          [
+            "2",
+            "Status query to PSP by our reference"
+          ],
+          [
+            "3",
+            "Daily reconciliation vs settlement files"
+          ]
+        ]
+      }
+    ],
+    "complexity": [
+      {
+        "op": "Payments",
+        "value": "~120/s (peak ~600/s)",
+        "note": "10M/day"
+      },
+      {
+        "op": "Ledger entries",
+        "value": "~500/s (peak 2.5K/s)",
+        "note": "~4 per payment"
+      },
+      {
+        "op": "Storage",
+        "value": "~20 GB/day",
+        "note": "~2 KB per payment incl. attempts"
+      }
+    ],
+    "topQuestions": [
+      {
+        "q": "User clicks Pay twice?",
+        "a": "Same idempotency key; unique constraint returns the same payment (or 409 in progress); one PSP call, PSP dedupes on payment id."
+      },
+      {
+        "q": "How do payouts work?",
+        "a": "Daily job computes available merchant balance from the ledger, creates idempotent payouts, writes ledger moves to payout clearing, reconciles bank returns."
+      },
+      {
+        "q": "Why not eventual consistency like the feed?",
+        "a": "Stale or conflicting reads mean real money lost or double charged; strong consistency in one relational DB, async events via outbox."
+      },
+      {
+        "q": "PSP call times out?",
+        "a": "Stays PROCESSING; resolve by webhook, status query, reconciliation; never new reference."
+      },
+      {
+        "q": "Crash after PSP charge before recording?",
+        "a": "Webhook or status query records it later."
+      }
+    ],
+    "memoryCue": "Key in -> payment CREATED (same txn) -> PSP with our id -> PROCESSING -> webhook/status query -> conditional transition + ledger + outbox -> reconcile nightly. Timeout means unknown.",
+    "sheet": [
+      "Idempotency key + payment row in one txn; our payment_id is the PSP's idempotency key.",
+      "Conditional state transitions; webhook dedupe by event_id; timeout = unknown.",
+      "Append-only double-entry ledger + outbox in the same transaction.",
+      "Daily reconciliation; PCI scope minimized with PSP tokens; CP over availability."
+    ]
+  },
+  "subgroup": "Full System Designs"
+}

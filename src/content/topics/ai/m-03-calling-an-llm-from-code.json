@@ -1,0 +1,717 @@
+{
+  "id": "ai.guide.m03",
+  "subject": "ai",
+  "slug": "m-03-calling-an-llm-from-code",
+  "title": "M3 · Calling an LLM from code: APIs, streaming, errors, retries",
+  "summary": "After this module you can write a reliable LLM call: correct message roles, streaming, timeouts, retries, error handling, cost logging and secret management.",
+  "difficulty": "core",
+  "group": "Applied AI Guide",
+  "order": 5,
+  "estMinutes": {
+    "learn": 55,
+    "revise": 2
+  },
+  "origin": "source",
+  "tags": [
+    "applied-ai-guide",
+    "module-3"
+  ],
+  "sources": [
+    {
+      "id": "pdf:AI-Guide#M3",
+      "title": "Applied AI Engineering Interview Guide, Ed. 4 — Calling an LLM from code: APIs, streaming, errors, retries (pp. 30–36)"
+    }
+  ],
+  "related": [
+    "ai.guide.m02",
+    "ai.guide.m04"
+  ],
+  "learn": [
+    {
+      "type": "markdown",
+      "md": "*P0 MODULE 3 · API · 55 MIN*\n\nAfter this module you can write a reliable LLM call: correct message roles, streaming, timeouts, retries, error handling, cost logging and secret management.",
+      "sources": [
+        "pdf:AI-Guide#M3"
+      ]
+    },
+    {
+      "type": "callout",
+      "variant": "note",
+      "title": "YOU WILL BE ABLE TO",
+      "md": "- ✓ Call an API with timeouts/retries\n- ✓ Stream output\n- ✓ Handle errors and secrets",
+      "sources": [
+        "pdf:AI-Guide#M3"
+      ]
+    },
+    {
+      "type": "callout",
+      "variant": "note",
+      "title": "PREREQUISITES",
+      "md": "Modules 1–2. You should know what a token, context window and TTFT are. You should also know basic HTTP and JSON.",
+      "sources": [
+        "pdf:AI-Guide#M3"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "1. Why this module exists",
+      "id": "1-why-this-module-exists",
+      "sources": [
+        "pdf:AI-Guide#M3"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "A demo calls the model once and prints the answer. A production system calls it thousands of times, with timeouts, rate limits, provider errors, streaming, partial output and a budget. The difference between a demo and a product is mostly in this module.",
+      "sources": [
+        "pdf:AI-Guide#M3"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "2. The anatomy of a request",
+      "id": "2-the-anatomy-of-a-request",
+      "sources": [
+        "pdf:AI-Guide#M3"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "Most chat APIs look like this, even when the field names differ:",
+      "sources": [
+        "pdf:AI-Guide#M3"
+      ]
+    },
+    {
+      "type": "code",
+      "lang": "json",
+      "code": "{\n  \"model\": \"<model-id>\",\n  \"messages\": [\n    {\"role\": \"system\", \"content\": \"You are a support assistant. Answer only from the policy.\"},\n    {\"role\": \"user\", \"content\": \"Can I return opened headphones after 20 days?\"}\n  ],\n  \"max_tokens\": 400,\n  \"temperature\": 0.2,\n  \"stream\": true\n}",
+      "sources": [
+        "pdf:AI-Guide#M3"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "The pieces:",
+      "sources": [
+        "pdf:AI-Guide#M3"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Field",
+        "What it means"
+      ],
+      "rows": [
+        [
+          "model",
+          "Which model to call. Pin a version in production; do not rely on a floating alias."
+        ],
+        [
+          "messages",
+          "The conversation, as a list of role/content objects."
+        ],
+        [
+          "role: system",
+          "Global instructions and policy. It applies to the whole request."
+        ],
+        [
+          "role: user",
+          "The user’s input or question."
+        ],
+        [
+          "role: assistant",
+          "A previous model reply, included when resending history."
+        ],
+        [
+          "max_tokens",
+          "A hard cap on output length."
+        ],
+        [
+          "temperature",
+          "Sampling randomness."
+        ],
+        [
+          "stream",
+          "Ask for tokens as they are generated instead of one final response."
+        ]
+      ],
+      "sources": [
+        "pdf:AI-Guide#M3"
+      ]
+    },
+    {
+      "type": "callout",
+      "variant": "warn",
+      "title": "THE MODEL IS STATELESS",
+      "md": "Each request is independent. The model does not remember the previous call. To have a conversation, the application resends the relevant messages every time. That is why context management from Module 2 is part of the API design, not a UI detail.",
+      "sources": [
+        "pdf:AI-Guide#M3"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "3. What comes back",
+      "id": "3-what-comes-back",
+      "sources": [
+        "pdf:AI-Guide#M3"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "A non-streaming response contains the generated message, a stop reason, and usage information. The exact shape varies, but the concepts are stable:",
+      "sources": [
+        "pdf:AI-Guide#M3"
+      ]
+    },
+    {
+      "type": "code",
+      "lang": "json",
+      "code": "{\n  \"id\": \"req_123\",\n  \"choices\": [{\"message\": {\"role\": \"assistant\", \"content\": \"...\"},\n               \"finish_reason\": \"stop\"}],\n  \"usage\": {\"input_tokens\": 2900, \"output_tokens\": 120}\n}",
+      "sources": [
+        "pdf:AI-Guide#M3"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- **finish_reason** (or **stop_reason**) tells you why generation ended. `stop` is normal; `length` /\n\n`max_tokens` means the answer was cut.\n\n- **usage** gives token counts. Log them; they are your cost and latency evidence.\n- **id** is useful for tracing a request through logs and provider support.\n\nAlways log the stop reason and token usage. A response that looks fine but hit the token limit is a quality bug waiting to happen.",
+      "sources": [
+        "pdf:AI-Guide#M3"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "4. Streaming",
+      "id": "4-streaming",
+      "sources": [
+        "pdf:AI-Guide#M3"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**Streaming** sends the answer in small pieces as the model generates them. The user sees the first words sooner, even though the total generation time is unchanged.\n\nMost providers use **Server-Sent Events (SSE)**: a one-way HTTP stream where the server sends events such as “new text delta” and “done.” The client appends the deltas to the UI.",
+      "sources": [
+        "pdf:AI-Guide#M3"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Event",
+        "What it carries",
+        "What the client does"
+      ],
+      "rows": [
+        [
+          "`delta` / token",
+          "A small piece of text",
+          "Append to the current message; keep a buffer for partial words."
+        ],
+        [
+          "`sources` (if used)",
+          "Metadata about evidence",
+          "Render citations before the full answer is done (later modules)."
+        ],
+        [
+          "`done`",
+          "Final usage and stop reason",
+          "Finalize the message, log cost, enable follow-up actions."
+        ],
+        [
+          "`error`",
+          "A failure after the stream started",
+          "Show a retry path; do not leave a half-written answer without explanation."
+        ]
+      ],
+      "sources": [
+        "pdf:AI-Guide#M3"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**Streaming is a product decision and an engineering one.** It improves perceived latency, but it makes output validation harder: you may have already shown text before you discover it violates a rule. For high-risk outputs, buffer and validate before display, or stream with a clear “review” state.",
+      "sources": [
+        "pdf:AI-Guide#M3"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "5. Errors, retries and timeouts",
+      "id": "5-errors-retries-and-timeouts",
+      "sources": [
+        "pdf:AI-Guide#M3"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Situation",
+        "What it means",
+        "What to do"
+      ],
+      "rows": [
+        [
+          "400",
+          "Bad request: malformed JSON, invalid parameter, context too long.",
+          "Fix the request. Do not retry blindly."
+        ],
+        [
+          "401 / 403",
+          "Missing or invalid credentials, or no access to the model.",
+          "Fix configuration/permissions. Do not retry."
+        ],
+        [
+          "429",
+          "Rate limit or quota exceeded.",
+          "Respect `Retry-After`, back off with jitter, and reduce concurrency."
+        ],
+        [
+          "5xx",
+          "Provider-side failure.",
+          "Retry with exponential backoff and jitter, within a deadline."
+        ],
+        [
+          "Timeout",
+          "No response within your limit.",
+          "Cancel, retry only if safe, and surface a fallback."
+        ],
+        [
+          "Stream interruption",
+          "The connection dropped mid-answer.",
+          "Offer retry or resume; log the partial output."
+        ]
+      ],
+      "sources": [
+        "pdf:AI-Guide#M3"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**Exponential backoff with jitter** means waiting longer after each failure, plus a random amount so many clients do not retry at the same instant. Example delays: 0.5 s, 1 s, 2 s, 4 s, with randomness. Cap the number of attempts and the total deadline.\n\n**Timeouts** are not optional. An LLM call can hang; without a timeout, your worker, thread or connection pool fills up. Set a per-call timeout and an overall request deadline. When the deadline hits, cancel the call and return a controlled error.",
+      "sources": [
+        "pdf:AI-Guide#M3"
+      ]
+    },
+    {
+      "type": "callout",
+      "variant": "warn",
+      "title": "DO NOT RETRY EVERYTHING",
+      "md": "Retrying a 400 or 401 wastes time and money. Retrying a write or an action can duplicate a side effect. In this module we only read from the model; later, when we add tools with side effects, retries need an idempotency key and a reconciliation step.",
+      "sources": [
+        "pdf:AI-Guide#M3"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "6. A reliable wrapper",
+      "id": "6-a-reliable-wrapper",
+      "sources": [
+        "pdf:AI-Guide#M3"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "A production wrapper does five things: validates input, enforces a timeout, retries transient failures, logs usage/cost, and returns a typed result.",
+      "sources": [
+        "pdf:AI-Guide#M3"
+      ]
+    },
+    {
+      "type": "code",
+      "lang": "python",
+      "code": "import time, random\n\ndef call_llm(client, messages, model, max_tokens=400, attempts=3, timeout=30):\n    last_error = None\n    for attempt in range(attempts):\n        try:\n            response = client.chat(\n                model=model,\n                messages=messages,\n                max_tokens=max_tokens,\n                timeout=timeout,\n            )\n            return {\n                \"text\": response.text,\n                \"stop_reason\": response.stop_reason,\n                \"usage\": response.usage,\n            }\n        except TransientError as e:          # 429, 5xx, timeout\n            last_error = e\n            if attempt == attempts - 1:\n                break\n            delay = min(8, 0.5 * 2 ** attempt) + random.uniform(0, 0.25)\n            time.sleep(delay)\n        except PermanentError as e:          # 400, 401, 403\n            raise\n    raise last_error",
+      "sources": [
+        "pdf:AI-Guide#M3"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "This is deliberately small. In production you would add structured logging, a circuit breaker, a provider fallback, and a queue for non-interactive work. Those are in the production part of the book; the important habit starts here: **never call a model with a bare request and no timeout.**",
+      "sources": [
+        "pdf:AI-Guide#M3"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "7. Secrets and cost",
+      "id": "7-secrets-and-cost",
+      "sources": [
+        "pdf:AI-Guide#M3"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- **Never put API keys in client-side code.** The browser, mobile app or desktop app is not a secret store.\n- **Use environment variables or a secret manager.** Rotate keys; scope them to the environment.\n- **Log tokens and cost per request.** A request ID plus input/output tokens is enough to debug most cost spikes.\n- **Set a per-tenant or per-user quota.** One runaway integration should not consume the whole budget.",
+      "sources": [
+        "pdf:AI-Guide#M3"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "8. Production consequences",
+      "id": "8-production-consequences",
+      "sources": [
+        "pdf:AI-Guide#M3"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Decision",
+        "Effect"
+      ],
+      "rows": [
+        [
+          "No timeout",
+          "Workers hang; queues fill; one slow provider becomes an outage."
+        ],
+        [
+          "Retry all errors",
+          "Wasted spend; duplicated side effects later."
+        ],
+        [
+          "No stop-reason check",
+          "Truncated answers and invalid JSON reach users."
+        ],
+        [
+          "No cost log",
+          "You cannot explain a bill or find a runaway feature."
+        ],
+        [
+          "Streaming without buffering high-risk output",
+          "Unsafe or invalid text is already on screen before validation."
+        ],
+        [
+          "Floating model alias",
+          "Behavior changes without a deploy."
+        ]
+      ],
+      "sources": [
+        "pdf:AI-Guide#M3"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "9. Common misunderstandings",
+      "id": "9-common-misunderstandings",
+      "sources": [
+        "pdf:AI-Guide#M3"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Wrong idea",
+        "Correct mental model"
+      ],
+      "rows": [
+        [
+          "“The API remembers the last call.”",
+          "It is stateless; resend what the model needs."
+        ],
+        [
+          "“Streaming makes generation faster.”",
+          "It improves perceived latency; total time is unchanged."
+        ],
+        [
+          "“Retry until it works.”",
+          "Only retry transient errors, with a deadline and jitter."
+        ],
+        [
+          "“The key is safe in the frontend if the app is private.”",
+          "Anything shipped to a client can be extracted. Use a backend proxy."
+        ],
+        [
+          "“The response looked complete.”",
+          "Check the stop reason; it may have been cut at the token limit."
+        ]
+      ],
+      "sources": [
+        "pdf:AI-Guide#M3"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "10. Jargon decoder",
+      "id": "10-jargon-decoder",
+      "sources": [
+        "pdf:AI-Guide#M3"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Term",
+        "Plain definition"
+      ],
+      "rows": [
+        [
+          "Endpoint",
+          "The URL and method you call to use a service."
+        ],
+        [
+          "SDK",
+          "A provider’s client library that wraps the HTTP API."
+        ],
+        [
+          "Role",
+          "Who produced a message: system, user or assistant."
+        ],
+        [
+          "System prompt",
+          "Instructions that apply to the whole request."
+        ],
+        [
+          "Streaming",
+          "Receiving output in pieces as it is generated."
+        ],
+        [
+          "SSE",
+          "Server-Sent Events; a one-way HTTP stream."
+        ],
+        [
+          "Delta",
+          "A small piece of new text in a stream."
+        ],
+        [
+          "Stop reason",
+          "Why generation ended: natural stop, length, content filter, etc."
+        ],
+        [
+          "429",
+          "Too many requests; a rate limit or quota error."
+        ],
+        [
+          "Backoff",
+          "Waiting longer between retries."
+        ],
+        [
+          "Jitter",
+          "Random variation added to retry delays."
+        ],
+        [
+          "Timeout",
+          "A maximum time to wait before cancelling."
+        ]
+      ],
+      "sources": [
+        "pdf:AI-Guide#M3"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "11. Check your understanding",
+      "id": "11-check-your-understanding",
+      "sources": [
+        "pdf:AI-Guide#M3"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Question",
+        "Answer"
+      ],
+      "rows": [
+        [
+          "What does the system message do?",
+          "Sets global instructions and policy for the request."
+        ],
+        [
+          "Why is the API stateless?",
+          "Each call is independent; the app resends history."
+        ],
+        [
+          "What does a stop reason of “length” mean?",
+          "The output hit the max-token limit and was cut."
+        ],
+        [
+          "Which errors should be retried?",
+          "Transient ones: 429, 5xx, timeouts. Not 400/401/403."
+        ],
+        [
+          "Why add jitter to backoff?",
+          "To prevent many clients retrying at the same moment."
+        ],
+        [
+          "Why can’t the API key live in the frontend?",
+          "Clients can be inspected; use a backend proxy and a secret manager."
+        ]
+      ],
+      "sources": [
+        "pdf:AI-Guide#M3"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "12. Interview drills",
+      "id": "12-interview-drills",
+      "sources": [
+        "pdf:AI-Guide#M3"
+      ]
+    }
+  ],
+  "questions": [
+    {
+      "id": "q-m3-1",
+      "label": "M3.1",
+      "q": "Walk me through a reliable LLM API call.",
+      "a": "Validate and size the input, build the messages with a clear system instruction, set a model version, max output and timeout, and call through an SDK or HTTP client. On success, check the stop reason and log usage. On transient failure, retry with exponential backoff and jitter\n\nunder an overall deadline. On permanent failure, return a typed error. Never log secrets or raw sensitive content.",
+      "followUps": [
+        "“What would you add for production?” → metrics, a circuit breaker, a fallback model, and per-tenant quotas."
+      ],
+      "difficulty": "core",
+      "tag": "M3.1 · P0 · BASIC · §2–§6",
+      "sources": [
+        "pdf:AI-Guide#M3.1"
+      ],
+      "origin": "source"
+    },
+    {
+      "id": "q-m3-2",
+      "label": "M3.2",
+      "q": "Why is streaming useful, and what does it complicate?",
+      "a": "It reduces perceived latency because the first words appear after TTFT instead of waiting for the whole answer. It complicates validation: you may show text before you know it is complete or safe. It also requires handling partial words, disconnects and a final “done” event with usage. For high-risk output I buffer or mark the stream as provisional until validation passes.",
+      "followUps": [
+        "“Does streaming reduce total latency?” → no; it changes when the user sees the first token."
+      ],
+      "difficulty": "intermediate",
+      "tag": "M3.2 · P1 · INTERMEDIATE · §4",
+      "sources": [
+        "pdf:AI-Guide#M3.2"
+      ],
+      "origin": "source"
+    },
+    {
+      "id": "q-m3-3",
+      "label": "M3.3",
+      "q": "How do you handle a 429?",
+      "a": "Respect `Retry-After` if present, then retry with exponential backoff and jitter under a deadline. At the same time, reduce concurrency and check whether one tenant is consuming the quota. If the limit persists, queue the work, use a smaller model, or fail over to another provider through a gateway. I would alert on the 429 rate before users see failures.",
+      "followUps": [
+        "“How do you prevent 429s?” → token-bucket limits per tenant, concurrency caps, and quotas sized below the provider limit."
+      ],
+      "difficulty": "intermediate",
+      "tag": "M3.3 · P1 · INTERMEDIATE · §5",
+      "sources": [
+        "pdf:AI-Guide#M3.3"
+      ],
+      "origin": "source"
+    },
+    {
+      "id": "q-m3-4",
+      "label": "M3.4",
+      "q": "A response is cut off mid-sentence. What do you check?",
+      "a": "The stop reason first. If it is length or max tokens, the output hit the cap. Then I check whether the prompt encouraged verbosity, whether `max_tokens` is too low for the format, and whether the schema or stop sequence is causing an early cut. I fix the cap or format and add a regression case so it does not recur silently.",
+      "followUps": [
+        "“How would you handle a very long report?” → chunk the task, generate sections, and assemble; do not rely on one unbounded completion."
+      ],
+      "difficulty": "intermediate",
+      "tag": "M3.4 · P1 · INTERMEDIATE · §3, §8",
+      "sources": [
+        "pdf:AI-Guide#M3.4"
+      ],
+      "origin": "source"
+    },
+    {
+      "id": "q-m3-5",
+      "label": "M3.5",
+      "q": "How do you keep API keys and customer data safe in an LLM integration?",
+      "a": "Keys live in a secret manager or environment variables on the server, never in client code. The client talks to my backend, which authenticates and authorizes the request. I minimise the data sent to the provider, redact PII where possible, and use a provider or region that meets the contract. Logs store metadata and redacted text, not raw secrets or sensitive payloads. Keys are rotated and scoped per environment.",
+      "followUps": [
+        "“What about a desktop app?” → still proxy through a backend; an embedded key is extractable."
+      ],
+      "difficulty": "advanced",
+      "tag": "M3.5 · P2 · ADVANCED · §7",
+      "sources": [
+        "pdf:AI-Guide#M3.5"
+      ],
+      "origin": "source"
+    },
+    {
+      "id": "q-m3-6",
+      "label": "M3.6",
+      "q": "How would you test this client wrapper?",
+      "a": "Unit-test the deterministic parts: message construction, token-budget checks, retry classification, backoff bounds and error mapping. Use a fake client for success, 429, 5xx, timeout and malformed response. Keep a small integration test against the real provider behind a flag, not on every commit. Assert properties — stop reason, usage present, typed error — rather than exact generated text.",
+      "followUps": [
+        "“How do you test streaming?” → feed the parser arbitrary chunk boundaries, including split UTF-8 and split event delimiters."
+      ],
+      "difficulty": "intermediate",
+      "tag": "M3.6 · P1 · INTERMEDIATE · §6",
+      "sources": [
+        "pdf:AI-Guide#M3.6"
+      ],
+      "origin": "source"
+    }
+  ],
+  "revise": {
+    "mustKnow": [
+      "A chat request has model (pin a version, not a floating alias), messages with system/user/assistant roles, max_tokens, temperature and stream.",
+      "The API is stateless: every request is independent and the application resends the relevant history each time.",
+      "A response carries the message, a finish/stop reason and usage; 'length' or 'max_tokens' means the answer was cut, so always log stop reason and token usage.",
+      "Streaming over Server-Sent Events delivers deltas, optional sources, a done event with usage, and error events; it improves perceived latency, not total time.",
+      "Streaming complicates validation because text may be shown before you know it is safe, so buffer or mark high-risk output as provisional.",
+      "Retry only transient failures: 429 (honor Retry-After, back off with jitter, cut concurrency), 5xx and timeouts; never blindly retry 400, 401 or 403.",
+      "Exponential backoff with jitter (e.g. 0.5, 1, 2, 4 s plus randomness) with a capped attempt count and an overall deadline prevents synchronized retry storms.",
+      "Timeouts are mandatory: without one, workers and connection pools fill and one slow provider becomes an outage.",
+      "A reliable wrapper validates input, enforces a timeout, retries transient errors, logs usage and cost, and returns a typed result.",
+      "Never put API keys in client code; use a backend proxy, env vars or a secret manager, rotate and scope keys, and set per-tenant quotas.",
+      "Retrying writes or actions can duplicate side effects, so tools later need idempotency keys and reconciliation."
+    ],
+    "traps": [
+      "Retrying everything wastes spend and duplicates side effects.",
+      "A response that looked complete may have hit the token limit; check the stop reason.",
+      "A floating model alias changes behavior without a deploy.",
+      "A key in the frontend is extractable even if the app is private.",
+      "Streaming without buffering high-risk output puts unsafe or invalid text on screen before validation."
+    ],
+    "topQuestions": [
+      {
+        "q": "Walk me through a reliable LLM API call.",
+        "a": "Size the input, pin the model, set max output and timeout, check stop reason and log usage, retry transient errors with backoff and jitter under a deadline, return typed errors."
+      },
+      {
+        "q": "How do you handle a 429?",
+        "a": "Honor Retry-After, back off with jitter, reduce concurrency, find a hogging tenant, then queue, use a smaller model or fail over via a gateway."
+      },
+      {
+        "q": "A response is cut mid-sentence; what do you check?",
+        "a": "The stop reason; if length, raise the cap or tighten the prompt, and add a regression case."
+      },
+      {
+        "q": "Why is streaming useful and what does it complicate?",
+        "a": "First words arrive after TTFT, but you may show text before validating it and must handle partial words and disconnects."
+      },
+      {
+        "q": "How do you test the client wrapper?",
+        "a": "Unit test retry classification, backoff bounds and error mapping with a fake client; assert properties, not exact text."
+      }
+    ],
+    "memoryCue": "Timeout, classify, back off with jitter, log usage: 400/401/403 stop, 429/5xx/timeout retry, and check why generation ended.",
+    "sheet": [
+      "Stateless API: resend history; pin the model version.",
+      "Retry 429, 5xx, timeouts with exponential backoff plus jitter; never 400/401/403.",
+      "Always set a timeout and log stop_reason and token usage.",
+      "Keys never in client code; use a backend proxy and secret manager.",
+      "Streaming: better perceived latency, same total time, harder validation."
+    ],
+    "codePatterns": [
+      {
+        "title": "Backoff delay with jitter",
+        "code": "delay = min(8, 0.5 * 2 ** attempt) + random.uniform(0, 0.25)\ntime.sleep(delay)"
+      }
+    ]
+  }
+}

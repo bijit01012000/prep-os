@@ -1,0 +1,157 @@
+DESIGN 15
+
+
+Design a Leaderboard and Top-K Trending
+  Frequency: medium–high. What it really tests: ranking at scale with the right data structure (sorted sets), time-
+  windowed aggregation over streams, and exact vs approximate top-K.
+
+
+  45-MINUTE PLAN
+
+  Two related prompts. Leaderboard deep dives: sorted-set ranking, sharding huge boards, rank for any player. Top-
+  K deep dives: windowed stream counting, distributed top-K merge, approximate counting at extreme cardinality.
+
+
+
+Part A — Game leaderboard
+A1. Requirements
+Functional: update a player’s score; top 100; a player’s rank and neighbours; daily/weekly/all-time boards. Non-
+functional: real-time (< 1 s), 50M players, 10K score updates/s, rank queries p99 < 50 ms.
+
+A2. API
+
+  API
+
+  POST /v1/leaderboards/{boardId}/scores  { "playerId": "p42", "delta": 150 }      → 204
+  GET /v1/leaderboards/{boardId}/top?limit=100         → [ {rank, playerId, score} ]
+  GET /v1/leaderboards/{boardId}/players/p42?around=5 → { rank, score, neighbours: [...] }
+
+
+
+A3. Data model and design
+ • Redis sorted set per board: ZINCRBY lb:{board} delta p42 (O(log n)),
+    ZREVRANGE lb:{board} 0 99 WITHSCORES , ZREVRANK lb:{board} p42 , neighbours via ZREVRANGE rank-5
+   rank+5 .
+
+ • Daily/weekly boards: separate keys ( lb:daily:2026-11-14 ) with TTL.
+ • Durability: every score event also written to a durable store (Kafka → DB) so boards can be rebuilt; Redis with
+   AOF + replicas.
+ • Ties: encode score × 10¹⁰ + (MAX_TS − ts) so earlier achievers rank higher.
+
+A4. Scaling to hundreds of millions of players
+Approach                 How                                                        Trade-off
+
+Single sorted set        One Redis node holds 50M members (~5 GB)                   Fine up to a point; single node write limit
+
+Shard by score range     Board split into ranges on different nodes; rank = count   Exact; rebalancing when distribution shifts
+                         of players in higher ranges + local rank
+
+Shard by player hash +   Each shard keeps its own sorted set; top-100 = merge of Exact top-K; global rank needs
+top-N merge              shard tops                                              approximation (histogram of scores)
+
+Approximate rank         Precomputed score histogram/percentiles for the long       Cheap; exact only for the top
+                         tail (“top 3%”)
+
+
+
+Part B — Top-K trending (hashtags, most-viewed videos)
+B1. Requirements
+Functional: top 10 trending hashtags in the last hour (and last 24 h), globally and per country. Non-functional:
+500K events/s, results updated every ~10 s, approximate counts acceptable.
+B2. Architecture
+
+
+
+                                                                         Clients
+
+
+
+
+                                                                   Kafka: hashtag
+                                                                    events (key =
+                                                                      hashtag)
+
+
+
+
+                                           Flink:
+                                                                            Data lake (batch
+                                     sliding-window
+                                                                             recompute for
+                                        counts per
+                                                                             long windows)
+                                         hashtag
+
+
+
+
+                                     Per-partition
+                                   top-K (min-heap)
+
+
+
+
+                                     Global merger                        Trending API
+
+
+
+
+                                                         Redis:
+                                              trending:{window}:{country}
+
+       Events are partitioned by item; each partition keeps windowed counts and a local top-K; a merger produces the global top-K.
+
+
+
+B3. Deep dives
+ • Windows: sliding 1 h window advancing every 1 min = 60 one-minute buckets per hashtag; add newest bucket,
+   drop oldest.
+ • Partitioning by hashtag means each hashtag is counted on exactly one worker → local counts are exact →
+   global top-K = merge of each partition’s top-K (correct, because a hashtag’s full count lives in one partition).
+ • Min-heap of size K per partition: O(log K) per update, O(K) memory.
+ • Extreme cardinality (billions of distinct items): Count-Min Sketch for approximate counts + heap of heavy
+   hitters; small overestimation acceptable.
+ • Trending ≠ most popular: score = current window count ÷ baseline (e.g. same hour last week) to surface
+   spikes.
+ • Long windows (top of the month) computed in batch from the data lake (Lambda), or by replaying the stream
+   (Kappa).
+
+
+Wrap-up — say this
+“For a leaderboard, a Redis sorted set gives O(log n) updates, top-N and rank queries; daily and weekly boards
+are separate keys, events are persisted for rebuilds, and huge boards shard by score range or merge per-shard
+tops with approximate ranks for the long tail. For trending top-K, events are partitioned by item in Kafka, stream
+workers keep sliding-window counts and a local min-heap, a merger combines partition top-Ks into the global
+answer cached in Redis, and Count-Min Sketch handles extreme cardinality.”
+
+
+Interviewer follow-ups
+
+  INTERVIEWER   How do you give a player their exact rank among 500 million players?
+
+  YO U
+
+  A single sorted set can’t hold that comfortably, so I shard by score range: each shard holds players within a score
+  band and knows its size. Rank = the number of players in all higher-score shards (kept as counters) plus the
+  player’s rank within their shard. When the score distribution shifts, ranges are split or merged. If exactness isn’t
+  required for the long tail, I’d show exact ranks for the top 10,000 and a percentile from a score histogram for
+  everyone else.
+
+
+
+  INTERVIEWER   Why is merging per-partition top-K correct here, when it’s usually not?
+
+  YO U
+
+  In general, an item could be just outside the top-K in every partition but in the global top-K when summed.
+  Partitioning events by the item key avoids that: all counts for a hashtag land on the same worker, so each partition
+  has the item’s complete count, and the global top-K must appear in some partition’s local top-K. If events weren’t
+  partitioned by item, I’d need a two-phase approach or a sketch.
+
+
+
+  HOW TO RECALL THIS DESIGN
+
+  Leaderboard: “ZINCRBY to add, ZREVRANGE for top, ZREVRANK for me; shard by score range.” Trending: “key
+  by item → window counts → local heap → merge → cache.”
+

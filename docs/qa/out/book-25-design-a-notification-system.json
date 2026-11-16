@@ -1,0 +1,39 @@
+{
+"mustKnow":[
+"Requirements: push (APNs/FCM), SMS, email, in-app; transactional (OTP, order updates) and marketing campaigns; 50M/day, campaigns of 20M users; OTP under 5 s end to end, caller latency under 50 ms.",
+"Numbers: 50M/day is ~600/s average; a 20M campaign in an hour is ~5.5K/s; split ~60% push, 30% email, 10% SMS so SMS vendor rate limits matter; status log ~30 GB/day.",
+"API accepts fast: POST /v1/notifications with Idempotency-Key does a unique-key insert in the Notifications DB and returns 202 + notificationId; a repeated key returns the same id.",
+"A processor decides once: preferences/opt-out, frequency caps, quiet hours, template rendering per channel; then routes to Kafka.",
+"Priority isolation: separate topics per channel x priority (push.high, push.bulk, sms.high), each with its own consumer group and workers, so a 20M campaign never delays OTPs; use a separate SMS vendor account for OTPs.",
+"Partition topics by user_id so one consumer handles per-user ordering and frequency caps; workers apply a token-bucket per vendor account and scale per channel.",
+"Dedupe in three layers: idempotency key at the API, workers check (notification_id, channel) already SENT before calling the vendor, and a stable collapse/reference id passed to the vendor; rare duplicates OK for non-financial messages.",
+"Vendor failures: exponential backoff via retry topics (1 min, 10 min, 1 h), circuit breaker per vendor with failover to a secondary SMS/email vendor, DLQ + alert + replay after retries are exhausted.",
+"Permanent failures (invalid token/number) are not retried: mark FAILED and clean up the device token.",
+"Frequency caps (e.g. max 3 marketing/day) use Redis counters per user/day; quiet hours/local-time sends go to a scheduler with a per-minute time-bucketed table that publishes due items, spread across the minute.",
+"Campaigns: a campaign worker resolves the segment in batches and streams user ids into bulk topics at a controlled rate, auto-paused if vendor errors rise.",
+"Tracking: vendor webhooks (delivered, bounced, opened, clicked) feed delivery events in Cassandra/ClickHouse; in-app uses a per-user inbox table plus WebSocket/SSE and Redis badge counts."
+],
+"traps":[
+"Letting campaigns and OTPs share a queue or vendor rate limit.",
+"Retrying permanent failures like invalid tokens.",
+"Sending synchronously from the caller instead of 202 + async.",
+"No idempotency, so Kafka redelivery or caller retry double-sends.",
+"Ignoring quiet hours, opt-outs and frequency caps."
+],
+"compare":[{"title":"Failure handling","headers":["Failure","Handling"],"rows":[["Vendor 5xx/timeout","Backoff retry topics, breaker, failover vendor"],["Permanent (bad token)","No retry, mark FAILED"],["Retries exhausted","DLQ + alert + replay"],["Kafka redelivery","Check status before vendor call"]]}],
+"complexity":[{"op":"Average rate","value":"~600/s","note":"50M/day"},{"op":"Campaign burst","value":"~5.5K/s for an hour","note":"20M users"},{"op":"Status log","value":"~30 GB/day","note":"50M x 3 events x 200 B"}],
+"topQuestions":[
+{"q":"OTP delayed by a 20M campaign?","a":"They never share a queue or workers; high-priority topic, own consumer group, separate vendor account, bulk throttled."},
+{"q":"Avoid sending the same push twice?","a":"Idempotency key at API, per-channel status check in workers, stable reference id to the vendor; rare duplicate OK."},
+{"q":"Send at 9 am local time?","a":"Compute local time, store in per-minute schedule buckets; scheduler publishes due items spread across the minute."},
+{"q":"Vendor outage?","a":"Breaker opens, fail over to secondary vendor, bulk paused."},
+{"q":"Ambiguous vendor timeout?","a":"Pass our id to the vendor; accept rare duplicates for non-critical types."}
+],
+"memoryCue":"Idempotent accept (202) -> decide once (prefs, caps, template) -> priority x channel topics -> workers + vendor adapters -> retry, failover, DLQ -> webhooks track.",
+"sheet":[
+"202 + idempotency key; processor applies prefs, caps, templates once.",
+"Kafka topics per channel x priority; partition by user_id; OTPs isolated from bulk.",
+"Retry topics (1 min/10 min/1 h), vendor failover + breaker, DLQ; dedupe on redelivery.",
+"Scheduler for quiet hours; webhooks for tracking."
+]
+}

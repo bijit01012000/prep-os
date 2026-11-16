@@ -1,0 +1,511 @@
+{
+  "id": "hld.questions.q-scale-read-traffic",
+  "subject": "hld",
+  "slug": "q-scale-read-traffic",
+  "title": "Scale Read Traffic",
+  "summary": "Serve most reads from the edge, memory, or a replica, keep only a small fraction reaching the database, and state the staleness budget for every layer you add.",
+  "group": "HLD Questions",
+  "order": 2025,
+  "difficulty": "intermediate",
+  "estMinutes": {
+    "learn": 9,
+    "revise": 2
+  },
+  "origin": "source",
+  "tags": [
+    "hld",
+    "questions",
+    "scale",
+    "read",
+    "traffic"
+  ],
+  "sources": [
+    {
+      "id": "site:hld/interview-course/questions/scale-read-traffic.html",
+      "title": "Scale Read Traffic — Interview Answer",
+      "url": "https://bijit01012000.github.io/java-full-course-notes/hld/interview-course/questions/scale-read-traffic.html"
+    }
+  ],
+  "related": [],
+  "learn": [
+    {
+      "type": "callout",
+      "variant": "note",
+      "title": "One-line answer",
+      "md": "Serve most reads from the edge, memory, or a replica, keep only a small fraction reaching the database, and state the staleness budget for every layer you add.",
+      "sources": [
+        "site:hld/interview-course/questions/scale-read-traffic.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Requirements",
+      "id": "requirements",
+      "sources": [
+        "site:hld/interview-course/questions/scale-read-traffic.html"
+      ]
+    },
+    {
+      "type": "compare",
+      "items": [
+        {
+          "label": "Functional",
+          "md": "- Serve product detail, category listing, and search-result pages by ID through one read API.\n- Serve anonymous responses that are identical for every user from the CDN and shared caches.\n- Return the requesting user's own recent write immediately, even while replicas lag.\n- Invalidate or refresh every cached copy when a product changes.\n- Expose hit ratio, replica lag, and per-route latency so a bad layer can be bypassed."
+        },
+        {
+          "label": "Non-functional",
+          "md": "- p99 under 100 ms at the edge and under 200 ms at origin for a cache hit.\n- Sustain 50k reads/s at peak with a roughly 100:1 read-to-write ratio.\n- 99.95% read availability; a cache outage degrades latency, not correctness.\n- Staleness budgets: public catalog 60 s, stock 5 s, the user's own write 0 s.\n- Scale horizontally with no downtime, no single hot node, and no shared mutable state in the app tier."
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/questions/scale-read-traffic.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Assume 50k reads/s at peak and 500 writes/s at peak, a 100:1 read-to-write ratio.\n- 10M products at about 2 KB each is about 20 GB raw; the hot 5% is about 1 GB, which fits in memory.\n- At a 95% cache hit ratio, 2,500 reads/s reach the database; at 90%, 5,000 reads/s do.\n- Four replicas at about 10k simple reads/s each give about 40k reads/s, enough for the miss path with failover headroom.\n- If the CDN serves 60% of public traffic, origin sees about 20k reads/s before local and Redis caches.",
+      "sources": [
+        "site:hld/interview-course/questions/scale-read-traffic.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Key entities",
+      "id": "entities",
+      "sources": [
+        "site:hld/interview-course/questions/scale-read-traffic.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- **Product**: product_id, title, description, price_cents, stock, category_id, version, updated_at\n- **Category**: category_id, name, parent_id, sort_rank, product_count\n- **CacheEntry**: key, value, version, ttl_seconds, cached_at, size_bytes\n- **ReadReplica**: replica_id, region, lag_ms, status, connections\n- **ListingPage**: category_id, cursor, product_ids, generated_at, version",
+      "sources": [
+        "site:hld/interview-course/questions/scale-read-traffic.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "API design",
+      "id": "api",
+      "sources": [
+        "site:hld/interview-course/questions/scale-read-traffic.html"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Method",
+        "Path",
+        "Purpose"
+      ],
+      "rows": [
+        [
+          "`GET`",
+          "`/v1/products/{id}`",
+          "Read one product; cache-first, replica on miss, 404 for unknown IDs."
+        ],
+        [
+          "`GET`",
+          "`/v1/categories/{id}/products?cursor=&limit=`",
+          "Cursor-paginated listing served from a precomputed page or a covering index."
+        ],
+        [
+          "`GET`",
+          "`/v1/products/{id}/availability`",
+          "Short-TTL stock read with its own tighter freshness budget."
+        ],
+        [
+          "`PUT`",
+          "`/v1/products/{id}`",
+          "Write path; commits the change and returns the new version for cache invalidation."
+        ],
+        [
+          "`GET`",
+          "`/internal/read-health`",
+          "Per-route hit ratio, origin QPS, replica lag, and cache error rate for routing decisions."
+        ]
+      ],
+      "sources": [
+        "site:hld/interview-course/questions/scale-read-traffic.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Data modelling",
+      "id": "model",
+      "sources": [
+        "site:hld/interview-course/questions/scale-read-traffic.html"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Decision",
+        "Choice",
+        "Why"
+      ],
+      "rows": [
+        [
+          "Primary lookup",
+          "Covering index on (product_id) with the list and price columns included",
+          "One index lookup returns the whole card without touching the table or issuing a second query."
+        ],
+        [
+          "Listing query",
+          "Composite index on (category_id, sort_rank, product_id)",
+          "Filter first, sort second, and paginate by the last key instead of using a growing OFFSET."
+        ],
+        [
+          "Denormalized read model",
+          "product_summary table with category name, rating count, and thumbnail URL",
+          "Turns a multi-table page load into one row read; the write path pays the extra upkeep."
+        ],
+        [
+          "Cache key",
+          "product:{id}:v{version} with a 60 s TTL and 10% jitter",
+          "A version in the key prevents an old value from overwriting a newer one during a race."
+        ],
+        [
+          "Replica routing",
+          "Reads go to replicas; own-write reads pin to the primary for 2 s or until the version is seen",
+          "Preserves read-your-writes without sending all traffic back to the primary."
+        ],
+        [
+          "Hot-key handling",
+          "Local in-process cache for the hottest 1% with a 1–2 s TTL, plus suffixed Redis copies",
+          "One popular key otherwise saturates a single cache node no matter how many nodes you add."
+        ]
+      ],
+      "sources": [
+        "site:hld/interview-course/questions/scale-read-traffic.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Architecture",
+      "id": "architecture",
+      "sources": [
+        "site:hld/interview-course/questions/scale-read-traffic.html"
+      ]
+    },
+    {
+      "type": "code",
+      "lang": "mermaid",
+      "code": "flowchart LR\n  C[📱 Client] --> CDN[🌍 CDN edge]\n  CDN -->|miss| GW[🛡️ API gateway]\n  GW --> APP[⚙️ Read service]\n  APP --> L1[⚡ Local cache]\n  L1 -->|miss| RDS[⚡ Redis cluster]\n  RDS -->|miss| RT[🔀 Read router]\n  RT --> R1[🗄️ Read replica 1]\n  RT --> R2[🗄️ Read replica 2]\n  APP -.->|fresh read| P[🗄️ Primary]\n  APP --> Q[📬 Invalidation bus]\n  Q -.->|invalidate| APP\n  classDef client fill:#e8efff,stroke:#4d74dc,color:#17211f;\n  classDef edge fill:#fff2d6,stroke:#c07a12,color:#17211f;\n  classDef svc fill:#e2f4ef,stroke:#0f766e,color:#17211f;\n  classDef store fill:#f0e9ff,stroke:#7c55c9,color:#17211f;\n  classDef bus fill:#ffe8ec,stroke:#b42342,color:#17211f;\n  class C client;\n  class CDN,GW edge;\n  class APP,L1,RDS,RT svc;\n  class R1,R2,P store;\n  class Q bus;",
+      "caption": "Reads fall through the cheapest layer first: CDN, then local memory, then Redis, then a replica, with the primary reserved for fresh own-write reads.",
+      "sources": [
+        "site:hld/interview-course/questions/scale-read-traffic.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Fix the query before adding infrastructure: a missing index or an N+1 pattern can consume the same capacity a cache would have saved.\n- Every layer has a stated staleness budget and an update mechanism; a layer with no invalidation plan is a bug waiting to surface.\n- Use cache-aside with delete-on-write and a TTL backstop; the cache is derived data and losing it must not lose correctness.\n- Read replicas are asynchronous by default, so route own-write reads to the primary briefly instead of pretending lag does not exist.\n- Precompute expensive pages and counters at write time when reads dominate; a feed or listing should not run the same join per request.\n- Design the full-miss path: timeouts, circuit breakers, request coalescing, and load shedding, because the cache will be cold or down at some point.",
+      "sources": [
+        "site:hld/interview-course/questions/scale-read-traffic.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Optimisation & trade-offs",
+      "id": "tradeoffs",
+      "sources": [
+        "site:hld/interview-course/questions/scale-read-traffic.html"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Decision",
+        "Gain",
+        "Cost / risk"
+      ],
+      "rows": [
+        [
+          "CDN caching",
+          "Answers requests before they reach origin and cuts latency for distant users",
+          "Stale content and coarse purges; personal data can leak if responses are not marked correctly"
+        ],
+        [
+          "Read replicas",
+          "Adds read capacity and failover targets without changing the write path",
+          "Scales sub-linearly because every replica applies every write and costs storage and operations"
+        ],
+        [
+          "Asynchronous replication",
+          "Keeps write latency low and writes available when a replica is slow",
+          "Replication lag breaks naive read-your-writes and needs per-endpoint handling"
+        ],
+        [
+          "Local in-process cache",
+          "Fastest possible hit with no network hop",
+          "One copy per instance, duplicated memory, and short TTLs to bound divergence"
+        ],
+        [
+          "Redis cache-aside",
+          "Removes most database reads and shares one view across app servers",
+          "Adds a network hop, invalidation logic, and a second copy that can be stale"
+        ],
+        [
+          "Denormalized read model",
+          "One-row page loads and predictable read latency",
+          "Write amplification and a second place that must be kept in sync"
+        ],
+        [
+          "Long TTL",
+          "Higher hit ratio and less database load",
+          "Wider staleness window and slower propagation of corrections"
+        ],
+        [
+          "Pin own reads to the primary",
+          "Correct read-your-writes without special client logic",
+          "Puts a slice of read traffic back on the primary and reduces read scaling"
+        ]
+      ],
+      "sources": [
+        "site:hld/interview-course/questions/scale-read-traffic.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Add the composite and covering indexes that the top read queries need, and verify them with the query plan.\n- Cache public pages at the CDN with s-maxage plus stale-while-revalidate; mark anything user-specific private or no-store.\n- Keep a small local cache for the hottest keys to avoid a network hop on the majority of requests.\n- Use single-flight or a short lock on a miss so one request rebuilds a key while the rest wait briefly.\n- Add TTL jitter and refresh popular entries in the background so expirations do not arrive in a wave.\n- Negative-cache unknown IDs for about 30 s to stop repeated misses from reaching the database.\n- Precompute category listings, rating counts, and other aggregates instead of recalculating them on every read.\n- Monitor and rebalance hot shards; split or salt a key rather than adding cache nodes that cannot help one key.",
+      "sources": [
+        "site:hld/interview-course/questions/scale-read-traffic.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Follow-ups — one-line answers",
+      "id": "followups",
+      "sources": [
+        "site:hld/interview-course/questions/scale-read-traffic.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**How do you know reads are the real bottleneck?** Measure the read-to-write ratio, peak reads per second, database CPU and I/O, query latency percentiles, and hit ratio; reads are the problem when the database saturates on read queries while writes are modest.",
+      "sources": [
+        "site:hld/interview-course/questions/scale-read-traffic.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**What would you fix before adding a cache or replicas?** Indexes, query shape, and result-set size — a full scan or an N+1 pattern multiplies load without adding a single new component.",
+      "sources": [
+        "site:hld/interview-course/questions/scale-read-traffic.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**Why is replica scaling not linear?** Every replica must apply every write and costs storage and operations, so read capacity grows with replica count but efficiency does not.",
+      "sources": [
+        "site:hld/interview-course/questions/scale-read-traffic.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**How do you preserve read-your-writes with lagging replicas?** Route that user's reads to the primary for a short window after a write, or return a version watermark and wait until a replica has reached it.",
+      "sources": [
+        "site:hld/interview-course/questions/scale-read-traffic.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**A 95% hit ratio still overloads the database — why?** Because the absolute miss rate is what reaches the database: at 50k reads/s, 5% is 2,500 queries/s, so size the database for misses, not total traffic.",
+      "sources": [
+        "site:hld/interview-course/questions/scale-read-traffic.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**TTL or delete-on-write?** Use both: delete after the database commit so the next read reloads fresh data, and keep a TTL so a missed delete expires eventually.",
+      "sources": [
+        "site:hld/interview-course/questions/scale-read-traffic.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**How do you stop a cache stampede?** Coalesce misses with a per-key lock or single-flight, refresh popular keys before expiry, and add jitter so keys do not expire together.",
+      "sources": [
+        "site:hld/interview-course/questions/scale-read-traffic.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**How do you handle one viral product?** Replicate the key under suffixed names that hash to different cache nodes and keep a very short-TTL local copy so most reads never reach the cluster.",
+      "sources": [
+        "site:hld/interview-course/questions/scale-read-traffic.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**When is a CDN appropriate for API responses?** When the response is identical for every user and a short staleness window is acceptable, such as a public product page or article.",
+      "sources": [
+        "site:hld/interview-course/questions/scale-read-traffic.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**What happens when the cache is down?** The database sees the full read load, so use timeouts, a circuit breaker, load shedding, and possibly stale data, and size the database for a survivable miss rate.",
+      "sources": [
+        "site:hld/interview-course/questions/scale-read-traffic.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**How would you serve multiple regions?** Terminate reads at the nearest edge or replica, keep writes in a primary region, and replicate asynchronously while respecting data-residency rules.",
+      "sources": [
+        "site:hld/interview-course/questions/scale-read-traffic.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**What would you monitor?** Hit ratio per route, origin and CDN QPS, p99 latency, replica lag, eviction rate, cache errors, and per-key skew for hot keys.",
+      "sources": [
+        "site:hld/interview-course/questions/scale-read-traffic.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Traps",
+      "id": "traps",
+      "sources": [
+        "site:hld/interview-course/questions/scale-read-traffic.html"
+      ]
+    },
+    {
+      "type": "callout",
+      "variant": "mistake",
+      "title": "Traps",
+      "md": "- Adding a cache before checking for a missing index or an N+1 query pattern.\n- Routing every read to a replica and assuming the result is strongly consistent.\n- Caching a personalised response at the CDN because the page looked public.\n- Adding a cache with no invalidation strategy, then treating stale reads as a mystery.\n- Claiming replica throughput scales linearly with replica count.\n- Treating the cache as the source of truth and losing the ability to rebuild it from the database.",
+      "sources": [
+        "site:hld/interview-course/questions/scale-read-traffic.html"
+      ]
+    }
+  ],
+  "questions": [],
+  "revise": {
+    "mustKnow": [
+      "Serve most reads from the edge, memory or a replica so only a small fraction reaches the database, and state the staleness budget for every layer you add.",
+      "Targets: 50k reads/s at peak with ~100:1 read-to-write, edge p99 under 100 ms (origin under 200 ms on a hit), 99.95% read availability, and a cache outage degrades latency, not correctness.",
+      "Staleness budgets: public catalog 60 s, stock 5 s, and the user's own write 0 s.",
+      "Sizing: 10M products at ~2 KB is ~20 GB raw and the hot 5% is ~1 GB (fits in memory); a 95% hit ratio sends 2,500 reads/s to the database and 90% sends 5,000.",
+      "Four replicas at ~10k simple reads/s each give ~40k reads/s for the miss path; if the CDN serves 60% of public traffic, origin sees ~20k reads/s before local and Redis caches.",
+      "Fix queries first: covering index on product_id, composite (category_id, sort_rank, product_id) with keyset pagination instead of OFFSET, and kill N+1 before adding infrastructure.",
+      "Read path layers: CDN (s-maxage, stale-while-revalidate; personal data private/no-store), local in-process cache for the hottest 1% with 1-2 s TTL, Redis cache-aside, then read replicas, then primary for fresh reads.",
+      "Cache key product:{id}:v{version} with 60 s TTL and 10% jitter so an old value cannot overwrite a newer one; invalidate by delete-after-commit plus TTL backstop via an invalidation bus.",
+      "Replication is asynchronous so pin own-write reads to the primary for ~2 s or until the version is seen; replica scaling is sub-linear because every replica applies every write.",
+      "Stampede and hot keys: single-flight or per-key lock on a miss, background refresh, TTL jitter, suffixed Redis copies plus local cache for a viral key, and 30 s negative caching of unknown IDs.",
+      "Precompute expensive pages and aggregates (a denormalized product_summary row) at write time since reads dominate, accepting write amplification.",
+      "Design the cold or down cache path with timeouts, circuit breakers, load shedding and stale data, size the database for misses not total traffic, and monitor hit ratio, replica lag and per-key skew."
+    ],
+    "traps": [
+      "Adding a cache before checking for a missing index or N+1 pattern.",
+      "Routing every read to a replica and assuming strong consistency.",
+      "Caching a personalised response at the CDN because the page looked public.",
+      "A cache with no invalidation strategy, or claiming linear replica scaling.",
+      "Treating the cache as the source of truth with no rebuild path."
+    ],
+    "compare": [
+      {
+        "title": "Read layers",
+        "headers": [
+          "Layer",
+          "Gain",
+          "Cost"
+        ],
+        "rows": [
+          [
+            "CDN",
+            "Answers before origin",
+            "Stale content, coarse purge"
+          ],
+          [
+            "Local cache",
+            "No network hop",
+            "Per-instance copy, short TTL"
+          ],
+          [
+            "Redis cache-aside",
+            "Removes most DB reads",
+            "Invalidation, staleness"
+          ],
+          [
+            "Read replicas",
+            "Read capacity, failover",
+            "Sub-linear, replication lag"
+          ],
+          [
+            "Pin to primary",
+            "Read-your-writes",
+            "Adds primary load"
+          ]
+        ]
+      }
+    ],
+    "complexity": [
+      {
+        "op": "Peak reads",
+        "value": "50k/s",
+        "note": "500 writes/s at 100:1"
+      },
+      {
+        "op": "DB reads at 95% hit",
+        "value": "2,500/s",
+        "note": "90% hit ratio gives 5,000/s"
+      },
+      {
+        "op": "Replica capacity",
+        "value": "~40k reads/s",
+        "note": "4 replicas at ~10k each"
+      },
+      {
+        "op": "Hot working set",
+        "value": "~1 GB",
+        "note": "5% of 20 GB catalog"
+      }
+    ],
+    "topQuestions": [
+      {
+        "q": "What do you fix before adding a cache or replicas?",
+        "a": "Indexes, query shape and result-set size; scans and N+1 multiply load without new components."
+      },
+      {
+        "q": "How do you preserve read-your-writes with lagging replicas?",
+        "a": "Route that user to the primary briefly or return a version watermark and wait for a replica to reach it."
+      },
+      {
+        "q": "A 95% hit ratio still overloads the database; why?",
+        "a": "The absolute miss rate counts: 5% of 50k/s is 2,500 queries/s, so size the DB for misses."
+      },
+      {
+        "q": "TTL or delete-on-write?",
+        "a": "Both: delete after commit for freshness and TTL so a missed delete expires."
+      },
+      {
+        "q": "How do you stop a stampede and handle a viral product?",
+        "a": "Single-flight, early refresh and jitter; suffixed key copies plus a short-TTL local cache."
+      },
+      {
+        "q": "What happens when the cache is down?",
+        "a": "The DB takes the full read load, so use timeouts, breakers, load shedding and possibly stale data."
+      }
+    ],
+    "memoryCue": "Read funnel: CDN -> local cache -> Redis -> replica -> primary; 50k reads/s shrinks to a few thousand at the DB.",
+    "sheet": [
+      "Indexes and queries first, then cache, replicas, CDN, precompute.",
+      "95% hit = 2,500 DB reads/s, 90% = 5,000: size the DB for the miss rate.",
+      "Delete-after-commit plus TTL; versioned cache keys; own-write reads pinned to primary ~2 s.",
+      "Stampede: single-flight, jitter, background refresh; hot key: suffixed copies and local cache.",
+      "Each layer needs a staleness budget and an invalidation plan."
+    ]
+  },
+  "subgroup": "Scaling & Performance"
+}

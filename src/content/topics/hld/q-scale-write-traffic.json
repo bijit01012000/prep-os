@@ -1,0 +1,527 @@
+{
+  "id": "hld.questions.q-scale-write-traffic",
+  "subject": "hld",
+  "slug": "q-scale-write-traffic",
+  "title": "Scale Write Traffic",
+  "summary": "Writes scale by making each write cheaper, writing fewer of them, absorbing bursts in a durable log, and only then spreading them across shards keyed for even distribution.",
+  "group": "HLD Questions",
+  "order": 2026,
+  "difficulty": "intermediate",
+  "estMinutes": {
+    "learn": 9,
+    "revise": 2
+  },
+  "origin": "source",
+  "tags": [
+    "hld",
+    "questions",
+    "scale",
+    "write",
+    "traffic"
+  ],
+  "sources": [
+    {
+      "id": "site:hld/interview-course/questions/scale-write-traffic.html",
+      "title": "Scale Write Traffic — Interview Answer",
+      "url": "https://bijit01012000.github.io/java-full-course-notes/hld/interview-course/questions/scale-write-traffic.html"
+    }
+  ],
+  "related": [],
+  "learn": [
+    {
+      "type": "callout",
+      "variant": "note",
+      "title": "One-line answer",
+      "md": "Writes scale by making each write cheaper, writing fewer of them, absorbing bursts in a durable log, and only then spreading them across shards keyed for even distribution.",
+      "sources": [
+        "site:hld/interview-course/questions/scale-write-traffic.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Requirements",
+      "id": "requirements",
+      "sources": [
+        "site:hld/interview-course/questions/scale-write-traffic.html"
+      ]
+    },
+    {
+      "type": "compare",
+      "items": [
+        {
+          "label": "Functional",
+          "md": "- Accept single and batched device or order events over HTTP.\n- Persist events durably for history, audit, and analytics.\n- Maintain the latest state per entity for low-latency reads.\n- Deduplicate retried writes and redelivered queue messages.\n- Replay a partition range after a consumer crash or a bad deploy.\n- Report ingestion lag per partition and apply backpressure when consumers fall behind."
+        },
+        {
+          "label": "Non-functional",
+          "md": "- Sustain 100k writes/s at peak and 30k writes/s on average.\n- p99 acknowledgement under 100 ms for async events and under 300 ms for durable order writes.\n- No acknowledged order or payment is lost; analytics and view counts may lag by seconds.\n- Ordering is guaranteed per entity, not globally across the whole stream.\n- Scale out by adding partitions, consumers, and shards without downtime.\n- A consumer restart or rebalance must not double-apply an effect."
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/questions/scale-write-traffic.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Assume 30k writes/s average and 100k writes/s peak at roughly 3x average.\n- At 1 KB per event, average ingest is about 30 MB/s, peak is about 100 MB/s, and a day is about 2.6 TB raw.\n- At 3x replication and 7-day hot retention, about 55 TB of hot copies exist before compression.\n- Batching 500 events turns 100k HTTP requests/s into about 200 requests/s.\n- At a measured 8k writes/s per shard, 100k/s needs 13 shards; provision 20 for headroom and growth.\n- Use 60 partitions so up to 60 consumers can run while each entity's events stay in one partition.",
+      "sources": [
+        "site:hld/interview-course/questions/scale-write-traffic.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Key entities",
+      "id": "entities",
+      "sources": [
+        "site:hld/interview-course/questions/scale-write-traffic.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- **Event**: event_id, entity_id, seq, type, payload, occurred_at, received_at\n- **EntityState**: entity_id, last_seq, last_value, updated_at, ttl_seconds\n- **Shard**: shard_id, key_range, leader, status, write_qps\n- **IdempotencyRecord**: scope, key, request_hash, status, response, expires_at\n- **ConsumerOffset**: group, partition, offset, committed_at, lag_events\n- **DeadLetter**: dlq_id, event_id, payload, error_class, attempts, created_at",
+      "sources": [
+        "site:hld/interview-course/questions/scale-write-traffic.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "API design",
+      "id": "api",
+      "sources": [
+        "site:hld/interview-course/questions/scale-write-traffic.html"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Method",
+        "Path",
+        "Purpose"
+      ],
+      "rows": [
+        [
+          "`POST`",
+          "`/v1/events`",
+          "Append one event; returns 202 with an event_id and is safe to retry with an Idempotency-Key."
+        ],
+        [
+          "`POST`",
+          "`/v1/events:batch`",
+          "Append up to 500 events with per-item status, cutting fixed request and commit cost."
+        ],
+        [
+          "`GET`",
+          "`/v1/events/{id}`",
+          "Read the accepted event and its processing status."
+        ],
+        [
+          "`GET`",
+          "`/v1/entities/{id}/state`",
+          "Read the latest projected state without scanning event history."
+        ],
+        [
+          "`GET`",
+          "`/internal/pipeline/lag`",
+          "Return consumer lag in events and in time, plus per-partition and per-shard skew."
+        ],
+        [
+          "`POST`",
+          "`/internal/replay`",
+          "Replay a bounded offset range into a side output after a bug or a bad deploy."
+        ]
+      ],
+      "sources": [
+        "site:hld/interview-course/questions/scale-write-traffic.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Data modelling",
+      "id": "model",
+      "sources": [
+        "site:hld/interview-course/questions/scale-write-traffic.html"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Decision",
+        "Choice",
+        "Why"
+      ],
+      "rows": [
+        [
+          "Event storage",
+          "Append-only LSM table partitioned by hash(entity_id), clustered by seq and time",
+          "Sequential appends suit high write rates, and one entity's history stays on one shard for ordered reads."
+        ],
+        [
+          "Latest state",
+          "Overwrite one row or Redis key per entity instead of appending a new row",
+          "Most reads want current state, and overwriting 5M entities is far cheaper than storing every update forever."
+        ],
+        [
+          "Idempotency",
+          "Unique (scope, key) with a request hash, written in the same transaction as the effect",
+          "A retry either replays the stored response or loses the unique race; it cannot execute the effect twice."
+        ],
+        [
+          "Consumer dedupe",
+          "Unique (consumer_group, message_id) committed with the business change",
+          "At-least-once delivery becomes effectively-once without a distributed transaction."
+        ],
+        [
+          "Publishing",
+          "Transactional outbox written with the business row, then relayed to the log",
+          "There is no gap where the database commits but the event is never published."
+        ],
+        [
+          "Shard key",
+          "hash(entity_id), never a timestamp or auto-increment column",
+          "Spreads writes across shards and keeps one entity's data together; increasing keys would put every new write on the newest shard."
+        ]
+      ],
+      "sources": [
+        "site:hld/interview-course/questions/scale-write-traffic.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Architecture",
+      "id": "architecture",
+      "sources": [
+        "site:hld/interview-course/questions/scale-write-traffic.html"
+      ]
+    },
+    {
+      "type": "code",
+      "lang": "mermaid",
+      "code": "flowchart LR\n  D[📱 Devices] --> GW[🛡️ API gateway]\n  GW --> API[⚙️ Ingest service]\n  API --> ID[🔑 Idempotency store]\n  API --> OB[📤 Outbox]\n  OB --> Q[📬 Partitioned log]\n  API --> Q\n  Q --> S[👷 State consumer]\n  S --> R[⚡ Latest-state store]\n  Q --> B[👷 Batch writer]\n  B --> DB[🗄️ Sharded LSM store]\n  Q --> DLQ[🛑 Dead letter]\n  MON[📊 Lag monitor] -.-> API\n  classDef client fill:#e8efff,stroke:#4d74dc,color:#17211f;\n  classDef edge fill:#fff2d6,stroke:#c07a12,color:#17211f;\n  classDef svc fill:#e2f4ef,stroke:#0f766e,color:#17211f;\n  classDef store fill:#f0e9ff,stroke:#7c55c9,color:#17211f;\n  classDef bus fill:#ffe8ec,stroke:#b42342,color:#17211f;\n  class D client;\n  class GW,API,ID edge;\n  class S,B svc;\n  class OB,Q,R,DB,DLQ,MON store;\n  class MON bus;",
+      "caption": "Producers append to a partitioned log, one consumer group maintains current state, another batches history into a sharded LSM store, and lag drives backpressure.",
+      "sources": [
+        "site:hld/interview-course/questions/scale-write-traffic.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Writes are harder than reads because every write must be durable, applied to the table, applied to every index, and replayed to every replica.\n- Keep only the indexes the queries use; on a write-heavy table, an unused index is pure overhead on every insert.\n- Use a log between the API and the database when traffic is spiky or the client does not need immediate persistence.\n- Partition by entity ID so one entity's events stay ordered and one consumer group can scale without cross-partition coordination.\n- Make consumers idempotent with a producer-assigned event ID and a dedupe record committed in the same transaction as the effect.\n- Separate durability classes: payments and orders wait for a durable, replicated commit; view counts and analytics can be aggregated or sampled.",
+      "sources": [
+        "site:hld/interview-course/questions/scale-write-traffic.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Optimisation & trade-offs",
+      "id": "tradeoffs",
+      "sources": [
+        "site:hld/interview-course/questions/scale-write-traffic.html"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Decision",
+        "Gain",
+        "Cost / risk"
+      ],
+      "rows": [
+        [
+          "Queue between API and database",
+          "Absorbs bursts, decouples acceptance from persistence, and lets consumers run at a sustainable rate",
+          "Delayed visibility, duplicate delivery, consumer lag, and another system to operate"
+        ],
+        [
+          "Batching",
+          "Amortises network round trips, transactions, and log writes across many records",
+          "Adds latency and can lose the buffered batch if the process crashes"
+        ],
+        [
+          "LSM-tree storage",
+          "High write throughput through sequential appends and sorted flushes",
+          "Slower reads from multiple files and background compaction that consumes CPU and disk"
+        ],
+        [
+          "Overwrite latest state",
+          "Keeps the working set small and makes current-state reads cheap",
+          "Discards history that analytics, audit, or debugging may later need"
+        ],
+        [
+          "Sharding",
+          "Spreads storage and write throughput across many machines",
+          "Cross-shard queries and transactions become hard, and resharding needs a migration plan"
+        ],
+        [
+          "Consistent hashing",
+          "Moves only about 1/N of keys when a shard is added",
+          "Adds ring management and still requires dual reads or writes during the move"
+        ],
+        [
+          "acks=all",
+          "Acknowledged writes survive a broker failure",
+          "Higher write latency and lower throughput than a single-broker acknowledgement"
+        ],
+        [
+          "Aggregation and sampling",
+          "Cuts write volume by orders of magnitude",
+          "Loses fine-grained detail and can lose the recent window if the aggregator crashes"
+        ]
+      ],
+      "sources": [
+        "site:hld/interview-course/questions/scale-write-traffic.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Batch writes on both the client and consumer side, flushing on a size limit or a short time limit, to amortise round trips and commits.\n- Choose an LSM-based store for append-only volume and accept background compaction as a real operational cost.\n- Overwrite latest state instead of appending history when reads only need the current value.\n- Aggregate counters in memory or a stream processor and write one delta per interval instead of one row per event.\n- Hash the entity ID for sharding and use consistent hashing so adding a shard moves roughly 1/N of keys.\n- Split a hot counter into several counters, update one at random, and sum on read.\n- Raise partition count before adding consumers, and increase consumer batch size when lag rises.\n- Use compression and time-based retention tiers so raw detail expires while rollups remain.",
+      "sources": [
+        "site:hld/interview-course/questions/scale-write-traffic.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Follow-ups — one-line answers",
+      "id": "followups",
+      "sources": [
+        "site:hld/interview-course/questions/scale-write-traffic.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**Why do caches and read replicas not fix write throughput?** Every write still carries new data that must be stored durably and replayed to every replica, so duplicating reads does not remove any write work.",
+      "sources": [
+        "site:hld/interview-course/questions/scale-write-traffic.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**What does one insert actually cost?** A log append, a table or page update, an update to every index, row locks where needed, and replication, which is why measured write throughput is lower than expected.",
+      "sources": [
+        "site:hld/interview-course/questions/scale-write-traffic.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**When is a queue the right answer?** When traffic is spiky or the client can accept delayed persistence, because a queue turns a burst into a backlog rather than a database outage.",
+      "sources": [
+        "site:hld/interview-course/questions/scale-write-traffic.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**Does a queue fix sustained overload?** No; it only smooths a burst, and if consumers are permanently slower than producers the lag grows until you add capacity or apply backpressure.",
+      "sources": [
+        "site:hld/interview-course/questions/scale-write-traffic.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**Why must queue consumers be idempotent?** Most brokers deliver at least once, so a consumer can commit an effect and crash before acknowledging; a producer-assigned event ID and a dedupe record make the redelivery harmless.",
+      "sources": [
+        "site:hld/interview-course/questions/scale-write-traffic.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**What do you watch on a queue pipeline?** Consumer lag in events and in time, produce versus consume rate, partition skew, retry and dead-letter counts, and database write latency.",
+      "sources": [
+        "site:hld/interview-course/questions/scale-write-traffic.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**What makes a good shard key?** It spreads writes evenly and keeps data that is read together on one shard, such as hash(entity_id) rather than a timestamp.",
+      "sources": [
+        "site:hld/interview-course/questions/scale-write-traffic.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**Why is a timestamp a poor range shard key?** Every new write has the latest timestamp and lands on the newest shard, leaving older shards idle and the hot shard saturated.",
+      "sources": [
+        "site:hld/interview-course/questions/scale-write-traffic.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**How do you handle one record with enormous write traffic?** Split it: keep several counters, update one at random, and sum them on read, because sharding spreads data but cannot split a single row.",
+      "sources": [
+        "site:hld/interview-course/questions/scale-write-traffic.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**What breaks when you add shards later?** Modulo hashing moves almost every key when N changes; consistent hashing limits movement to about 1/N, but you still need dual reads or writes during migration.",
+      "sources": [
+        "site:hld/interview-course/questions/scale-write-traffic.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**Which writes can be asynchronous?** Only those where delay or small loss is acceptable, such as views, analytics, and replaceable location pings; payments, orders, and chat messages must be durable before acknowledgement.",
+      "sources": [
+        "site:hld/interview-course/questions/scale-write-traffic.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**How do you get exactly-once processing?** You do not get exactly-once delivery end to end; you get effectively-once effects from at-least-once delivery plus idempotent or deduplicated consumers.",
+      "sources": [
+        "site:hld/interview-course/questions/scale-write-traffic.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Traps",
+      "id": "traps",
+      "sources": [
+        "site:hld/interview-course/questions/scale-write-traffic.html"
+      ]
+    },
+    {
+      "type": "callout",
+      "variant": "mistake",
+      "title": "Traps",
+      "md": "- Trying to fix write throughput by adding read replicas or caches.\n- Keeping many unused indexes on a write-heavy table and wondering why inserts are slow.\n- Claiming a queue solves sustained overload rather than only smoothing a burst.\n- Building consumers that are not idempotent, then discovering duplicates after a restart.\n- Choosing a timestamp or auto-increment column as a range shard key.\n- Acknowledging a write after placing it in a volatile buffer and calling it durable.",
+      "sources": [
+        "site:hld/interview-course/questions/scale-write-traffic.html"
+      ]
+    }
+  ],
+  "questions": [],
+  "revise": {
+    "mustKnow": [
+      "Writes scale by making each write cheaper, writing fewer of them, absorbing bursts in a durable log, and only then sharding by a key that spreads writes evenly.",
+      "Targets: 100k writes/s peak (30k average, ~3x), p99 ack under 100 ms for async events and under 300 ms for durable order writes, no acknowledged order or payment lost, ordering per entity only.",
+      "Sizing: at 1 KB per event average ingest is ~30 MB/s, peak ~100 MB/s and ~2.6 TB/day raw; 3x replication with 7-day hot retention is ~55 TB; batching 500 events turns 100k requests/s into ~200.",
+      "At a measured 8k writes/s per shard, 100k/s needs 13 shards, so provision 20; use 60 partitions so up to 60 consumers run while each entity's events stay in one partition.",
+      "Caches and replicas do not help: every write must be durably logged, applied to the table and every index, and replayed to every replica; keep only the indexes queries use.",
+      "Event store is an append-only LSM table partitioned by hash(entity_id), clustered by seq; LSM gives sequential appends but slower reads and background compaction cost.",
+      "Overwrite one row or Redis key per entity for latest state (cheap current-state reads) and keep history in the event log, accepting that overwritten detail is gone.",
+      "Put a partitioned log between API and database for spiky traffic: POST returns 202 once durable, a queue turns a burst into backlog, but it cannot fix a sustained consumer deficit; watch lag in events and time and apply backpressure.",
+      "Idempotency: unique (scope, key) with a request hash committed with the effect, plus unique (consumer_group, message_id) per consumer, giving effectively-once from at-least-once delivery.",
+      "Publish via a transactional outbox so there is no gap where the DB commits but the event is never sent; acks=all survives a broker failure at higher latency.",
+      "Shard key hash(entity_id), never a timestamp or auto-increment (all new writes hit the newest shard); consistent hashing moves ~1/N of keys when adding a shard, and a single hot counter must be split into several and summed on read.",
+      "Separate durability classes: payments and orders wait for a durable replicated commit; view counts and analytics can be aggregated, sampled or lagged; batching flushes on a size or time limit."
+    ],
+    "traps": [
+      "Fixing write throughput with read replicas or caches.",
+      "Many unused indexes on a write-heavy table.",
+      "Claiming a queue solves sustained overload rather than only smoothing a burst.",
+      "Non-idempotent consumers that duplicate after a restart.",
+      "A timestamp or auto-increment column as a range shard key.",
+      "Acknowledging a write after a volatile buffer and calling it durable."
+    ],
+    "compare": [
+      {
+        "title": "Write-scaling trade-offs",
+        "headers": [
+          "Decision",
+          "Gain",
+          "Cost"
+        ],
+        "rows": [
+          [
+            "Queue before DB",
+            "Absorbs bursts",
+            "Delayed visibility, duplicates, lag"
+          ],
+          [
+            "Batching",
+            "Amortises round trips",
+            "Latency, buffer lost on crash"
+          ],
+          [
+            "LSM storage",
+            "High write throughput",
+            "Slower reads, compaction"
+          ],
+          [
+            "Overwrite latest state",
+            "Small working set",
+            "History discarded"
+          ],
+          [
+            "Sharding",
+            "Spreads writes",
+            "Cross-shard queries, resharding"
+          ],
+          [
+            "acks=all",
+            "Survives broker failure",
+            "Higher write latency"
+          ]
+        ]
+      }
+    ],
+    "complexity": [
+      {
+        "op": "Write rate",
+        "value": "30k/s avg, 100k/s peak",
+        "note": "~3x peak factor"
+      },
+      {
+        "op": "Ingest bandwidth",
+        "value": "~30 MB/s avg, ~100 MB/s peak",
+        "note": "1 KB events, ~2.6 TB/day"
+      },
+      {
+        "op": "Shards",
+        "value": "13 needed, provision 20",
+        "note": "8k writes/s per shard"
+      },
+      {
+        "op": "Partitions",
+        "value": "60",
+        "note": "up to 60 consumers"
+      },
+      {
+        "op": "Hot storage",
+        "value": "~55 TB",
+        "note": "3x replication, 7-day retention"
+      }
+    ],
+    "topQuestions": [
+      {
+        "q": "Why don't caches and replicas fix write throughput?",
+        "a": "Every write still must be stored durably and replayed to every replica; read copies remove no write work."
+      },
+      {
+        "q": "When is a queue the right answer, and does it fix overload?",
+        "a": "For spiky traffic or delayed persistence; it only smooths bursts, and permanent consumer deficit grows lag."
+      },
+      {
+        "q": "Why must consumers be idempotent?",
+        "a": "Brokers deliver at least once; a producer event ID and a dedupe record committed with the effect make redelivery harmless."
+      },
+      {
+        "q": "What makes a good shard key?",
+        "a": "Even write spread and co-read data together, like hash(entity_id); timestamps hit the newest shard."
+      },
+      {
+        "q": "One record with enormous write traffic?",
+        "a": "Split into several counters, update one at random, sum on read; sharding cannot split a row."
+      },
+      {
+        "q": "Which writes can be async?",
+        "a": "Views, analytics, replaceable pings; never payments, orders or chat messages."
+      }
+    ],
+    "memoryCue": "Cheaper -> fewer -> buffered -> sharded: fewer indexes and LSM, batch and overwrite, durable log with idempotent consumers, hash(entity_id) shards.",
+    "sheet": [
+      "100k writes/s peak: 13 shards at 8k each, provision 20; 60 partitions.",
+      "Batch 500 events: 100k requests/s becomes ~200.",
+      "Queue smooths bursts, not sustained overload; watch consumer lag.",
+      "Idempotency key plus consumer dedupe in the same transaction; outbox for publishing.",
+      "hash(entity_id) shard key; split hot counters; separate durable from lossy writes."
+    ]
+  },
+  "subgroup": "Scaling & Performance"
+}

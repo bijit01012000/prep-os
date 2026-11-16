@@ -1,0 +1,185 @@
+PA R T 1 · C H A P T E R 3
+
+
+API design and real-time communication
+   How to write the API section of a design properly — resources, requests and responses, pagination, idempotency,
+   versioning, errors — and how to choose between polling, SSE, WebSockets, webhooks and WebRTC.
+
+
+   WHY INTERVIEWERS ASK THIS
+
+   The API is the contract between clients and your system, and it forces you to be precise about what the system
+   does. A sloppy API section (“we’ll have some endpoints”) is a common reason for a weak “solution design” score.
+
+
+
+1. Choosing a style
+Style                        Strengths                                     Weaknesses                       Choose for
+
+REST + JSON                  Universal, cacheable (GET), easy to debug     Over/under-fetching, many round Public and client-
+                                                                           trips                           facing APIs
+
+gRPC (Protobuf over          Compact, fast, typed contracts, streaming     Not native in browsers, binary   Service-to-service
+HTTP/2)                      both ways, deadlines
+
+GraphQL                      Client chooses fields; one round trip for     Caching harder; expensive        Rich mobile/web
+                             complex screens                               queries need limits              clients, BFF
+
+WebSocket / SSE              Server push                                   Stateful connections             Real-time features
+                                                                                                            (§4)
+
+
+
+2. REST design rules to apply in every design
+Rule                                           Example
+
+Nouns for resources, verbs via HTTP             POST /orders , GET /orders/{id} , PATCH /orders/{id}
+methods
+
+Nest for ownership, but stay shallow            GET /users/{id}/orders
+
+Correct status codes                           201 Created, 202 Accepted (async), 400, 401, 403, 404, 409 Conflict, 429, 5xx
+
+Idempotency                                    GET/PUT/DELETE idempotent by definition; POSTs with side effects accept
+                                               Idempotency-Key
+
+Pagination                                     Cursor-based: GET /feed?limit=20&cursor=eyJ0cyI6… → {items,
+                                               nextCursor}
+
+Filtering/sorting                               GET /products?category=shoes&sort=-price
+
+Versioning                                      /v1/… or a header; only additive changes within a version
+
+Async operations                                POST /videos → 202 + statusUrl ; or webhook callback
+
+Rate limit signals                              429 + Retry-After , X-RateLimit-Remaining
+
+Auth                                            Authorization: Bearer <JWT> ; never take user id from the body for
+                                               authorization
+
+
+Offset vs cursor pagination: OFFSET 100000 forces the DB to scan and discard 100K rows, and pages shift when
+new items arrive. A cursor encodes the last item’s sort key (e.g. (created_at, id) ), so the next query is WHERE
+(created_at, id) < (?, ?) ORDER BY … LIMIT 20 — an index seek, stable under inserts.
+3. Writing the API section in an interview
+Write 3–6 endpoints for the core features only, each with method, path, key request fields and response shape.
+Mention auth once, pagination where lists appear, idempotency where money or creation is involved, and real-time
+channels.
+
+  Example: chat API
+
+  POST /v1/conversations/{id}/messages      Idempotency-Key: <clientMsgId>
+  { "type": "text", "body": "hi" } → 201 { "messageId": "7212…", "sentAt": "…" }
+
+  GET /v1/conversations/{id}/messages?before=<messageId>&limit=50
+  → 200 { "messages": [ … ], "nextCursor": "…" }
+
+  WS      /v1/realtime         ← server pushes: message.new, message.delivered, message.read, presence
+
+
+
+
+4. Real-time delivery options
+Technique     Mechanism                                Latency   Cost / scaling notes                Use for
+
+Short         Client GETs every N s                    Up to N Wasteful: most responses empty        Rarely; low-value
+polling                                                s                                             dashboards
+
+Long          Server holds the request until data or   Low       One open request per client;        Fallback for WebSocket;
+polling       timeout (~30 s), client re-polls                   works through all proxies           simple notifications
+
+SSE           One HTTP response streams events         Low       One-way server→client; HTTP-        Live scores, notifications,
+              (text/event-stream), auto-reconnect                friendly                            LLM token streams,
+              with Last-Event-ID                                                                     dashboards
+
+WebSocket HTTP upgrade to a persistent full-           Lowest    Stateful: sticky to a server, needs Chat, multiplayer,
+          duplex TCP connection                                  a connection registry and           collaborative editing, live
+                                                                 heartbeats                          location
+
+Webhooks      Your server calls a partner’s URL on     Low       Retries, signatures, idempotency    Server-to-server
+              events                                             on receiver                         notifications (payments)
+
+WebRTC        Peer-to-peer media/data via UDP;         Very      Complex NAT traversal               Video/voice calls
+              signalling server + STUN/TURN; SFU       low
+              for groups
+
+
+Scaling WebSockets — the standard design: clients connect to a fleet of stateless-ish gateway servers that only
+hold connections; a connection registry (Redis: userId → gatewayId , with TTL refreshed by heartbeats) lets
+backend services route a message to the right gateway (directly via RPC or through a per-gateway pub/sub
+channel). On gateway failure, clients reconnect (with backoff and jitter) to another gateway and resync from their
+last-seen event id.
+            Client A
+                                                         Gateway 1
+                                                                                  register A
+
+
+            Client B
+                                                                                  register B            Registry: user →
+                                                         Gateway 2
+                                                                                                           gateway
+                                    push to B
+
+                                                          where is B?
+
+        Backend service
+
+                             WebSocket fan-in: backends find the user’s gateway through the registry.
+
+
+
+
+5. Interviewer probes
+
+ INTERVIEWER   Why cursor pagination instead of page numbers?
+
+ YO U
+
+ Offset pagination makes the database scan and throw away all the skipped rows, so deep pages get slower and
+ slower, and when new items are inserted the pages shift — users see duplicates or miss items. A cursor encodes
+ the position of the last item, for example its timestamp and id, so the next query is an index range seek that’s
+ equally fast on page 1 and page 1,000 and stable while new items arrive. For feeds and timelines I always use
+ cursors.
+
+
+
+ INTERVIEWER   How do you make the “create order” API safe to retry?
+
+ YO U
+
+ The client generates an idempotency key per logical order and sends it in a header. The server stores the key with
+ the request’s outcome under a unique constraint, in the same transaction that creates the order. If the same key
+ arrives again, it returns the stored response instead of creating another order; if the first request is still in
+ progress, it returns a 409 or waits. Keys expire after a retention period, say 24 hours.
+
+
+
+ INTERVIEWER   WebSockets vs Server-Sent Events for a notifications feature?
+
+ YO U
+
+ Notifications flow one way, server to client, so SSE is enough and simpler: it’s plain HTTP, works through proxies,
+ and reconnects automatically with the last event id so nothing is missed. I’d use WebSockets when the client also
+ sends frequent real-time messages, like chat or collaborative editing. Either way, mobile apps that are
+ backgrounded need push notifications through APNs/FCM.
+INTERVIEWER   You have 10 million concurrent WebSocket connections. How do you deliver a message to one
+user?
+
+YO U
+
+Connections terminate on a fleet of gateway servers — say 200 servers at 50K connections each. When a client
+connects, the gateway records userId → gatewayId in a Redis registry with a TTL refreshed by heartbeats. To
+deliver, the chat service looks up the user’s gateway and sends the message to it — over an internal RPC or by
+publishing to that gateway’s channel — and the gateway writes it to the socket. If the user isn’t in the registry,
+they’re offline, so the message waits in their inbox and a push notification goes out.
+
+
+
+INTERVIEWER   REST or gRPC between your internal services?
+
+YO U
+
+gRPC for internal calls: Protobuf is smaller and faster to parse than JSON, the schema gives typed contracts and
+safe evolution, HTTP/2 multiplexes calls over few connections, and it supports deadlines and streaming. REST
+stays at the public edge because every client can use it and responses are easy to cache and debug.
+

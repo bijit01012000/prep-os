@@ -1,0 +1,96 @@
+{
+ "mustKnow": [
+  "Requirements: drivers stream location every 4 s, rider sees nearby cars and an upfront surge fare, a driver accepts, live tracking; match in ~5-10 s and never assign a driver to two trips.",
+  "Numbers: 1M drivers / 4 s = 250K location writes/s; 10M rides/day (~120/s, peak ~1K/s); ~400K nearby-car reads/s; location history ~1 TB/day to cold storage.",
+  "Location writes are too frequent for a disk-indexed DB: keep only the latest position in an in-memory geo index per city (H3 hex cells ~1 km, Redis GEO or custom), history goes to Kafka -> S3/Cassandra.",
+  "Drivers hold a WebSocket to the location service of their city shard; on each ping move the driver between cells only if the cell changed; evict drivers silent for 30 s.",
+  "Nearby search: pickup cell then expanding k-ring neighbours until at least N candidates, filter by vehicle type and AVAILABLE status, rank by road-network ETA from the routing service, not straight-line distance.",
+  "Atomic claim: driver state AVAILABLE -> OFFERED via compare-and-set (Redis Lua or UPDATE ... WHERE status='AVAILABLE') so concurrent matchers cannot claim one driver.",
+  "Offer has a ~15 s TTL; accept moves OFFERED -> ON_TRIP (409 if expired/taken); decline/timeout releases the claim and tries the next candidate, widens radius, gives up after ~60 s with 'no drivers'.",
+  "Trip state machine: MATCHING -> DRIVER_ASSIGNED -> ARRIVING -> IN_PROGRESS -> COMPLETED (-> PAID), CANCELLED from early states; transitions are conditional updates in the SQL Trips DB; events via outbox.",
+  "Fare = base + per-km x distance + per-min x ETA, x surge; surge per cell = open requests / available drivers over a sliding window, capped, ~1 min TTL; the quote is locked a few minutes.",
+  "Live tracking: during a trip, driver pings are forwarded over the rider's WebSocket (via the registry), throttled to every 2-4 s; the app interpolates.",
+  "Idempotent trip creation (Idempotency-Key unique constraint) plus a partial unique index so a rider cannot have two active trips.",
+  "Batch matching (optional): collect requests for ~1 s and solve an assignment minimizing total ETA; geo shard failure recovers as drivers repopulate within one 4 s ping."
+ ],
+ "traps": [
+  "Storing driver locations in PostgreSQL/PostGIS at 250K updates/s.",
+  "Searching only the pickup cell and missing a driver just across the boundary.",
+  "Ranking by straight-line distance instead of road ETA.",
+  "Claiming a driver without compare-and-set, causing double assignment.",
+  "Letting offers hang with no TTL."
+ ],
+ "compare": [
+  {
+   "title": "Matching",
+   "headers": [
+    "Approach",
+    "Gain",
+    "Cost"
+   ],
+   "rows": [
+    [
+     "Greedy nearest by ETA",
+     "Fast per request",
+     "Locally optimal only"
+    ],
+    [
+     "Batch assignment (~1 s)",
+     "Better global ETA",
+     "Slight added wait"
+    ]
+   ]
+  }
+ ],
+ "complexity": [
+  {
+   "op": "Location writes",
+   "value": "250K/s",
+   "note": "1M drivers every 4 s"
+  },
+  {
+   "op": "Ride requests",
+   "value": "~120/s (peak ~1K/s)",
+   "note": "10M/day"
+  },
+  {
+   "op": "Nearby reads",
+   "value": "~400K/s",
+   "note": "~2M riders polling every 5 s"
+  },
+  {
+   "op": "History",
+   "value": "~1 TB/day",
+   "note": "250K/s x 50 B"
+  }
+ ],
+ "topQuestions": [
+  {
+   "q": "Why not PostGIS for driver locations?",
+   "a": "250K updates/s would overwhelm a disk DB; only latest position matters; keep in memory per city, Kafka for history."
+  },
+  {
+   "q": "Driver near a cell boundary?",
+   "a": "Search the pickup cell plus the neighbouring k-ring and expand; exact ETA decides."
+  },
+  {
+   "q": "Rider's app requests twice?",
+   "a": "Idempotency key with unique constraint returns the existing trip; partial unique index blocks two active trips."
+  },
+  {
+   "q": "How avoid double-assigning a driver?",
+   "a": "CAS AVAILABLE -> OFFERED with offer TTL."
+  },
+  {
+   "q": "Hotspot after a concert?",
+   "a": "Surge raises supply; batch matching; queue requests."
+  }
+ ],
+ "memoryCue": "Pings -> city geo index (latest only) + Kafka -> request -> ring search -> rank by ETA -> CAS claim + offer TTL -> trip state machine -> track over sockets -> fare from locked quote.",
+ "sheet": [
+  "250K pings/s into per-city in-memory H3 index; history to Kafka.",
+  "k-ring search, rank by road ETA, CAS AVAILABLE->OFFERED with ~15 s TTL.",
+  "Trip state machine with conditional updates; idempotent create.",
+  "Locked quote with per-cell surge; tracking over WebSockets every 2-4 s."
+ ]
+}

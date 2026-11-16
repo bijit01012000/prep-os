@@ -1,0 +1,284 @@
+DESIGN 7
+
+
+Design a Video Platform (YouTube / Netflix)
+  Frequency: high. What it really tests: large-file uploads, an asynchronous transcoding pipeline, adaptive bitrate
+  streaming, CDN economics, and metadata/view-count scale.
+
+
+   45-MINUTE PLAN
+
+   Deep dives: (1) upload path (pre-signed multipart, resumable), (2) processing pipeline (chunked parallel
+   transcoding as a DAG), (3) playback: HLS/DASH manifests, adaptive bitrate, CDN strategy. Views/likes counters as
+   a short extra.
+
+
+
+1. Requirements
+You ask                                      Assume
+
+Upload and watch both?                       Yes
+
+Max file size?                               10 GB
+
+Devices?                                     Web, mobile, TV — multiple resolutions and codecs
+
+Scale?                                       500 hours uploaded/min; 1B views/day
+
+Live streaming?                              Out of scope (follow-up)
+
+
+Functional: (1) upload a video with title/description, (2) process it into streamable formats, (3) watch with adaptive
+quality, (4) view counts and basic metadata. Non-functional: playback start < 2 s, minimal rebuffering, global
+reach, uploads resumable; processing within minutes is fine; massively read-heavy.
+
+
+2. Capacity estimates
+Quantity             Calculation                                                          Result
+
+Upload volume        500 h/min × 60 min × 24 = 720K hours/day
+
+Raw storage          720K h × ~1 GB/h                                                     ~720 TB/day raw
+
+Encoded storage      ~5 renditions ≈ 1.5× raw                                             ~1 PB/day → tiered object storage
+
+Views                1B/day ≈ 12K starts/s
+
+Egress               12K concurrent starts… avg 5 Mbps × ~1M concurrent viewers           ~5 Tbps → only a CDN can do this
+
+Metadata             720K/h videos/day × 5 KB                                             small; SQL/NoSQL
+
+
+
+3. API design
+  API
+
+  POST /v1/videos                       { "title": "…", "description": "…", "sizeBytes": 2147483648 }
+  → 201 { "videoId": "v9", "uploadId": "u1", "partSize": 16777216,
+          "partUrls": [ "<pre-signed URL part 1>", … ] }
+  PUT <pre-signed URL part n>           (client → object storage directly)
+  POST /v1/videos/v9/complete           { "uploadId": "u1", "parts": [ {"n":1,"etag":"…"} … ] } → 202
+
+  GET      /v1/videos/v9                        → { "title", "status": "READY", "manifestUrl": "https://cdn…/v9/
+  master.m3u8",
+                                           "thumbnails": […], "views": 18234 }
+  POST /v1/videos/v9/views             (beacon, async)            → 204
+
+
+
+
+4. Data model
+Store             Content                                                          Tech
+
+Videos             video_id, owner_id, title, description, status (UPLOADING/      SQL (sharded by video_id)
+                  PROCESSING/READY/FAILED), duration, created_at                   or DynamoDB
+
+Renditions        video_id, resolution, codec, bitrate, manifest_key               same
+
+Raw + encoded     raw/{video_id} , hls/{video_id}/{rendition}/{segment}.ts         Object storage (S3),
+media                                                                              lifecycle tiers
+
+Processing jobs   job_id, video_id, task (split/encode/package), state, attempts   Workflow engine state /
+                                                                                   SQL
+
+View counts       video_id → count                                                 Redis counters →
+                                                                                   Cassandra/OLAP
+5. Architecture
+
+
+                                            Uploader
+
+
+                                       multipart upload
+
+
+
+                       Raw storage (S3)
+
+
+                                                                  create / complete
+
+
+                       Upload-complete
+                                                                                 Viewer
+                           events
+
+                                                                                          manifest +
+                                                                           metadata
+                                                                                          segments
+
+
+                           Workflow
+                          orchestrator                      API gateway
+                             (DAG)
+
+
+                                                          READY
+                                                                                      CDN (edges +
+                                                                                      origin shield)
+
+
+                                                           Video service
+                               Splitter
+                                                            (metadata)
+
+                                     chunks ×
+                                     renditions
+
+
+                           Transcoder pool
+                                                           Metadata DB                       miss
+                             (GPU/CPU)
+
+
+
+
+                                                          Packager +
+                                                          thumbnails
+
+
+
+
+                                                                      Encoded segments
+                                                                       + manifests (S3)
+
+          Bytes go client → object storage → transcoding workers → object storage → CDN; services only coordinate.
+6. Flows
+
+    Uploader                                     Video service                S3                          Orchestrator                                                Transcoders    Packager
+
+
+                     1. create video (size)
+
+               2. videoId + pre-signed part URLs
+
+                         3. PUT parts in parallel (retry failed parts)
+
+                         4. complete
+
+                                                                                     5. object created event
+
+                                                                                                                         6. encode chunk i × rendition r (parallel)
+
+                                                                                                                 7. encoded chunks
+
+                                                                                                                               8. build HLS/DASH segments + manifests + thumbnails
+
+                                                                           9. status READY
+
+
+
+
+                                                                                   Upload and processing.
+
+
+
+
+                                              Player                                                             API                                       CDN
+
+
+                                                             1. GET video (metadata, manifest URL)
+
+                                                                           2. GET master manifest (renditions list)
+
+                                                                                   3. GET segment 1 at 720p
+
+
+
+                                                               4. measure bandwidth/buffer
+                                                                            5. GET segment 2 at 1080p (or 480p)
+
+
+
+
+                                                                              Playback with adaptive bitrate.
+
+
+
+
+7. Deep dives
+7.1 Upload path
+Pre-signed multipart upload directly to object storage: parallel parts, resumable (client stores uploadId and
+completed parts), our servers never proxy bytes. Validate size/type, scan content asynchronously. Incomplete
+uploads are cleaned by lifecycle rules.
+
+7.2 Transcoding pipeline
+ • Split the source into GOP-aligned chunks (~2–10 s) → encode each chunk for each rendition (e.g. 240p…4K, H.
+   264/VP9/AV1) in parallel on a worker pool → merge/package into HLS/DASH segments and manifests →
+   thumbnails, captions, content moderation.
+ • Modelled as a DAG in a workflow engine (Temporal/Step Functions): retries per task, only failed chunks redone,
+   progress tracking, priority queues (popular creators first).
+ • Cost levers: encode expensive codecs (AV1) only for videos that get popular; fewer renditions for low-view
+   videos.
+
+7.3 Playback and CDN
+ • Adaptive bitrate (ABR): master manifest lists renditions; player picks per segment based on throughput and
+   buffer level → no stalls on weak networks.
+ • Segments are immutable → long CDN TTLs; manifests short TTL.
+ • CDN tiers: edge → regional/origin shield → S3. Pre-position popular/new releases at edges (Netflix-style
+   appliances inside ISPs). Long tail served from origin shield.
+ • Private/paid content: signed URLs/cookies, DRM for premium.
+
+7.4 Views and engagement
+View beacons → Kafka → stream aggregation (dedupe by session, fraud filtering) → counts in Redis/OLAP;
+displayed counts eventually consistent. Recommendations and watch history in separate services.
+
+
+8. Scaling and failures
+Concern                                 Handling
+
+Transcoder backlog                      Autoscale worker pool on queue depth; spot instances; priorities
+
+Worker crash mid-chunk                  Workflow retries that chunk only (idempotent output keys)
+
+CDN edge miss storm for a viral video   Origin shield collapses misses; pre-warm
+
+Region outage                           Media replicated across regions; CDN fails over origins
+
+Monitoring                              Upload success rate, processing time p95, rebuffer ratio, startup time, CDN hit ratio
+
+
+
+9. Wrap-up — say this
+“Uploads go straight to object storage with resumable multipart pre-signed URLs. An event starts a workflow that
+splits the video and transcodes chunks in parallel into several renditions, then packages HLS/DASH with manifests
+and thumbnails. Viewers fetch manifests and segments from a CDN and the player adapts bitrate per segment.
+Services only coordinate metadata; bytes never pass through them.”
+
+
+Interviewer follow-ups
+
+  INTERVIEWER   How would you support live streaming?
+
+  YO U
+
+  The broadcaster pushes a stream over RTMP or SRT to an ingest server near them; it’s transcoded in real time into
+  several renditions and cut into short segments of one to two seconds, with low-latency HLS or DASH manifests
+  updated continuously. Segments flow to the CDN as they’re produced. Latency is a few seconds; for sub-second
+  interaction you’d use WebRTC instead. Recording is just persisting the segments for later on-demand playback.
+
+
+
+  INTERVIEWER   Why split the video into chunks for transcoding?
+
+  YO U
+
+  Encoding a two-hour video sequentially at five resolutions would take hours on one machine. Splitting at keyframe
+  boundaries lets hundreds of workers encode chunks in parallel, so processing time is bounded by the slowest
+  chunk, and a failure only retries one small chunk. The packager then stitches the encoded chunks into continuous
+  segments.
+
+
+
+  INTERVIEWER   How do you reduce CDN cost?
+
+  YO U
+
+  Better compression codecs like AV1 or HEVC for popular content (which dominates egress), per-title encoding that
+  picks bitrates based on content complexity, high cache hit ratios through origin shields and long TTLs on
+  immutable segments, and placing caches inside ISP networks for the most-watched catalogue.
+HOW TO RECALL THIS DESIGN
+
+“Pre-signed multipart → S3 → event → split → parallel transcode × renditions → package HLS/DASH → CDN →
+player adapts per segment.”
+

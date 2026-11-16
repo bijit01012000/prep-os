@@ -1,0 +1,555 @@
+Coordinating Transactions Across Services
+
+In one lineWhen one business operation spans several services, you cannot get a single ACID transaction; you choose between two-phase commit for short, tightly coupled writes and sagas for long-running work with compensations.
+
+Distributed transaction
+
+A unit of work that must commit or abort atomically across multiple services or databases.
+
+Two-phase commit (2PC)
+
+A coordinator asks every participant to prepare, then commits or aborts only if all prepared.
+
+Saga
+
+A sequence of local transactions where each step has a compensating action that undoes it if a later step fails.
+
+Compensating transaction
+
+A business-level undo for a completed step, such as refunding a charge or releasing a reservation.
+
+Orchestration
+
+A central coordinator explicitly drives each saga step and decides what to do on failure.
+
+Choreography
+
+Services react to each other's events with no central controller, which is simpler to add to but harder to trace.
+
+Semantic lock
+
+A flag or pending state that marks work in progress so other transactions do not act on intermediate data.
+
+Transactional outbox
+
+Persisting the event in the same local transaction as the state change, then publishing it reliably from the outbox.
+
+Try-confirm-cancel (TCC)
+
+A reservation protocol: try reserves resources, confirm commits, cancel releases the reservation.
+
+Idempotent consumer
+
+A consumer that can safely process the same message twice, which sagas and retries depend on.
+
+The problem
+
+Placing an order can involve creating the order, charging the customer, and reserving inventory. Each step may live in a different service with its own database.
+
+If the order is created and the charge succeeds but inventory fails, the system is left in a state no business rule intended.
+
+A local transaction cannot span services, so there is no single commit that makes all three changes at once.
+
+Retrying the failed step may help, but it may also duplicate a charge or double-reserve stock.
+
+The failure is usually partial and temporary, which is the worst case: some data is correct and some is not.
+
+Users and support staff see the inconsistency as a stuck order, a charge with no shipment, or inventory that never frees up.
+
+The design must state how each intermediate state is detected, repaired, and prevented from being acted on.
+
+Why local ACID stops at the service boundary
+
+Atomicity and isolation are enforced by one database's transaction manager; two databases cannot share that guarantee.
+
+A service boundary usually means a separate schema, connection, and failure domain, so commits happen at different times.
+
+Holding locks across a network call keeps rows locked for the duration of a remote request, which destroys throughput.
+
+Services also call external systems — payment providers, carriers — that offer no prepare phase at all.
+
+The CAP trade-off applies: during a partition you must choose consistency or availability for the affected operation.
+
+The practical answer is to relax atomicity into a business process with explicit intermediate states and recovery.
+
+Property
+
+Single database
+
+Across services
+
+Atomicity
+
+Native commit or rollback
+
+Must be simulated with 2PC or compensation
+
+Isolation
+
+Locking or MVCC
+
+Partial; intermediate states are visible
+
+Duration
+
+Milliseconds
+
+Seconds to days
+
+Failure handling
+
+Rollback
+
+Retry, compensate, or reconcile manually
+
+Two-phase commit
+
+2PC uses a coordinator and a prepare phase to make all participants commit or abort together.
+
+Phase one: the coordinator asks every participant to prepare, which locks resources and promises it can commit.
+
+Phase two: if all participants vote yes, the coordinator sends commit; otherwise it sends abort everywhere.
+
+It provides atomicity across databases but not partition tolerance, so it is unsuitable for long or cross-region work.
+
+Participants hold locks between phases, so throughput falls and a slow participant stalls the whole transaction.
+
+If the coordinator dies after prepare, participants stay blocked until it recovers, which is the classic 2PC blocking problem.
+
+It fits short, internal, tightly coupled operations such as moving funds between two databases in one data center.
+
+A common variant, 3PC, adds a pre-commit phase to reduce blocking but still assumes bounded delays and is rarely used in practice.
+
+Coordinator begins
+
+Prepare to all participants
+
+All vote yes?
+
+Commit to all
+
+Participants acknowledge
+
+2PC is a protocol for strong atomicity, not a general-purpose integration pattern. Use it when the transaction is short and all participants are under your control.
+
+The saga pattern
+
+A saga splits the business operation into local transactions, each publishing an event or triggering the next step. If a step fails, previously completed steps are undone with compensations.
+
+Each step is a real local transaction in one service, so no distributed locks are held.
+
+A saga is eventually consistent: between steps, the system is in an intermediate state that other readers can see.
+
+On failure, the saga runs compensating actions in reverse order for the steps that already completed.
+
+Compensations are business operations, not rollbacks: a refund, a cancellation, a released hold.
+
+Sagas are a good fit for long-running workflows such as orders, travel booking, and onboarding.
+
+They trade atomicity for availability and progress, which is why the intermediate states must be designed explicitly.
+
+Every step and compensation must be idempotent, because retries and duplicate messages are guaranteed.
+
+Create order
+
+Reserve inventory
+
+Charge payment
+
+Arrange shipment
+
+Confirm order
+
+saga = [
+  (create_order,   cancel_order),
+  (reserve_stock,  release_stock),
+  (charge_card,    refund_card),
+  (book_shipment,  cancel_shipment),
+]
+completed = []
+for step, compensate in saga:
+    try:
+        step()
+        completed.append(compensate)
+    except Retryable as e:
+        retry_with_backoff(step)
+    except Permanent as e:
+        for undo in reversed(completed):
+            undo()          # must itself be idempotent
+        raise SagaFailed(e)
+
+Orchestration versus choreography
+
+Orchestration puts the sequence and failure logic in one coordinator, which is easy to read, test, and monitor.
+
+The orchestrator becomes a central dependency and can accumulate business logic that belongs in the services.
+
+Choreography lets each service react to events, which decouples teams and avoids a central bottleneck.
+
+Choreography makes the end-to-end flow implicit; no single place shows the whole saga, which complicates debugging and changes.
+
+Use orchestration for complex flows with many steps, timeouts, and compensations; use choreography for simple, loosely coupled reactions.
+
+Hybrids are common: an orchestrator per bounded context, with events between contexts.
+
+Whichever you choose, persist saga state so a crash does not lose track of where the workflow stopped.
+
+Orchestration
+
+Choreography
+
+Control
+
+Central coordinator
+
+Distributed via events
+
+Visibility
+
+One place shows the flow
+
+Emerges from event chains
+
+Coupling
+
+Coordinator knows services
+
+Services know events
+
+Failure logic
+
+Explicit and testable
+
+Spread across consumers
+
+Best for
+
+Complex multi-step workflows
+
+Simple, decoupled reactions
+
+Designing compensations
+
+A compensation reverses the business effect, not the database row; it may be a refund, a release, or a cancellation notice.
+
+Not every action is reversible: an email sent or a package shipped cannot be unsent, so design those steps to happen last.
+
+Order steps so the least reversible actions come after all fallible checks have passed.
+
+Compensations must be idempotent, because a failed compensation is retried just like a failed step.
+
+Some compensations are only possible within a window; a refund after settlement may need a different process.
+
+Record why a compensation ran so support can explain the outcome to the customer.
+
+If a compensation cannot complete, the saga ends in a state that needs manual reconciliation rather than silent inconsistency.
+
+Isolation anomalies in sagas
+
+Without global isolation, other transactions can observe or act on intermediate saga state. These anomalies have names worth using in an interview.
+
+Dirty read: another transaction reads data written by a saga step that may still be compensated.
+
+Lost update: two sagas update the same record and one overwrites the other's change.
+
+Fuzzy read: a transaction reads a value, the saga changes it, and a later read in the same transaction sees a different value.
+
+Semantic lock: mark the record as pending or reserved so other operations wait or reject until the saga resolves.
+
+Version checks and compare-and-set prevent lost updates without holding long locks.
+
+Prefer designs where the intermediate state is not visible to other users, such as a separate pending table or a status field.
+
+The goal is not full serializability; it is making the anomalies that matter impossible for the business rules you have.
+
+The transactional outbox
+
+Writing the database change and publishing the event are two systems, so one can succeed while the other fails.
+
+The outbox writes the event into a table in the same local transaction as the state change.
+
+A relay process, or change data capture on the outbox table, publishes events and marks them sent.
+
+If publishing fails, the event remains in the outbox and is retried; if the transaction fails, the event never exists.
+
+Consumers may still see duplicates, so they must be idempotent — the outbox guarantees at-least-once, not once.
+
+Change data capture avoids polling but adds a pipeline component with its own lag and failure modes.
+
+Keep the outbox small and purge sent rows; an unbounded outbox becomes a performance problem.
+
+Begin local transaction
+
+Update business table
+
+Insert event into outbox
+
+Commit
+
+Relay publishes event
+
+Mark sent
+
+Idempotent consumers and message guarantees
+
+Sagas rely on retries, so every handler must tolerate the same message arriving twice.
+
+Give each command or event a stable ID and record processed IDs in the same transaction as the effect.
+
+Acknowledge a message only after the local transaction commits; otherwise a crash loses work.
+
+Consumers should be able to resume from a checkpoint without re-applying side effects twice.
+
+Ordering matters for some steps; partition by the entity key so one consumer sees that entity's events in order.
+
+If a step is not naturally idempotent, wrap it in a dedupe key or a conditional state transition.
+
+Duplicate protection is a prerequisite for compensation logic; otherwise a retry can refund twice.
+
+Reservations and try-confirm-cancel
+
+Try reserves the resource — hold inventory, authorize a payment — without committing it.
+
+The saga then does its other work while the reservation is held.
+
+Confirm turns the reservation into a permanent change once all steps are likely to succeed.
+
+Cancel releases the reservation if any step fails.
+
+Reservations reduce the chance of a late failure but require a timeout so abandoned holds do not block inventory forever.
+
+This is effectively 2PC at the business level, with explicit reservation states instead of database locks.
+
+It fits high-contention resources such as seats, rooms, and limited stock, where a late failure is expensive.
+
+Try: hold stock
+
+Try: authorize payment
+
+Confirm both
+
+On failure: cancel holds
+
+Stuck sagas and recovery
+
+Every step needs a timeout; a saga waiting forever on a silent service is an outage with no error.
+
+Retry transient failures with backoff, and cap attempts so one bad step cannot loop indefinitely.
+
+Persist the saga state and current step, so recovery can resume rather than restart from the beginning.
+
+Route unrecoverable sagas to a dead-letter queue or a manual review queue with enough context to act.
+
+Compensations can fail too; retry them and escalate if the system cannot reach a consistent state.
+
+Reconciliation jobs compare service state and repair mismatches, especially for money and inventory.
+
+Alert on sagas that exceed a normal duration, not just on errors, because stuck is the common failure.
+
+Choosing an approach
+
+Use a single local transaction if the data can live in one service; that is always simpler.
+
+Use 2PC only for short, internal operations with a small number of participants and a strong atomicity requirement.
+
+Use a saga for long-running, multi-service workflows, especially when an external provider is involved.
+
+Use TCC or reservations when a resource is scarce and a late failure would be costly.
+
+Use an outbox whenever a state change must reliably produce an event.
+
+Whatever you choose, define the intermediate states and who may observe them.
+
+State the consistency guarantee you are giving: atomic, eventually consistent, or consistent within a bounded window.
+
+Approach
+
+Guarantee
+
+Latency
+
+Best fit
+
+Local transaction
+
+Atomic
+
+Low
+
+Data in one service
+
+2PC
+
+Atomic across participants
+
+High, locks held
+
+Short internal writes
+
+Saga
+
+Eventually consistent
+
+Seconds to days
+
+Long business workflows
+
+TCC / reservation
+
+Reserved then confirmed
+
+Medium
+
+Scarce resources
+
+Outbox + events
+
+At-least-once delivery
+
+Low
+
+Reliable event publication
+
+What to monitor
+
+Track saga completion rate, duration percentiles, and the number stuck beyond a threshold.
+
+Alert on compensation rate; a spike means a downstream step is failing consistently.
+
+Monitor outbox lag, publish failures, and dead-letter depth.
+
+Track duplicate and idempotency rejections, which reveal retry storms or replay issues.
+
+Log the correlation ID for the whole business operation so one trace shows every step.
+
+Dashboard the difference between orders created, charged, and fulfilled; the gap is your inconsistency surface.
+
+Review manual reconciliations regularly; recurring ones point to a design fix, not an operational one.
+
+Interview walkthrough
+
+Name the business operation and the services it touches, then ask whether the data could be co-located.
+
+If not, list each step, its local transaction, and its compensation or reservation.
+
+Choose 2PC or a saga and justify it with duration, participant count, and failure tolerance.
+
+Explain the intermediate states and how other readers are prevented from acting on them.
+
+Explain how events are published reliably, usually with an outbox, and how consumers stay idempotent.
+
+Describe failure handling: timeouts, retries, dead-letter queues, and manual reconciliation.
+
+Finish with the consistency guarantee and the metrics that would show a stuck or failing saga.
+
+Identify steps
+
+Pick 2PC or saga
+
+Define compensations
+
+Protect intermediate state
+
+Publish reliably
+
+Handle stuck sagas
+
+Monitor
+
+Trade-offs to say out loud
+
+Two-phase commit gives atomicity but holds locks across the network and blocks if the coordinator fails.
+
+Sagas keep services available and independent but expose intermediate states and require compensations.
+
+Orchestration makes complex flows visible and testable but centralizes control and becomes a dependency.
+
+Choreography decouples teams but makes the end-to-end flow implicit and hard to debug.
+
+Reservations (TCC) reduce late failures but hold scarce resources and need expiry handling.
+
+Semantic locks prevent dirty reads but reduce concurrency and add states every reader must understand.
+
+Compensations restore consistency but are extra code paths that must be idempotent and tested.
+
+Transactional outbox guarantees event publication but adds a table, a relay, and cleanup work.
+
+Change data capture avoids application polling but introduces pipeline lag and a new failure domain.
+
+Manual reconciliation handles the irreducible cases but costs support time and hides design problems if overused.
+
+Interview questions
+
+1. Why can't you just use a database transaction across services?
+
+Atomicity and isolation are enforced by one database's transaction manager. Separate services have separate databases and failure domains, and holding locks across network calls would destroy throughput. External providers cannot participate at all.
+
+2. What is a distributed transaction?
+
+A unit of work that must commit or abort atomically across multiple services or data stores. It requires either a coordination protocol such as 2PC or a compensating workflow such as a saga.
+
+3. How does two-phase commit work?
+
+A coordinator asks all participants to prepare, which locks resources and records a yes or no vote. If everyone votes yes it sends commit; otherwise abort. Participants hold locks between phases, so it is slow and can block if the coordinator fails.
+
+4. When would you use 2PC?
+
+For short, internal operations with a few participants and a hard atomicity requirement, such as moving funds between two databases in the same data center. Avoid it for long workflows, external systems, or cross-region writes.
+
+5. What is a saga?
+
+A sequence of local transactions where each step has a compensating action. If a step fails, the completed steps are undone in reverse order. The system is eventually consistent and intermediate states are visible.
+
+6. Orchestration or choreography?
+
+Orchestration centralizes the sequence and failure logic, which is easier to reason about and monitor. Choreography reacts through events, which decouples teams but hides the overall flow. Complex sagas usually favor orchestration.
+
+7. What makes a good compensating transaction?
+
+It reverses the business effect, is idempotent, and can itself be retried. Some effects cannot be undone, so irreversible steps belong at the end of the saga, after all fallible checks.
+
+8. What are saga isolation anomalies?
+
+Dirty reads of uncommitted saga state, lost updates, and fuzzy reads where a value changes mid-transaction. Semantic locks, pending states, and version checks are the usual countermeasures.
+
+9. What is a semantic lock?
+
+A flag or pending status that marks a record as part of an in-flight saga so other operations wait, reject, or handle it specially. It prevents others from acting on data that may still be compensated.
+
+10. Why do you need an outbox?
+
+Because the database commit and the event publish are separate operations, and one can fail without the other. Writing the event in the same transaction as the state change makes publication reliable, at the cost of a relay and at-least-once delivery.
+
+11. How do you handle a saga step that keeps failing?
+
+Retry transient errors with backoff and a cap, then compensate the completed steps. If a compensation also fails, park the saga in a dead-letter or manual review queue with full context and alert on it.
+
+12. What is try-confirm-cancel?
+
+A reservation protocol: try holds the resource, confirm commits it, cancel releases it. It behaves like business-level 2PC and suits scarce resources where a late failure is expensive, but holds need timeouts.
+
+13. How do you avoid double refunds during compensation?
+
+Give each compensation a stable idempotency key and record it with the effect, or move the entity through a one-way state transition that can only happen once. Retries then replay rather than repeat.
+
+14. What would you monitor?
+
+Saga completion and duration, stuck sagas, compensation rate, outbox lag, dead-letter depth, and the gap between orders created, charged, and fulfilled. A rising gap is the earliest sign of inconsistency.
+
+Traps
+
+Proposing 2PC for a workflow that involves an external payment provider or spans regions.
+
+Describing a saga as a rollback, when compensations are separate business operations.
+
+Forgetting that saga steps are visible to other readers and can be read or modified mid-flight.
+
+Assuming compensations always succeed, with no dead-letter or manual path.
+
+Publishing events after the database commit without an outbox, then losing events on a crash.
+
+Making a saga step non-idempotent so retries duplicate charges or reservations.
+
+Leaving the irreversible step (ship, send, settle) early in the sequence.
+
+Ignoring stuck sagas because there are no errors, only workflows that never finish.

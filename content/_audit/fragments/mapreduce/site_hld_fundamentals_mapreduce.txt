@@ -1,0 +1,468 @@
+In one lineMapReduce is a batch framework that splits a huge dataset into independent map tasks, groups intermediate results by key through shuffle and sort, and aggregates them in reduce tasks — while the framework handles distribution and failure.
+
+Map function
+
+A user-supplied function that reads one input record and emits zero or more intermediate key-value pairs.
+
+Reduce function
+
+A user-supplied function that receives a key and all its values and produces the final output for that key.
+
+Input split
+
+A logical chunk of the input, usually aligned with storage blocks, assigned to one map task.
+
+Shuffle
+
+The phase that moves map output across the network so every reducer receives all values for its keys.
+
+Combiner
+
+A map-side partial aggregation that reduces shuffle volume; it may run zero or more times, so it must preserve semantics.
+
+Partitioner
+
+A function, commonly hash of the key modulo the number of reducers, that decides which reducer owns a key.
+
+Speculative execution
+
+Running a duplicate copy of a slow task and accepting whichever attempt finishes first.
+
+Data skew
+
+An uneven distribution of work, usually caused by one key or partition holding far more records than the others.
+
+Straggler
+
+A task that runs much slower than its peers and extends the job's completion time.
+
+The problem: the data does not fit on one machine
+
+A dataset too large for one machine must be processed across many. That raises three questions the programmer should not have to answer per job.
+
+How do you split the data so each machine gets a manageable, independent piece?
+
+How do you combine partial results that belong to the same key but were computed on different machines?
+
+What happens when a machine crashes halfway through and its work disappears?
+
+Moving data to a compute node is expensive, so processing should run near the stored bytes where possible.
+
+The coordination logic is the same for many batch jobs, so it belongs in a framework rather than in every program.
+
+MapReduce answers these questions once and asks the job author for only two functions.
+
+The programming model
+
+The input is a sequence of records; the framework decides how to divide it, not the job code.
+
+Map is applied independently to each record and emits intermediate (key, value) pairs.
+
+The framework groups all intermediate values by key, so the reducer never sees the original record boundaries.
+
+Reduce is applied once per key to the full list of values for that key and emits zero or more output pairs.
+
+The contract is narrow on purpose: the programmer writes two pure-ish functions, and the framework owns placement, movement, and retries.
+
+Both functions should be deterministic; a nondeterministic map makes retries and speculative execution produce inconsistent results.
+
+The model fits computations expressible as independent per-record work followed by aggregation per key.
+
+map(key1, value1) -> list(key2, value2)
+reduce(key2, list(value2)) -> list(value3)
+
+Keys define the grouping. Choosing the key is the real design decision: it determines both the result and how evenly the reducers are loaded.
+
+A job from start to finish
+
+The client submits the job with input paths, output path, and the map and reduce implementations.
+
+The framework divides input into splits and schedules one map task per split on nodes near the data.
+
+Each map task reads its split, applies the map function, and writes partitioned intermediate output.
+
+Map output is buffered in memory, sorted per partition, spilled to disk when needed, and merged.
+
+Reducers fetch their partitions from every map task — this is the shuffle — then merge-sort by key.
+
+The reduce function runs once per key, and its output is written to durable storage, usually one file per reducer.
+
+The job succeeds only when every task succeeds; the framework reports counters and status to the client.
+
+Phase
+
+Work
+
+Data movement
+
+Map
+
+Apply function to each record
+
+Read local or nearby input
+
+Shuffle
+
+Group map output by reducer
+
+Network transfer of partitions
+
+Sort
+
+Order by key for grouping
+
+Local disk and memory
+
+Reduce
+
+Aggregate all values per key
+
+Write final output
+
+Submit job
+
+Split input
+
+Map tasks
+
+Buffer, partition, spill
+
+Shuffle
+
+Merge-sort
+
+Reduce tasks
+
+Write output
+
+Input splits and the map phase
+
+An input split is a logical range of the input, not necessarily one physical file; a large file becomes many splits.
+
+Splits are usually aligned with storage blocks so a map task can read mostly local data.
+
+One map task processes one split; more splits mean more parallelism, but also more task overhead.
+
+A record reader turns the raw bytes into records and handles records that cross block boundaries.
+
+The map function emits intermediate pairs into a circular memory buffer rather than writing each one to disk.
+
+When the buffer fills, its contents are partitioned by destination reducer, sorted by key, and spilled to disk.
+
+Map-side work is embarrassingly parallel; the expensive coordination begins only after the maps produce output.
+
+Shuffle and sort: the expensive middle
+
+Shuffle is where MapReduce earns its cost. Every reducer needs every value for its keys, so data crosses the network.
+
+Each map output is partitioned by the partitioner, so all values for a key go to the same reducer.
+
+Within a partition, records are sorted by key; this sort is what lets the reducer group values without a hash table over the whole dataset.
+
+Spills are merged into larger sorted runs before being fetched, reducing random reads and file count.
+
+Reducers fetch their partitions from all map tasks, then merge-sort the incoming runs by key.
+
+The shuffle is sensitive to record size, compression, partition count, and the number of map outputs per reducer.
+
+Too few reducers underuse the cluster; too many create small files and scheduling overhead.
+
+Compressing intermediate data trades CPU for network and disk, and is usually worth it on large shuffles.
+
+A job can be slow with fast map and reduce functions simply because the shuffle is moving too much data. Reduce what the map emits before tuning anything else.
+
+The reduce phase
+
+The reducer receives a key and an iterator over all its values, already grouped by the shuffle.
+
+It applies the reduce function once per key, so state can be kept across values of that key but not across keys.
+
+Output is written through the output format, often one part file per reducer.
+
+The number of output files equals the number of reducers, which matters for downstream readers and small-file problems.
+
+A reducer with no input still produces an empty part file unless the framework suppresses it.
+
+Reduce-side work cannot start until its input partitions are available, so a few slow maps delay every reducer.
+
+Combiners and partitioners
+
+A combiner runs on the map side and partially aggregates values for the same key before they are shuffled.
+
+It is semantically safe only when the operation is associative and commutative, such as sum, count, min, or max.
+
+The framework may run a combiner zero, one, or many times, so it must not change the final result.
+
+A combiner can cut shuffle volume dramatically when many records share a key, and do nothing when keys are unique.
+
+The partitioner maps a key to a reducer; the default hash partitioner spreads keys reasonably well.
+
+A custom partitioner can keep related keys together or isolate a hot key, but it must still be deterministic.
+
+The number of reducers sets the number of partitions; it is a tuning knob and a correctness-relevant choice for output layout.
+
+Component
+
+Runs where
+
+Purpose
+
+Constraint
+
+Combiner
+
+Map side, before shuffle
+
+Shrink intermediate data
+
+Associative, commutative, no side effects
+
+Partitioner
+
+Map side, on each key
+
+Choose the destination reducer
+
+Deterministic, reasonably balanced
+
+Reducer
+
+Reduce side
+
+Compute final per-key result
+
+Sees all values for one key
+
+Fault tolerance
+
+The framework assumes machines fail and reruns failed tasks on other nodes rather than aborting the job.
+
+A failed map task is retried; its completed output on the failed node is lost and must be regenerated.
+
+A failed reduce task is retried, but its completed output is usually written atomically so partial files do not survive.
+
+The master tracks task state and reschedules work when a worker stops heartbeating.
+
+Map output is intermediate and can be recomputed from the durable input, which is why recomputation is an acceptable recovery strategy.
+
+Retries are bounded; a task that fails repeatedly is marked failed and the job reports it rather than looping forever.
+
+Deterministic functions make retries safe; side effects such as writing to an external system outside the framework do not.
+
+The original design had a single master. Losing it meant losing the job, which is why later systems added master high availability.
+
+Stragglers and speculative execution
+
+A job finishes only when its slowest task finishes, so one slow node can dominate total runtime.
+
+Causes include a bad disk, a busy host, uneven input, or a garbage-collection pause.
+
+Speculative execution launches a duplicate attempt for a task that is progressing far behind its peers.
+
+The first attempt to complete wins, and the duplicate is killed to avoid double-counting output.
+
+Speculation wastes cluster capacity, so it should be off for non-idempotent or expensive side-effecting tasks.
+
+It treats the symptom, not the cause; persistent stragglers usually point to skew or unhealthy hardware.
+
+Data skew and hot keys
+
+Skew appears when one key has far more values than others, so one reducer does most of the work while the rest idle.
+
+The default hash partitioner cannot split a single key across reducers, because all values for a key must meet.
+
+A custom partitioner can spread known hot keys, but it complicates the reduce contract.
+
+Salting appends a random suffix to a hot key in the map, computes partial results, then aggregates the partials in a second pass.
+
+Two-stage aggregation reduces locally by salted key, then globally by the original key.
+
+A map-side combiner often shrinks a hot key's data enough to make the skew tolerable without changing the algorithm.
+
+Detect skew from per-reducer input sizes and runtimes; if one reducer is much larger, the partitioning is the problem.
+
+Technique
+
+How it works
+
+Cost
+
+Combiner
+
+Aggregate partial values on the map side
+
+Only works for associative operations
+
+Custom partitioner
+
+Route hot keys deliberately
+
+Must know the key distribution
+
+Salting
+
+Split a hot key into random subkeys
+
+Needs a second aggregation pass
+
+More reducers
+
+Increase partition count
+
+Does not split one hot key
+
+Limits and where MapReduce fits today
+
+Each job reads input and writes output to durable storage, so iterative algorithms pay a full round trip per iteration.
+
+It is a batch model: latency is minutes or more, not milliseconds, and it is a poor fit for interactive queries.
+
+Complex pipelines become chains of jobs, and each intermediate stage is materialized.
+
+It shines for one-pass scans and aggregations over very large immutable datasets where throughput matters more than latency.
+
+Modern engines such as Spark keep intermediate data in memory and plan a DAG of stages, which removes many of these costs.
+
+Warehouses and lakehouse engines now handle most SQL-shaped batch work that MapReduce once did.
+
+The ideas survive everywhere: partition input, process locally, shuffle by key, tolerate failure by recomputation, and use combiners.
+
+In an interview, present MapReduce as the conceptual foundation for distributed batch processing, not as the default engine for a new pipeline.
+
+Worked example: word count
+
+Word count is the canonical job because it shows every phase in a few lines.
+
+The map function emits (word, 1) for every word in its split.
+
+A combiner sums the ones per word on the map side, turning repeated words into a single partial count.
+
+The partitioner hashes each word to a reducer, so all occurrences of a word reach the same place.
+
+The shuffle merge-sorts by word, and the reducer sums the partial counts for that word.
+
+The output is one (word, total) line per distinct word, spread across reducer part files.
+
+Swapping the combiner for a non-associative operation would change results and is therefore invalid.
+
+Split documents
+
+Map to (word, 1)
+
+Combine per split
+
+Partition by word
+
+Shuffle and sort
+
+Sum per word
+
+Write part files
+
+map(doc):
+  for word in doc.split():
+    emit(word, 1)
+
+combine(word, counts):
+  emit(word, sum(counts))
+
+reduce(word, counts):
+  emit(word, sum(counts))
+
+Answering a MapReduce design question
+
+Confirm the workload is batch and large enough that a single machine is genuinely infeasible.
+
+Define the output grain first; that usually reveals the key the reducers must group on.
+
+Check whether the aggregation is associative so a combiner is legal.
+
+Estimate shuffle volume, because that is usually the bottleneck rather than map compute.
+
+Plan for skew: identify hot keys before choosing the partition count.
+
+Ask whether a newer engine would be simpler, and justify MapReduce only if its constraints fit.
+
+Trade-offs to say out loud
+
+Framework-managed distribution removes coordination code from each job but takes control away from the programmer.
+
+Recomputation-based recovery avoids replicating intermediate data but lengthens recovery and wastes work.
+
+Combiners cut shuffle volume but are only valid for associative, commutative operations.
+
+More reducers increase parallelism but create more output files and scheduling overhead.
+
+Speculative execution shortens straggler-dominated jobs but consumes extra capacity and risks duplicate side effects.
+
+Sort-based shuffle enables scalable grouping but writes intermediate data to disk.
+
+Materializing every stage makes recovery simple but makes iterative algorithms expensive.
+
+Custom partitioning can fix skew or co-locate keys but couples the job to the data distribution.
+
+Interview questions
+
+1. What is MapReduce in one sentence?
+
+A batch framework that processes data in parallel across machines with a map function per record and a reduce function per key, while the framework handles partitioning, shuffling, sorting, and failure recovery.
+
+2. Explain the map phase.
+
+The framework splits the input and assigns one split per map task, preferably near the data. The map function emits intermediate key-value pairs, which are buffered, partitioned by destination reducer, sorted, and spilled to disk.
+
+3. What happens during shuffle and sort?
+
+Map outputs are partitioned and sorted locally, then fetched by the reducers that own each partition. Reducers merge-sort the incoming runs by key so that all values for a key arrive together and can be passed to one reduce call.
+
+4. What does the reducer receive?
+
+A key and an iterator over all values emitted for that key across every map task. It runs once per key and writes its output through the job's output format, typically one part file per reducer.
+
+5. What is a combiner and when is it safe?
+
+A map-side partial aggregation that reduces shuffle volume. It is safe only when the operation is associative and commutative and has no side effects, because the framework may run it zero, one, or many times.
+
+6. How does MapReduce tolerate a machine failure?
+
+The master detects missed heartbeats and reschedules the node's tasks elsewhere. Completed map output is lost and recomputed from durable input; reduce output is written atomically, so a failed attempt does not leave a partial result.
+
+7. Why is the master a concern?
+
+In the original design the master tracked all task state, so losing it lost the job. Later implementations added master high availability and external resource management.
+
+8. What is speculative execution?
+
+When a task lags far behind its peers, the framework runs a duplicate attempt and accepts the first to finish. It helps with stragglers but wastes capacity and is unsafe for tasks with external side effects.
+
+9. How do you handle data skew?
+
+First use a combiner to shrink the hot key locally. If that is not enough, salt the key and do a two-stage aggregation, or use a custom partitioner. Adding reducers alone does not split a single hot key.
+
+10. Why did MapReduce fall out of favor for many workloads?
+
+It materializes every stage to durable storage, which makes iteration and multi-step pipelines slow, and it has high latency. Spark and modern warehouse engines keep data in memory and plan whole DAGs, while retaining the same partition-and-shuffle ideas.
+
+11. When would MapReduce still be a reasonable choice?
+
+For large, one-pass batch scans and aggregations over immutable data where throughput matters more than latency, especially on an existing Hadoop deployment. It is a poor fit for iterative ML, interactive queries, or small datasets.
+
+12. Design a job that finds the top 10 products by revenue.
+
+Map each sale to (product_id, revenue), combine per split to cut shuffle volume, partition by product, and reduce to a per-product total. A second job, or a single-reducer final stage, sorts the totals and keeps the top 10. The final stage is intentionally small because it must see all products.
+
+Traps
+
+Using a combiner for an operation that is not associative, then getting wrong results.
+
+Assuming more reducers will fix a single hot key.
+
+Ignoring shuffle volume and tuning only map or reduce code.
+
+Writing side effects to an external system from map or reduce tasks, where retries duplicate them.
+
+Treating MapReduce as low-latency or suitable for iterative algorithms.
+
+Forgetting that output is split into one part file per reducer.
+
+Letting the number of reducers default without considering output size and downstream readers.

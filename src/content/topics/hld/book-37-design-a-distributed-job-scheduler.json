@@ -1,0 +1,436 @@
+{
+  "id": "hld.book.37-design-a-distributed-job-scheduler",
+  "subject": "hld",
+  "slug": "book-37-design-a-distributed-job-scheduler",
+  "title": "Design a Distributed Job Scheduler",
+  "summary": "Frequency: medium.",
+  "group": "HLD Questions",
+  "order": 2023,
+  "difficulty": "advanced",
+  "estMinutes": {
+    "learn": 8,
+    "revise": 2
+  },
+  "origin": "source",
+  "tags": [
+    "hld",
+    "book",
+    "part-3"
+  ],
+  "sources": [
+    {
+      "id": "pdf:HLD-Book#p180-183",
+      "title": "HLD Interview Book — Design 17 Design a Distributed Job Scheduler (pp.180–183)"
+    }
+  ],
+  "related": [],
+  "learn": [
+    {
+      "type": "callout",
+      "variant": "note",
+      "title": "Design 17",
+      "md": "Frequency: medium. What it really tests: storing schedules, claiming due jobs exactly once among many schedulers, at-least-once execution with leases, retries, and scaling the “everyone at midnight” spike.",
+      "sources": [
+        "pdf:HLD-Book#p180"
+      ]
+    },
+    {
+      "type": "callout",
+      "variant": "note",
+      "title": "45-minute plan",
+      "md": "**Deep dives:** (1) finding due jobs efficiently and claiming them without duplicates, (2) execution guarantees: leases, heartbeats, retries, idempotency, (3) scaling: partitioning and the top-of-the-hour spike.",
+      "sources": [
+        "pdf:HLD-Book#p180"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "1. Requirements",
+      "id": "1-requirements",
+      "sources": [
+        "pdf:HLD-Book#p180"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**Functional:** create one-off (run at T) and recurring (cron) jobs; cancel/pause; retries with backoff; view run history. **Non-functional:** 10M scheduled jobs, 100K executions/min peak; jobs start within ~5 s of due time; each run executes **at least once and effectively once**; no single point of failure.",
+      "sources": [
+        "pdf:HLD-Book#p180"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "2. Capacity estimates",
+      "id": "2-capacity-estimates",
+      "sources": [
+        "pdf:HLD-Book#p180"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Quantity",
+        "Calculation",
+        "Result"
+      ],
+      "rows": [
+        [
+          "Average executions",
+          "100K/min",
+          "~1.7K /s"
+        ],
+        [
+          "Midnight spike",
+          "20% of daily jobs at 00:00",
+          "burst of ~1M jobs"
+        ],
+        [
+          "Job rows",
+          "10M × 1 KB",
+          "10 GB — modest"
+        ],
+        [
+          "Run history",
+          "100M runs/day × 300 B",
+          "30 GB/day → TTL/archival"
+        ]
+      ],
+      "sources": [
+        "pdf:HLD-Book#p180"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "3. API design",
+      "id": "3-api-design",
+      "sources": [
+        "pdf:HLD-Book#p180"
+      ]
+    },
+    {
+      "type": "code",
+      "lang": "text",
+      "caption": "API",
+      "code": "POST /v1/jobs  { \"name\": \"daily-report\", \"schedule\": \"0 2 * * *\", \"timezone\": \"Asia/Kolkata\",\n                 \"target\": { \"type\": \"http\", \"url\": \"https://reports/run\" }, \"payload\": {…},\n                 \"retry\": { \"max\": 3, \"backoff\": \"exponential\" }, \"timeoutSec\": 600 }\n→ 201 { \"jobId\": \"j-12\", \"nextRunAt\": \"…\" }\nPOST /v1/jobs/j-12/pause | /resume ;  DELETE /v1/jobs/j-12\nGET  /v1/jobs/j-12/runs?limit=20 → [ { runId, scheduledFor, status, attempts, startedAt, finishedAt } ]",
+      "sources": [
+        "pdf:HLD-Book#p180"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "4. Data model",
+      "id": "4-data-model",
+      "sources": [
+        "pdf:HLD-Book#p180"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Table",
+        "Columns"
+      ],
+      "rows": [
+        [
+          "`jobs`",
+          "`job_id, owner, schedule, timezone, target, payload, retry_policy, status, next_run_at, partition` — index `(partition, next_run_at) WHERE status = 'ACTIVE'`"
+        ],
+        [
+          "`runs`",
+          "`run_id = job_id + scheduled_for` (unique), `status (QUEUED/RUNNING/SUCCEEDED/FAILED)` , `attempt, lease_owner, lease_expires_at, started_at, finished_at`"
+        ]
+      ],
+      "sources": [
+        "pdf:HLD-Book#p180"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "SQL (sharded by partition) works well: needs conditional updates and indexed time queries.",
+      "sources": [
+        "pdf:HLD-Book#p180"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "5. Architecture",
+      "id": "5-architecture",
+      "sources": [
+        "pdf:HLD-Book#p181"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**Diagram** (labels as drawn): Clients / API · Jobs + runs DB · (partitioned) · create / pause · Coordinator · (etcd: partition · ownership) · Scheduler · instances · claim due jobs · lease partitions · Execution queue · (Kafka / SQS, by · priority) · enqueue run · Worker pool · status, · next_run_at · Targets (HTTP, · functions) · execute · Lease reaper · expired leases → · re-queue\n\n*Each scheduler owns some partitions, claims due jobs atomically, and enqueues runs; workers execute under leases.*",
+      "sources": [
+        "pdf:HLD-Book#p181"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "6. Flow",
+      "id": "6-flow",
+      "sources": [
+        "pdf:HLD-Book#p181"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "1. Every second, each scheduler, for its owned partitions: `SELECT … WHERE partition = ? AND next_run_at <= now() + 5s ORDER BY next_run_at LIMIT 500 FOR UPDATE SKIP LOCKED` .\n2. In the same transaction: insert `runs(run_id = job_id+scheduled_for)` (unique → no duplicate run), compute and set the job’s **next** `next_run_at` from the cron expression → commit → enqueue run messages.\n3. Worker takes a run: conditional update `QUEUED → RUNNING` with `lease_owner, lease_expires_at` ; heartbeats extend the lease; calls the target with `runId` as idempotency key.\n4. Success → `SUCCEEDED` ; failure → retry with backoff (re-enqueue with delay) up to max → `FAILED` + alert/DLQ.\n5. Lease reaper: `RUNNING` with expired lease (worker died) → back to `QUEUED` .",
+      "sources": [
+        "pdf:HLD-Book#p181"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "7. Deep dives",
+      "id": "7-deep-dives",
+      "sources": [
+        "pdf:HLD-Book#p181"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 3,
+      "text": "7.1 Claiming without duplicates",
+      "id": "7-1-claiming-without-duplicates",
+      "sources": [
+        "pdf:HLD-Book#p181"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- **Partition ownership** via etcd leases/consistent hashing → normally only one scheduler scans a partition.\n- `FOR UPDATE SKIP LOCKED` lets several schedulers scan safely without blocking each other.\n- The **unique** `run_id` (job + scheduled time) is the final guard: even after a failover or clock confusion, the same occurrence can’t be created twice.",
+      "sources": [
+        "pdf:HLD-Book#p181"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 3,
+      "text": "7.2 Execution guarantees",
+      "id": "7-2-execution-guarantees",
+      "sources": [
+        "pdf:HLD-Book#p182"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "Exactly-once execution is impossible end to end (a worker can crash after the side effect but before recording success). We provide **at-least-once with leases**, and make targets **idempotent** using `runId` . Timeouts kill hung runs; heartbeats distinguish slow from dead.",
+      "sources": [
+        "pdf:HLD-Book#p182"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 3,
+      "text": "7.3 Scaling and the midnight spike",
+      "id": "7-3-scaling-and-the-midnight-spike",
+      "sources": [
+        "pdf:HLD-Book#p182"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Many partitions (e.g. 1,024) spread over scheduler instances; add instances to scale scanning.\n- **Jitter** recurring jobs that allow it (“run daily around 2 am”) to flatten spikes.\n- Pre-fetch window (`now + 5 s` ) and the execution queue absorb bursts; workers autoscale on queue depth; priority queues so critical jobs go first.\n- For very near-term precision (sub-second), schedulers can hold upcoming jobs in an in-memory **timing wheel / delay queue** after claiming them.",
+      "sources": [
+        "pdf:HLD-Book#p182"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "8. Scaling and failures",
+      "id": "8-scaling-and-failures",
+      "sources": [
+        "pdf:HLD-Book#p182"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Failure",
+        "Outcome"
+      ],
+      "rows": [
+        [
+          "Scheduler dies",
+          "Its etcd lease expires; another instance takes its partitions; unique run ids prevent duplicates"
+        ],
+        [
+          "Worker dies",
+          "Lease expires; run re-queued; target dedupes by runId"
+        ],
+        [
+          "DB primary failover",
+          "Brief scheduling pause; runs catch up (jobs late, not lost)"
+        ],
+        [
+          "Monitoring",
+          "Schedule lag (now − next_run_at of due jobs), queue depth, run failure rate, lease expiries"
+        ]
+      ],
+      "sources": [
+        "pdf:HLD-Book#p182"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "9. Wrap-up — say this",
+      "id": "9-wrap-up-say-this",
+      "sources": [
+        "pdf:HLD-Book#p182"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "*“Jobs live in a partitioned database indexed by next run time. Scheduler instances own partitions through etcd leases, claim due jobs with SKIP LOCKED, create a run row whose id is job plus scheduled time — unique, so duplicates are impossible — advance the next run time in the same transaction, and enqueue. Workers execute under heartbeated leases with retries and backoff; a reaper re-queues runs from dead workers; targets dedupe by run id, giving effectively-once execution.”*",
+      "sources": [
+        "pdf:HLD-Book#p182"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Interviewer follow-ups",
+      "id": "interviewer-follow-ups",
+      "sources": [
+        "pdf:HLD-Book#p182"
+      ]
+    },
+    {
+      "type": "callout",
+      "variant": "interview",
+      "title": "How do you handle time zones and daylight-saving changes for cron jobs?",
+      "md": "**You:** Store the cron expression with its IANA time zone, and compute `next_run_at` in that zone, converting to UTC for storage. Around DST transitions, a 2:30 am job may not exist or may occur twice locally; the cron library’s rules decide — usually run once at the next valid time for a skipped hour and once for a repeated hour — and because the run id includes the scheduled UTC time, there’s never an accidental duplicate.",
+      "sources": [
+        "pdf:HLD-Book#p182"
+      ]
+    },
+    {
+      "type": "callout",
+      "variant": "interview",
+      "title": "Why not just use Kafka with delayed messages for everything?",
+      "md": "**You:** Kafka has no native per-message delay and isn’t designed for millions of far-future scheduled items, cancellations or edits. A database is better for the schedule — queryable, editable, indexed by time — and a queue is better for dispatching what’s due now. So the database holds the future; the queue carries the present.",
+      "sources": [
+        "pdf:HLD-Book#p182"
+      ]
+    },
+    {
+      "type": "callout",
+      "variant": "tip",
+      "title": "How to recall this design",
+      "md": "**“Jobs by next_run_at → partition owners claim with SKIP LOCKED → unique run id → advance next_run_at → queue → worker lease + heartbeat → retry/backoff → reaper → idempotent target.”**",
+      "sources": [
+        "pdf:HLD-Book#p183"
+      ]
+    }
+  ],
+  "questions": [],
+  "revise": {
+    "mustKnow": [
+      "Requirements: one-off and recurring (cron) jobs, pause/cancel, retries with backoff, run history; 10M scheduled jobs, 100K executions/min peak, start within ~5 s of due, at-least-once and effectively once, no single point of failure.",
+      "Numbers: 100K/min is ~1.7K/s; midnight spike ~1M jobs (20% of daily at 00:00); job rows ~10 GB; run history 100M runs/day x 300 B = 30 GB/day with TTL/archival.",
+      "Jobs table indexed by (partition, next_run_at) WHERE status='ACTIVE'; runs table has run_id = job_id + scheduled_for (unique), status QUEUED/RUNNING/SUCCEEDED/FAILED, lease_owner, lease_expires_at; sharded SQL by partition.",
+      "Scheduler instances own partitions via etcd leases/consistent hashing; each second they scan: SELECT due jobs (next_run_at <= now+5s) ... LIMIT 500 FOR UPDATE SKIP LOCKED.",
+      "In one transaction: insert the run (unique run_id prevents duplicates), compute and set the job's NEXT next_run_at from cron, commit, then enqueue the run message.",
+      "The unique run_id (job + scheduled time) is the final guard against duplicate runs even after failover or clock confusion.",
+      "Workers take a run via conditional update QUEUED -> RUNNING with lease_owner and lease_expires_at, heartbeat to extend, call the target with runId as idempotency key.",
+      "Exactly-once is impossible end to end (crash after side effect, before recording), so provide at-least-once with leases plus idempotent targets keyed by runId.",
+      "Failure handling: retry with exponential backoff via delayed re-enqueue up to max then FAILED + alert/DLQ; a lease reaper requeues RUNNING runs whose lease expired.",
+      "Scale: ~1,024 partitions across scheduler instances; jitter flexible jobs ('around 2 am'); a pre-fetch window (now+5 s) and execution queue absorb bursts; autoscale workers on queue depth with priority queues.",
+      "For sub-second precision, hold claimed upcoming jobs in an in-memory timing wheel / delay queue.",
+      "DB holds the future, queue carries the present (Kafka lacks per-message delay and cannot edit/cancel millions of future items); store cron with IANA timezone, compute next_run_at in that zone, store UTC."
+    ],
+    "traps": [
+      "Claiming exactly-once execution.",
+      "Multiple schedulers creating the same occurrence (no unique run id).",
+      "Using Kafka delayed messages as the schedule store.",
+      "Everyone scheduled at exactly 00:00 with no jitter.",
+      "Ignoring DST when computing next_run_at."
+    ],
+    "compare": [
+      {
+        "title": "Failures",
+        "headers": [
+          "Failure",
+          "Outcome"
+        ],
+        "rows": [
+          [
+            "Scheduler dies",
+            "etcd lease expires, another takes partitions; unique run ids prevent duplicates"
+          ],
+          [
+            "Worker dies",
+            "Lease expires, run requeued, target dedupes by runId"
+          ],
+          [
+            "DB failover",
+            "Brief pause; jobs late, not lost"
+          ]
+        ]
+      }
+    ],
+    "complexity": [
+      {
+        "op": "Execution rate",
+        "value": "100K/min (~1.7K/s)",
+        "note": "10M scheduled jobs"
+      },
+      {
+        "op": "Midnight burst",
+        "value": "~1M jobs",
+        "note": "20% of daily at 00:00"
+      },
+      {
+        "op": "Run history",
+        "value": "~30 GB/day",
+        "note": "100M runs x 300 B"
+      },
+      {
+        "op": "Partitions",
+        "value": "~1,024",
+        "note": "spread over schedulers"
+      }
+    ],
+    "topQuestions": [
+      {
+        "q": "Time zones and DST for cron?",
+        "a": "Store cron with IANA zone, compute next_run_at in it, store UTC; run id includes scheduled UTC time so no accidental duplicate."
+      },
+      {
+        "q": "Why not Kafka delayed messages for everything?",
+        "a": "No native per-message delay and poor for millions of far-future, cancellable items; DB holds the future, queue the present."
+      },
+      {
+        "q": "How avoid duplicate claims?",
+        "a": "Partition ownership via etcd, SKIP LOCKED scan, unique run_id as final guard."
+      },
+      {
+        "q": "Worker dies mid-run?",
+        "a": "Lease expires, reaper requeues, target dedupes by runId."
+      },
+      {
+        "q": "Midnight spike?",
+        "a": "Jitter, pre-fetch window, queue buffering, autoscaled workers, priority queues."
+      }
+    ],
+    "memoryCue": "Jobs by next_run_at -> partition owners claim with SKIP LOCKED -> unique run id -> advance next_run_at -> queue -> worker lease + heartbeat -> retry/backoff -> reaper -> idempotent target.",
+    "sheet": [
+      "Index (partition, next_run_at); claim with FOR UPDATE SKIP LOCKED; advance next_run_at in same txn.",
+      "run_id = job_id + scheduled_for (unique) = no duplicate occurrences.",
+      "At-least-once + leases + heartbeats + idempotent target (runId).",
+      "Jitter + queue + autoscaling for the midnight spike."
+    ]
+  },
+  "subgroup": "Full System Designs"
+}

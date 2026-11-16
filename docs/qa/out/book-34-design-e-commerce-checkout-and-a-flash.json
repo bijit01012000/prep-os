@@ -1,0 +1,39 @@
+{
+"mustKnow":[
+"Scope: catalogue browse, cart, checkout, orders; 100M DAU browsing, 5M orders/day; flash sale of 10K phones for 2M users at 12:00; checkout never oversells and never double-charges.",
+"Numbers: ~35K page views/s (peak 100K) via CDN/cache; orders ~60/s (peak ~500/s); flash sale ~33K buy attempts/s on one SKU but only 10K successful decrements - the hot-row problem.",
+"Split concerns: browsing is cached and eventually consistent; cart is an AP store (DynamoDB/Redis) validated at checkout; inventory and orders are SQL (orders sharded by user_id).",
+"Reserve at checkout, not at add-to-cart: cart reservations would lock stock for non-buyers; reservations have a short TTL (10 min) so abandoned checkouts release stock.",
+"Normal inventory path: one atomic conditional UPDATE available = available - qty, reserved = reserved + qty WHERE available >= qty; 0 rows means out of stock; commit after payment reserved -= qty; release on failure/expiry.",
+"Checkout saga (orchestrated, persisted state machine PENDING -> RESERVED -> PAID -> CONFIRMED / CANCELLED): create order, reserve, charge with orderId as idempotency key, commit or compensate (release stock, refund).",
+"If reservation fails the order is CANCELLED before charging; if payment fails or outlasts the hold, release the reservation and cancel; events go out via outbox to fulfilment, email, analytics.",
+"Flash sale: pre-load stock=10000 into Redis; a Lua script atomically checks stock > 0 and buyer not in the buyers set, then DECR + SADD; Redis handles ~100K ops/s on one key.",
+"Successful flash reservations enqueue order-creation messages; the order service writes DB reservation and order asynchronously. Alternative without Redis: split stock into ~100 bucket rows and decrement a random non-empty one.",
+"Redis is the high-speed gate, the DB is the authority: reconcile Redis reservations with DB; if Redis loses decrements on failover, sell under capacity or freeze and reconcile, returning unsold units.",
+"Survive the spike: waiting room issues admission tokens at a controlled rate, static sale page on CDN, per-user limit, bot detection and rate limits, isolated flash-sale path, pre-scaling, degrade recommendations.",
+"API: POST /checkout with Idempotency-Key returns 202 PENDING_PAYMENT; POST /sales/{saleId}/reserve needs a waiting-room token and returns 200 reservation, 410 sold out, or 429."
+],
+"traps":[
+"Reserving stock on add-to-cart.",
+"Letting 33K updates/s serialize on one inventory row lock.",
+"Treating Redis stock as the source of truth.",
+"Charging before reserving stock.",
+"Letting flash-sale traffic share capacity with normal shopping."
+],
+"compare":[{"title":"Inventory paths","headers":["Path","Mechanism","Risk"],"rows":[["Normal","Conditional UPDATE in SQL","Row contention at high QPS"],["Flash (Redis)","Lua DECR + SADD","Lost decrements on failover"],["Flash (buckets)","~100 rows, random decrement","Uneven drain"]]}],
+"complexity":[{"op":"Page views","value":"~35K/s (peak 100K)","note":"CDN + cache"},{"op":"Orders","value":"~60/s (peak ~500/s)","note":"5M/day"},{"op":"Flash attempts","value":"~33K/s on one SKU","note":"2M users in ~60 s, 10K units"}],
+"topQuestions":[
+{"q":"Why reserve at checkout, not add-to-cart?","a":"Cart reservations starve real buyers; carts are cheap and AP, stock reserved at commit with short expiry."},
+{"q":"Redis says sold out but DB shows 3 left?","a":"Failed/expired orders didn't release back to Redis, or a failover froze sales; reconcile DB counts with Redis, DB is authority."},
+{"q":"How avoid overselling normally?","a":"Atomic conditional decrement WHERE available >= qty, release via sweeper on expiry."},
+{"q":"How handle the flash spike?","a":"Waiting room, atomic Redis decrement with per-user set, queue into order creation."},
+{"q":"Payment slow?","a":"Hold expires, stock released automatically; idempotent retries."}
+],
+"memoryCue":"Browse from cache -> cart AP -> checkout saga: order -> reserve (conditional decrement) -> pay (order id key) -> commit or release. Flash: waiting room -> Redis Lua decrement + per-user set -> queue -> orders -> reconcile.",
+"sheet":[
+"Reserve at checkout with atomic conditional decrement; 10 min TTL.",
+"Saga with orderId idempotency key and compensations.",
+"Flash: waiting room + Redis Lua DECR/SADD + queue; DB is truth.",
+"Isolate the flash path; reconcile Redis vs DB."
+]
+}

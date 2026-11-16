@@ -1,0 +1,456 @@
+PA R T 2 · C H A P T E R 1 5
+
+
+Delivering content — real-time, fan-out, large files,
+streaming
+   How data gets from the system to users — pushing live updates, distributing one event to millions of recipients,
+   moving multi-gigabyte files, and streaming video smoothly on any network.
+
+
+1. Pushing real-time updates
+
+   WHEN IT SHOWS UP
+
+   Chat, live comments, typing indicators, driver location on a map, live scores, stock tickers, collaborative editing,
+   notifications “as soon as it happens”, auction bids.
+
+
+The core problem. HTTP is request–response: the server can’t speak first. You need a channel through which the
+server pushes, and a way for the server that has the event to find the server that holds the user’s connection.
+
+Option                  How                                   Latency        Server cost            Use when
+
+Short polling           Client asks every N seconds           Up to N s      Many wasted            Updates are rare and seconds
+                                                                             requests               of delay are fine
+
+Long polling            Server holds the request until data   Near real-     One held request per Fallback, simple infra, firewalls
+                        or timeout (~30 s), client re-asks    time           client               that block WebSockets
+
+SSE (Server-Sent One HTTP response streamed                   Real-time      One connection per     Feeds, notifications, live
+Events)          forever, server → client only                               client                 scores, LLM token streams
+
+WebSocket               Full-duplex TCP connection after an   Real-time      One stateful          Chat, games, collaboration —
+                        HTTP upgrade                                         connection per client both sides send often
+
+Mobile push             OS-level channel when the app is      Seconds, best Free, rate-limited      Wake the user; never the main
+(APNs/FCM)              closed                                effort                                data path
+
+
+
+   THE RULE
+
+   Pick the weakest channel that meets the requirement. “Server → client only” → SSE. “Both directions, frequently” →
+   WebSocket. “Users offline” → mobile push plus sync on reconnect.
+
+
+The routing problem. With 10M connected users on ~100 gateway servers, an event produced by service X must
+reach the right gateway.
+                              Clients
+                            (WebSocket /
+                               SSE)
+
+
+
+
+                         L4 load balancer
+                              (sticky)
+
+
+
+
+                             Connection
+                              gateways
+                                                                            Producers: chat,
+                              (stateless
+                                                                            scores, location
+                             logic, many
+                               sockets)
+
+                                                  subscribe to                  or look up the
+                  register on
+                                                 channels of its              gateway and send            publish event
+               connect, heartbeat
+                                                     users                          directly
+
+
+                              Registry: user →                                      Pub/Sub (Redis /
+                              gateway (Redis,                                          Kafka) by
+                                   TTL)                                                 channel
+
+              Gateways hold connections only; a registry or pub/sub routes each event to the gateway that holds the user.
+
+
+
+Two routing styles:
+
+ • Direct routing (1:1, chat): look up user → gateway in the registry and send to that gateway. Efficient when each
+   event has few recipients.
+ • Pub/sub (1:many, live comments, scores): each gateway subscribes to the channels its connected users
+   watch ( match:123 ). Producers publish once; every interested gateway receives it and pushes to its local
+   sockets. Efficient when many users watch the same thing.
+
+The details interviewers probe
+
+ • Connection capacity. A tuned gateway holds 50K–1M idle sockets (memory ~10–50 KB each). 10M users /
+   100K per box ≈ 100 gateways plus headroom.
+ • Reconnects and missed messages. Connections drop constantly (mobile networks). Each message has a
+   sequence number or id; on reconnect the client sends its last seen id and the server replays from a durable
+   store. Real-time delivery is an optimisation; the durable store is the truth.
+ • Thundering reconnect. When a gateway dies or deploys, its users reconnect together. Use jittered exponential
+   backoff and drain gateways gradually during deploys.
+ • Heartbeats. Ping every 20–30 s to detect dead connections and keep NAT mappings open; registry entries
+   carry a TTL so dead gateways’ entries expire.
+ • Load balancing long-lived connections. Use L4 balancing and balance by connection count, not request
+   count; new gateways only get new connections, so rebalance slowly.
+
+  S AY T H I S O U T L O U D
+
+  “Updates flow server to client and both sides send messages, so I’ll use WebSockets. Clients connect through an
+  L4 load balancer to a fleet of gateway servers that only hold sockets. When a user connects, the gateway records
+  user-to-gateway in Redis with a TTL refreshed by heartbeats. To deliver, the chat service looks up the recipient’s
+  gateway and forwards the message. Every message is persisted first with a sequence number, so when a client
+  reconnects it asks for everything after its last id — the socket is only the fast path.”
+
+
+
+  INTERVIEWER        Why not use WebSockets for everything, even a live score feed?
+
+  YO U
+
+  WebSockets are stateful, need special handling in load balancers and proxies, and don’t benefit from HTTP
+  caching. For one-way data like scores, SSE works over plain HTTP, reconnects automatically with Last-Event-ID,
+  and passes through CDNs and corporate proxies more easily. For a score that changes once a minute and millions
+  of viewers, even short polling against a CDN-cached endpoint can be the cheapest option. I’d reserve
+  WebSockets for genuinely bidirectional, high-frequency traffic.
+
+
+
+  INTERVIEWER        A live stream has 2 million viewers and 5,000 comments per second. How do you deliver
+  comments?
+
+  YO U
+
+  Sending every comment to every viewer is 10 billion deliveries per second — impossible and unreadable anyway.
+  So I’d sample: show each viewer a subset, for example a few hundred comments per second, prioritising friends
+  and top comments. Delivery is pub/sub: gateways subscribe to the stream’s channel, so each comment is
+  published once per gateway, not per viewer. I’d also batch comments into one push every 200–500 ms per
+  connection to cut message overhead.
+
+
+
+2. Fanning out updates
+
+  WHEN IT SHOWS UP
+
+  News feeds, followers, group chats, notifications to subscribers, “notify everyone watching this item”, Slack
+  channels, email campaigns.
+
+
+The core problem. One write must become visible to many readers. You choose when to pay the cost: at write
+time (push) or at read time (pull).
+
+                Fan-out on write (push)                                  Fan-out on read (pull)
+
+How             When A posts, insert the post id into every follower’s   When B opens the feed, fetch recent posts from everyone
+                precomputed feed                                         B follows and merge
+
+Read cost       One list lookup — very fast                              N queries + merge — slow for users following thousands
+
+Write cost      One insert per follower — 100M for a celebrity           One insert
+
+Storage         Feed per user (ids only)                                 None extra
+
+Wasted          Pushes to inactive users                                 None
+work
+
+Best for        Normal users, read-heavy products                        Celebrities, inactive followers, large channels
+The standard answer is hybrid. Push for normal authors (say under 10K followers); for celebrities, don’t push — at
+read time merge their recent posts into the follower’s precomputed feed. Also skip pushing to users inactive for
+30+ days; rebuild their feed on demand when they return.
+
+
+
+
+                                       Author                                      Reader
+
+
+
+
+                                  Post service                                 Feed service
+
+
+                                                                                                           merge celebrities
+                                                                hydrate posts
+                                                                                                              followed
+
+
+                                                                                                         Celebrity recent
+             Kafka: new posts                           Posts store
+                                                                                                             posts
+
+                                                                                          precomputed ids
+
+
+
+                   Fan-out workers
+
+
+                                 followers of                  push post id
+                                    author                   (normal authors)
+
+
+                                                                   Feed cache: user
+                    Follower graph
+                                                                     → [post ids]
+
+           Hybrid fan-out: normal posts are pushed to follower feeds by workers; celebrity posts are pulled and merged at read time.
+
+
+
+The details interviewers probe
+
+ • Store ids, not posts. Feeds hold post ids (8 bytes each, capped at ~500–1,000 per user); hydrate posts from a
+   cache at read time so edits and deletes show everywhere.
+ • Fan-out lag. A write to 1M followers takes seconds to minutes even with parallel workers; that’s acceptable for
+   feeds. Partition the work: one task per batch of 1,000 followers.
+ • Deletes and privacy changes. Filter at read time (post deleted, author blocked) rather than chasing every feed
+   copy.
+ • Group messaging is the same pattern. Small groups: write once, push a pointer to each member’s inbox. Huge
+   channels (Slack, Discord, Telegram): members pull from the channel’s log by cursor — fan-out on read.
+ • Notifications fan-out goes through a queue with per-channel workers and per-user preferences, rate limits and
+   deduplication (see Ch 25).
+  S AY T H I S O U T L O U D
+
+  “Posting fans out asynchronously. The post is saved, an event goes to Kafka, and fan-out workers push the post id
+  into each follower’s feed list in Redis, capped at 800 entries. That makes reads one lookup. But for an author with
+  50 million followers that’s 50 million writes per post, so authors above about 10K followers are excluded from push;
+  when someone opens their feed we merge in recent posts from the celebrities they follow. Inactive users are
+  skipped and rebuilt on login.”
+
+
+
+  INTERVIEWER          A user follows 2,000 accounts including 30 celebrities. Walk me through loading their feed.
+
+  YO U
+
+  The feed service reads the user’s precomputed list of post ids from the feed cache — those came from the normal
+  accounts via fan-out. In parallel it fetches the latest posts of the 30 celebrities from a per-author recent-posts
+  cache, which is tiny and hot. It merges both lists by time or ranking score, takes the top 20, hydrates the posts and
+  author info from the post cache in one batch, filters deleted or blocked content, and returns them with a cursor for
+  the next page. Every step is a cache read, so it stays under about 100 ms.
+
+
+
+  INTERVIEWER          How do you choose the celebrity threshold?
+
+  YO U
+
+  By cost. Pushing costs one write per follower per post; pulling costs one extra read per follower feed load. A user
+  with many followers who posts often makes push expensive, and since celebrity posts are read by many feeds,
+  caching their recent posts makes pull cheap. I’d start with a follower threshold around 10K, make it configurable,
+  and tune it from metrics — fan-out queue lag and feed read latency.
+
+
+
+3. Uploading and serving large files
+
+  WHEN IT SHOWS UP
+
+  YouTube uploads, Dropbox/Google Drive, Instagram photos, S3-like storage, attachments in chat, “files up to 10–50
+  GB”, “resume a failed upload”.
+
+
+The core problem. Pushing gigabytes through your application servers ties up threads and bandwidth, and a
+network blip at 90% means starting over. Bytes should go directly between the client and object storage, in
+resumable chunks, while your service handles only metadata and permissions.
+
+  E S C A L AT E I N T H I S O R D E R
+
+   1. Pre-signed URLs — the app authorises and returns a time-limited URL; the client uploads straight to S3. App
+       servers never touch the bytes.
+   2. Multipart / chunked upload — split into 5–100 MB parts uploaded in parallel; retry only failed parts; complete
+       with the list of part ETags.
+   3. Resumable sessions — store which parts are done; after a crash the client asks for the status and continues.
+   4. Content-addressed chunks (Dropbox) — chunk by content hash; upload only chunks the server lacks (dedupe
+       and delta sync).
+   5. Serve via CDN — signed CDN URLs for private content, range requests for partial downloads.
+     Client                                           Upload API                               Metadata DB       S3                  Event queue                                  Processor
+
+
+              1. POST /uploads {name, size, sha256}
+
+                                                                 2. file row status=UPLOADING
+
+                                                                                    3. create multipart upload
+
+              4. uploadId + pre-signed URL per part
+
+                                                 5. PUT part 1..N (parallel, retry failed)
+
+                  6. complete(uploadId, ETags)
+
+                                                                                      7. complete multipart
+
+                                                                                                                      8. object created
+
+                                                                                                                                                9. scan / thumbnail / transcode
+
+                                                                                                                             10. status=READY
+
+
+
+
+                           Direct-to-storage multipart upload: the API handles metadata; bytes never pass through app servers.
+
+
+
+The details interviewers probe
+
+ • Metadata vs blobs. Metadata (owner, name, size, hash, status, version, chunk list) lives in a database; bytes
+   live in object storage. Never store large blobs in the DB.
+ • Integrity. The client sends a checksum per part and for the whole file; storage verifies it.
+ • Abandoned uploads. A lifecycle rule deletes incomplete multipart uploads after a few days; a status of
+    UPLOADING past its deadline is cleaned up.
+
+ • Processing after upload. The “object created” event triggers virus scanning, thumbnailing or transcoding — a
+   long-running task (Ch 18). The file isn’t shown as ready until processing finishes.
+ • Downloads. Pre-signed GET or signed CDN URLs with short expiry; HTTP range requests allow resume and
+   parallel download.
+ • Dedupe. Hash chunks (e.g. 4 MB, SHA-256). If the chunk hash already exists, just reference it — saves storage
+   and upload time; reference-count chunks before deleting.
+
+  S AY T H I S O U T L O U D
+
+  “I don’t want gigabytes flowing through app servers, so the upload service only handles metadata. The client asks
+  to start an upload; we create a file record marked uploading and an S3 multipart upload, and return pre-signed
+  URLs for each 10 MB part. The client uploads parts in parallel straight to S3, retries failed ones, and can resume by
+  asking which parts are done. On completion we finalise the multipart upload, S3 emits an event, and processors
+  scan and generate previews before marking the file ready. Downloads use short-lived signed CDN URLs.”
+
+
+
+  INTERVIEWER          How does Dropbox upload only the changed part of a 2 GB file?
+
+  YO U
+
+  The client splits the file into chunks — fixed 4 MB blocks, or content-defined chunking so an insertion doesn’t shift
+  every boundary — and hashes each chunk. It sends the list of hashes to the server, which replies with the hashes
+  it doesn’t already have. Only those chunks are uploaded. The new file version is just a new ordered list of chunk
+  hashes. A small edit therefore uploads one or two chunks, and identical chunks across users are stored once.
+
+
+
+4. Streaming video and audio
+
+  WHEN IT SHOWS UP
+
+  YouTube, Netflix, Twitch, Spotify, Zoom recordings, “smooth playback on slow networks”, “start playing within 2
+  seconds”.
+The core problem. A raw upload is one huge file in one format and quality. Viewers have different devices and
+networks that change second to second. You must pre-process video into many small pieces at many qualities and
+let the player choose, served from close to the viewer.
+
+The pipeline.
+
+1. Upload the original to object storage (pattern 3).
+2. Transcode into a bitrate ladder — e.g. 240p, 360p, 480p, 720p, 1080p, 4K — and codecs (H.264 for reach,
+   VP9/AV1 for efficiency). Split the video into segments first so many workers transcode in parallel (a 1-hour
+   video becomes ~1,000 independent tasks — a DAG of long-running tasks).
+3. Package into HLS or DASH: 2–6 second segments per rendition plus a manifest ( .m3u8 / .mpd ) listing
+   renditions and segment URLs.
+4. Distribute via CDN; popular content is pre-positioned at the edge, the long tail is fetched from origin on
+   demand.
+5. Play with adaptive bitrate (ABR): the player measures throughput and buffer level and picks the rendition for
+   the next segment.
+
+
+
+
+                                Creator upload
+
+
+
+
+                                  S3: originals
+
+
+                                             split into segment
+                                                     tasks
+
+
+                              Task queue (DAG
+                                                                         Players (ABR)
+                                   of jobs)
+
+                                                                                     manifest, then
+                                                                                      segments
+
+
+                                   Transcode
+                                  workers (per
+                                                                           CDN edges
+                                   segment ×
+                                    rendition)
+
+                                         progress / READY                           miss → origin
+
+
+
+                             Video metadata
+                                                                      S3: segments +
+                                  (status,
+                                                                        manifests
+                                renditions)
+
+
+                     Upload → split → parallel transcode → package → CDN; players adapt quality per segment.
+Concern               Answer
+
+Fast start            Start at a low bitrate, short first segments, prefetch the manifest and first segment; edge caching
+
+Rebuffering           ABR switches down when buffer shrinks; keep 10–30 s buffered
+
+Cost                  CDN egress dominates — efficient codecs (AV1 saves ~30–50%), cache hit ratio, don’t transcode all qualities
+                      for videos nobody watches
+
+Live streaming        Ingest RTMP/SRT → real-time transcode → short segments (1–2 s, LL-HLS) → CDN; latency 2–10 s. WebRTC for
+                      sub-second interactive
+
+Copyright /           Encrypt segments (Widevine/FairPlay), licence server, signed URLs
+DRM
+
+Views count           Player beacons → stream aggregation (Ch 19 counting)
+
+
+
+   S AY T H I S O U T L O U D
+
+   “Uploads land in S3 as originals. A pipeline splits the video into chunks and fans them out to transcoding workers,
+   which produce a ladder of resolutions in parallel; packaging creates HLS segments of about four seconds plus
+   manifests. The video’s metadata moves to ready when all renditions exist. Playback goes through the CDN: the
+   player fetches the manifest, starts at a low bitrate for a fast start, and adapts quality per segment based on
+   measured bandwidth and buffer. CDN egress is the main cost, so popular videos get the most efficient codecs.”
+
+
+
+   INTERVIEWER        Why split videos into small segments instead of serving one file per quality?
+
+   YO U
+
+   Segments let the player switch quality every few seconds as bandwidth changes, which a single file can’t do
+   cleanly. They’re ordinary HTTP objects, so any CDN caches them, and a viewer who stops at minute 3 never
+   downloads the rest. Seeking is just fetching a different segment. On the processing side, segments allow
+   transcoding in parallel across many workers, cutting processing time for a long video from hours to minutes.
+
+
+
+   INTERVIEWER        How is live streaming different from video on demand?
+
+   YO U
+
+   There’s no time to pre-transcode. The broadcaster pushes a stream over RTMP or SRT to an ingest server, which
+   transcodes in real time into a few renditions and packages short segments — one to two seconds for low-latency
+   HLS — while the manifest keeps updating. Viewers poll the manifest through the CDN, so latency is a few
+   seconds. If you need sub-second, like video calls, you use WebRTC with SFU servers forwarding streams instead
+   of HTTP segments. Recordings are stored and later reprocessed as normal VOD.
+

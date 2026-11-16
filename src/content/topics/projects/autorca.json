@@ -1,0 +1,1917 @@
+{
+  "id": "projects.work.autorca",
+  "subject": "projects",
+  "slug": "autorca",
+  "title": "Part 1 — AutoRCA",
+  "group": "Project Deep Dive",
+  "order": 1,
+  "summary": "Part 1 — AutoRCA — the whole Part 1 of the Project Deep Dive: the problem, in plain language, the 30-second explanation, end-to-end architecture, the seven steps, and why each one exists…; 51 follow-up questions.",
+  "difficulty": "intermediate",
+  "estMinutes": {
+    "learn": 25,
+    "revise": 2
+  },
+  "origin": "source",
+  "tags": [
+    "projects",
+    "deep-dive",
+    "autorca"
+  ],
+  "sources": [
+    {
+      "id": "pdf:Project-Deep-Dive#part-1",
+      "title": "Project Deep Dive — Part 1 — AutoRCA"
+    }
+  ],
+  "related": [
+    "behavioral.projects.biggest-technical-challenge",
+    "behavioral.projects.q06-proudest-project"
+  ],
+  "learn": [
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "1.1 The problem, in plain language",
+      "id": "1-1-the-problem-in-plain-language",
+      "sources": [
+        "pdf:Project-Deep-Dive#part-1"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "When something breaks in production, an alarm fires and a ticket opens. The ticket tells you *what* is wrong — usually in one cryptic line, like \"pod not ready\" or \"HTTP 500 rate above threshold\". It does not tell you *why*.",
+      "sources": [
+        "pdf:Project-Deep-Dive#part-1"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "So an engineer does the same investigation every time:",
+      "sources": [
+        "pdf:Project-Deep-Dive#part-1"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "1. Read the alarm.\n2. Open the metrics tool and look at graphs around the alarm time.\n3. Open the log tool and search for errors.\n4. Check whether the pod is crashing, restarting, out of memory, failing a health check.\n5. Look at the dependency map: what does this service talk to, and what talks to it.\n6. Check whether something else broke at the same time — a node, a disk, another service.\n7. If it's a JVM, maybe take a thread dump and read it.\n8. Write a note, in whatever format they prefer.",
+      "sources": [
+        "pdf:Project-Deep-Dive#part-1"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "That takes 30 to 90 minutes for a first diagnosis. And it has five structural problems:",
+      "sources": [
+        "pdf:Project-Deep-Dive#part-1"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Problem",
+        "Why it hurts"
+      ],
+      "rows": [
+        [
+          "**Slow**",
+          "The first diagnosis takes an hour. The customer is waiting."
+        ],
+        [
+          "**Evidence expires**",
+          "Pods get replaced. Kubernetes events are kept for about an hour. Wait too long and the evidence is gone."
+        ],
+        [
+          "**Depends on the person**",
+          "A new engineer knows less than a veteran. Night shift knows less than day shift."
+        ],
+        [
+          "**Inconsistent notes**",
+          "Free text can't be searched, counted or trended."
+        ],
+        [
+          "**Alarm storms**",
+          "One ticket can hold over a thousand alarms. No human reads them all."
+        ]
+      ],
+      "sources": [
+        "pdf:Project-Deep-Dive#part-1"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "AutoRCA attacks the first hour, not the fix. It gathers the same evidence an engineer would, at the moment the ticket appears, and writes a structured first draft. A human still decides and acts.",
+      "sources": [
+        "pdf:Project-Deep-Dive#part-1"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**The line to remember:** it shortens time-to-first-diagnosis and makes it consistent. It does not fix anything, and it does not replace the engineer.",
+      "sources": [
+        "pdf:Project-Deep-Dive#part-1"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "1.2 The 30-second explanation",
+      "id": "1-2-the-30-second-explanation",
+      "sources": [
+        "pdf:Project-Deep-Dive#part-1"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "> When an alarm fires, a ticket opens, and an engineer spends thirty to ninety minutes working out why. AutoRCA does that investigation automatically. Within minutes it collects the evidence — alarms, metrics, logs, pod state, the dependency map, thread dumps — sends it to an internal language model under a fixed set of rules, and posts a structured analysis on the ticket: what broke, why, what else is affected, and what to check next.\n>\n> It runs every fifteen minutes, handles ten tickets in parallel, and it's read-only. Every answer carries a confidence score and a scope line saying which evidence it had and didn't have — and the exact prompt is stored, so any answer can be checked later.",
+      "sources": [
+        "pdf:Project-Deep-Dive#part-1"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "1.3 End-to-end architecture",
+      "id": "1-3-end-to-end-architecture",
+      "sources": [
+        "pdf:Project-Deep-Dive#part-1"
+      ]
+    },
+    {
+      "type": "code",
+      "lang": "text",
+      "code": "Monitoring raises alarms\n           │\n           ▼\n┌──────────────────────────┐\n│  Alarm database (MySQL)  │\n└────────────┬─────────────┘\n             │  1. poll every 15 min, look back 72 h,\n             │     mark ticket \"in progress\"\n             ▼\n┌──────────────────────────────────────────────────────┐\n│  2. GROUP     1,000+ alarms → a few groups           │\n│               (near-duplicates merged, cap 20)       │\n├──────────────────────────────────────────────────────┤\n│  3. EVIDENCE  gathered in parallel, each optional    │\n│      topology · metrics · logs · pod state ·         │\n│      health checks · node health · infra alarms ·    │\n│      thread dumps · related tickets                  │\n├──────────────────────────────────────────────────────┤\n│  4. PREPARE   trim, dedupe, turn scores into words,  │\n│               strip filter-blocking text, cap size   │\n├──────────────────────────────────────────────────────┤\n│  5. ASK        ~17 rules + evidence → one structured │\n│               call through the company AI gateway    │\n├──────────────────────────────────────────────────────┤\n│  6. CHECK      schema valid? retry once if not       │\n└────────────┬─────────────────────────────────────────┘\n             │\n             ▼\n7. SAVE result + exact prompt → post comment on ticket\n   (if posting fails, the result is still saved)",
+      "sources": [
+        "pdf:Project-Deep-Dive#part-1"
+      ]
+    },
+    {
+      "type": "interactive",
+      "component": "AutoRcaWalkthrough",
+      "props": {},
+      "origin": "authored",
+      "caption": "Walk one ticket through the seven boxes: poll → group → evidence → prepare → ask → check → save/post, including the FAILED and NO_DATA paths."
+    },
+    {
+      "type": "markdown",
+      "md": "**Why this shape and not an agent?** Because every arrow here is predictable. The same ticket produces the same investigation, the cost is known, the latency is known, and the stored prompt makes the answer auditable. An agent that decides what to look up would be better on unusual tickets and worse on all three of those properties. That trade-off is the single most important design decision in the system.",
+      "sources": [
+        "pdf:Project-Deep-Dive#part-1"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "1.4 The seven steps, and why each one exists",
+      "id": "1-4-the-seven-steps-and-why-each-one-exists",
+      "sources": [
+        "pdf:Project-Deep-Dive#part-1"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 3,
+      "text": "Step 1 — Find work",
+      "id": "step-1-find-work",
+      "sources": [
+        "pdf:Project-Deep-Dive#part-1"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "Every 15 minutes, query the alarm database for tickets from our applications that haven't been analysed. Look back up to 72 hours.",
+      "sources": [
+        "pdf:Project-Deep-Dive#part-1"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "Two details matter:\n\n- **The lookback window** exists because the scheduler can miss a cycle — a restart, a slow run, a platform outage. Looking back 72 hours means a missed cycle doesn't lose tickets.\n- **The \"in progress\" mark** exists because two runs could otherwise pick up the same ticket. It isn't a perfect lock — if overlapping runs are enabled and one run is slow, a ticket can be analysed twice and get two comments. With the normal setting (one run at a time) it can't happen.",
+      "sources": [
+        "pdf:Project-Deep-Dive#part-1"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**Why 15 minutes?** It's a balance. Faster means more load on the alarm database and more model calls; slower means the first diagnosis arrives after the engineer has already started. Fifteen minutes plus roughly a minute per ticket gives a 15–30 minute time to analysis.",
+      "sources": [
+        "pdf:Project-Deep-Dive#part-1"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**Why 10 in parallel?** Throughput. A load test processed 50 tickets in about 23 minutes with 10 workers — roughly 36% faster than doing them one at a time. The limit isn't the code, it's the load on the data sources; raising it needs a check on the alarm database and telemetry APIs first.",
+      "sources": [
+        "pdf:Project-Deep-Dive#part-1"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 3,
+      "text": "Step 2 — Group the alarms",
+      "id": "step-2-group-the-alarms",
+      "sources": [
+        "pdf:Project-Deep-Dive#part-1"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "A ticket can hold more than a thousand alarms, and most are near-duplicates: same alarm type, same application, almost the same text.",
+      "sources": [
+        "pdf:Project-Deep-Dive#part-1"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "Grouping does three things:",
+      "sources": [
+        "pdf:Project-Deep-Dive#part-1"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "1. **Stops an alarm storm from hiding a second problem.** If one broken database raises 900 alarms, a separate disk failure shouldn't be buried inside them.\n2. **Gives each group its own time window**, so evidence is gathered around the right moment.\n3. **Bounds the work.** If there are too many groups, only the 20 most frequent are investigated in detail; the rest go into a summary table.",
+      "sources": [
+        "pdf:Project-Deep-Dive#part-1"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**The trade-off:** a rare alarm that appears once may only be summarised, not investigated. That's deliberate — frequency is a decent proxy for impact, and the summary still tells a human it exists.",
+      "sources": [
+        "pdf:Project-Deep-Dive#part-1"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 3,
+      "text": "Step 3 — Gather evidence",
+      "id": "step-3-gather-evidence",
+      "sources": [
+        "pdf:Project-Deep-Dive#part-1"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "Nine sources, gathered in parallel, each optional:",
+      "sources": [
+        "pdf:Project-Deep-Dive#part-1"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Source",
+        "What it tells us",
+        "If it's missing"
+      ],
+      "rows": [
+        [
+          "Dependency / topology map",
+          "What the service relies on, and what relies on it",
+          "Only the service itself is examined"
+        ],
+        [
+          "Metrics",
+          "Whether CPU, memory, errors or traffic behaved unusually",
+          "The scope line says \"no metrics available\""
+        ],
+        [
+          "Logs",
+          "The actual error messages",
+          "Fall back to reading the pod's own log"
+        ],
+        [
+          "Running-software state",
+          "Crash loop, OOM, failing health check, recent warnings",
+          "The answer relies on alarms and logs only"
+        ],
+        [
+          "Health-check definitions",
+          "What the check actually tests, and how many failures trigger \"not ready\"",
+          "Skipped"
+        ],
+        [
+          "Machine health",
+          "Whether the node hosting the pod was unhealthy",
+          "Skipped"
+        ],
+        [
+          "Nearby infrastructure alarms",
+          "Whether a node, disk or site problem happened at the same time",
+          "Skipped"
+        ],
+        [
+          "Thread dumps",
+          "What a hung program was doing",
+          "Skipped"
+        ],
+        [
+          "**Source**",
+          "**What it tells us**",
+          "**If it's missing**"
+        ],
+        [
+          "Related tickets",
+          "Whether this is part of a wider event",
+          "Skipped"
+        ]
+      ],
+      "sources": [
+        "pdf:Project-Deep-Dive#part-1"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**Why optional?** Because a required source becomes a single point of failure. If the log system is down, you still want an analysis based on metrics and pod state — as long as the answer *says* what it was missing. That's what the scope line is for.",
+      "sources": [
+        "pdf:Project-Deep-Dive#part-1"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**Why gather in parallel?** Because they're independent, and the slowest one sets the latency. Reading pod state used to take 2–3 minutes per ticket; avoiding repeated lookups cut it to a few seconds.",
+      "sources": [
+        "pdf:Project-Deep-Dive#part-1"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**Why limit the dependency search to 3 steps?** One broken batch job can drag in thousands of unrelated jobs through a shared database. Three steps is enough to find the usual culprit — the database, the queue, the upstream service — without turning one ticket into a map of the estate. The price: a cause more than three steps away can be missed.",
+      "sources": [
+        "pdf:Project-Deep-Dive#part-1"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 3,
+      "text": "Step 4 — Prepare the prompt",
+      "id": "step-4-prepare-the-prompt",
+      "sources": [
+        "pdf:Project-Deep-Dive#part-1"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "Raw evidence is far too big and too messy to send directly. Four things happen:",
+      "sources": [
+        "pdf:Project-Deep-Dive#part-1"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "1. **Trim to the window.** Logs are cut to the relevant time around the alarm, not the whole day.\n2. **De-duplicate.** Repeated log lines and repeated alarms collapse.\n3. **Turn scores into words.** \"Deviated by 3.2 points\" instead of a statistical symbol. Models reason better over language than over notation — and so do the humans reading the output.\n4. **Clean text the gateway filter would block.** Shell-style strings and code symbols inside a log line can look dangerous to a security filter. Known patterns are stripped before sending.\n5. **Cap the size.** Very large prompts fail on the AI platform, and cost grows with size. The safe target is well under half a megabyte.",
+      "sources": [
+        "pdf:Project-Deep-Dive#part-1"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**The trade-off:** capping size means rare detail can be dropped. That's why the scope line exists — the reader knows what was available, not everything that was technically retrievable.",
+      "sources": [
+        "pdf:Project-Deep-Dive#part-1"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 3,
+      "text": "Step 5 — Ask the AI",
+      "id": "step-5-ask-the-ai",
+      "sources": [
+        "pdf:Project-Deep-Dive#part-1"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "The prompt has two parts: **the rules** (about 17 numbered instructions) and **the evidence**.",
+      "sources": [
+        "pdf:Project-Deep-Dive#part-1"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "The rules exist because a general model doesn't know your operational context. A few examples, and the reasoning behind them:",
+      "sources": [
+        "pdf:Project-Deep-Dive#part-1"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Rule",
+        "Why it exists"
+      ],
+      "rows": [
+        [
+          "Trust the alarm's own description over a side-effect error in the logs",
+          "The loudest log line is often a *consequence*, not the cause. A timeout error is usually downstream of the real failure."
+        ],
+        [
+          "Never use the pod's current state to overrule a cause that was true at alarm time",
+          "Pods get replaced. By analysis time, the failing pod may be gone and the replacement healthy. The current state is misleading, not informative."
+        ],
+        [
+          "Say which data you used, and which you didn't",
+          "This is what makes the answer checkable. A conclusion with no evidence list is just an opinion."
+        ],
+        [
+          "Say \"unknown\" if the evidence doesn't show a cause",
+          "The most useful thing an AI can do in an RCA tool is refuse to guess."
+        ],
+        [
+          "**Rule**",
+          "**Why it exists**"
+        ],
+        [
+          "Write each fix step as one plain sentence, with a reason",
+          "Engineers read this at 2 a.m. A command with no explanation is dangerous; an essay is useless."
+        ],
+        [
+          "Only give a specific command when you're certain it's valid",
+          "A wrong `kubectl` command can make an incident worse."
+        ]
+      ],
+      "sources": [
+        "pdf:Project-Deep-Dive#part-1"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**Why not fine-tune the model instead?** Because the rules are a text file that can be reloaded without a release, and the prompt is stored with every answer. A fine-tune gives you behaviour you can't inspect, and every model upgrade would silently change it. Fine-tuning is worth revisiting for a narrow sub-problem; it's a poor fit for the part that has to be auditable.",
+      "sources": [
+        "pdf:Project-Deep-Dive#part-1"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 3,
+      "text": "Step 6 — Check the answer",
+      "id": "step-6-check-the-answer",
+      "sources": [
+        "pdf:Project-Deep-Dive#part-1"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "The model must reply in a strict format. If it doesn't, the system asks once more, reminding it to use only the format. The category is normalised into a short lowercase phrase.",
+      "sources": [
+        "pdf:Project-Deep-Dive#part-1"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**Why retry once and not loop?** Because a model that failed the format twice is unlikely to succeed on the third attempt, and the ticket still needs an outcome. One retry handles the common case (a stray sentence before the JSON); a loop just adds cost and latency.",
+      "sources": [
+        "pdf:Project-Deep-Dive#part-1"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 3,
+      "text": "Step 7 — Save and post",
+      "id": "step-7-save-and-post",
+      "sources": [
+        "pdf:Project-Deep-Dive#part-1"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "The result is stored **with the exact prompt that was sent**. Then a comment titled \"AutoRCA Analysis\" is posted on the ticket.",
+      "sources": [
+        "pdf:Project-Deep-Dive#part-1"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "Three failure paths, all deliberate:\n\n- **Posting the comment fails** → the saved result is kept. The analysis isn't lost, and the ticket is still \"done\".\n- **The AI platform fails** → the ticket is marked FAILED and retried in a later cycle.\n- **There isn't enough evidence** → the ticket is marked NO_DATA, and no guess is posted.",
+      "sources": [
+        "pdf:Project-Deep-Dive#part-1"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**Why store the prompt?** It converts a trust problem into an audit problem. Anyone can compare the conclusion against exactly what the model saw — including what it didn't see. Without that, \"the AI was wrong\" is unfalsifiable.",
+      "sources": [
+        "pdf:Project-Deep-Dive#part-1"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "1.5 The output schema, and why every field exists",
+      "id": "1-5-the-output-schema-and-why-every-field-exists",
+      "sources": [
+        "pdf:Project-Deep-Dive#part-1"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Field",
+        "What it holds",
+        "Why it's there"
+      ],
+      "rows": [
+        [
+          "Summary",
+          "One short paragraph: what, where, when",
+          "The only part many readers will read"
+        ],
+        [
+          "Category",
+          "Short free phrase: `crashloopbackoff`, `resource exhaustion`, `certificate expiry`, `unknown`",
+          "Enables grouping and trend analysis"
+        ],
+        [
+          "Root cause and reasoning",
+          "The technical explanation and the logic",
+          "Lets an engineer judge the conclusion, not just accept it"
+        ],
+        [
+          "**Field**",
+          "**What it holds**",
+          "**Why it's there**"
+        ],
+        [
+          "Confidence",
+          "0–1, the model's own estimate",
+          "A rough triage signal — not a calibrated probability"
+        ],
+        [
+          "Scope",
+          "Which sources were used and which weren't",
+          "The reader's basis for trusting the answer"
+        ],
+        [
+          "Affected component",
+          "The application most responsible",
+          "Routes the ticket to the right team"
+        ],
+        [
+          "Suggested actions",
+          "Ordered steps, each with a one-line reason",
+          "Turns a diagnosis into a next action"
+        ],
+        [
+          "Determinants and blast radius",
+          "What the conclusion rested on; what else is affected",
+          "Helps decide whether to escalate"
+        ],
+        [
+          "Impacted metrics",
+          "The specific graphs that show the problem",
+          "Lets a human verify in one click"
+        ],
+        [
+          "Related tickets",
+          "Other incidents that look connected",
+          "Surfaces the \"this is one event, not five\" case"
+        ]
+      ],
+      "sources": [
+        "pdf:Project-Deep-Dive#part-1"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**Why free-phrase categories and not a fixed list?** A fixed list goes out of date every time a new failure mode appears, and then everything new lands in \"other\". The price is slightly less uniform reporting. That's a deliberate trade: coverage over tidiness.",
+      "sources": [
+        "pdf:Project-Deep-Dive#part-1"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "1.6 Design decisions and their price",
+      "id": "1-6-design-decisions-and-their-price",
+      "sources": [
+        "pdf:Project-Deep-Dive#part-1"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Choice",
+        "Alternative",
+        "Why we chose it",
+        "What it costs"
+      ],
+      "rows": [
+        [
+          "AI reasons over gathered evidence",
+          "Fixed rules per alarm type",
+          "Rules can't cover failures nobody anticipated, and need constant upkeep",
+          "The AI can be wrong"
+        ],
+        [
+          "Gather first, then one call",
+          "Autonomous agent choosing its own lookups",
+          "Predictable cost, latency and behaviour; auditable",
+          "Can't ask for more data if the first set was thin"
+        ],
+        [
+          "Free-phrase categories",
+          "Fixed category list",
+          "No list to maintain",
+          "Slightly less uniform reporting"
+        ],
+        [
+          "Scheduled **and** on-demand",
+          "Only one mode",
+          "Hands-off coverage plus a way to run it now",
+          "Two things to operate"
+        ],
+        [
+          "Read live pod state at analysis time",
+          "Keep a history of pod state",
+          "Cheap and simple",
+          "The pod may have changed or vanished"
+        ],
+        [
+          "Dependency search limited to 3 steps",
+          "Search the whole map",
+          "Otherwise one ticket explodes into thousands of unrelated items",
+          "A cause further away can be missed"
+        ],
+        [
+          "Prompt size capped",
+          "Send everything",
+          "The platform fails on huge prompts; cost grows with size",
+          "Rare detail can be dropped"
+        ],
+        [
+          "Company AI platform behind a gateway",
+          "Call an external vendor directly",
+          "Central control of keys, cost and security",
+          "Extra hops; a filter that occasionally misbehaves"
+        ]
+      ],
+      "sources": [
+        "pdf:Project-Deep-Dive#part-1"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "1.7 Failure modes and what happens",
+      "id": "1-7-failure-modes-and-what-happens",
+      "sources": [
+        "pdf:Project-Deep-Dive#part-1"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "What goes wrong",
+        "What the system does",
+        "What a human sees"
+      ],
+      "rows": [
+        [
+          "A data source is down",
+          "Continues without it",
+          "The scope line names what was missing"
+        ],
+        [
+          "Very large ticket (1,000+ alarms)",
+          "Groups, investigates top 20, summarises the rest",
+          "A summary table plus detailed groups"
+        ],
+        [
+          "Dependency map explodes",
+          "Follows shared databases one way only",
+          "A bounded, relevant blast radius"
+        ],
+        [
+          "AI reply is malformed",
+          "Asks once more with a reminder",
+          "A normal answer, slightly later"
+        ],
+        [
+          "AI platform is down",
+          "Marks FAILED, retries next cycle",
+          "Analysis appears in a later cycle"
+        ],
+        [
+          "Posting the comment fails",
+          "Keeps the saved result",
+          "Result visible in the database, comment missing"
+        ],
+        [
+          "Not enough evidence",
+          "Marks NO_DATA",
+          "No guess posted"
+        ],
+        [
+          "Security filter blocks the text",
+          "Request fails; ticket retried",
+          "A failed ticket, and an alert if it happens often"
+        ]
+      ],
+      "sources": [
+        "pdf:Project-Deep-Dive#part-1"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "1.8 Security and privacy",
+      "id": "1-8-security-and-privacy",
+      "sources": [
+        "pdf:Project-Deep-Dive#part-1"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- **Read-only.** It never restarts, edits or deletes anything. Recommendations are for a human to act on.\n- **Limited permission.** It reads through approved accounts, and some actions are explicitly not permitted — creating or changing resources, or running commands inside pods.\n- **No credentials in the prompt.** Where a settings object contains secrets, only a fixed shortlist of harmless settings — memory and CPU limits, for example — is read.\n- **Data stays internal.** Evidence goes to the company's AI platform through the company gateway. Where that model physically runs and what its retention policy is are platform questions, not code questions.\n- **The prompt is stored.** That's an audit feature and a data-handling obligation at the same time: the stored text can contain log content, so access to the results database needs controlling.",
+      "sources": [
+        "pdf:Project-Deep-Dive#part-1"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**The honest answer on compliance:** don't say yes or no on the spot. Say: the data stays inside the internal environment, access is read-only, every analysis is auditable, and for formal compliance we'd map it to your policy.",
+      "sources": [
+        "pdf:Project-Deep-Dive#part-1"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "1.9 Deployment and operations",
+      "id": "1-9-deployment-and-operations",
+      "sources": [
+        "pdf:Project-Deep-Dive#part-1"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**How a release works:** the program isn't baked into a large image. At start-up it downloads the current versioned bundle from shared storage. So a release is: build, upload, restart. That's fast, and it means a rollback is just pointing at the previous bundle.",
+      "sources": [
+        "pdf:Project-Deep-Dive#part-1"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**The price:** shared storage becomes a dependency that must stay available and protected. If it's unreachable at start-up, nothing runs.",
+      "sources": [
+        "pdf:Project-Deep-Dive#part-1"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**Testing:** several hundred automated tests run before each build. Every fix is verified in staging before release. Staging and production share the same code with different settings.",
+      "sources": [
+        "pdf:Project-Deep-Dive#part-1"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**Why the base-image change is blocked:** the platform team is retiring the current base image, so the move to an image-based release is waiting on them. That's a real dependency, not a technical opinion.",
+      "sources": [
+        "pdf:Project-Deep-Dive#part-1"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**Environments:** staging and production. Each has its own settings file, which is also how it would extend to another region.",
+      "sources": [
+        "pdf:Project-Deep-Dive#part-1"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "1.10 The numbers, and how they were measured",
+      "id": "1-10-the-numbers-and-how-they-were-measured",
+      "sources": [
+        "pdf:Project-Deep-Dive#part-1"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Number",
+        "What it actually means"
+      ],
+      "rows": [
+        [
+          "Every 15 minutes",
+          "Scheduler interval — not analysis time"
+        ],
+        [
+          "72 hours",
+          "Lookback, so a missed cycle doesn't lose tickets"
+        ],
+        [
+          "10",
+          "Concurrent tickets in the current setting"
+        ],
+        [
+          "50 tickets in ~23 minutes",
+          "A load test, ~36% faster than sequential"
+        ],
+        [
+          "2–3 minutes → seconds",
+          "Pod-state lookup after removing repeated calls"
+        ],
+        [
+          "1,000+",
+          "Alarms that can arrive in one ticket"
+        ],
+        [
+          "20",
+          "Groups investigated in detail"
+        ],
+        [
+          "~17",
+          "Rules in the prompt"
+        ],
+        [
+          "15–30 minutes",
+          "Typical ticket-to-analysis time"
+        ],
+        [
+          "9 (5/2/2)",
+          "Manual review: accurate, incomplete, wrong"
+        ],
+        [
+          "Several hundred",
+          "Automated tests per build"
+        ]
+      ],
+      "sources": [
+        "pdf:Project-Deep-Dive#part-1"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**What is not measured:** cost per ticket (it's logged, not summarised), daily ticket volume, and accuracy. If someone asks, the honest answer is \"I'd pull it from the logs\" — not a number you half-remember.",
+      "sources": [
+        "pdf:Project-Deep-Dive#part-1"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "1.11 Honest limitations",
+      "id": "1-11-honest-limitations",
+      "sources": [
+        "pdf:Project-Deep-Dive#part-1"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "Say these before the interviewer finds them. Each one has a reason, and reasons sound senior.",
+      "sources": [
+        "pdf:Project-Deep-Dive#part-1"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "1. **No automatic accuracy number.** The 9-ticket review is old. Quality is checked by periodic human review, and building a labelled test set is the first item on the roadmap.\n2. **Confidence is the model's own estimate**, not a calibrated probability. It's a triage signal.\n3. **Evidence expires.** Deleted pods and expired events can't be examined. The scope line reports when that happened.\n4. **It covers our own applications only.** Infrastructure alarms are supporting context, not analysed as incidents.\n5. **Double processing is possible** if overlapping runs are allowed and a run is slow. The normal single-run setting prevents it.\n6. **Late re-runs can lose pod logs** that fall outside the alarm window. Known, not fixed.\n7. **Shared-database tickets are noisy.** Many neighbours get pulled in; they're capped, but it's more than ideal.\n8. **Gateway quirks.** A valid request can occasionally get an error page. The system retries; the fix is infrastructure, not code.\n9. **Two hard dependencies:** the alarm database and the AI platform. Everything else is optional.\n10. **Recent fixes may not be deployed.** Always check the running version before claiming a fix is live.",
+      "sources": [
+        "pdf:Project-Deep-Dive#part-1"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "1.12 The concepts you need to understand",
+      "id": "1-12-the-concepts-you-need-to-understand",
+      "sources": [
+        "pdf:Project-Deep-Dive#part-1"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "You don't need to be an ML engineer, but you do need to be able to explain these without hand-waving.",
+      "sources": [
+        "pdf:Project-Deep-Dive#part-1"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**Tokens and context window.** Models read text as tokens — roughly pieces of words. The context window is the maximum they can hold at once: prompt plus answer. This is why prompt size is capped. It isn't a formatting preference; past the limit, the request fails.",
+      "sources": [
+        "pdf:Project-Deep-Dive#part-1"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**Why the prompt matters more than the model here.** The model is general. What makes the answer good is (a) the evidence you give it and (b) the rules that tell it how to reason over that evidence. Swapping to a bigger model improves wording; it doesn't fix missing evidence.",
+      "sources": [
+        "pdf:Project-Deep-Dive#part-1"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**Structured output.** Asking for a fixed schema — summary, category, cause, confidence, actions — makes the output machine-readable and comparable across tickets. It also makes validation possible: you can reject a malformed answer instead of posting it.",
+      "sources": [
+        "pdf:Project-Deep-Dive#part-1"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**Hallucination.** The model produces a plausible cause that the evidence doesn't support. Three mitigations: only give it gathered evidence, require a scope line, and store the prompt so a human can check. These make errors visible; they don't make them impossible.",
+      "sources": [
+        "pdf:Project-Deep-Dive#part-1"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**Confidence is not probability.** The model's 0.8 means \"I feel fairly sure\", not \"80% of these are right\". Calibrating it would require comparing stated confidence against verified outcomes — which is exactly what the test set would enable.",
+      "sources": [
+        "pdf:Project-Deep-Dive#part-1"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**Why one call, not a chain.** Each additional model call adds cost, latency and a new failure point. One call over prepared evidence is enough for a first diagnosis. A chain is justified when the task genuinely needs decomposition — this one doesn't.",
+      "sources": [
+        "pdf:Project-Deep-Dive#part-1"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**Why not RAG over past incidents.** It's a reasonable idea, and it's on the roadmap as a \"known issues\" addition. But it introduces a new failure mode: retrieving a similar-looking ticket with a different root cause, and anchoring on it. The current design lists related tickets without feeding them in as context, which is the safer default.",
+      "sources": [
+        "pdf:Project-Deep-Dive#part-1"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**Cost drivers.** Prompt size and number of calls. That's why grouping, trimming and capping matter: they're cost control as much as quality control.",
+      "sources": [
+        "pdf:Project-Deep-Dive#part-1"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "1.13 Follow-up questions",
+      "id": "1-13-follow-up-questions",
+      "sources": [
+        "pdf:Project-Deep-Dive#part-1"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "Answers are written to be spoken. Where a question is a trap, the note explains why.",
+      "sources": [
+        "pdf:Project-Deep-Dive#part-1"
+      ]
+    },
+    {
+      "type": "callout",
+      "variant": "note",
+      "origin": "authored",
+      "title": "51 follow-up questions → Questions below",
+      "md": "**A. The basics** · **B. How it works** · **C. AI and trust** · **D. Operations, scale and cost** · **E. Security** · **F. What if** · **G. Reflection**\n\nEach question with its spoken answer is in the Questions section (practice mode: answers hidden, reveal, Got it / Again)."
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "1.14 The whiteboard version",
+      "id": "1-14-the-whiteboard-version",
+      "sources": [
+        "pdf:Project-Deep-Dive#part-1"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "If someone says \"draw it\", draw in this order — each box earns the next one.",
+      "sources": [
+        "pdf:Project-Deep-Dive#part-1"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "1. **A box: alarm database.** \"Tickets come from here. We poll every fifteen minutes and look back three days.\"\n2. **A box: grouping.** \"One ticket can have a thousand alarms. We merge near-duplicates and keep the top twenty groups.\"\n3. **A fan of five or six arrows: evidence.** \"Metrics, logs, pod state, topology, thread dumps. All optional, gathered in parallel.\"\n4. **A box: prompt assembly.** \"Trim, dedupe, turn scores into words, cap the size.\"\n5. **A box: AI gateway → model.** \"One structured call. About seventeen rules. The exact prompt is stored.\"\n6. **A box: validation.** \"If the format is wrong, ask once more.\"\n7. **Two outputs: database and ticket comment.** \"Result plus prompt saved; comment posted.\"",
+      "sources": [
+        "pdf:Project-Deep-Dive#part-1"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "Then say the two sentences that show judgment:",
+      "sources": [
+        "pdf:Project-Deep-Dive#part-1"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "> \"The important decision is that there's no agent deciding what to look up. That's what makes cost, latency and audit predictable.\"\n>\n> \"And it's read-only. It never fixes anything — which is why a wrong answer costs an hour, not an outage.\"",
+      "sources": [
+        "pdf:Project-Deep-Dive#part-1"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "If they ask \"where does it break?\", point at evidence expiry and at the filter. Those are the two real failure modes, and admitting them is more convincing than claiming none.",
+      "sources": [
+        "pdf:Project-Deep-Dive#part-1"
+      ]
+    }
+  ],
+  "questions": [
+    {
+      "id": "q1-13-a-01",
+      "q": "What is AutoRCA in one sentence?",
+      "a": "It automatically investigates every incident ticket and writes a first-draft root cause analysis onto it within minutes.",
+      "difficulty": "intermediate",
+      "sources": [
+        "pdf:Project-Deep-Dive#1.13-A"
+      ],
+      "origin": "source"
+    },
+    {
+      "id": "q1-13-a-02",
+      "q": "Who is it for?",
+      "a": "Engineers who handle incident tickets for our applications, and their managers, who want consistent notes they can search and trend.",
+      "difficulty": "intermediate",
+      "sources": [
+        "pdf:Project-Deep-Dive#1.13-A"
+      ],
+      "origin": "source"
+    },
+    {
+      "id": "q1-13-a-03",
+      "q": "Does it replace engineers?",
+      "a": "No. It prepares the first diagnosis so the engineer starts at \"check this\" instead of \"where do I look\". The engineer reviews and decides.",
+      "difficulty": "intermediate",
+      "sources": [
+        "pdf:Project-Deep-Dive#1.13-A"
+      ],
+      "origin": "source",
+      "cue": {
+        "keywords": [
+          "first diagnosis",
+          "engineer reviews"
+        ],
+        "hook": "No",
+        "icon": "list",
+        "origin": "authored"
+      }
+    },
+    {
+      "id": "q1-13-a-04",
+      "q": "Does it fix anything?",
+      "a": "No. It's read-only. It suggests actions in words. A human performs them.",
+      "difficulty": "intermediate",
+      "sources": [
+        "pdf:Project-Deep-Dive#1.13-A"
+      ],
+      "origin": "source"
+    },
+    {
+      "id": "q1-13-a-05",
+      "q": "Is this a prototype or production?",
+      "a": "Production. It runs every fifteen minutes against live tickets, with staging and production on the same code and different settings.",
+      "difficulty": "intermediate",
+      "sources": [
+        "pdf:Project-Deep-Dive#1.13-A"
+      ],
+      "origin": "source"
+    },
+    {
+      "id": "q1-13-a-06",
+      "q": "How soon do we get an analysis?",
+      "a": "Typically fifteen to thirty minutes after the ticket appears: a fifteen-minute poll, plus roughly a minute per ticket, longer for very large ones.",
+      "difficulty": "intermediate",
+      "sources": [
+        "pdf:Project-Deep-Dive#1.13-A"
+      ],
+      "origin": "source"
+    },
+    {
+      "id": "q1-13-a-07",
+      "q": "What does the user have to do?",
+      "a": "Nothing to trigger it. They read the comment. They can also request one on demand.",
+      "difficulty": "intermediate",
+      "sources": [
+        "pdf:Project-Deep-Dive#1.13-A"
+      ],
+      "origin": "source"
+    },
+    {
+      "id": "q1-13-a-08",
+      "q": "What happens when it has nothing useful?",
+      "a": "It marks the ticket NO_DATA and posts nothing. Refusing to guess is a feature, not a gap.",
+      "difficulty": "intermediate",
+      "sources": [
+        "pdf:Project-Deep-Dive#1.13-A"
+      ],
+      "origin": "source"
+    },
+    {
+      "id": "q1-13-b-09",
+      "q": "Walk me through one ticket end to end.",
+      "a": "The scheduler picks it up, marks it in progress, groups the alarms, then fans out to the evidence sources in parallel. The prompt is assembled and trimmed, sent through the gateway to the internal AI platform, and the reply is validated against the schema. If it's valid, the result and the prompt are stored and a comment is posted. If the platform fails, the ticket is marked FAILED and retried next cycle. If there isn't enough evidence, NO_DATA.",
+      "difficulty": "intermediate",
+      "sources": [
+        "pdf:Project-Deep-Dive#1.13-B"
+      ],
+      "origin": "source",
+      "cue": {
+        "keywords": [
+          "AI",
+          "FAILED",
+          "scheduler picks"
+        ],
+        "hook": "The scheduler picks it up, marks it in progress, groups the alarms…",
+        "icon": "list",
+        "origin": "authored"
+      }
+    },
+    {
+      "id": "q1-13-b-10",
+      "q": "Why group the alarms?",
+      "a": "Because a ticket can hold a thousand near-duplicates, and an alarm storm will bury a second, different problem. Grouping gives each problem its own time window and its own evidence.",
+      "difficulty": "intermediate",
+      "sources": [
+        "pdf:Project-Deep-Dive#1.13-B"
+      ],
+      "origin": "source",
+      "cue": {
+        "keywords": [
+          "alarm storm",
+          "Grouping gives"
+        ],
+        "hook": "Because a ticket can hold a thousand near-duplicates, and an alarm storm…",
+        "icon": "list",
+        "origin": "authored"
+      }
+    },
+    {
+      "id": "q1-13-b-11",
+      "q": "Why cap at twenty groups?",
+      "a": "Cost and attention. Frequency is a decent proxy for impact, and the remaining groups are still listed in a summary table, so nothing is silently dropped.",
+      "difficulty": "intermediate",
+      "sources": [
+        "pdf:Project-Deep-Dive#1.13-B"
+      ],
+      "origin": "source"
+    },
+    {
+      "id": "q1-13-b-12",
+      "q": "Why is each evidence source optional?",
+      "a": "Because a required source becomes a single point of failure. If logs are down, an analysis based on metrics and pod state is still useful — as long as it says what it was missing.",
+      "difficulty": "intermediate",
+      "sources": [
+        "pdf:Project-Deep-Dive#1.13-B"
+      ],
+      "origin": "source",
+      "cue": {
+        "keywords": [
+          "required source",
+          "analysis based"
+        ],
+        "hook": "Because a required source becomes a single point of failure",
+        "icon": "list",
+        "origin": "authored"
+      }
+    },
+    {
+      "id": "q1-13-b-13",
+      "q": "Why limit the dependency search to three steps?",
+      "a": "One broken batch job can drag in thousands of unrelated jobs through a shared database. Three steps catches the usual culprit without turning the ticket into a map of the estate. The price is that a cause further away can be missed.",
+      "difficulty": "intermediate",
+      "sources": [
+        "pdf:Project-Deep-Dive#1.13-B"
+      ],
+      "origin": "source",
+      "cue": {
+        "keywords": [
+          "broken batch",
+          "Three steps",
+          "cause further"
+        ],
+        "hook": "One broken batch job can drag in thousands of unrelated jobs through…",
+        "icon": "list",
+        "origin": "authored"
+      }
+    },
+    {
+      "id": "q1-13-b-14",
+      "q": "How do you handle a dependency map that explodes?",
+      "a": "Follow shared databases in one direction only, so unrelated jobs aren't pulled in. If the shared database itself is the alarmed item, expand both ways.",
+      "difficulty": "intermediate",
+      "sources": [
+        "pdf:Project-Deep-Dive#1.13-B"
+      ],
+      "origin": "source",
+      "cue": {
+        "keywords": [
+          "Follow shared",
+          "shared database"
+        ],
+        "hook": "Follow shared databases in one direction only, so unrelated jobs aren't pulled…",
+        "icon": "list",
+        "origin": "authored"
+      }
+    },
+    {
+      "id": "q1-13-b-15",
+      "q": "Why is the prompt stored?",
+      "a": "So any answer can be checked against exactly what the model saw. It turns \"the AI was wrong\" into something you can inspect.",
+      "difficulty": "intermediate",
+      "sources": [
+        "pdf:Project-Deep-Dive#1.13-B"
+      ],
+      "origin": "source",
+      "cue": {
+        "keywords": [
+          "AI",
+          "checked against"
+        ],
+        "hook": "So any answer can be checked against exactly what the model saw",
+        "icon": "list",
+        "origin": "authored"
+      }
+    },
+    {
+      "id": "q1-13-b-16",
+      "q": "What's in the scope line?",
+      "a": "Which sources were used, which were missing, and sometimes why. It's the reader's basis for deciding how much to trust the answer.",
+      "difficulty": "intermediate",
+      "sources": [
+        "pdf:Project-Deep-Dive#1.13-B"
+      ],
+      "origin": "source"
+    },
+    {
+      "id": "q1-13-b-17",
+      "q": "Why free-phrase categories instead of a fixed list?",
+      "a": "A fixed list goes stale every time a new failure mode appears, and everything new lands in \"other\". The price is slightly less uniform reporting.",
+      "difficulty": "intermediate",
+      "sources": [
+        "pdf:Project-Deep-Dive#1.13-B"
+      ],
+      "origin": "source",
+      "cue": {
+        "keywords": [
+          "fixed list",
+          "slightly less"
+        ],
+        "hook": "A fixed list goes stale every time a new failure mode appears…",
+        "icon": "list",
+        "origin": "authored"
+      }
+    },
+    {
+      "id": "q1-13-b-18",
+      "q": "What does a good answer look like?",
+      "a": "A short summary anyone can read, a cause the evidence actually supports, ordered actions with reasons, a confidence number, and a scope line that admits what was missing.",
+      "difficulty": "intermediate",
+      "sources": [
+        "pdf:Project-Deep-Dive#1.13-B"
+      ],
+      "origin": "source"
+    },
+    {
+      "id": "q1-13-c-19",
+      "q": "How do you stop it hallucinating?",
+      "a": "Three protections, and I wouldn't overclaim. It only sees gathered evidence and is told to say \"unknown\" when the evidence doesn't support a cause. The scope line says what it had. And the prompt is stored, so a reviewer can check the conclusion against the evidence. Those make mistakes visible; they don't make them impossible.",
+      "difficulty": "intermediate",
+      "sources": [
+        "pdf:Project-Deep-Dive#1.13-C"
+      ],
+      "origin": "source",
+      "cue": {
+        "keywords": [
+          "Three protections",
+          "only sees",
+          "scope line"
+        ],
+        "hook": "Three protections, and I wouldn't overclaim",
+        "icon": "list",
+        "origin": "authored"
+      }
+    },
+    {
+      "id": "q1-13-c-20",
+      "q": "How would you know a particular answer is wrong?",
+      "a": "Check the scope line, then the reasoning, then the stored prompt. If the named cause isn't supported by the evidence shown, it's wrong.",
+      "difficulty": "intermediate",
+      "sources": [
+        "pdf:Project-Deep-Dive#1.13-C"
+      ],
+      "origin": "source",
+      "cue": {
+        "keywords": [
+          "scope line",
+          "named cause"
+        ],
+        "hook": "Check the scope line, then the reasoning, then the stored prompt",
+        "icon": "list",
+        "origin": "authored"
+      }
+    },
+    {
+      "id": "q1-13-c-21",
+      "q": "Why not let the model decide what to look up?",
+      "a": "We chose predictability. A fixed investigation behaves the same way every time, has known cost, and is easy to audit. A free-roaming agent might do better on hard cases, but its cost and latency vary and it's much harder to explain. It's a documented future option, not a rejected idea.",
+      "difficulty": "intermediate",
+      "sources": [
+        "pdf:Project-Deep-Dive#1.13-C"
+      ],
+      "origin": "source",
+      "cue": {
+        "keywords": [
+          "chose predictability",
+          "fixed investigation",
+          "agent might"
+        ],
+        "hook": "We chose predictability",
+        "icon": "list",
+        "origin": "authored"
+      }
+    },
+    {
+      "id": "q1-13-c-22",
+      "q": "Why not fine-tune a model on your incidents?",
+      "a": "Two reasons. The rules are a text file we can reload without a release, and the prompt is stored with every answer — a fine-tune gives you behaviour you can't inspect. Also, every model upgrade would quietly change it. It's worth revisiting for a narrow sub-problem, not for the part that has to be auditable.",
+      "difficulty": "intermediate",
+      "sources": [
+        "pdf:Project-Deep-Dive#1.13-C"
+      ],
+      "origin": "source",
+      "cue": {
+        "keywords": [
+          "text file",
+          "every model"
+        ],
+        "hook": "Two reasons",
+        "icon": "list",
+        "origin": "authored"
+      }
+    },
+    {
+      "id": "q1-13-c-23",
+      "q": "Can two runs give different answers?",
+      "a": "Slightly, yes. Wording varies. The structure is fixed and the conclusion is usually the same when the evidence is clear. When evidence is thin, conclusions can differ — which is exactly when the scope line matters.",
+      "difficulty": "intermediate",
+      "sources": [
+        "pdf:Project-Deep-Dive#1.13-C"
+      ],
+      "origin": "source"
+    },
+    {
+      "id": "q1-13-c-24",
+      "q": "Has it ever been wrong in a way that mattered?",
+      "a": "Yes, in the early review: one answer blamed a permission error when the real cause was a resource limit, and another analysed a pod that no longer existed. Both causes were investigated and fixed — anchoring on stale data, side-effect errors outranking the alarm text, missing log sources. And it's read-only, so a wrong answer costs time, not damage.",
+      "difficulty": "intermediate",
+      "sources": [
+        "pdf:Project-Deep-Dive#1.13-C"
+      ],
+      "origin": "source",
+      "cue": {
+        "keywords": [
+          "early review",
+          "Both causes",
+          "wrong answer"
+        ],
+        "hook": "Yes, in the early review: one answer blamed a permission error when…",
+        "icon": "list",
+        "origin": "authored"
+      }
+    },
+    {
+      "id": "q1-13-c-25",
+      "q": "What's the confidence score actually worth?",
+      "a": "As a rough triage signal, yes. As a probability, no — it hasn't been calibrated against outcomes. I'd rather say that than let someone treat 0.8 as 80%.",
+      "difficulty": "intermediate",
+      "sources": [
+        "pdf:Project-Deep-Dive#1.13-C"
+      ],
+      "origin": "source",
+      "cue": {
+        "keywords": [
+          "0.8",
+          "80%",
+          "rough triage"
+        ],
+        "hook": "As a rough triage signal, yes",
+        "icon": "list",
+        "origin": "authored"
+      }
+    },
+    {
+      "id": "q1-13-c-26",
+      "q": "Can we add our own known issues?",
+      "a": "Yes — through the rules text and a per-alarm guidance table. A known-issues list is the natural next addition.",
+      "difficulty": "intermediate",
+      "sources": [
+        "pdf:Project-Deep-Dive#1.13-C"
+      ],
+      "origin": "source",
+      "cue": {
+        "keywords": [
+          "rules text",
+          "natural next"
+        ],
+        "hook": "Yes — through the rules text and a per-alarm guidance table",
+        "icon": "list",
+        "origin": "authored"
+      }
+    },
+    {
+      "id": "q1-13-d-27",
+      "q": "How do you release a fix?",
+      "a": "Build a versioned bundle, upload it to shared storage, restart the service. No image rebuild. Several hundred automated tests run before each build.",
+      "difficulty": "intermediate",
+      "sources": [
+        "pdf:Project-Deep-Dive#1.13-D"
+      ],
+      "origin": "source",
+      "cue": {
+        "keywords": [
+          "versioned bundle",
+          "image rebuild",
+          "Several hundred"
+        ],
+        "hook": "Build a versioned bundle, upload it to shared storage, restart the service",
+        "icon": "list",
+        "origin": "authored"
+      }
+    },
+    {
+      "id": "q1-13-d-28",
+      "q": "Why download the program at start-up?",
+      "a": "It makes releases fast and rollbacks trivial. The price is that shared storage becomes a dependency that must stay available and protected.",
+      "difficulty": "intermediate",
+      "sources": [
+        "pdf:Project-Deep-Dive#1.13-D"
+      ],
+      "origin": "source",
+      "cue": {
+        "keywords": [
+          "makes releases",
+          "shared storage"
+        ],
+        "hook": "It makes releases fast and rollbacks trivial",
+        "icon": "list",
+        "origin": "authored"
+      }
+    },
+    {
+      "id": "q1-13-d-29",
+      "q": "How does it scale?",
+      "a": "Ten tickets in parallel today, and evidence sources in parallel within a ticket. To go higher you raise concurrency, but first you check the load on the alarm database and telemetry sources — they're the real limit.",
+      "difficulty": "intermediate",
+      "sources": [
+        "pdf:Project-Deep-Dive#1.13-D"
+      ],
+      "origin": "source",
+      "cue": {
+        "keywords": [
+          "parallel today",
+          "raise concurrency"
+        ],
+        "hook": "Ten tickets in parallel today, and evidence sources in parallel within a…",
+        "icon": "list",
+        "origin": "authored"
+      }
+    },
+    {
+      "id": "q1-13-d-30",
+      "q": "What does it cost per ticket?",
+      "a": "The main cost is AI usage, which depends on prompt size, and it's logged per ticket. I don't want to quote a figure I can't defend — I'd pull it from the logs. **MEASURE**",
+      "difficulty": "intermediate",
+      "sources": [
+        "pdf:Project-Deep-Dive#1.13-D"
+      ],
+      "origin": "source",
+      "cue": {
+        "keywords": [
+          "MEASURE",
+          "AI",
+          "main cost"
+        ],
+        "hook": "The main cost is AI usage, which depends on prompt size, and…",
+        "icon": "list",
+        "origin": "authored"
+      }
+    },
+    {
+      "id": "q1-13-d-31",
+      "q": "What happens during a major outage with hundreds of tickets?",
+      "a": "They're processed in parallel batches, oldest first within a cycle. Some may wait for the next cycle. Correlated-ticket information in each analysis helps readers see it's one event.",
+      "difficulty": "intermediate",
+      "sources": [
+        "pdf:Project-Deep-Dive#1.13-D"
+      ],
+      "origin": "source",
+      "cue": {
+        "keywords": [
+          "parallel batches",
+          "next cycle",
+          "each analysis"
+        ],
+        "hook": "They're processed in parallel batches, oldest first within a cycle",
+        "icon": "list",
+        "origin": "authored"
+      }
+    },
+    {
+      "id": "q1-13-d-32",
+      "q": "How do you know it's working?",
+      "a": "Today, by checking the results table and the failure email. A dashboard — tickets per cycle, success/no-data/failed ratio, delay, cost, category mix — is on the roadmap.",
+      "difficulty": "intermediate",
+      "sources": [
+        "pdf:Project-Deep-Dive#1.13-D"
+      ],
+      "origin": "source"
+    },
+    {
+      "id": "q1-13-d-33",
+      "q": "What's the biggest operational risk?",
+      "a": "Silent failure. If the filter or the platform starts rejecting requests, tickets just don't get analysed. That's why alerting on failure rates rather than individual failures is on the list — and why the twenty-ticket incident was caught by a human, not a monitor.",
+      "difficulty": "intermediate",
+      "sources": [
+        "pdf:Project-Deep-Dive#1.13-D"
+      ],
+      "origin": "source",
+      "cue": {
+        "keywords": [
+          "Silent failure",
+          "platform starts",
+          "failure rates"
+        ],
+        "hook": "Silent failure",
+        "icon": "list",
+        "origin": "authored"
+      }
+    },
+    {
+      "id": "q1-13-e-34",
+      "q": "What data does it read?",
+      "a": "Alarms, metrics, logs, pod state, the dependency map, thread dumps and related tickets. No user data.",
+      "difficulty": "intermediate",
+      "sources": [
+        "pdf:Project-Deep-Dive#1.13-E"
+      ],
+      "origin": "source",
+      "cue": {
+        "keywords": [
+          "thread dumps",
+          "user data"
+        ],
+        "hook": "Alarms, metrics, logs, pod state, the dependency map, thread dumps and related…",
+        "icon": "list",
+        "origin": "authored"
+      }
+    },
+    {
+      "id": "q1-13-e-35",
+      "q": "Can it read passwords or secrets?",
+      "a": "Not into the prompt. Where a settings object contains credentials, only a fixed shortlist of harmless settings is read.",
+      "difficulty": "intermediate",
+      "sources": [
+        "pdf:Project-Deep-Dive#1.13-E"
+      ],
+      "origin": "source"
+    },
+    {
+      "id": "q1-13-e-36",
+      "q": "Where does the data go?",
+      "a": "To the internal AI platform through the company gateway. Location and retention are platform policy questions — I'd get a written answer rather than guess.",
+      "difficulty": "intermediate",
+      "sources": [
+        "pdf:Project-Deep-Dive#1.13-E"
+      ],
+      "origin": "source",
+      "cue": {
+        "keywords": [
+          "AI",
+          "platform through",
+          "platform policy"
+        ],
+        "hook": "To the internal AI platform through the company gateway",
+        "icon": "list",
+        "origin": "authored"
+      }
+    },
+    {
+      "id": "q1-13-e-37",
+      "q": "Who can see the stored analyses and prompts?",
+      "a": "Anyone with access to the results database and the ticket comments. Access rules are a database-owner question. **CONFIRM**",
+      "difficulty": "intermediate",
+      "sources": [
+        "pdf:Project-Deep-Dive#1.13-E"
+      ],
+      "origin": "source",
+      "cue": {
+        "keywords": [
+          "CONFIRM",
+          "results database",
+          "Access rules"
+        ],
+        "hook": "Anyone with access to the results database and the ticket comments",
+        "icon": "list",
+        "origin": "authored"
+      }
+    },
+    {
+      "id": "q1-13-e-38",
+      "q": "Does it meet our compliance needs?",
+      "a": "I wouldn't answer yes or no on the spot. I'd say: the data stays inside the internal environment, access is read-only, and every analysis is auditable. For formal compliance we'd map it to your policy.",
+      "difficulty": "intermediate",
+      "sources": [
+        "pdf:Project-Deep-Dive#1.13-E"
+      ],
+      "origin": "source",
+      "cue": {
+        "keywords": [
+          "data stays",
+          "formal compliance"
+        ],
+        "hook": "I wouldn't answer yes or no on the spot",
+        "icon": "list",
+        "origin": "authored"
+      }
+    },
+    {
+      "id": "q1-13-f-39",
+      "q": "What if the problem started hours before the ticket?",
+      "a": "The evidence window is set around the alarm's times, using both when it first opened and when it last occurred. Anything older than the data sources' retention can't be recovered.",
+      "difficulty": "intermediate",
+      "sources": [
+        "pdf:Project-Deep-Dive#1.13-F"
+      ],
+      "origin": "source",
+      "cue": {
+        "keywords": [
+          "evidence window",
+          "Anything older"
+        ],
+        "hook": "The evidence window is set around the alarm's times, using both when…",
+        "icon": "list",
+        "origin": "authored"
+      }
+    },
+    {
+      "id": "q1-13-f-40",
+      "q": "What if the pod has already been replaced?",
+      "a": "Logs and metrics for the period can still be read where they're stored. The live state belongs to the replacement, so the model is explicitly told not to use it to overrule an alarm-time cause.",
+      "difficulty": "intermediate",
+      "sources": [
+        "pdf:Project-Deep-Dive#1.13-F"
+      ],
+      "origin": "source",
+      "cue": {
+        "keywords": [
+          "read where",
+          "live state"
+        ],
+        "hook": "Logs and metrics for the period can still be read where they're…",
+        "icon": "list",
+        "origin": "authored"
+      }
+    },
+    {
+      "id": "q1-13-f-41",
+      "q": "What if the alarm text is wrong?",
+      "a": "Then the analysis can be wrong — it's only as good as the evidence. The model is told to prefer the alarm's wording over side-effect errors, and the scope line plus stored prompt let a reviewer spot it.",
+      "difficulty": "intermediate",
+      "sources": [
+        "pdf:Project-Deep-Dive#1.13-F"
+      ],
+      "origin": "source"
+    },
+    {
+      "id": "q1-13-f-42",
+      "q": "What if two incidents overlap on the same application?",
+      "a": "Alarms are grouped by type and text, so two different problems normally land in different groups with their own evidence.",
+      "difficulty": "intermediate",
+      "sources": [
+        "pdf:Project-Deep-Dive#1.13-F"
+      ],
+      "origin": "source"
+    },
+    {
+      "id": "q1-13-f-43",
+      "q": "What if the same ticket is processed twice?",
+      "a": "With the normal single-run setting, it can't be. If overlapping runs are enabled and one is slow, it can, and you get a duplicate comment. The fix is a real lock, which is on the list.",
+      "difficulty": "intermediate",
+      "sources": [
+        "pdf:Project-Deep-Dive#1.13-F"
+      ],
+      "origin": "source",
+      "cue": {
+        "keywords": [
+          "overlapping runs",
+          "real lock"
+        ],
+        "hook": "With the normal single-run setting, it can't be",
+        "icon": "list",
+        "origin": "authored"
+      }
+    },
+    {
+      "id": "q1-13-f-44",
+      "q": "What if the AI platform is down?",
+      "a": "The ticket is marked FAILED and retried in a later cycle. Nothing is guessed.",
+      "difficulty": "intermediate",
+      "sources": [
+        "pdf:Project-Deep-Dive#1.13-F"
+      ],
+      "origin": "source",
+      "cue": {
+        "keywords": [
+          "FAILED",
+          "later cycle"
+        ],
+        "hook": "The ticket is marked FAILED and retried in a later cycle",
+        "icon": "list",
+        "origin": "authored"
+      }
+    },
+    {
+      "id": "q1-13-f-45",
+      "q": "What if the gateway blocks a request?",
+      "a": "The ticket fails and is retried. Known patterns are cleaned before sending. A brand-new pattern could still be blocked — that's the incident that taught us to test prompt changes against the filter.",
+      "difficulty": "intermediate",
+      "sources": [
+        "pdf:Project-Deep-Dive#1.13-F"
+      ],
+      "origin": "source",
+      "cue": {
+        "keywords": [
+          "ticket fails",
+          "Known patterns",
+          "pattern could"
+        ],
+        "hook": "The ticket fails and is retried",
+        "icon": "list",
+        "origin": "authored"
+      }
+    },
+    {
+      "id": "q1-13-f-46",
+      "q": "Can it work in another region or environment?",
+      "a": "Yes. Each environment has its own settings file. Staging and production exist today.",
+      "difficulty": "intermediate",
+      "sources": [
+        "pdf:Project-Deep-Dive#1.13-F"
+      ],
+      "origin": "source",
+      "cue": {
+        "keywords": [
+          "Each environment",
+          "production exist"
+        ],
+        "hook": "Yes",
+        "icon": "list",
+        "origin": "authored"
+      }
+    },
+    {
+      "id": "q1-13-g-47",
+      "q": "What would you do differently?",
+      "a": "Build the test set before the first demo. We shipped on a manual review and fixed real problems, but we still can't quote an accuracy number, and that's the thing a client asks first.",
+      "difficulty": "intermediate",
+      "sources": [
+        "pdf:Project-Deep-Dive#1.13-G"
+      ],
+      "origin": "source",
+      "cue": {
+        "keywords": [
+          "first demo",
+          "manual review"
+        ],
+        "hook": "Build the test set before the first demo",
+        "icon": "list",
+        "origin": "authored"
+      }
+    },
+    {
+      "id": "q1-13-g-48",
+      "q": "What's the next milestone?",
+      "a": "In order: a labelled test set with confirmed causes and automatic replay; a helpful/wrong feedback button; a dashboard for volume, outcomes, delay and cost; a true lock on in-progress tickets; then close the known gaps. After that, an optional \"ask for more data\" step for hard tickets, and a separate infrastructure RCA.",
+      "difficulty": "intermediate",
+      "sources": [
+        "pdf:Project-Deep-Dive#1.13-G"
+      ],
+      "origin": "source",
+      "cue": {
+        "keywords": [
+          "RCA",
+          "labelled test",
+          "more data"
+        ],
+        "hook": "In order: a labelled test set with confirmed causes and automatic replay…",
+        "icon": "list",
+        "origin": "authored"
+      }
+    },
+    {
+      "id": "q1-13-g-49",
+      "q": "What's the hardest part of this problem?",
+      "a": "Not the model. It's that evidence expires and the input is enormous. Everything else — prompting, schema, confidence — is downstream of getting the right evidence in time.",
+      "difficulty": "intermediate",
+      "sources": [
+        "pdf:Project-Deep-Dive#1.13-G"
+      ],
+      "origin": "source",
+      "cue": {
+        "keywords": [
+          "evidence expires",
+          "Everything else"
+        ],
+        "hook": "Not the model",
+        "icon": "list",
+        "origin": "authored"
+      }
+    },
+    {
+      "id": "q1-13-g-50",
+      "q": "What did you learn?",
+      "a": "That trust in an AI feature is mostly an evidence and audit problem. If you can show what it saw, people will forgive it being wrong. If you can't, they won't trust it even when it's right.",
+      "difficulty": "intermediate",
+      "sources": [
+        "pdf:Project-Deep-Dive#1.13-G"
+      ],
+      "origin": "source",
+      "cue": {
+        "keywords": [
+          "AI",
+          "audit problem",
+          "people will"
+        ],
+        "hook": "That trust in an AI feature is mostly an evidence and audit…",
+        "icon": "list",
+        "origin": "authored"
+      }
+    },
+    {
+      "id": "q1-13-g-51",
+      "q": "Where would you not use this approach?",
+      "a": "Anywhere the cost of a wrong answer is an action rather than a suggestion. Read-only is what makes this safe. The moment it starts restarting things, the confidence bar changes completely.",
+      "difficulty": "intermediate",
+      "sources": [
+        "pdf:Project-Deep-Dive#1.13-G"
+      ],
+      "origin": "source",
+      "cue": {
+        "keywords": [
+          "wrong answer",
+          "starts restarting"
+        ],
+        "hook": "Anywhere the cost of a wrong answer is an action rather than…",
+        "icon": "list",
+        "origin": "authored"
+      }
+    }
+  ],
+  "revise": {
+    "mustKnow": [
+      "When an alarm fires, a ticket opens, and an engineer spends thirty to ninety minutes working out why.",
+      "AutoRCA does that investigation automatically.",
+      "Within minutes it collects the evidence — alarms, metrics, logs, pod state, the dependency map, thread dumps — sends it to an internal language model under a fixed set of rules, and posts a structured analysis on the ticket: what broke, why, what else is affected, and what to check next.",
+      "It runs every fifteen minutes, handles ten tickets in parallel, and it's read-only.",
+      "The line to remember: it shortens time-to-first-diagnosis and makes it consistent. It does not fix anything, and it does not replace the engineer.",
+      "A box: alarm database — \"Tickets come from here. We poll every fifteen minutes and look back three days.\"",
+      "A box: grouping — \"One ticket can have a thousand alarms. We merge near-duplicates and keep the top twenty groups.\"",
+      "A fan of five or six arrows: evidence — \"Metrics, logs, pod state, topology, thread dumps. All optional, gathered in parallel.\"",
+      "A box: prompt assembly — \"Trim, dedupe, turn scores into words, cap the size.\"",
+      "A box: AI gateway → model — \"One structured call. About seventeen rules. The exact prompt is stored.\"",
+      "A box: validation — \"If the format is wrong, ask once more.\"",
+      "Two outputs: database and ticket comment — \"Result plus prompt saved; comment posted.\""
+    ],
+    "traps": [],
+    "compare": [],
+    "complexity": [],
+    "codePatterns": [],
+    "topQuestions": [
+      {
+        "q": "What is AutoRCA in one sentence?",
+        "a": "It automatically investigates every incident ticket and writes a first-draft root cause analysis onto it within minutes."
+      },
+      {
+        "q": "Who is it for?",
+        "a": "Engineers who handle incident tickets for our applications, and their managers, who want consistent notes they can search and trend."
+      },
+      {
+        "q": "Does it replace engineers?",
+        "a": "No."
+      },
+      {
+        "q": "Does it fix anything?",
+        "a": "No."
+      },
+      {
+        "q": "Is this a prototype or production?",
+        "a": "Production."
+      }
+    ],
+    "memoryCue": "Seven boxes, no agent: poll → group → gather → prepare → ask → check → save.",
+    "sheet": [
+      "When an alarm fires, a ticket opens, and an engineer spends thirty to ninety minutes working out why.",
+      "The line to remember: it shortens time-to-first-diagnosis and makes it consistent. It does not fix anything, and it does not replace the engineer.",
+      "\"The important decision is that there's no agent deciding what to look up. That's what makes cost, latency and audit predictable.\" \"And it's read-only. It never fixes anything — which is why a wrong answer costs an hour, not an outage.\"",
+      "What is AutoRCA in one sentence? → It automatically investigates every incident ticket and writes a first-draft root cause analysis onto it within minutes.",
+      "Who is it for? → Engineers who handle incident tickets for our applications, and their managers, who want consistent notes they can search and trend."
+    ]
+  }
+}

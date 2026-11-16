@@ -1,0 +1,277 @@
+DESIGN 10
+
+
+Design Ticket Booking (BookMyShow /
+Ticketmaster)
+  Frequency: very high. What it really tests: strong consistency for a contended resource (seats), time-limited holds,
+  payment integration as a saga, and surviving flash-crowd traffic.
+
+
+   45-MINUTE PLAN
+
+   Deep dives: (1) preventing double booking: hold with conditional updates vs locks, (2) hold expiry and the payment
+   saga (including “paid but hold expired”), (3) the hot-event flash crowd: waiting room, caching, protecting the
+   booking path.
+
+
+
+1. Requirements
+You ask                      Assume
+
+What’s booked?               Seats for a show (movie/concert) with a seat map
+
+Hold duration?               10 minutes while paying
+
+Max seats per booking?       10
+
+Scale?                       50M users browse; normal 1K bookings/s; hot concert: 2M users in 10 minutes for 50K seats
+
+Payments?                    External PSP via our payment service
+
+
+Functional: (1) browse events/shows, (2) view live seat map, (3) select and hold seats, (4) pay and confirm
+booking, (5) cancel/refund (follow-up). Non-functional: never double-sell a seat (strong consistency on seat
+state); browsing highly available and fast (eventual OK); handle 100× spikes fairly; booking confirmation durable.
+
+
+2. Capacity estimates
+Quantity                              Calculation                       Result
+
+Catalogue reads                       50M users × 20 views/day          ~12K /s → cache/CDN
+
+Seat-map reads (hot event)            2M users refreshing every 5 s     400K /s → must be cached
+
+Hold attempts (hot event)             2M users over 10 min              ~3.3K /s attempts, concentrated on one show
+
+Seats rows                            10K shows/day × 300 seats         3M rows/day; small
+
+
+Implication: the problem is contention and spikes, not data size.
+
+
+3. API design
+  API
+
+  GET /v1/events?city=BLR&date=2026-11-20              → list (cached)
+  GET /v1/shows/{showId}/seats                          → { "seats": [ {"id":"A1","status":"AVAILABLE","price":
+  25000} … ], "asOf": … }
+  POST /v1/shows/{showId}/holds                         Idempotency-Key: …
+       { "seatIds": ["A1","A2"] }
+  → 201 { "holdId": "h7", "expiresAt": "…+10m", "amount": 50000 }    | 409 { "unavailable": ["A2"] }
+  POST /v1/holds/{holdId}/payments               { "method": "UPI" } → 202 { "paymentId": "p3", "redirectUrl": … }
+  GET /v1/bookings/{bookingId}                   → { "status": "CONFIRMED", "seats": [...], "ticketQr": … }
+  DELETE /v1/holds/{holdId}                      → 204 (user abandons)
+
+
+
+
+4. Data model
+Table (SQL, sharded by
+                                  Key columns
+ show_id )
+
+shows                              show_id, event_id, venue_id, starts_at
+
+show_seats                        PK (show_id, seat_id) , status (AVAILABLE/HELD/BOOKED), hold_id ,
+                                  hold_expires_at , price , version
+
+holds                              hold_id, show_id, user_id, seat_ids, expires_at, status
+
+bookings                           booking_id, hold_id (unique), user_id, show_id, seats, amount, status,
+                                  payment_id
+
+
+Relational because holds touch several seat rows atomically and bookings must be transactional. Catalogue
+(events, venues) is read-heavy → cached/CDN; seat maps cached with ~1–2 s TTL.
+
+
+5. Architecture
+
+
+                                        Users
+
+
+                                            hot event
+
+
+                                   Virtual waiting
+       CDN (event
+                                     room (hot
+      pages, assets)
+                                       events)
+
+                                              admitted token
+
+
+
+
+                                                API gateway
+                                                 (auth, rate
+                                                   limits)
+
+
+
+                                                                         holds / payments
+
+
+                                   Catalogue
+                                                                       Booking service                                       Hold sweeper
+                                    service
+
+                                                               confirmations,                                  conditional
+                                                                                 payment webhook                                   expire holds
+                                                               tickets, email                                   updates
+
+
+
+                                                                                                                     Seats + bookings
+                  Seat-map cache                  Kafka (booking
+                                                                                  Payment service                      DB (SQL, by
+                   (Redis, 1–2 s)                    events)
+                                                                                                                          show)
+
+
+                         Browse traffic is served from caches; only admitted users reach the strongly consistent hold path.
+6. Flows
+
+
+         User                                  Booking                                                                   DB              Payment
+
+
+                 1. POST holds [A1, A2]
+
+                                                       2. UPDATE seats SET HELD … WHERE AVAILABLE or hold expired
+
+                                                                             3. 2 rows updated
+
+                4. holdId, expires in 10 min
+
+                      5. pay(holdId)
+
+                                                                                   6. charge (idempotency = holdId)
+
+                                                                                       7. SUCCEEDED (webhook)
+
+                                                              8. txn: seats HELD(h7) → BOOKED; insert booking
+
+                 9. booking CONFIRMED
+
+
+
+
+                                    Hold → pay → confirm. Both seat transitions are conditional single statements.
+
+
+
+
+7. Deep dives
+7.1 Preventing double booking
+
+  Hold: one atomic statement in a transaction
+
+  UPDATE show_seats
+  SET status = 'HELD', hold_id = :hold, hold_expires_at = now() + interval '10 min'
+  WHERE show_id = :show AND seat_id IN (:seats)
+    AND (status = 'AVAILABLE' OR (status = 'HELD' AND hold_expires_at < now()));
+  -- if rows_affected < number of seats → ROLLBACK → 409
+
+
+
+Option                                         How                          Pros                                  Cons
+
+Conditional update (optimistic)                Above                        Simple, no long locks, DB-            Retries under contention
+                                                                            enforced
+
+Pessimistic lock                                SELECT … FOR                Explicit                              Lock waits; deadlocks unless seats
+                                               UPDATE then update                                                 locked in sorted order
+
+Redis SETNX per seat with TTL                  Fast pre-filter              Absorbs contention                    Second source of truth → DB must
+                                                                            cheaply                               still confirm
+
+Unique constraint on bookings                  Final safety net             Impossible to double-book             Only at confirm time
+(show_id, seat_id)                                                          even with bugs
+
+
+Choice: conditional update for holds (all-or-nothing within a transaction) + unique constraint as a final guard;
+optional Redis pre-filter for hot events.
+
+7.2 Hold expiry and payment saga
+ • Expired holds are treated as available by the hold query itself (lazy expiry); a sweeper resets them for clean
+   seat maps.
+ • Payment uses holdId as idempotency key. On success webhook: confirm transaction HELD(hold) → BOOKED
+   only if the hold is still ours.
+ • Paid but expired: confirm fails → automatic refund (idempotent) + notify user. To reduce it, extend the hold
+   when payment starts ( PAYMENT_PENDING , a few extra minutes).
+ • User abandons → release hold explicitly.
+
+7.3 Flash crowd (hot concert)
+ • Virtual waiting room: users get a queue position; admitted at the rate the booking service can serve (tokens
+   with expiry); fair and protects the backend.
+ • Seat maps served from Redis/CDN with 1–2 s staleness; the hold is the real check, so stale maps only cost a
+   409 and a refresh.
+ • Per-user limits (one active hold, max seats), bot detection, CAPTCHA.
+ • Pre-scale the booking service and DB primary for the event’s shard; isolate hot events on their own shard.
+
+
+8. Scaling and failures
+Concern                       Handling
+
+DB contention on one show     Single-statement holds are short; row locks only for milliseconds; isolate shard
+
+Booking service crash after   Payment events via outbox; booking consumer confirms idempotently; reconciliation job
+payment
+
+Region failure                Primary + sync replica in another AZ; cross-region async replica for DR (booking path is CP:
+                              brief unavailability over double sales)
+
+Monitoring                    Hold success/409 rate, hold→booking conversion, expired-after-payment count, waiting-room
+                              depth
+
+
+
+9. Wrap-up — say this
+“Browsing and seat maps are cached and eventually consistent; seat ownership is strongly consistent in a
+relational store sharded by show. A hold is a single conditional update that only succeeds if every requested seat
+is available or its hold expired; confirmation after payment is another conditional transition, and a unique
+constraint makes double booking impossible. Holds expire lazily plus a sweeper. Payment is a saga keyed by the
+hold id with automatic refunds if the hold expired. Hot events go through a virtual waiting room.”
+
+
+Interviewer follow-ups
+
+  INTERVIEWER    Why not lock seats in Redis instead of the database?
+
+  YO U
+
+  Redis can be a fast first gate for a hot event — SET seat NX PX 600000 filters most losers cheaply — but with
+  asynchronous replication a failover can lose locks, so Redis alone could allow a double sale. The database stays
+  the source of truth: the conditional update and the unique constraint decide. Redis just reduces how many
+  requests reach the database.
+
+
+
+  INTERVIEWER    A user selects 4 seats but one gets taken during their click. What happens?
+
+  YO U
+
+  The hold is all-or-nothing within one transaction: if fewer rows were updated than seats requested, the transaction
+  rolls back, none of the seats are held, and we return 409 listing the unavailable seat. The client refreshes the map
+  and the user picks again. Partial holds would leave people with awkward splits and orphaned seats.
+INTERVIEWERHow would you design it for a stadium with 80,000 general-admission tickets instead of
+reserved seats?
+
+YO U
+
+Then it’s an inventory counter, not individual seats: UPDATE inventory SET remaining = remaining - :n WHERE
+event_id = ? AND remaining >= :n . For a massive on-sale, that single row becomes the hotspot, so I’d split the
+inventory into many buckets (say 100 rows of 800) and decrement a random bucket with fallbacks, or pre-load
+counters into Redis with an atomic Lua decrement and reconcile with the database — the same approach as a
+flash sale.
+
+
+
+HOW TO RECALL THIS DESIGN
+
+“Cache the browse → waiting room for hot events → hold = one conditional UPDATE (all or nothing) → pay with
+holdId → confirm only if still mine → unique constraint guard → expire lazily + sweeper.”
+

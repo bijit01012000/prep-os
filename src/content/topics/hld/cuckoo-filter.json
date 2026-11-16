@@ -1,0 +1,645 @@
+{
+  "id": "hld.fundamentals.cuckoo-filter",
+  "subject": "hld",
+  "slug": "cuckoo-filter",
+  "title": "Cuckoo Filter",
+  "summary": "A cuckoo filter stores short fingerprints in two candidate buckets per item and relocates existing entries to make room, which gives Bloom-like membership checks with deletion and without a separate counter array.",
+  "group": "HLD Fundamentals",
+  "order": 212,
+  "difficulty": "core",
+  "estMinutes": {
+    "learn": 12,
+    "revise": 2
+  },
+  "origin": "source",
+  "tags": [
+    "hld",
+    "fundamentals",
+    "cuckoo",
+    "filter"
+  ],
+  "sources": [
+    {
+      "id": "site:hld/fundamentals/cuckoo-filter.html",
+      "title": "Cuckoo Filter — System Design Fundamentals",
+      "url": "https://bijit01012000.github.io/java-full-course-notes/hld/fundamentals/cuckoo-filter.html"
+    }
+  ],
+  "related": [],
+  "learn": [
+    {
+      "type": "callout",
+      "variant": "note",
+      "title": "In one line",
+      "md": "A cuckoo filter stores short fingerprints in two candidate buckets per item and relocates existing entries to make room, which gives Bloom-like membership checks with deletion and without a separate counter array.",
+      "sources": [
+        "site:hld/fundamentals/cuckoo-filter.html"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Term",
+        "Meaning"
+      ],
+      "rows": [
+        [
+          "Cuckoo filter",
+          "A probabilistic membership structure that keeps short fingerprints in a table of buckets and supports insertion, lookup, and deletion."
+        ],
+        [
+          "Fingerprint",
+          "A few bits derived from the item's hash; it stands in for the item so the filter never stores the key itself."
+        ],
+        [
+          "Bucket",
+          "A small fixed-size slot group holding several fingerprints, commonly four, that fits in one cache line."
+        ],
+        [
+          "Candidate buckets",
+          "The two positions where an item's fingerprint may live, derived from its hash and the fingerprint's own hash."
+        ],
+        [
+          "Kicking",
+          "Evicting a fingerprint from a full bucket and reinserting it into its alternate bucket, repeating until a slot is free."
+        ],
+        [
+          "Max kicks",
+          "The retry limit that stops an insertion loop and signals the table is too full to place the item."
+        ],
+        [
+          "Load factor",
+          "The fraction of bucket slots that are occupied; higher is more memory-efficient but makes insertion harder."
+        ],
+        [
+          "Semi-sorted filter",
+          "A variant that keeps fingerprints ordered inside buckets so lookups can stop early and stay cache-friendly."
+        ]
+      ],
+      "sources": [
+        "site:hld/fundamentals/cuckoo-filter.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "The problem: membership checks that must shrink",
+      "id": "s1",
+      "sources": [
+        "site:hld/fundamentals/cuckoo-filter.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "A service with a very large user base uses a Bloom filter to answer \"is this username already taken?\" without a database read.",
+      "sources": [
+        "site:hld/fundamentals/cuckoo-filter.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- The filter is replicated in memory on every application server, and a \"definitely not\" answer skips the lookup entirely.\n- Then users start deleting their accounts, and their usernames become available again.\n- The set must shrink, which means items have to be removed, not just added.\n- A standard Bloom filter cannot do this, because an item's bits are shared with other items.\n- If the deleted usernames stay in the filter, more and more available names are reported as possibly taken.\n- Every one of those false positives becomes an unnecessary database query, so the filter quietly stops doing its job.",
+      "sources": [
+        "site:hld/fundamentals/cuckoo-filter.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Why the usual workarounds cost too much",
+      "id": "s2",
+      "sources": [
+        "site:hld/fundamentals/cuckoo-filter.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- **Periodic rebuild:** rescan the source of truth and construct a fresh filter every few hours.\n- Rebuilding is correct but expensive at large scale, and the filter is stale between rebuilds.\n- **Counting Bloom filter:** store a small counter per position instead of one bit, increment on add, decrement on remove.\n- Counters are usually a few bits wide, which makes the structure several times larger than the bit version.\n- Counting filters also need discipline: decrementing for an item that was never added corrupts the counters and causes false negatives.\n- What is wanted is deletion, a comparable false positive rate, and roughly Bloom-like memory — three properties that conflict in a bit array.",
+      "sources": [
+        "site:hld/fundamentals/cuckoo-filter.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "What a cuckoo filter is",
+      "id": "s3",
+      "sources": [
+        "site:hld/fundamentals/cuckoo-filter.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- It answers the same question as a Bloom filter: *possibly in the set* or *definitely not*.\n- Instead of shared bits, it stores a short **fingerprint** per item inside a table of buckets.\n- Because a fingerprint belongs to one item, removing that fingerprint removes that item and nothing else.\n- Each item has exactly two candidate buckets, and its fingerprint lives in one of them.\n- When both buckets are full, the filter moves existing fingerprints to their alternate buckets to make room, in the manner of cuckoo hashing.\n- Lookups touch at most two buckets, so the cost is small and predictable.\n- The price is that it cannot enumerate items and that insertion can fail when the table is crowded.",
+      "sources": [
+        "site:hld/fundamentals/cuckoo-filter.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Fingerprints and the two candidate buckets",
+      "id": "s4",
+      "sources": [
+        "site:hld/fundamentals/cuckoo-filter.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- The fingerprint is a truncated hash of the item, kept to a few bits.\n- The first bucket is `h1 = hash(item)`, reduced modulo the bucket count.\n- The second bucket is derived by XOR-ing the fingerprint's hash into the first bucket index, so `h2 = h1 XOR hash(fingerprint)`.\n- The XOR form is reversible: from `h2` and the fingerprint you can recompute `h1`, which is what makes relocation work without the original key.\n- That symmetry is the trick that lets the filter move fingerprints while storing only a few bits.\n- Fingerprint length drives the false positive rate: more bits mean fewer accidental matches and more memory.\n- The item itself is never stored, so the structure cannot tell you what it contains.",
+      "sources": [
+        "site:hld/fundamentals/cuckoo-filter.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Insertion by kicking",
+      "id": "s5",
+      "sources": [
+        "site:hld/fundamentals/cuckoo-filter.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Compute both candidate buckets and place the fingerprint in any free slot.\n- If both are full, choose a slot at random, evict its fingerprint, and put the new one there.\n- Reinsert the evicted fingerprint into its own alternate bucket, which may trigger another eviction.\n- Repeat until a slot is free or the **max kicks** limit is reached.\n- A cycle of evictions is possible, so the retry limit is mandatory rather than an optimization.\n- When the limit is hit, the insertion fails and the table must be grown and rebuilt with a larger fingerprint space.\n- Duplicates need explicit handling: either allow repeated fingerprints or keep a small counter, otherwise deleting one copy removes another.",
+      "sources": [
+        "site:hld/fundamentals/cuckoo-filter.html"
+      ]
+    },
+    {
+      "type": "steps",
+      "items": [
+        {
+          "title": "Compute fp, h1, h2"
+        },
+        {
+          "title": "Free slot in h1 or h2: insert"
+        },
+        {
+          "title": "Else evict a random fingerprint"
+        },
+        {
+          "title": "Reinsert evicted fingerprint in its alternate bucket"
+        },
+        {
+          "title": "Repeat until placed or max kicks"
+        },
+        {
+          "title": "On failure: resize and rehash"
+        }
+      ],
+      "sources": [
+        "site:hld/fundamentals/cuckoo-filter.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Lookup and false positives",
+      "id": "s6",
+      "sources": [
+        "site:hld/fundamentals/cuckoo-filter.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Compute the fingerprint and both candidate buckets, then scan the slots of those two buckets.\n- A matching fingerprint means *possibly present*.\n- No match means *definitely not present*, assuming the filter is current.\n- A false positive occurs when a different item's fingerprint happens to sit in one of the two buckets.\n- The rate depends on fingerprint width, bucket size, and load factor, not on the number of items directly.\n- As with a Bloom filter, a positive answer must be verified if correctness matters.\n- The scan is tiny — two buckets, each a few slots — which is why latency is low and predictable.",
+      "sources": [
+        "site:hld/fundamentals/cuckoo-filter.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Deletion and its safety rule",
+      "id": "s7",
+      "sources": [
+        "site:hld/fundamentals/cuckoo-filter.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Deletion computes the two candidates and removes a matching fingerprint from one of them.\n- Because the fingerprint is specific to the item, other items are unaffected — the property a Bloom filter lacks.\n- Deleting an item that was **never inserted** is dangerous: if its fingerprint matches another item's, that other item is silently removed.\n- The result is a false negative, so deletion must be driven by a real removal in the source data.\n- Duplicate fingerprints make the rule stricter: delete exactly one copy, not all matches.\n- After deletions, the filter has free slots again, so capacity is reclaimed gradually without a full rebuild.\n- Some implementations periodically rebuild anyway to restore ideal bucket distribution after heavy churn.",
+      "sources": [
+        "site:hld/fundamentals/cuckoo-filter.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Sizing, bucket size, and load factor",
+      "id": "s8",
+      "sources": [
+        "site:hld/fundamentals/cuckoo-filter.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Capacity is the number of buckets times the slots per bucket.\n- Larger buckets raise the achievable load factor but make each lookup scan more slots and increase collision odds.\n- Smaller buckets keep lookups cheap but fill up sooner and trigger more evictions and failures.\n- Four slots per bucket is the common default because it balances these forces and fits a cache line.\n- A higher load factor means less memory for the same item count, at the cost of longer insertion chains.\n- Fingerprint width is the other knob: every extra bit halves the false positive rate and adds memory per slot.\n- Size for the expected peak, because growing means allocating a new table and reinserting every fingerprint.",
+      "sources": [
+        "site:hld/fundamentals/cuckoo-filter.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Failure modes",
+      "id": "s9",
+      "sources": [
+        "site:hld/fundamentals/cuckoo-filter.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- **Insertion failure:** max kicks reached, usually because the table is near capacity or fingerprints cluster.\n- Repeated failures on the same key suggest a bad hash or a bucket count that interacts poorly with the hash.\n- **Silent false negatives:** caused by deleting absent items or by mishandling duplicates.\n- **Saturation:** at very high load, eviction chains lengthen and insertion latency spikes.\n- **Growth:** resizing is a full rehash, not an incremental split, so it needs a pause or a shadow table.\n- **No enumeration:** the filter cannot list its contents, so recovery requires the source data.\n- Because fingerprints are lossy, two distinct items sharing a fingerprint are indistinguishable forever.",
+      "sources": [
+        "site:hld/fundamentals/cuckoo-filter.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Comparison with Bloom variants",
+      "id": "s10",
+      "sources": [
+        "site:hld/fundamentals/cuckoo-filter.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Bloom: smallest and simplest for add-only sets, no deletion, no false negatives.\n- Counting Bloom: deletion via counters, but several times the memory of a bit array.\n- Cuckoo: deletion without a counter array, typically close to Bloom memory at comparable rates.\n- Cuckoo lookups touch a fixed two buckets, while Bloom touches `k` scattered positions.\n- Bloom insertion never fails; cuckoo insertion can fail and requires a resize path.\n- Cuckoo needs accurate deletion semantics, which pushes correctness requirements onto the caller.\n- Both are approximate, so neither may be used as the sole basis for a definitive yes.",
+      "sources": [
+        "site:hld/fundamentals/cuckoo-filter.html"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "",
+        "Bloom",
+        "Counting Bloom",
+        "Cuckoo"
+      ],
+      "rows": [
+        [
+          "Delete",
+          "No",
+          "Yes, with counters",
+          "Yes, by fingerprint"
+        ],
+        [
+          "Memory",
+          "Smallest",
+          "Several times larger",
+          "Comparable to Bloom"
+        ],
+        [
+          "Lookup",
+          "`k` scattered bits",
+          "`k` counters",
+          "Two buckets"
+        ],
+        [
+          "Insert can fail",
+          "No",
+          "No",
+          "Yes, needs resize"
+        ],
+        [
+          "Enumerate items",
+          "No",
+          "No",
+          "No"
+        ]
+      ],
+      "sources": [
+        "site:hld/fundamentals/cuckoo-filter.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Where it fits and what to watch",
+      "id": "s11",
+      "sources": [
+        "site:hld/fundamentals/cuckoo-filter.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Username and handle availability with account deletion.\n- Deduplication of recently seen requests, URLs, or event IDs where entries expire.\n- CDN and cache admission decisions that must be reversible when an object is purged.\n- Storage engines that need per-file key summaries and must rewrite those summaries as files come and go.\n- Adopt it only when deletion is a real requirement; otherwise a plain Bloom filter is simpler and smaller.\n- Track insertion failures, load factor, and rebuild frequency, because those signal an undersized table.\n- Log deletions that found no fingerprint: they usually indicate a bug or a stale view of the data set.",
+      "sources": [
+        "site:hld/fundamentals/cuckoo-filter.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Trade-offs to say out loud",
+      "id": "tradeoffs",
+      "sources": [
+        "site:hld/fundamentals/cuckoo-filter.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- **Fingerprints instead of shared bits** make deletion safe but cap how much information a slot holds.\n- **Two candidate buckets** keep lookups cheap but limit placement flexibility, so insertion can fail.\n- **Kicking** maintains high occupancy without a counter array but makes insert latency variable.\n- **Larger buckets** raise the achievable load factor but widen every lookup scan.\n- **Wider fingerprints** lower false positives but increase memory per slot.\n- **High load factor** saves memory but lengthens eviction chains and raises failure rates.\n- **Accurate deletion** reclaims capacity but makes correctness depend on the caller's bookkeeping.\n- **Resizing** restores headroom but requires a full rehash and a temporary doubling of memory.",
+      "sources": [
+        "site:hld/fundamentals/cuckoo-filter.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Interview questions",
+      "id": "questions",
+      "sources": [
+        "site:hld/fundamentals/cuckoo-filter.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "1. Why does a Bloom filter fail when items must be deleted?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "Each item sets several bits that other items may also use. Clearing them to remove one item also removes evidence of the others, which creates false negatives. A filter that reports present keys as absent is worse than no filter, so deletion is simply unsupported.",
+          "sources": [
+            "site:hld/fundamentals/cuckoo-filter.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/fundamentals/cuckoo-filter.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "2. How does a cuckoo filter store an item?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "It stores only a short fingerprint in one of two candidate buckets. The first bucket comes from hashing the item, the second from XOR-ing the fingerprint's hash into the first. No key is stored, so the filter can answer membership but never return the item.",
+          "sources": [
+            "site:hld/fundamentals/cuckoo-filter.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/fundamentals/cuckoo-filter.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "3. Why can the second bucket be computed from the first?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "Because the relationship is XOR, which is its own inverse. From either bucket index and the fingerprint hash you can recover the other. That is what allows a displaced fingerprint to be reinserted without knowing the original key.",
+          "sources": [
+            "site:hld/fundamentals/cuckoo-filter.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/fundamentals/cuckoo-filter.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "4. Walk through an insertion that finds both buckets full.",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "The filter evicts a random fingerprint from one bucket, places the new fingerprint, and tries to reinsert the evicted one into its alternate bucket. If that bucket is also full, the process repeats. It stops when a slot is free or when the max-kick limit signals that the table needs to grow.",
+          "sources": [
+            "site:hld/fundamentals/cuckoo-filter.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/fundamentals/cuckoo-filter.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "5. Why is a max-kick limit necessary?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "Evictions can cycle between two or more buckets forever, since each displacement just moves a fingerprint to its alternate location. The limit bounds insertion time and converts a hopeless placement into an explicit failure that the caller handles by resizing.",
+          "sources": [
+            "site:hld/fundamentals/cuckoo-filter.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/fundamentals/cuckoo-filter.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "6. How is deletion different from Bloom deletion?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "A cuckoo filter removes one fingerprint that belongs to one item, so other items are untouched. A Bloom filter would have to clear shared bits, damaging other items. The cuckoo approach is safe only when you delete items that are actually present, because deleting an absent item can match someone else's fingerprint.",
+          "sources": [
+            "site:hld/fundamentals/cuckoo-filter.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/fundamentals/cuckoo-filter.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "7. What determines the false positive rate?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "Fingerprint width, bucket size, and load factor. A lookup scans two buckets, so more slots or fuller buckets mean more chances of an accidental match. Every extra fingerprint bit roughly halves the rate; the item count matters only through how full the table is.",
+          "sources": [
+            "site:hld/fundamentals/cuckoo-filter.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/fundamentals/cuckoo-filter.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "8. What happens when insertion keeps failing?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "The table is effectively full or badly clustered, so the filter must allocate a larger table and reinsert every fingerprint. That is a full rehash, not an incremental operation, so it needs spare memory and a brief pause or a shadow-table swap.",
+          "sources": [
+            "site:hld/fundamentals/cuckoo-filter.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/fundamentals/cuckoo-filter.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "9. Cuckoo filter or counting Bloom filter?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "Choose cuckoo when memory matters and deletions are routine, since it avoids the counter array and usually uses less space at a comparable rate. Choose counting Bloom when the implementation must never fail an insert or when the existing codebase already relies on it.",
+          "sources": [
+            "site:hld/fundamentals/cuckoo-filter.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/fundamentals/cuckoo-filter.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "10. Can a cuckoo filter tell you which items it holds?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "No. It stores truncated fingerprints, not keys, so there is no way to reconstruct the set or enumerate it. Any rebuild, audit, or migration needs the original data source, exactly as with a Bloom filter.",
+          "sources": [
+            "site:hld/fundamentals/cuckoo-filter.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/fundamentals/cuckoo-filter.html"
+      ]
+    },
+    {
+      "type": "expandable",
+      "title": "11. What happens if the same item is inserted twice?",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "Both copies occupy slots, so the table fills faster and a single deletion removes only one copy. If duplicates are possible, the filter needs a small counter per fingerprint or a rule that insertion is idempotent. Otherwise the structure silently misrepresents the set.",
+          "sources": [
+            "site:hld/fundamentals/cuckoo-filter.html"
+          ]
+        }
+      ],
+      "sources": [
+        "site:hld/fundamentals/cuckoo-filter.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Traps",
+      "id": "traps",
+      "sources": [
+        "site:hld/fundamentals/cuckoo-filter.html"
+      ]
+    },
+    {
+      "type": "callout",
+      "variant": "mistake",
+      "title": "Traps",
+      "md": "- Deleting an item that was never inserted, which can match another fingerprint and cause false negatives.\n- Ignoring insertion failure and assuming every add succeeded.\n- Treating duplicate inserts and duplicate deletes as symmetric when the filter has no reference counts.\n- Choosing bucket and fingerprint sizes without measuring the resulting false positive rate and load factor.\n- Expecting to enumerate or export the filter contents for a rebuild.\n- Resizing without planning for the temporary double memory and rehash pause.\n- Using a cuckoo filter where a plain Bloom filter would do, and paying for deletion support that is never used.",
+      "sources": [
+        "site:hld/fundamentals/cuckoo-filter.html"
+      ]
+    }
+  ],
+  "questions": [],
+  "revise": {
+    "mustKnow": [
+      "A cuckoo filter stores short fingerprints (not keys) in a table of buckets, giving Bloom-like approximate membership checks plus safe deletion without a separate counter array.",
+      "Each item has two candidate buckets: the first from hashing the item, the second from XOR-ing the fingerprint's hash into the first; XOR is its own inverse, so either bucket plus the fingerprint gives the other.",
+      "That XOR property lets a displaced fingerprint be reinserted into its alternate bucket without knowing the original key.",
+      "Insertion with both buckets full kicks out a random fingerprint, places the new one, and tries to reinsert the evicted one into its alternate bucket, repeating until a slot is free.",
+      "A max-kick limit bounds insertion time because evictions can cycle; hitting it means the table is effectively full and must be resized with a full rehash.",
+      "Deletion removes one fingerprint belonging to one item, leaving others untouched; it is only safe for items actually inserted, since deleting an absent item can match another item's fingerprint and cause false negatives.",
+      "False positive rate depends on fingerprint width, bucket size, and load factor; each extra fingerprint bit roughly halves the rate, and a lookup scans only two buckets.",
+      "Inserting the same item twice occupies two slots and one delete removes one copy, so duplicates need a counter or idempotent insertion.",
+      "Choose cuckoo over counting Bloom when memory matters and deletions are routine; it cannot enumerate its contents, so rebuilds need the original data source.",
+      "Bloom filters can't delete because bits are shared; workarounds cost too much: periodic rebuilds leave staleness, counting Bloom filters are several times larger."
+    ],
+    "traps": [
+      "Deleting an item that was never inserted, which can match another fingerprint and cause false negatives.",
+      "Ignoring insertion failure and assuming every add succeeded.",
+      "Treating duplicate inserts and deletes as symmetric when there are no reference counts.",
+      "Expecting to enumerate or export the filter contents for a rebuild.",
+      "Resizing without planning for temporary double memory and a rehash pause."
+    ],
+    "compare": [
+      {
+        "title": "Bloom vs cuckoo filter",
+        "headers": [
+          "",
+          "Bloom filter",
+          "Cuckoo filter"
+        ],
+        "rows": [
+          [
+            "Stores",
+            "Shared bits",
+            "Per-item fingerprints in buckets"
+          ],
+          [
+            "Deletion",
+            "Unsupported",
+            "Supported (items actually present)"
+          ],
+          [
+            "Insert can fail",
+            "No (just saturates)",
+            "Yes, at max kicks"
+          ],
+          [
+            "Lookup",
+            "k hash positions",
+            "Two buckets"
+          ]
+        ]
+      }
+    ],
+    "topQuestions": [
+      {
+        "q": "Why does a Bloom filter fail with deletes?",
+        "a": "Bits are shared among items; clearing them creates false negatives."
+      },
+      {
+        "q": "How does a cuckoo filter store an item?",
+        "a": "A short fingerprint in one of two candidate buckets: hash of the item and that XOR the fingerprint's hash."
+      },
+      {
+        "q": "Why compute the second bucket from the first?",
+        "a": "XOR is self-inverse, so either bucket and the fingerprint recover the other, enabling reinsertion without the key."
+      },
+      {
+        "q": "Walk through insertion with full buckets.",
+        "a": "Evict a random fingerprint, place the new one, reinsert the evicted into its alternate bucket, repeat until a slot or the max-kick limit."
+      },
+      {
+        "q": "What if insertion keeps failing?",
+        "a": "The table is too full; allocate a larger table and rehash everything."
+      },
+      {
+        "q": "Cuckoo vs counting Bloom?",
+        "a": "Cuckoo when memory matters and deletions are routine; counting Bloom when inserts must never fail."
+      }
+    ],
+    "memoryCue": "Musical chairs with two allowed seats: an item gets two candidate buckets; if both are full the occupant is bumped to its other seat, and if the bumping goes on too long the room is too small.",
+    "sheet": [
+      "Fingerprints in buckets of about four; two candidate buckets per item.",
+      "Second bucket = first XOR hash(fingerprint).",
+      "Kick to the alternate bucket; max kicks signals resize.",
+      "Supports delete (only items that were inserted); no enumeration.",
+      "False positive rate set by fingerprint bits, bucket size, load factor."
+    ]
+  },
+  "subgroup": "Probabilistic & Specialised Data Structures"
+}

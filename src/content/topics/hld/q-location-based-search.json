@@ -1,0 +1,506 @@
+{
+  "id": "hld.questions.q-location-based-search",
+  "subject": "hld",
+  "slug": "q-location-based-search",
+  "title": "Location-Based Search",
+  "summary": "Map latitude and longitude to hierarchical cells, query the cell plus its neighbours, then filter by exact distance; keep live positions in a TTL cache and places in a spatial store.",
+  "group": "HLD Questions",
+  "order": 2041,
+  "difficulty": "intermediate",
+  "estMinutes": {
+    "learn": 8,
+    "revise": 2
+  },
+  "origin": "source",
+  "tags": [
+    "hld",
+    "questions",
+    "location",
+    "based",
+    "search"
+  ],
+  "sources": [
+    {
+      "id": "site:hld/interview-course/questions/location-based-search.html",
+      "title": "Location-Based Search — Interview Answer",
+      "url": "https://bijit01012000.github.io/java-full-course-notes/hld/interview-course/questions/location-based-search.html"
+    }
+  ],
+  "related": [],
+  "learn": [
+    {
+      "type": "callout",
+      "variant": "note",
+      "title": "One-line answer",
+      "md": "Map latitude and longitude to hierarchical cells, query the cell plus its neighbours, then filter by exact distance; keep live positions in a TTL cache and places in a spatial store.",
+      "sources": [
+        "site:hld/interview-course/questions/location-based-search.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Requirements",
+      "id": "requirements",
+      "sources": [
+        "site:hld/interview-course/questions/location-based-search.html"
+      ]
+    },
+    {
+      "type": "compare",
+      "items": [
+        {
+          "label": "Functional",
+          "md": "- Find places within a radius or the nearest k, filtered by category and open status.\n- Return distance plus the basic attributes needed to rank results.\n- Accept live location pings from drivers or couriers and expire stale ones.\n- Support viewport or bounding-box search for a map.\n- Track a trip by streaming position updates to the rider.\n- Optionally detect geofence enter and exit events."
+        },
+        {
+          "label": "Non-functional",
+          "md": "- Nearby query p99 under about 150 ms including ranking.\n- Live positions fresh within a few seconds, and stale entries must disappear.\n- Handle skewed density: dense city centres and empty rural cells.\n- Read-heavy, with a high write rate from moving objects.\n- Use haversine distance rather than flat degree arithmetic.\n- Coarsen or fuzz coordinates wherever privacy requires it."
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/questions/location-based-search.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Assume 50M static places and 300k active drivers pinging every 5 s, about 60k location writes/s at peak.\n- Nearby reads: roughly 30k/s average and 90k/s at peak.\n- A place document is about 500 B, so roughly 25 GB before indexes and replicas.\n- A live position record is under 200 B, so 300k records fit comfortably in memory.\n- At 5 s heartbeats, a 30 s TTL tolerates a few missed pings without showing ghosts.\n- A 1 km radius needs a handful of cells at moderate precision, and dense cells may return thousands of candidates, so cap the candidate set and rank.",
+      "sources": [
+        "site:hld/interview-course/questions/location-based-search.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Key entities",
+      "id": "entities",
+      "sources": [
+        "site:hld/interview-course/questions/location-based-search.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- **Place**: place_id, name, category, lat, lng, geohash, rating, open_hours, status, updated_at\n- **LiveLocation**: entity_id, lat, lng, accuracy_m, heading, speed, recorded_at, seq, expires_at\n- **GeoCell**: geohash, precision, country, shard_id, place_count\n- **Geofence**: fence_id, name, polygon, type, active, version\n- **Trip**: trip_id, rider_id, driver_id, status, started_at, last_location_at",
+      "sources": [
+        "site:hld/interview-course/questions/location-based-search.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "API design",
+      "id": "api",
+      "sources": [
+        "site:hld/interview-course/questions/location-based-search.html"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Method",
+        "Path",
+        "Purpose"
+      ],
+      "rows": [
+        [
+          "`GET`",
+          "`/v1/places/nearby`",
+          "Radius or nearest-k search with category filter, cursor, and an explicit radius cap."
+        ],
+        [
+          "`GET`",
+          "`/v1/places/{placeId}`",
+          "Fetch full details after the nearby call returned place IDs."
+        ],
+        [
+          "`PUT`",
+          "`/v1/locations/{entityId}`",
+          "Ingest a position ping with device timestamp, accuracy, and sequence number."
+        ],
+        [
+          "`DELETE`",
+          "`/v1/locations/{entityId}`",
+          "Remove a driver immediately when the app goes offline or the shift ends."
+        ],
+        [
+          "`GET`",
+          "`/v1/trips/{tripId}/stream`",
+          "Send a position snapshot, then incremental updates over SSE."
+        ],
+        [
+          "`POST`",
+          "`/v1/geofences`",
+          "Create or version a polygon fence used for enter and exit events."
+        ]
+      ],
+      "sources": [
+        "site:hld/interview-course/questions/location-based-search.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Data modelling",
+      "id": "model",
+      "sources": [
+        "site:hld/interview-course/questions/location-based-search.html"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Decision",
+        "Choice",
+        "Why"
+      ],
+      "rows": [
+        [
+          "Spatial index",
+          "Geohash prefix at two or three precisions in a KV or search index, queried with the eight neighbours",
+          "Turns proximity into a small set of range scans and prunes the world before exact distance."
+        ],
+        [
+          "Candidate fetch",
+          "Return IDs and lightweight fields first, then hydrate full documents only for the top results",
+          "A dense cell can hold thousands of places, and hydrating all of them wastes I/O."
+        ],
+        [
+          "Distance filter",
+          "Bounding box prefilter, then haversine on the shortlist",
+          "Cell membership is not the same as being inside the radius, and degrees are not a flat grid."
+        ],
+        [
+          "Live positions",
+          "In-memory geo store keyed by entity, overwritten on each ping, with a 30 s TTL",
+          "One small record per driver, low latency, and silent drivers disappear automatically."
+        ],
+        [
+          "History",
+          "Append pings to a time-partitioned stream or table, separate from the live index",
+          "Keeps the hot index small while still supporting replay, ETA models, and audits."
+        ],
+        [
+          "Sharding",
+          "Shard by geohash prefix or city, duplicating border cells or querying adjacent shards",
+          "Nearby queries stay local and one hot city does not fan out across the whole cluster."
+        ]
+      ],
+      "sources": [
+        "site:hld/interview-course/questions/location-based-search.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Architecture",
+      "id": "architecture",
+      "sources": [
+        "site:hld/interview-course/questions/location-based-search.html"
+      ]
+    },
+    {
+      "type": "code",
+      "lang": "mermaid",
+      "code": "flowchart LR\n  C[📱 Rider app] --> G[🛡️ API gateway]\n  G --> N[🔎 Nearby service]\n  N --> X[⚡ Geo cell index]\n  N --> P[(🗄️ Places store)]\n  N --> K[📊 Rank and filter]\n  K --> G\n  D[🚗 Driver app] --> I[📥 Location ingest]\n  I --> L[⚡ Live position cache]\n  I --> S[📬 Ping stream]\n  S --> H[(🗄️ History store)]\n  L --> N\n  classDef client fill:#e8efff,stroke:#4d74dc,color:#17211f;\n  classDef service fill:#e2f4ef,stroke:#0f766e,color:#17211f;\n  classDef store fill:#f0e9ff,stroke:#7c55c9,color:#17211f;\n  classDef hot fill:#fff2d6,stroke:#c07a12,color:#17211f;\n  class C,D client;\n  class G,N,K,I service;\n  class P,H store;\n  class X,L,S hot;",
+      "caption": "Static places and live driver positions take separate paths: the nearby service reads cells and place details, then ranks, while ingest feeds a TTL cache and a durable stream.",
+      "sources": [
+        "site:hld/interview-course/questions/location-based-search.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Static places are read-mostly and live positions are write-heavy and ephemeral, so they get different stores.\n- The nearby path is a funnel: resolve the cell, fetch candidates, filter by exact distance, apply availability, rank, then limit.\n- Query the cell and its neighbours because a radius circle crosses rectangular cell boundaries.\n- Pick precision from the requested radius and local density, not one global constant.\n- Return last_seen or a freshness flag so the client can label stale results instead of presenting them as current.\n- Shard by geography, and handle borders by duplicating edge cells or merging results from adjacent shards.\n- If the spatial index is unavailable, fall back to a coarse cached viewport or a bounded database query, never a full scan.\n- Live tracking sends a snapshot on subscribe and then sequence-numbered updates; reconnect always resnapshots.",
+      "sources": [
+        "site:hld/interview-course/questions/location-based-search.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Optimisation & trade-offs",
+      "id": "tradeoffs",
+      "sources": [
+        "site:hld/interview-course/questions/location-based-search.html"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Decision",
+        "Gain",
+        "Cost / risk"
+      ],
+      "rows": [
+        [
+          "Geohash cells",
+          "Simple prefix index, easy sharding, low update cost",
+          "Rectangular cells need neighbour queries and distort at high latitudes"
+        ],
+        [
+          "Quadtree or R-tree",
+          "Adapts to uneven density and arbitrary shapes",
+          "More complex updates and rebalancing as objects move"
+        ],
+        [
+          "In-memory live positions",
+          "Low-latency writes and reads for moving objects",
+          "Less durable and needs a rebuild path after a node loss"
+        ],
+        [
+          "ID-only candidates before hydration",
+          "Avoids reading thousands of full documents",
+          "An extra round trip and merge step"
+        ],
+        [
+          "Coarse geohash precision",
+          "Fewer cell lookups and smaller index",
+          "More candidates to filter and weaker ranking"
+        ],
+        [
+          "Short result cache",
+          "Absorbs viewport and repeat searches",
+          "Stale availability and distance after movement"
+        ],
+        [
+          "Geographic sharding",
+          "Nearby queries stay on one partition",
+          "Hot cities and cross-border queries need special handling"
+        ],
+        [
+          "Fuzzed public locations",
+          "Protects user privacy",
+          "Weaker matching accuracy and distance display"
+        ]
+      ],
+      "sources": [
+        "site:hld/interview-course/questions/location-based-search.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Cache viewport and popular pickup-point results for 5 to 30 s, but never cache live availability for long.\n- Fetch candidate IDs first and hydrate only the top results.\n- Cap radius and result count, and reject unbounded queries.\n- Batch and coalesce pings per device, and drop out-of-order updates using the sequence number.\n- Precompute the geohash at write time and store two or three precisions for different radii.\n- Use coarse cells for rural areas and finer cells for dense cities.\n- Serve places from read replicas and keep live positions in a separate in-memory cluster.\n- Throttle display updates for tracking and interpolate on the client.",
+      "sources": [
+        "site:hld/interview-course/questions/location-based-search.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Follow-ups — one-line answers",
+      "id": "followups",
+      "sources": [
+        "site:hld/interview-course/questions/location-based-search.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**Why can a normal B-tree index not answer a nearby query?** A B-tree orders one dimension, so a radius predicate on both latitude and longitude scatters matches across the index; a spatial index maps both dimensions into cells so most data is pruned first.",
+      "sources": [
+        "site:hld/interview-course/questions/location-based-search.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**How does a geohash work?** It interleaves longitude and latitude bits and encodes them in base32, so a shared prefix identifies one rectangular cell and proximity becomes a prefix range scan.",
+      "sources": [
+        "site:hld/interview-course/questions/location-based-search.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**Why query the eight neighbouring cells?** The radius is a circle while the cell is a rectangle, so nearby points can sit just outside the user's cell and must be fetched before the exact distance filter.",
+      "sources": [
+        "site:hld/interview-course/questions/location-based-search.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**How do you choose geohash precision?** Match cell size to the requested radius and local density: too coarse returns too many candidates, too fine needs many cell lookups.",
+      "sources": [
+        "site:hld/interview-course/questions/location-based-search.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**When would you use a quadtree instead?** When density is highly uneven and the index can live in memory, because a quadtree subdivides crowded regions further, at the cost of splits and merges as objects move.",
+      "sources": [
+        "site:hld/interview-course/questions/location-based-search.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**How do you store live driver locations?** In a fast in-memory spatial store keyed by driver, overwriting the latest position, with a TTL, while a separate durable stream keeps history.",
+      "sources": [
+        "site:hld/interview-course/questions/location-based-search.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**How do you avoid showing a driver who went offline?** Expire records with a TTL, remove them explicitly on disconnect, and check the last heartbeat at read time, returning freshness with the result.",
+      "sources": [
+        "site:hld/interview-course/questions/location-based-search.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**How do you handle the antimeridian and the poles?** Normalize longitude wrapping and split a query that crosses the antimeridian into two ranges; near the poles use a spherical cell system because rectangles distort badly.",
+      "sources": [
+        "site:hld/interview-course/questions/location-based-search.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**What about a stadium or a hot city cell?** Split dense cells into finer sub-cells, add replicas for the hot partition, pre-aggregate results, and cap candidate counts.",
+      "sources": [
+        "site:hld/interview-course/questions/location-based-search.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**How do you scale across cities?** Shard by city or cell so nearby queries stay local, replicate hot partitions, and resolve border queries by duplicating edge cells or querying adjacent shards.",
+      "sources": [
+        "site:hld/interview-course/questions/location-based-search.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**What are the privacy concerns?** Exact coordinates reveal home and routines, so coarsen public locations, restrict access, set retention limits, and keep raw trails out of broad analytics.",
+      "sources": [
+        "site:hld/interview-course/questions/location-based-search.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**What would you monitor?** Query latency by cell, candidate-set size, stale heartbeat rate, hot-cell skew, update lag, and the share of queries falling back to a degraded path.",
+      "sources": [
+        "site:hld/interview-course/questions/location-based-search.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Traps",
+      "id": "traps",
+      "sources": [
+        "site:hld/interview-course/questions/location-based-search.html"
+      ]
+    },
+    {
+      "type": "callout",
+      "variant": "mistake",
+      "title": "Traps",
+      "md": "- Computing distance to every row and assuming it scales because the dataset is small today.\n- Using a geohash prefix query without fetching the neighbouring cells.\n- Treating latitude and longitude as a flat Cartesian grid everywhere.\n- Indexing only latitude and expecting the longitude predicate to be cheap.\n- Leaving stale drivers visible because there is no TTL or disconnect cleanup.\n- Sharding by geography without planning for hot cities and cross-boundary queries.",
+      "sources": [
+        "site:hld/interview-course/questions/location-based-search.html"
+      ]
+    }
+  ],
+  "questions": [],
+  "revise": {
+    "mustKnow": [
+      "Map lat/lng to hierarchical cells (geohash), query the cell plus its 8 neighbours, then filter by exact haversine distance and rank.",
+      "A geohash interleaves lon/lat bits in base32, so a shared prefix is one rectangular cell and proximity becomes a prefix range scan; a B-tree orders one dimension and cannot do it.",
+      "Query the 8 neighbours because the radius is a circle crossing rectangular cell boundaries; pick precision from radius and local density, storing 2-3 precisions.",
+      "Funnel: resolve cell, fetch candidate IDs, bounding-box then haversine, apply availability, rank, limit; hydrate full documents only for top results and cap candidates in dense cells.",
+      "Scale: 50M places x ~500 B = ~25 GB; 300k drivers pinging every 5 s is ~60k writes/s; nearby reads ~30k/s average, 90k/s peak; p99 under ~150 ms.",
+      "Keep live positions in an in-memory geo store keyed by entity, overwritten each ping, with a 30 s TTL (tolerates missed 5 s pings); 300k x <200 B fits in memory.",
+      "Places are read-mostly in a spatial store/read replicas; live positions are write-heavy and ephemeral, so separate stores; history goes to a time-partitioned stream.",
+      "Drop out-of-order pings by sequence number, remove drivers on disconnect, and return last_seen/freshness so stale results are labelled.",
+      "Shard by geohash prefix or city, duplicating border cells or querying adjacent shards; split hot cells and replicate hot partitions.",
+      "Quadtree/R-tree adapt to uneven density but cost more on updates as objects move; geohash is simpler with cheap updates.",
+      "Cap radius and result count; coarsen or fuzz public coordinates for privacy; handle the antimeridian by splitting the query into two ranges."
+    ],
+    "traps": [
+      "Computing distance to every row and assuming it scales.",
+      "Geohash prefix query without the neighbouring cells.",
+      "Treating lat/lng as a flat Cartesian grid.",
+      "Indexing only latitude.",
+      "No TTL or disconnect cleanup, leaving stale drivers visible.",
+      "Geographic sharding with no plan for hot cities and borders."
+    ],
+    "compare": [
+      {
+        "title": "Spatial index",
+        "headers": [
+          "Option",
+          "Gain",
+          "Cost"
+        ],
+        "rows": [
+          [
+            "Geohash",
+            "Prefix index, easy sharding",
+            "Neighbour queries, edge distortion"
+          ],
+          [
+            "Quadtree/R-tree",
+            "Adapts to density",
+            "Rebalancing on moves"
+          ],
+          [
+            "In-memory live store",
+            "Fast writes/reads",
+            "Needs rebuild path"
+          ],
+          [
+            "Geo sharding",
+            "Local queries",
+            "Hot cities, borders"
+          ]
+        ]
+      }
+    ],
+    "complexity": [
+      {
+        "op": "Location writes",
+        "value": "~60k/s",
+        "note": "300k drivers every 5 s"
+      },
+      {
+        "op": "Nearby reads",
+        "value": "30k/s avg, 90k/s peak",
+        "note": "p99 under ~150 ms"
+      },
+      {
+        "op": "Place storage",
+        "value": "~25 GB",
+        "note": "50M x 500 B before indexes"
+      },
+      {
+        "op": "Live TTL",
+        "value": "30 s",
+        "note": "for 5 s heartbeats"
+      }
+    ],
+    "topQuestions": [
+      {
+        "q": "How does a geohash work?",
+        "a": "Interleaves lon/lat bits in base32; shared prefix = one cell, so proximity is a prefix range scan."
+      },
+      {
+        "q": "Why query eight neighbours?",
+        "a": "Circle vs rectangle: nearby points may sit just outside the user's cell."
+      },
+      {
+        "q": "Store live driver locations?",
+        "a": "In-memory spatial store keyed by driver, latest overwritten, TTL; separate durable stream for history."
+      },
+      {
+        "q": "Quadtree instead?",
+        "a": "When density is very uneven and the index fits in memory, at cost of splits/merges as objects move."
+      },
+      {
+        "q": "Stadium or hot city cell?",
+        "a": "Split into finer sub-cells, replicate the hot partition, pre-aggregate, cap candidates."
+      }
+    ],
+    "memoryCue": "Funnel on a map grid: pour the world through cells, grab my cell plus 8 neighbours, sieve by exact distance, rank, keep the top few.",
+    "sheet": [
+      "Geohash cell + 8 neighbours -> haversine filter -> rank -> limit.",
+      "Places in spatial store; live positions in memory with 30 s TTL (60k writes/s).",
+      "IDs first, hydrate top results; cap radius and candidates.",
+      "Shard by city/prefix; split hot cells; fuzz public coordinates."
+    ]
+  },
+  "subgroup": "Real-Time, Search & Delivery"
+}

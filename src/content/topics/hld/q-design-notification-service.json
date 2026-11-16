@@ -1,0 +1,507 @@
+{
+  "id": "hld.questions.q-design-notification-service",
+  "subject": "hld",
+  "slug": "q-design-notification-service",
+  "title": "Design a Notification Service",
+  "summary": "Accept a notification request idempotently, persist it with an outbox, route it through per-channel queues with preference and rate-limit checks, and retry provider calls with backoff into a dead-letter queue.",
+  "group": "HLD Questions",
+  "order": 2004,
+  "difficulty": "intermediate",
+  "estMinutes": {
+    "learn": 11,
+    "revise": 2
+  },
+  "origin": "source",
+  "tags": [
+    "hld",
+    "questions",
+    "design",
+    "notification",
+    "service"
+  ],
+  "sources": [
+    {
+      "id": "site:hld/interview-course/questions/design-notification-service.html",
+      "title": "Design a Notification Service — Interview Answer",
+      "url": "https://bijit01012000.github.io/java-full-course-notes/hld/interview-course/questions/design-notification-service.html"
+    }
+  ],
+  "related": [],
+  "learn": [
+    {
+      "type": "callout",
+      "variant": "note",
+      "title": "One-line answer",
+      "md": "Accept a notification request idempotently, persist it with an outbox, route it through per-channel queues with preference and rate-limit checks, and retry provider calls with backoff into a dead-letter queue.",
+      "sources": [
+        "site:hld/interview-course/questions/design-notification-service.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Requirements",
+      "id": "requirements",
+      "sources": [
+        "site:hld/interview-course/questions/design-notification-service.html"
+      ]
+    },
+    {
+      "type": "compare",
+      "items": [
+        {
+          "label": "Functional",
+          "md": "- Accept notification requests from internal services and deliver over push, email, SMS, and in-app channels.\n- Render localized templates with per-user variables and support scheduling for a future time.\n- Respect user preferences, channel opt-outs, category subscriptions, and quiet hours.\n- Deduplicate and collapse repeated notifications, for example ten likes becoming one 'and 9 others' message.\n- Retry transient provider failures, fail over where possible, and expose per-notification delivery status.\n- Provide a dead-letter queue and a replay path for notifications that exhaust retries."
+        },
+        {
+          "label": "Non-functional",
+          "md": "- Accept and enqueue a request in under about 100ms at p99; actual delivery is asynchronous.\n- Guarantee at-least-once delivery and make duplicate arrivals harmless to the user.\n- Isolate channels so a slow email provider cannot block push notifications.\n- Sustain roughly 1B notifications per day with a peak several times the average.\n- Respect provider rate limits and back off instead of hammering a failing downstream.\n- Keep an auditable record of what was sent, through which provider, and what happened."
+        }
+      ],
+      "sources": [
+        "site:hld/interview-course/questions/design-notification-service.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Assume 100M users and 1B notifications per day: about 12k per second average and 50k per second at peak.\n- Assume 70 percent push, 20 percent email, and 10 percent SMS; each channel has different latency, cost, and provider quotas.\n- At an average payload of 1KB, raw notification records are about 1TB per day before indexes and retention, so partition by time and archive old rows.\n- A user with 5 devices needs 5 push attempts for one logical notification, so device fan-out multiplies provider calls even when the notification count does not change.\n- Retries can multiply traffic during a provider incident; cap attempts, use jitter, and route to a fallback only for critical categories.",
+      "sources": [
+        "site:hld/interview-course/questions/design-notification-service.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Key entities",
+      "id": "entities",
+      "sources": [
+        "site:hld/interview-course/questions/design-notification-service.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- **Notification**: notification_id, user_id, category, template_id, channel, priority, variables, idempotency_key, scheduled_at, status, created_at\n- **Template**: template_id, version, channel, locale, subject, body, variables_schema, active\n- **Preference**: user_id, category, channel, enabled, quiet_hours_start, quiet_hours_end, timezone, updated_at\n- **DeliveryAttempt**: attempt_id, notification_id, channel, provider, device_id, status, provider_message_id, error_code, attempted_at\n- **DeviceToken**: user_id, device_id, platform, push_token, app_version, last_seen_at, valid\n- **ProviderRoute**: channel, provider, priority, rate_limit, enabled, credentials_ref, failover_order",
+      "sources": [
+        "site:hld/interview-course/questions/design-notification-service.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "API design",
+      "id": "api",
+      "sources": [
+        "site:hld/interview-course/questions/design-notification-service.html"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Method",
+        "Path",
+        "Purpose"
+      ],
+      "rows": [
+        [
+          "`POST`",
+          "`/v1/notifications`",
+          "Submit one notification with an idempotency key; validates the request, persists it, and returns 202 with a notification id."
+        ],
+        [
+          "`POST`",
+          "`/v1/notifications/batch`",
+          "Submit a bounded batch for segment or campaign fan-out without one HTTP call per recipient."
+        ],
+        [
+          "`GET`",
+          "`/v1/notifications/{id}`",
+          "Return the notification status and per-channel attempt history for support and debugging."
+        ],
+        [
+          "`GET`",
+          "`/v1/users/{user_id}/preferences`",
+          "Read channel and category preferences plus quiet hours for a user."
+        ],
+        [
+          "`PUT`",
+          "`/v1/users/{user_id}/preferences`",
+          "Update opt-outs, category subscriptions, and quiet hours."
+        ],
+        [
+          "`POST`",
+          "`/v1/webhooks/providers/{provider}`",
+          "Receive delivery, bounce, and complaint callbacks from a provider, verify the signature, and update attempt status idempotently."
+        ]
+      ],
+      "sources": [
+        "site:hld/interview-course/questions/design-notification-service.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Data modelling",
+      "id": "model",
+      "sources": [
+        "site:hld/interview-course/questions/design-notification-service.html"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Decision",
+        "Choice",
+        "Why"
+      ],
+      "rows": [
+        [
+          "Notification record and outbox",
+          "A notification table partitioned by created_at with a unique idempotency_key, plus an outbox row written in the same transaction; a relay publishes outbox rows and marks them sent.",
+          "Time partitioning keeps the hot table small, the unique key makes producer retries safe, and the outbox prevents a committed notification from being lost when the queue publish fails."
+        ],
+        [
+          "Queue layout",
+          "Separate queues per channel, and within a channel separate high and low priority. Partition by user_id for per-user ordering where needed.",
+          "A slow or rate-limited provider then affects only its own channel, and priority keeps password resets ahead of marketing email."
+        ],
+        [
+          "Preferences",
+          "A compact per-user preference row keyed by user and category, cached in Redis with a version, and checked before enqueue and again before send.",
+          "Preferences change rarely but are read on every notification; a cached read keeps the accept path fast while the send-time check catches recent opt-outs."
+        ],
+        [
+          "Dedupe and collapse",
+          "A Redis key per user, category, and time window with a short TTL, plus a collapse key for notifications that can be merged.",
+          "Most duplicates arrive within seconds; a TTL window catches retries and event storms without an unbounded permanent table, and collapse prevents notification fatigue."
+        ],
+        [
+          "Attempt history",
+          "Append one delivery_attempt row per provider call and keep the provider message id and error code.",
+          "Support needs to prove whether a message was sent, which provider handled it, and why it failed; an append-only record also supports reconciliation with provider reports."
+        ],
+        [
+          "Scheduling",
+          "Store scheduled_at in UTC and use a durable delayed-job store plus a poller; do not rely on an in-process timer.",
+          "A reminder may be hours or days away and must survive deploys and crashes, so the schedule has to live outside the process."
+        ]
+      ],
+      "sources": [
+        "site:hld/interview-course/questions/design-notification-service.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Architecture",
+      "id": "architecture",
+      "sources": [
+        "site:hld/interview-course/questions/design-notification-service.html"
+      ]
+    },
+    {
+      "type": "code",
+      "lang": "mermaid",
+      "code": "flowchart LR\n  P[⚙️ Producer Services] --> API[🛡️ Notification API]\n  API --> PD[🧭 Preference and Dedupe]\n  PD --> DB[(🗄️ Notification DB)]\n  DB --> OB[📤 Outbox Relay and Router]\n  OB --> QP[📬 Push Queue]\n  OB --> QE[📬 Email Queue]\n  OB --> QS[📬 SMS Queue]\n  QP --> W[👷 Channel Workers]\n  QE --> W\n  QS --> W\n  W --> PR[🌐 External Providers]\n  PR -.->|receipts| WH[📥 Webhook Handler]\n  WH --> DB\n  W --> DLQ[☠️ Dead Letter Queue]\n  classDef client fill:#e8efff,stroke:#4d74dc,color:#17211f;\n  classDef edge fill:#e2f4ef,stroke:#0f766e,color:#17211f;\n  classDef svc fill:#f0e9ff,stroke:#7c55c9,color:#17211f;\n  classDef store fill:#fff2d6,stroke:#c07a12,color:#17211f;\n  class P client;\n  class API edge;\n  class PD,OB,W,WH svc;\n  class DB,QP,QE,QS,PR,DLQ store;",
+      "caption": "Requests are checked against preferences and dedupe, stored with an outbox, then routed into per-channel queues whose workers call providers and record every attempt; provider callbacks close the status loop.",
+      "sources": [
+        "site:hld/interview-course/questions/design-notification-service.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Return 202 as soon as the notification is durably stored. Delivery latency is a provider concern; making the producer wait couples its availability to email and SMS vendors.\n- Check preferences before enqueue for fast rejection, and check again before send because a user may opt out while the notification sits in a queue or waits for quiet hours to end.\n- Use one queue per channel and priority. A single shared queue lets an email provider outage back up password-reset pushes behind marketing campaigns.\n- Workers must be idempotent: persist the attempt id, pass a stable idempotency key to the provider where supported, and treat a provider duplicate response as success for the same attempt.\n- Retry only transient failures such as timeouts, 429s, and 5xx responses. Do not retry invalid tokens, hard bounces, or malformed templates; send those to a terminal state or the DLQ.\n- Use exponential backoff with jitter and a maximum attempt count. A provider outage should reduce traffic, not create a retry storm that keeps it down.\n- Provider webhooks are at-least-once and can arrive out of order. Verify the signature, dedupe by provider event id, and apply status transitions only when they move forward.\n- Quiet hours defer non-critical notifications to the user's local morning; critical security and transactional messages should have an explicit override policy.",
+      "sources": [
+        "site:hld/interview-course/questions/design-notification-service.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Optimisation & trade-offs",
+      "id": "tradeoffs",
+      "sources": [
+        "site:hld/interview-course/questions/design-notification-service.html"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Decision",
+        "Gain",
+        "Cost / risk"
+      ],
+      "rows": [
+        [
+          "Fully asynchronous pipeline",
+          "Producers are decoupled from provider latency and outages, and bursts are absorbed by bounded queues.",
+          "Status is eventually consistent, retries and dedupe become necessary, and the user may wait seconds longer for a message."
+        ],
+        [
+          "Per-channel queues",
+          "Failure isolation and independent scaling for push, email, and SMS, with channel-specific rate limits.",
+          "More queues and workers to operate, and a single notification that needs multiple channels requires coordination across them."
+        ],
+        [
+          "At-least-once delivery",
+          "A crash or timeout does not silently drop a notification, which is the more visible failure for transactional messages.",
+          "Users can receive duplicates, so every send path needs an idempotency key or a dedupe window."
+        ],
+        [
+          "Short dedupe window in Redis",
+          "Fast and cheap protection against retries and event storms without an ever-growing database table.",
+          "A duplicate arriving after the TTL is not caught, and Redis loss temporarily widens the duplicate window."
+        ],
+        [
+          "Immediate send for transactional categories",
+          "Password resets and payment alerts arrive while they are still useful.",
+          "It ignores quiet hours and can wake users, so the policy must distinguish critical from marketing messages."
+        ],
+        [
+          "Provider abstraction with failover",
+          "A single vendor outage does not stop a channel, and routing can optimize for cost or deliverability.",
+          "Templates and status codes differ across providers, and failover can send a duplicate if the first attempt actually succeeded."
+        ],
+        [
+          "Persist every delivery attempt",
+          "Auditable status, easier support, and a basis for reconciling provider invoices and complaints.",
+          "Write volume grows with retries and devices, so retention and partitioning are mandatory."
+        ]
+      ],
+      "sources": [
+        "site:hld/interview-course/questions/design-notification-service.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- Batch and pipeline provider calls where the provider supports it, rather than one HTTP request per recipient.\n- Cache templates, preferences, and device tokens so the worker path does not make several database reads per send.\n- Collapse high-frequency categories into a digest or a single grouped notification to reduce volume and user fatigue.\n- Route by cost and reliability: push before SMS, primary provider before fallback, and cheap channels for low-priority categories.\n- Use token buckets per provider and per channel so rate limits are respected globally rather than discovered through 429 responses.\n- Partition the notification table by day and archive completed rows; keep only recent status lookups hot.\n- Precompute segment membership for campaigns and enqueue in chunks, so a large campaign does not create one giant transaction.\n- Track delivery, bounce, and complaint rates per provider and switch traffic away from a degrading provider before it fails completely.",
+      "sources": [
+        "site:hld/interview-course/questions/design-notification-service.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Follow-ups — one-line answers",
+      "id": "followups",
+      "sources": [
+        "site:hld/interview-course/questions/design-notification-service.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**How do you prevent duplicate notifications?** Require an idempotency key per logical notification, enforce it with a unique constraint, and add a short per-user category dedupe window for event storms.",
+      "sources": [
+        "site:hld/interview-course/questions/design-notification-service.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**What happens when a provider is down?** Retries back off with jitter, the circuit breaker opens, and only critical categories fail over to a secondary provider while everything else queues or dead-letters.",
+      "sources": [
+        "site:hld/interview-course/questions/design-notification-service.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**How do you respect provider rate limits?** Use a shared token bucket per provider and channel, and let workers pull at the permitted rate instead of discovering the limit through 429 responses.",
+      "sources": [
+        "site:hld/interview-course/questions/design-notification-service.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**Does notification ordering matter?** Rarely globally, but per user and category it can: partition those queues by user_id so a 'resolved' message does not overtake the alert it refers to.",
+      "sources": [
+        "site:hld/interview-course/questions/design-notification-service.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**How do quiet hours work?** Store the user's timezone and preferred window, defer non-critical sends until the window opens, and allow an explicit override for security and transactional messages.",
+      "sources": [
+        "site:hld/interview-course/questions/design-notification-service.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**What do you do with a permanently invalid push token?** Mark the device token invalid from the provider response, stop using it, and prompt the app to register a fresh token on next launch.",
+      "sources": [
+        "site:hld/interview-course/questions/design-notification-service.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**How do you fan out a campaign to 10M users?** Resolve the segment in pages, enqueue bounded batches, and let channel workers drain at provider rate rather than creating 10M synchronous sends.",
+      "sources": [
+        "site:hld/interview-course/questions/design-notification-service.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**How is delivery status tracked?** Each attempt records its provider message id, and signed provider webhooks update the attempt and notification state with deduplication by event id.",
+      "sources": [
+        "site:hld/interview-course/questions/design-notification-service.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**What happens after retries are exhausted?** The notification goes to a dead-letter queue with its error context, alerts fire if the rate is abnormal, and an operator can replay it after the provider recovers.",
+      "sources": [
+        "site:hld/interview-course/questions/design-notification-service.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**How do users unsubscribe?** A preference update disables the category or channel immediately, and the send path rechecks it so queued messages do not bypass the choice.",
+      "sources": [
+        "site:hld/interview-course/questions/design-notification-service.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**Push or email for a critical alert?** Push first for immediacy, then fall back to email or SMS when the push is not delivered within a short deadline and the category is marked critical.",
+      "sources": [
+        "site:hld/interview-course/questions/design-notification-service.html"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**How do you avoid a notification storm during an incident?** Aggregate related alerts, rate-limit per user and category, suppress duplicates, and have a global kill switch per category.",
+      "sources": [
+        "site:hld/interview-course/questions/design-notification-service.html"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Traps",
+      "id": "traps",
+      "sources": [
+        "site:hld/interview-course/questions/design-notification-service.html"
+      ]
+    },
+    {
+      "type": "callout",
+      "variant": "mistake",
+      "title": "Traps",
+      "md": "- Publishing to the queue before the database commit, which can lose a notification when the publish succeeds and the commit fails, or vice versa.\n- Retrying every error, including invalid device tokens and hard bounces, which wastes provider quota and never succeeds.\n- Using one shared queue for all channels, so a slow email vendor blocks urgent push and SMS traffic.\n- Checking preferences only at enqueue time, then sending a queued message after the user has opted out.\n- Claiming exactly-once delivery across an external provider, which is not achievable; the correct claim is effectively once via idempotency and dedupe.\n- Letting retries run without a cap or jitter during a provider outage, turning a vendor incident into a self-inflicted traffic spike.",
+      "sources": [
+        "site:hld/interview-course/questions/design-notification-service.html"
+      ]
+    }
+  ],
+  "questions": [],
+  "revise": {
+    "mustKnow": [
+      "Accept a notification request idempotently, persist it with an outbox, route it through per-channel queues with preference and rate-limit checks, and retry provider calls with backoff into a dead-letter queue.",
+      "Scale: 100M users and 1B notifications/day is ~12k/s average and ~50k/s peak, split about 70% push, 20% email, 10% SMS, at ~1 KB each (~1 TB/day), and a user with 5 devices means 5 push attempts per notification.",
+      "Targets: accept and enqueue in under ~100 ms p99 with asynchronous delivery, at-least-once with harmless duplicates, channel isolation, respect provider rate limits, and an auditable record of every attempt.",
+      "Entities: Notification (idempotency_key, scheduled_at, status), Template (versioned, per locale), Preference (category, channel, quiet hours, timezone), DeliveryAttempt (provider_message_id), DeviceToken and ProviderRoute.",
+      "API: POST /v1/notifications with an idempotency key returns 202 once durably stored, plus a batch endpoint for campaigns, GET status, preferences read/update, and a signed provider webhook endpoint.",
+      "Write the notification and an outbox row in one transaction (table partitioned by created_at, unique idempotency_key); a relay publishes to queues so a commit never loses a notification.",
+      "Use separate queues per channel and per priority (partitioned by user_id where per-user order matters) so a slow email vendor cannot block password-reset pushes.",
+      "Check preferences before enqueue for fast rejection and again before send, since a user may opt out while queued; quiet hours defer non-critical sends to the user's local morning with an override for security and transactional messages.",
+      "Dedupe with a Redis key per user, category and time window plus a collapse key (ten likes become 'and 9 others'); a duplicate after the TTL is not caught.",
+      "Workers are idempotent: persist the attempt ID and pass a stable idempotency key to the provider; retry only transient failures (timeouts, 429, 5xx) with backoff, jitter and a cap.",
+      "Invalid tokens and hard bounces go terminal or to the DLQ; respect provider limits with a shared token bucket per provider and channel, and fail over only for critical categories (failover can duplicate).",
+      "Provider webhooks are at-least-once and out of order: verify the signature, dedupe by provider event id, and only move status forward; schedule with UTC scheduled_at in a durable delayed-job store, not an in-process timer."
+    ],
+    "traps": [
+      "Publishing to the queue before the database commit, losing notifications.",
+      "Retrying every error including invalid device tokens and hard bounces.",
+      "One shared queue for all channels so a slow vendor blocks urgent push and SMS.",
+      "Checking preferences only at enqueue time.",
+      "Claiming exactly-once across an external provider; the claim is effectively-once via idempotency and dedupe.",
+      "Uncapped, jitter-free retries during a provider outage create a self-inflicted spike."
+    ],
+    "compare": [
+      {
+        "title": "Design choices",
+        "headers": [
+          "Decision",
+          "Gain",
+          "Cost"
+        ],
+        "rows": [
+          [
+            "Async pipeline",
+            "Decoupled from provider outages",
+            "Eventual status, retries needed"
+          ],
+          [
+            "Per-channel queues",
+            "Failure isolation",
+            "More queues to run"
+          ],
+          [
+            "At-least-once",
+            "No silent drops",
+            "Needs idempotency and dedupe"
+          ],
+          [
+            "Redis dedupe window",
+            "Cheap storm protection",
+            "Late duplicates slip through"
+          ],
+          [
+            "Provider failover",
+            "Survives vendor outage",
+            "Possible duplicate send"
+          ]
+        ]
+      }
+    ],
+    "complexity": [
+      {
+        "op": "Notifications",
+        "value": "~12k/s avg, ~50k/s peak",
+        "note": "1B per day"
+      },
+      {
+        "op": "Channel mix",
+        "value": "70% push / 20% email / 10% SMS",
+        "note": "different quotas and costs"
+      },
+      {
+        "op": "Raw storage",
+        "value": "~1 TB/day",
+        "note": "1 KB each, partition by day and archive"
+      }
+    ],
+    "topQuestions": [
+      {
+        "q": "How do you prevent duplicate notifications?",
+        "a": "Idempotency key with a unique constraint plus a short per-user category dedupe window."
+      },
+      {
+        "q": "What happens when a provider is down?",
+        "a": "Backoff with jitter, circuit breaker opens, only critical categories fail over, the rest queue or dead-letter."
+      },
+      {
+        "q": "How do you respect provider rate limits?",
+        "a": "A shared token bucket per provider and channel; workers pull at the allowed rate."
+      },
+      {
+        "q": "How do quiet hours work?",
+        "a": "Store timezone and window, defer non-critical sends, override for security and transactional messages."
+      },
+      {
+        "q": "What after retries are exhausted?",
+        "a": "DLQ with error context, alert on abnormal rate, operator replay after recovery."
+      },
+      {
+        "q": "How do you fan out a campaign to 10M users?",
+        "a": "Resolve the segment in pages, enqueue bounded batches, and let channel workers drain at provider rate."
+      }
+    ],
+    "memoryCue": "Producer -> API (idempotency key, 202) -> DB + outbox -> per-channel/priority queues -> idempotent workers -> provider -> webhook updates status; failures -> backoff -> DLQ.",
+    "sheet": [
+      "202 only after durable store plus outbox; delivery is async.",
+      "One queue per channel and priority; preferences checked at enqueue and at send.",
+      "Retry only transient errors with backoff, jitter and a cap; invalid tokens are terminal.",
+      "Effectively-once: idempotency key, provider idempotency key, dedupe window.",
+      "Webhooks verified, deduped by event id, status only moves forward."
+    ]
+  },
+  "subgroup": "Full System Designs"
+}

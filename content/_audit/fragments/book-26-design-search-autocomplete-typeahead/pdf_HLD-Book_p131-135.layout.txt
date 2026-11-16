@@ -1,0 +1,246 @@
+DESIGN 6
+
+
+Design Search Autocomplete (Typeahead)
+  Frequency: high. What it really tests: an extreme latency budget, precomputation (trie with top-K per node), an
+  offline data pipeline, and serving from memory at high QPS.
+
+
+   45-MINUTE PLAN
+
+   Deep dives: (1) the trie with precomputed top-K per prefix, (2) the data pipeline that builds it (aggregation, decay,
+   filtering), (3) serving: sharding, caching layers and freshness/trending.
+
+
+
+1. Requirements
+You ask                             Assume
+
+Suggestions ranked by?              Popularity (search frequency), with recency decay
+
+How many suggestions?               Top 10
+
+Personalised?                       Global first; personal history as follow-up
+
+Freshness?                          Daily rebuild + near-real-time trending layer
+
+Scale?                              100M DAU, 10 searches/day, ~4 keystrokes requested per search
+
+Languages?                          English (prefix matching on normalised text)
+
+
+Functional: return top 10 completions for a prefix; filter offensive/blocked terms. Non-functional: p99 < 50 ms
+server-side (< 100 ms end to end), very high availability, high QPS; slightly stale results acceptable.
+
+
+2. Capacity estimates
+Quantity              Calculation                                                 Result
+
+Suggest requests      100M × 10 × 4 = 4B/day                                      ~46K /s (peak ~150K)
+
+Unique queries        top ~100M distinct queries
+indexed
+
+Trie size             100M queries × ~20 chars, shared prefixes; + top-10         tens of GB → fits in memory across a few
+                      ids per node                                                shards/replicas
+
+Search logs           1B searches/day × 50 B                                      50 GB/day for the pipeline
+
+
+
+3. API design
+  API
+
+  GET /v1/suggest?q=how%20to%20m&limit=10&locale=en-IN
+  → 200 { "prefix": "how to m",
+          "suggestions": [ "how to make tea", "how to meditate", … ] }
+  Cache-Control: public, max-age=300     # short-prefix responses are highly cacheable
+
+
+
+Client: debounce ~100–150 ms, cancel in-flight requests on new keystrokes, cache results per prefix locally.
+4. Data model
+Data             Shape                                                    Store
+
+Search log        (query, ts, locale, user_id?)                           Kafka → S3 (data lake)
+
+Aggregated        query → weighted count (with decay)                     Batch output (Parquet)
+counts
+
+Trie snapshot    Nodes keyed by prefix; each node stores top-10 (query,   Serialized file in S3; loaded into memory by
+                 score)                                                   servers
+
+Prefix cache      prefix → top-10                                         CDN/edge + Redis for hot prefixes
+
+Blocklist        Banned terms/patterns                                    Config store
+
+
+Alternative representation: a KV table prefix → top-10 list (e.g. in Redis/Cassandra), precomputed for all
+prefixes up to N characters — simpler to shard, more storage.
+5. Architecture
+
+
+                                                  Browser / app
+
+
+                                                                    completed searches
+
+
+                                   CDN (cached
+                                                                 Kafka: search
+                                       prefix
+                                                                     logs
+                                    responses)
+
+
+
+
+                                                              Data lake (S3)
+
+
+
+                                   Load balancer
+
+
+                                                               Daily batch
+                                                             (Spark): count,
+                                                              decay, filter,
+                                                                 top-K
+
+
+                                                                                          Streaming
+                                                                                       trending (Flink,
+                                                                                          last hour)
+
+
+                                                             Trie snapshots
+                                                               (versioned)
+
+                                                                       load / hot-swap
+
+
+                                                           Suggest servers
+                                                           (trie in memory,
+                                                              sharded by
+                                                                 prefix)
+
+                                                                               merge
+
+
+                                                                         Trending top-K
+                                                                            (Redis)
+
+       Offline pipeline builds trie snapshots; online servers answer from memory; a small streaming layer adds trending terms.
+6. Request flow
+
+      User                         Client                                CDN               Suggest server                                                Trending cache
+
+
+             1. types "how to m"
+
+                                            2. GET /suggest?q=how to m
+
+                                                                                 3. miss
+
+
+
+                                                                                                       4. walk trie to node "how to m" → stored top-10
+                                                                                                                     5. trending for prefix (optional)
+
+                                                              6. merged top-10
+
+
+
+
+                                                    A keystroke: served from CDN or from an in-memory trie walk.
+
+
+
+
+7. Deep dives
+7.1 Trie with top-K per node
+ • Walk the prefix: O(length of prefix). If each node stores its top-10 completions precomputed, the answer is
+   ready — no subtree search.
+ • Without precomputation, “a” would require scanning millions of descendants per keystroke — impossible in 50
+   ms.
+ • Memory optimisations: compressed (radix) trie, store query ids instead of strings in node lists, cap depth
+   (prefixes > 20 chars are rare → fall back to search).
+
+7.2 Building it (offline)
+1. Search logs → Kafka → data lake.
+2. Daily Spark job: normalise (lowercase, trim), drop blocked/PII terms, count with time decay (e.g. score = Σ
+   count × 0.9^daysAgo), drop rare queries.
+3. Build the trie bottom-up: each node’s top-10 = merge of children’s top-10s + queries ending at the node.
+4. Publish a versioned snapshot; servers download and hot-swap atomically (keep previous version for rollback).
+
+7.3 Serving and scaling
+ • Shard by prefix range (a–f, g–m…) or by hash of the first 2 chars; replicate each shard; skew-aware ranges
+   (many queries start with “how”, “what”).
+ • If the whole trie fits in one server’s memory, skip sharding and just replicate.
+ • Caching: short prefixes (1–3 chars) are few and hot → CDN with 5-minute TTL; Redis for hot longer prefixes.
+ • Trending: Flink counts queries over the last hour; top-K per prefix for trending terms stored in Redis; servers
+   merge trending with the daily list using a boost.
+ • Personalisation: fetch the user’s recent queries matching the prefix (small per-user store) and blend at the
+   server.
+
+
+8. Scaling and failures
+Concern                                                   Handling
+
+150K QPS                                                  In-memory lookups (µs) + CDN; a handful of replicas per shard
+
+Bad snapshot                                              Versioned snapshots, canary load on a few servers, instant rollback
+
+Offensive suggestion goes viral                           Blocklist applied at serve time too (immediate), not only in the batch
+Concern                                Handling
+
+Monitoring                             p99 latency, CDN hit ratio, suggestion click-through rate, snapshot age
+
+
+
+9. Wrap-up — say this
+“Typeahead is solved by doing the work offline: a daily pipeline aggregates search logs with decay and builds a
+trie where every node already holds its top-10 completions. Servers load the snapshot into memory and answer
+by walking the prefix in microseconds; the CDN and client caches absorb most keystrokes. A streaming layer
+adds trending terms, and a serve-time blocklist allows instant removals.”
+
+
+Interviewer follow-ups
+
+  INTERVIEWER   How do you update suggestions in real time for a breaking news event?
+
+  YO U
+
+  The daily trie can’t react, so a streaming job counts queries over a sliding one-hour window and maintains top-K
+  per prefix for terms that spike relative to their baseline. Those trending lists sit in Redis, and the suggest server
+  merges them into the daily results with a boost. When the next daily build runs, the trend is absorbed into the main
+  trie.
+
+
+
+  INTERVIEWER   Why not use Elasticsearch prefix queries instead of a trie?
+
+  YO U
+
+  Elasticsearch can do prefix or edge-n-gram completion and it’s a reasonable choice at moderate scale, but at
+  150K requests per second with a sub-50 ms budget, a precomputed in-memory structure is far cheaper and more
+  predictable: a lookup is a few pointer hops, with no scoring at request time. I’d keep Elasticsearch for the full
+  search results page.
+
+
+
+  INTERVIEWER   How do you handle typos?
+
+  YO U
+
+  For the completion box, typo tolerance is usually limited: I’d add common misspellings as aliases in the pipeline
+  (mapping “recipies” to “recipes”) based on query reformulation logs, and if a prefix returns nothing, fall back to a
+  fuzzy edit-distance lookup over a smaller candidate set or to the search service’s spelling suggestion.
+
+
+
+  HOW TO RECALL THIS DESIGN
+
+  “Log searches → daily count with decay → trie with top-10 at every node → snapshot → in-memory walk → CDN
+  caches short prefixes → trending layer merged.”
+

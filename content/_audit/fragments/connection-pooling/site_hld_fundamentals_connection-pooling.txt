@@ -1,0 +1,359 @@
+Connection Pooling
+
+In one lineA connection pool keeps a set of already-open database connections and lends them to requests, so the application pays the TCP, TLS, and authentication cost once instead of on every query.
+
+Connection
+
+An established session between an application and a database, involving a socket, authentication state, and server-side resources.
+
+Connection pool
+
+A managed collection of reusable connections that requests borrow, use, and return.
+
+Idle connection
+
+An open connection currently sitting in the pool, ready to be borrowed.
+
+Active connection
+
+A connection checked out by a request and unavailable to others.
+
+Wait queue
+
+Requests blocked because no connection is available, waiting for one to be returned.
+
+Pool exhaustion
+
+The state where all connections are in use, so new requests queue or fail.
+
+Max lifetime
+
+A cap on how long a pooled connection may exist before it is retired and replaced.
+
+External pooler
+
+A separate process such as PgBouncer that multiplexes many clients onto fewer database connections.
+
+Connection multiplexing
+
+Sharing one backend connection across many client sessions, usually by returning it to the pool between transactions.
+
+Why opening a connection is expensive
+
+A query cannot run until a connection exists, and creating one involves several steps that have nothing to do with the query itself.
+
+A TCP handshake establishes the socket to the database host.
+
+A TLS handshake adds certificate exchange and key agreement when encryption is enabled.
+
+The client must authenticate, which may involve password hashing, SCRAM, or an external identity provider.
+
+The server allocates backend memory, a process or thread, and bookkeeping state per connection.
+
+For a small query, setup can easily take longer than the query itself.
+
+Repeating that setup per request wastes CPU, latency, and server-side slots that could serve other clients.
+
+Open TCP connection
+
+Complete TLS handshake
+
+Authenticate and select database
+
+Allocate server-side backend resources
+
+Execute the query
+
+Close the connection and free everything
+
+What a connection pool is
+
+A pool holds a set of connections that stay open across requests.
+
+A request borrows a connection, runs its work, and returns it instead of closing it.
+
+The next request reuses the same connection, skipping setup entirely.
+
+The pool enforces limits: how many connections exist, how long a borrower may hold one, and how long to wait.
+
+In most libraries, calling close() on a pooled connection just returns it to the pool.
+
+The pool is usually a library inside the app, but it can also be a standalone proxy in front of the database.
+
+The unit of reuse matters: a pool can reuse a connection between queries, between transactions, or for a whole session.
+
+Inside the pool
+
+Idle list: open connections ready to be handed out.
+
+Active set: connections currently checked out, tracked so they cannot be double-lent.
+
+Wait queue: requests blocked until a connection is returned or the timeout expires.
+
+Reaper: a background task that closes stale, expired, or unhealthy connections.
+
+Validator: a cheap liveness check, such as a ping, that discards dead connections before lending.
+
+Metrics: counts, wait times, timeouts, and errors that tell you whether the pool is sized correctly.
+
+Component
+
+Purpose
+
+Idle connections
+
+Ready to be borrowed immediately
+
+Active connections
+
+Currently checked out by requests
+
+Wait queue
+
+Requests waiting for a free connection
+
+Reaper / housekeeper
+
+Closes stale, expired, or unhealthy connections
+
+Metrics
+
+Usage, wait time, timeouts, errors
+
+Benefits
+
+Lower latency: requests skip TCP, TLS, and authentication on the hot path.
+
+Predictable load: the database sees a bounded number of connections instead of one per request.
+
+Resource efficiency: memory and process slots on the database are not multiplied by request concurrency.
+
+Backpressure: a bounded pool makes overload visible as queueing rather than letting the database collapse.
+
+Reuse of session state: prepared statements and session settings can persist across borrowers.
+
+Central control: timeouts, limits, and health checks live in one configured place.
+
+Sizing the pool
+
+The pool must be smaller than the database's connection limit, with headroom for admin and background work.
+
+Too small a pool serializes requests and shows up as wait-queue time, not slow queries.
+
+Too large a pool pushes contention into the database, where it becomes lock waits, context switching, and memory pressure.
+
+Estimate concurrency as queries per second × average hold time; that is the number of connections actually needed in parallel.
+
+Give each application instance its own share: total connections equal instances × pool size.
+
+Sizing must be revisited whenever you add instances, because autoscaling multiplies pool size.
+
+A useful default is a modest pool per instance plus an external pooler when instance counts are high.
+
+Borrow, use, return — and what can go wrong
+
+A borrower that never returns a connection leaks it, permanently shrinking effective capacity.
+
+Long-running transactions hold a connection for their whole duration, including time spent waiting on application logic.
+
+A connection killed by a network reset stays in the pool until a validator or the next use detects it.
+
+Session state set by one borrower, such as a temporary table or altered setting, can leak into the next.
+
+A max lifetime rotates connections so that DNS changes, credential rotation, and failovers eventually take effect.
+
+Always return connections in a finally or equivalent scope so exceptions cannot leak them.
+
+Request asks the pool for a connection
+
+Pool validates and hands over an idle connection
+
+Request runs queries inside a transaction
+
+Transaction commits or rolls back
+
+Connection is reset if needed and returned to the idle list
+
+Exhaustion, queueing, and timeouts
+
+Pool exhaustion happens when concurrency exceeds the number of available connections.
+
+Requests then wait in the queue, so latency rises even though each individual query is fast.
+
+A borrow timeout converts waiting into a fast failure, which protects the rest of the system.
+
+Without a timeout, requests pile up until threads or memory are exhausted upstream.
+
+The classic symptom is a latency spike with a healthy database and a saturated pool.
+
+The fix is usually shorter transactions, fewer round trips, or a bigger pool — in that order.
+
+Queue time is the missing metric in most incidents: teams watch query latency while requests wait for a connection they never got.
+
+External poolers and multiplexing
+
+A proxy pooler sits between the app and the database and holds one shared set of backend connections.
+
+It lets many app instances share a modest number of database connections.
+
+Session mode assigns a backend connection for the whole client session; safest, least sharing.
+
+Transaction mode returns the backend connection to the pool at commit, giving much higher sharing.
+
+Statement mode releases after each statement; maximum sharing, most restrictions.
+
+Higher sharing modes break session-level features such as prepared statements, advisory locks, and SET persistence.
+
+Poolers also help during failover and credential rotation, because apps reconnect to the proxy rather than the primary.
+
+Mode
+
+Backend released
+
+Compatibility
+
+Session
+
+When the client disconnects
+
+Full session semantics
+
+Transaction
+
+At transaction end
+
+No session-level state across transactions
+
+Statement
+
+After each statement
+
+Most restrictive; no multi-statement transactions
+
+Pools in elastic and serverless environments
+
+Autoscaling multiplies pool size with instance count, which can overwhelm the database during a scale-out event.
+
+Serverless functions may each open a pool and then vanish, leaving connections to time out server-side.
+
+An external pooler or a data API is the usual answer in serverless architectures.
+
+Warm-up behaviour matters: a cold pool pays setup cost on the first requests after a deploy.
+
+Scale-in must close connections gracefully; abrupt termination leaves the database holding dead sessions.
+
+Set max lifetime below the infrastructure's idle-connection timeout so the pool retires connections before the network does.
+
+Monitoring and tuning
+
+Watch active versus idle connections over time, not just the current value.
+
+Track wait-queue depth and the time requests spend waiting for a connection.
+
+Alert on borrow timeouts and on repeated validation failures.
+
+Compare database-side connection counts with the sum of application pool sizes; mismatches reveal leaks or misconfiguration.
+
+Correlate pool saturation with slow queries: a single slow query can hold a connection and starve everyone else.
+
+Tune in this order: shorten transactions, reduce round trips, then resize the pool, then add a pooler.
+
+Decision rules
+
+Pool every connection to a database or a chatty remote service; per-request connections are almost always wrong.
+
+Keep the total connection count well under the database's limit.
+
+Use short transactions so connections are returned quickly.
+
+Use an external pooler when many instances or functions share one database.
+
+Pick the highest multiplexing mode the application can actually tolerate.
+
+Never treat a large pool as a substitute for fixing slow queries.
+
+Make exhaustion observable, or you will diagnose it as a mysterious latency problem.
+
+Trade-offs to say out loud
+
+Connection reuse removes setup latency from the hot path, but introduces shared state that must be reset between borrowers.
+
+A large pool reduces queueing, but pushes contention into the database where it is harder to see and control.
+
+A small pool protects the database, but converts load spikes into queueing and borrow timeouts.
+
+Transaction-mode pooling shares connections efficiently, but breaks session-level features and prepared statements.
+
+Long max lifetime avoids churn, but delays recovery from DNS changes, credential rotation, and failover.
+
+Short max lifetime adapts quickly to infrastructure changes, but pays recurring setup cost and creates connection churn.
+
+Per-instance pools are simple to operate, but their total grows with instance count and can exceed database limits.
+
+Borrow timeouts fail fast and protect the system, but turn overload into visible errors instead of slow successes.
+
+Interview questions
+
+1. What is connection pooling?
+
+Keeping a set of open database connections and reusing them across requests instead of opening a new one each time. A request borrows a connection, runs its queries, and returns it to the pool. This removes TCP, TLS, and authentication cost from the request path.
+
+2. Why is creating a connection expensive?
+
+It requires a TCP handshake, often a TLS handshake, authentication, and server-side allocation of a process or thread plus memory. For a small query, that setup can dominate total latency. The cost is paid per connection, so reusing connections amortizes it.
+
+3. How do you size a connection pool?
+
+Estimate the number of queries actually executing in parallel as throughput multiplied by average hold time, then add headroom. Keep the total across all instances below the database's connection limit. Oversizing just moves contention into the database, where it appears as lock waits and memory pressure.
+
+4. What happens when the pool is exhausted?
+
+Requests wait in a queue for a connection, so latency rises even though queries themselves are fast. With a borrow timeout they fail quickly; without one they pile up until upstream threads or memory run out. The usual cause is long transactions or too few connections for the concurrency.
+
+5. What does close() do on a pooled connection?
+
+In most libraries it returns the connection to the pool rather than closing the socket. The physical connection stays open for the next borrower. Code that assumes the connection is truly closed can be surprised by lingering session state.
+
+6. Why does session state leak matter?
+
+A borrower may set session variables, create temporary tables, or leave an open transaction. If the pool hands that connection to the next request without resetting it, the new borrower inherits the state. Pools should roll back open transactions and reset session settings on return.
+
+7. What is an external pooler and when do you need one?
+
+A separate proxy process that holds a shared set of database connections and multiplexes client sessions onto them. You need one when many app instances or serverless functions would otherwise each open their own pool and exceed the database's connection limit. It also centralizes failover and credential handling.
+
+8. What is the difference between session and transaction pooling?
+
+Session mode gives a client its own backend connection for the entire session, preserving all session semantics. Transaction mode returns the backend connection to the shared pool at commit, which allows far more clients per connection but breaks session state such as prepared statements and advisory locks.
+
+9. How do connection pools interact with autoscaling?
+
+Each new instance brings its own pool, so total connections equal instances multiplied by pool size. A rapid scale-out can exceed the database limit and cause refusals. Cap pool size per instance, add an external pooler, or scale the database connection budget deliberately.
+
+10. How do you detect pool problems in production?
+
+Watch active versus idle connections, wait-queue depth, borrow latency, and timeout counts. Compare the database's own connection count against the sum of configured pool sizes to find leaks. Correlate saturation with long-running queries holding connections.
+
+11. Is a bigger pool always better?
+
+No. Beyond the point where the database can execute queries in parallel, extra connections only add contention, context switching, and memory use. Throughput can fall while latency rises. Fix slow queries and shorten transactions first, then size the pool to real parallelism.
+
+12. What is max lifetime for?
+
+It retires connections after a fixed period so that DNS changes, credential rotation, load balancer changes, and database failovers eventually reach every client. Without it, a pool can hold connections to a dead primary indefinitely. Set it below any infrastructure idle timeout.
+
+Traps
+
+Opening a connection per request and calling it a pooling strategy because the driver caches something.
+
+Sizing each instance's pool as if it were the only instance, then exceeding the database's connection limit on scale-out.
+
+Holding a connection while calling external services or doing slow application work.
+
+Leaking connections on exception paths because the return is not in a finally block.
+
+Using transaction-mode pooling with session-level features and blaming the database for the failures.
+
+Treating pool exhaustion as a database problem when the real cause is long transactions.
+
+Setting no borrow timeout, so overload turns into a hang instead of a fast error.

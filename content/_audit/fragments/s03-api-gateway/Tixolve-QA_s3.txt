@@ -1,0 +1,28 @@
+3. API Gateway
+Q: What does the gateway actually do? Single entry point. It validates the JWT signature against Keycloak's JWKS, extracts business
+claims, strips path prefixes, routes to the right service, rate-limits, and handles CORS. It's the sole trust boundary — everything behind it
+trusts its headers.
+Q: Walk me through the most important filter. JwtClaimsExtractionFilter . After Spring Security validates the JWT earlier in the
+reactive filter chain, this filter pulls sub (user ID), the custom tenant_id claim, and the highest-privilege role from
+realm_access.roles , and injects them as trusted internal headers: X-User-Id , X-Tenant-Id , X-User-Role . Downstream
+
+services read those headers instead of re-parsing the JWT.
+Q: If services trust X-User-Id , can't a client just forge that header? No — and this is the key security contract. Those headers are only
+trustworthy because the gateway is the sole ingress and it overwrites any incoming X-User-Id with the value from the validated JWT. If a
+client sent a forged header directly, the gateway replaces it. In real prod you'd also lock this down at the network layer (services not publicly
+reachable, mTLS between gateway and services) so nobody can bypass the gateway.
+Q: Why is that filter ordered LOWEST_PRECEDENCE - 100 ? It has to run after Spring Security populates the reactive SecurityContext (so
+the JWT is already validated and available) but before the routing/StripPrefix filters forward the request. Ordering is load-bearing here — get
+it wrong and you either read an empty security context or inject headers after the request already left.
+Q: How does rate limiting work and why Redis? Spring Cloud Gateway's RequestRateLimiter with a token-bucket algorithm
+(replenishRate + burstCapacity), keyed per authenticated user (JWT subject), falling back to client IP for anonymous routes. It's backed by
+Redis because the gateway runs as multiple stateless instances — an in-memory counter would let a user hit 10× the limit by spreading
+
+
+
+requests across 10 instances. Redis gives one shared atomic counter, and Spring's Lua script makes the check-and-decrement atomic so
+there's no race.
+Q: Why is the gateway reactive (WebFlux) while the services are servlet-based (MVC)? The gateway is I/O-bound proxying — mostly
+waiting on network — which is exactly WebFlux's sweet spot: a few event-loop threads handle thousands of concurrent connections. The
+business services do blocking DB/JPA work where the servlet model with a thread pool is simpler to reason about and debug. Right tool per
+workload.

@@ -1,0 +1,264 @@
+{
+  "id": "lld.book.24-ride-sharing-uber-ola",
+  "subject": "lld",
+  "slug": "24-ride-sharing-uber-ola",
+  "title": "Ride Sharing (Uber / Ola)",
+  "summary": "Signature moves: matching and pricing as independent strategies, surge as a decorator, atomic driver claim, and a ride state machine.",
+  "group": "LLD Interview Book",
+  "order": 348,
+  "difficulty": "intermediate",
+  "estMinutes": {
+    "learn": 45,
+    "revise": 2
+  },
+  "origin": "source",
+  "tags": [
+    "lld",
+    "book"
+  ],
+  "sources": [
+    {
+      "id": "pdf:LLD-Book#p159-163",
+      "title": "LLD Interview Book — Chapter 24 Ride Sharing (Uber / Ola) (pp.159–163)"
+    }
+  ],
+  "related": [],
+  "learn": [
+    {
+      "type": "callout",
+      "variant": "note",
+      "title": "Chapter 24 · P1 · Problems · 45 min",
+      "md": "Signature moves: matching and pricing as independent strategies, surge as a decorator, atomic driver claim, and a ride state machine.",
+      "sources": [
+        "pdf:LLD-Book#p159"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "1. Clarify",
+      "id": "1-clarify",
+      "sources": [
+        "pdf:LLD-Book#p159"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Ask",
+        "Assume"
+      ],
+      "rows": [
+        [
+          "Ride types?",
+          "AUTO, MINI, SEDAN; driver has one vehicle type"
+        ],
+        [
+          "Matching?",
+          "Nearest available driver of that type within a radius"
+        ],
+        [
+          "Pricing?",
+          "Base + per-km by type; surge multiplier when demand > supply"
+        ],
+        [
+          "Lifecycle?",
+          "REQUESTED → ACCEPTED → STARTED → COMPLETED; CANCELLED before start"
+        ],
+        [
+          "Out of scope",
+          "Maps/ETA (straight-line distance), payment, ratings"
+        ]
+      ],
+      "sources": [
+        "pdf:LLD-Book#p159"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "2. Entities and patterns",
+      "id": "2-entities-and-patterns",
+      "sources": [
+        "pdf:LLD-Book#p159"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Class",
+        "Responsibility",
+        "Pattern"
+      ],
+      "rows": [
+        [
+          "`RideType` **,** `RideStatus`",
+          "Enums; status has transition rules",
+          "enum state machine"
+        ],
+        [
+          "`Driver`",
+          "Location, type, atomic availability",
+          "entity"
+        ],
+        [
+          "`Ride`",
+          "Rider, driver, pickup, drop, fare, status",
+          "entity"
+        ],
+        [
+          "`MatchingStrategy`",
+          "Pick a driver",
+          "**Strategy**"
+        ],
+        [
+          "`PricingStrategy` **/** `SurgePricing`",
+          "Fare; surge wraps any base pricing",
+          "**Strategy + Decorator**"
+        ],
+        [
+          "`RideService`",
+          "Request, start, complete, cancel",
+          "Service"
+        ]
+      ],
+      "sources": [
+        "pdf:LLD-Book#p159"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "3. Code",
+      "id": "3-code",
+      "sources": [
+        "pdf:LLD-Book#p159"
+      ]
+    },
+    {
+      "type": "code",
+      "lang": "java",
+      "caption": "Rides.java — lld.problems.ride",
+      "code": "import java.util.Comparator;\nimport java.util.EnumMap;\nimport java.util.List;\nimport java.util.Map;\nimport java.util.Optional;\nimport java.util.concurrent.ConcurrentHashMap;\nimport java.util.concurrent.CopyOnWriteArrayList;\nimport java.util.concurrent.atomic.AtomicBoolean;\nimport java.util.concurrent.atomic.AtomicLong;\nimport java.util.function.DoubleSupplier;\n\nrecord Point(double x, double y) {\n    double km(Point o) { return Math.hypot(x - o.x, y - o.y); }\n}\n\nenum RideType { AUTO, MINI, SEDAN }\n\nenum RideStatus {\n    REQUESTED, ACCEPTED, STARTED, COMPLETED, CANCELLED;\n\n    boolean canMoveTo(RideStatus next) {\n        return switch (this) {\n            case REQUESTED -> next == ACCEPTED || next == CANCELLED;\n            case ACCEPTED -> next == STARTED || next == CANCELLED;\n            case STARTED -> next == COMPLETED;\n            case COMPLETED, CANCELLED -> false;\n        };\n    }\n}\n\nclass Driver {\n    final String id;\n    final RideType type;\n    volatile Point location;\n    private final AtomicBoolean free = new AtomicBoolean(true);\n\n    Driver(String id, RideType type, Point location) { this.id = id; this.type = type; this.location =\nlocation; }\n\n    boolean tryClaim() { return free.compareAndSet(true, false); }\n    void release() { free.set(true); }\n    boolean isFree() { return free.get(); }\n}\n\nclass Ride {\n    final String id, rider;\n    final Point pickup, drop;\n    final Driver driver;\n    final long farePaise;\n    private RideStatus status = RideStatus.ACCEPTED;\n\n    Ride(String id, String rider, Point pickup, Point drop, Driver driver, long farePaise) {\n        this.id = id; this.rider = rider; this.pickup = pickup; this.drop = drop;\n        this.driver = driver; this.farePaise = farePaise;\n    }\n\n    synchronized void moveTo(RideStatus next) {\n        if (!status.canMoveTo(next)) throw new IllegalStateException(status + \" -> \" + next);\n        status = next;\n    }\n\n    synchronized RideStatus status() { return status; }\n}\n\ninterface MatchingStrategy {\n    Optional<Driver> match(Point pickup, RideType type, List<Driver> drivers);\n}\n\nclass NearestDriverWithinRadius implements MatchingStrategy {\n    private final double radiusKm;\n\n    NearestDriverWithinRadius(double radiusKm) { this.radiusKm = radiusKm; }\n\n    public Optional<Driver> match(Point pickup, RideType type, List<Driver> drivers) {\n        List<Driver> candidates = drivers.stream()\n                .filter(d -> d.type == type && d.isFree() && d.location.km(pickup) <= radiusKm)\n                .sorted(Comparator.comparingDouble(d -> d.location.km(pickup))).toList();\n        for (Driver d : candidates) if (d.tryClaim()) return Optional.of(d);\n        return Optional.empty();\n    }\n}\n\ninterface PricingStrategy {\n    long farePaise(RideType type, double km);\n}\n\nclass DistancePricing implements PricingStrategy {\n    private static final Map<RideType, long[]> RATES = new EnumMap<>(Map.of(          // {base, perKm}\n            RideType.AUTO, new long[] {30_00, 12_00},\n            RideType.MINI, new long[] {50_00, 15_00},\n            RideType.SEDAN, new long[] {80_00, 20_00}));\n    public long farePaise(RideType type, double km) {\n        long[] r = RATES.get(type);\n        return r[0] + Math.round(r[1] * km);\n    }\n}\n\nclass SurgePricing implements PricingStrategy {                       // decorator over any pricing\n    private final PricingStrategy inner;\n    private final DoubleSupplier multiplier;\n\n    SurgePricing(PricingStrategy inner, DoubleSupplier multiplier) { this.inner = inner; this.multiplier = multiplier; }\n\n    public long farePaise(RideType type, double km) {\n        return Math.round(inner.farePaise(type, km) * Math.max(1.0, multiplier.getAsDouble()));\n    }\n}\n\nclass NoDriverException extends RuntimeException {\n    NoDriverException() { super(\"no driver available nearby\"); }\n}\n\nclass RideService {\n    private final List<Driver> drivers = new CopyOnWriteArrayList<>();\n    private final Map<String, Ride> rides = new ConcurrentHashMap<>();\n    private final MatchingStrategy matching;\n    private final PricingStrategy pricing;\n    private final AtomicLong seq = new AtomicLong();\n\n    RideService(MatchingStrategy matching, PricingStrategy pricing) { this.matching = matching; this.pricing = pricing; }\n\n    void addDriver(Driver d) { drivers.add(d); }\n\n    Ride request(String rider, Point pickup, Point drop, RideType type) {\n        Driver driver = matching.match(pickup, type, drivers).orElseThrow(NoDriverException::new);\n        long fare = pricing.farePaise(type, pickup.km(drop));                // quoted up front\n        Ride ride = new Ride(\"R-\" + seq.incrementAndGet(), rider, pickup, drop, driver, fare);\n        rides.put(ride.id, ride);\n        return ride;\n    }\n\n    void start(String rideId) { get(rideId).moveTo(RideStatus.STARTED); }\n\n    void complete(String rideId) {\n        Ride ride = get(rideId);\n        ride.moveTo(RideStatus.COMPLETED);\n        ride.driver.location = ride.drop;\n        ride.driver.release();\n    }\n\n    void cancel(String rideId) {\n        Ride ride = get(rideId);\n        ride.moveTo(RideStatus.CANCELLED);\n        ride.driver.release();\n    }\n\n    private Ride get(String id) {\n        Ride ride = rides.get(id);\n        if (ride == null) throw new IllegalArgumentException(\"unknown ride \" + id);\n        return ride;\n    }\n}",
+      "sources": [
+        "pdf:LLD-Book#p159"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "4. Tests",
+      "id": "4-tests",
+      "sources": [
+        "pdf:LLD-Book#p162"
+      ]
+    },
+    {
+      "type": "code",
+      "lang": "java",
+      "caption": "RideServiceTest.java — lld.problems.ride — JUnit 5",
+      "code": "import static org.junit.jupiter.api.Assertions.*;\n\nimport org.junit.jupiter.api.Test;\n\nclass RideServiceTest {\n    private final Point home = new Point(0, 0);\n    private final Point office = new Point(3, 4);                 // 5 km away\n\n    @Test\n    void matchesNearestDriverOfTypeAndQuotesFare() {\n        RideService service = new RideService(new NearestDriverWithinRadius(5), new DistancePricing());\n        service.addDriver(new Driver(\"far\", RideType.MINI, new Point(4, 0)));\n        service.addDriver(new Driver(\"near\", RideType.MINI, new Point(1, 0)));\n        service.addDriver(new Driver(\"auto\", RideType.AUTO, new Point(0, 0)));\n        Ride ride = service.request(\"asha\", home, office, RideType.MINI);\n        assertEquals(\"near\", ride.driver.id);\n        assertEquals(50_00 + 5 * 15_00, ride.farePaise);\n    }\n\n    @Test\n    void surgeMultipliesAnyBasePricing() {\n        PricingStrategy surge = new SurgePricing(new DistancePricing(), () -> 1.5);\n        assertEquals(Math.round((80_00 + 5 * 20_00) * 1.5), surge.farePaise(RideType.SEDAN, 5));\n    }\n\n    @Test\n    void busyDriverIsNotMatchedUntilRideCompletes() {\n        RideService service = new RideService(new NearestDriverWithinRadius(5), new DistancePricing());\n        service.addDriver(new Driver(\"only\", RideType.AUTO, home));\n        Ride first = service.request(\"a\", home, office, RideType.AUTO);\n        assertThrows(NoDriverException.class, () -> service.request(\"b\", home, office, RideType.AUTO));\n        service.start(first.id);\n        service.complete(first.id);\n        assertEquals(\"only\", service.request(\"b\", office, home, RideType.AUTO).driver.id);\n    }\n}",
+      "sources": [
+        "pdf:LLD-Book#p162"
+      ]
+    }
+  ],
+  "questions": [
+    {
+      "id": "q-24-ride-sharing-uber-ola-q24-1",
+      "number": "Q24.1",
+      "q": "How do you find nearby drivers efficiently for a whole city?",
+      "a": "**What's going on:** A scale question: scanning every driver doesn’t work for a whole city. They want spatial indexing.\n\n**Model answer:** Scanning every driver is O(n). Index drivers spatially: a grid or geohash maps location → cell, and the service searches the pickup cell and its neighbours, widening the ring if empty. Drivers update their cell on location change. In production a geospatial index (Redis GEO, quadtree, H3) does this. The `MatchingStrategy` interface stays the same.\n\n**Trick to remember:** **Grid the city; search your cell and its neighbours.** Geohash / quadtree / Redis GEO in production.",
+      "difficulty": "advanced",
+      "priority": "P1",
+      "sources": [
+        "pdf:LLD-Book#Q24.1",
+        "pdf:LLD-Book#p162"
+      ],
+      "origin": "source"
+    },
+    {
+      "id": "q-24-ride-sharing-uber-ola-q24-2",
+      "number": "Q24.2",
+      "q": "How is surge computed and applied?",
+      "a": "**What's going on:** Checks you keep surge separate from base pricing so each can change independently.\n\n**Model answer:** A `SurgeCalculator` per zone computes `demand / supply` over a sliding window and maps it to a multiplier with a cap. `SurgePricing` is a decorator over any base pricing, reading the zone multiplier — so surge can be turned on, off or replaced without touching base fares. Quote and lock the fare at request time so the rider pays what they accepted.\n\n**Trick to remember:** **Surge = a multiplier Decorator on any base price.** Lock the quoted fare.",
+      "difficulty": "advanced",
+      "priority": "P1",
+      "sources": [
+        "pdf:LLD-Book#Q24.2",
+        "pdf:LLD-Book#p163"
+      ],
+      "origin": "source"
+    },
+    {
+      "id": "q-24-ride-sharing-uber-ola-q24-3",
+      "number": "Q24.3",
+      "q": "Driver doesn’t respond to a ride offer. What happens?",
+      "a": "**What's going on:** Timeouts are a common real-world follow-up; they want a timed state and an atomic release.\n\n**Model answer:** Offer with timeout: `OFFERED` state with an expiry; if not accepted in N seconds, release the claim and offer to the next candidate. A scheduled task or a delayed queue drives the timeout; the claim/release is atomic so the driver can’t accept after it moved on.\n\n**Trick to remember:** **OFFERED with expiry → release → offer the next driver.**",
+      "difficulty": "intermediate",
+      "priority": "P1",
+      "sources": [
+        "pdf:LLD-Book#Q24.3",
+        "pdf:LLD-Book#p163"
+      ],
+      "origin": "source"
+    }
+  ],
+  "revise": {
+    "mustKnow": [
+      "Clarify: ride types AUTO, MINI, SEDAN and a driver has one vehicle type; match the nearest available driver of that type within a radius; maps/ETA (straight-line distance), payment and ratings are out of scope.",
+      "Pricing is base + per-km by type, with a surge multiplier when demand exceeds supply; lifecycle REQUESTED -> ACCEPTED -> STARTED -> COMPLETED, with CANCELLED before start.",
+      "RideStatus is an enum state machine with canMoveTo(next): REQUESTED to ACCEPTED/CANCELLED, ACCEPTED to STARTED/CANCELLED, STARTED to COMPLETED only, COMPLETED and CANCELLED are terminal.",
+      "Entities: Point(x, y) with km(other), enums RideType and RideStatus, Driver (id, type, volatile location, AtomicBoolean free), Ride (rider, driver, pickup, drop, fare, status), RideService (request, start, complete, cancel).",
+      "MatchingStrategy picks a driver (NearestDriverWithinRadius(5)); PricingStrategy computes the fare (DistancePricing); the two are independent Strategies.",
+      "SurgePricing is a Decorator over any base PricingStrategy using a DoubleSupplier multiplier (e.g. 1.5), so surge can be turned on, off or replaced without touching base fares.",
+      "Atomic driver claim: Driver.tryClaim() uses compareAndSet on the free flag, so two simultaneous requests cannot take the same driver; the driver is not matched again until the ride completes.",
+      "Quote and lock the fare at request time so the rider pays what they accepted (example: base 50_00 + 5 km x 15_00 for MINI).",
+      "Surge calculation: a SurgeCalculator per zone computes demand / supply over a sliding window and maps it to a capped multiplier.",
+      "Nearby drivers at city scale: scanning all drivers is O(n), so index spatially with a grid or geohash, search the pickup cell and neighbours widening the ring; production uses Redis GEO, quadtree or H3; MatchingStrategy stays the same.",
+      "Driver does not respond: an OFFERED state with an expiry; if not accepted in N seconds release the claim atomically and offer to the next candidate, driven by a scheduled task or delayed queue.",
+      "Patterns: Strategy (matching, pricing), Decorator (surge), State (ride), Observer (location updates)."
+    ],
+    "traps": [
+      "Two requests claiming the same driver: claim atomically with compareAndSet.",
+      "Mixing surge into base pricing instead of wrapping it as a Decorator.",
+      "Scanning every driver in the city on each request.",
+      "Letting a driver accept after the offer timed out and moved on: claim and release must be atomic.",
+      "Re-pricing at completion so the rider pays more than the quoted fare."
+    ],
+    "codePatterns": [
+      {
+        "lang": "java",
+        "code": "enum RideStatus {\n    REQUESTED, ACCEPTED, STARTED, COMPLETED, CANCELLED;\n    boolean canMoveTo(RideStatus next) {\n        return switch (this) {\n            case REQUESTED -> next == ACCEPTED || next == CANCELLED;\n            case ACCEPTED -> next == STARTED || next == CANCELLED;\n            case STARTED -> next == COMPLETED;\n            case COMPLETED, CANCELLED -> false;\n        };\n    }\n}",
+        "caption": "Ride lifecycle transition rules on the enum."
+      }
+    ],
+    "topQuestions": [
+      {
+        "q": "How do you find nearby drivers efficiently for a whole city?",
+        "a": "Spatial index: grid or geohash cell plus neighbours, widening if empty; Redis GEO, quadtree or H3 in production; MatchingStrategy unchanged."
+      },
+      {
+        "q": "How is surge computed and applied?",
+        "a": "Per-zone demand/supply over a sliding window mapped to a capped multiplier; SurgePricing decorates any base pricing; lock the quoted fare."
+      },
+      {
+        "q": "A driver does not respond to a ride offer.",
+        "a": "OFFERED state with expiry; on timeout release the claim and offer to the next driver."
+      },
+      {
+        "q": "How do you prevent assigning one driver to two rides?",
+        "a": "Atomic tryClaim via compareAndSet; DB equivalent is a conditional update."
+      }
+    ],
+    "memoryCue": "Request -> MatchingStrategy picks nearest free driver of the type -> tryClaim (compareAndSet) -> fare quoted via PricingStrategy (SurgePricing wraps it) -> REQUESTED, ACCEPTED, STARTED, COMPLETED.",
+    "sheet": [
+      "Ride states REQUESTED -> ACCEPTED -> STARTED -> COMPLETED, CANCELLED before start, via canMoveTo.",
+      "MatchingStrategy and PricingStrategy are independent; SurgePricing is a Decorator multiplier.",
+      "Atomic driver claim with compareAndSet; busy drivers are skipped until the ride completes.",
+      "City scale: grid/geohash, search your cell and neighbours.",
+      "Offer timeout: OFFERED with expiry, release atomically, offer the next driver; lock the quoted fare."
+    ]
+  },
+  "subgroup": "Machine-Coding Problems"
+}

@@ -1,0 +1,753 @@
+{
+  "id": "hld.book.21-design-a-url-shortener-tinyurl-bit-ly",
+  "subject": "hld",
+  "slug": "book-21-design-a-url-shortener-tinyurl-bit-ly",
+  "title": "Design a URL Shortener (TinyURL / bit.ly)",
+  "summary": "Frequency: very high (often the first HLD question).",
+  "group": "HLD Questions",
+  "order": 2007,
+  "difficulty": "advanced",
+  "estMinutes": {
+    "learn": 12,
+    "revise": 2
+  },
+  "origin": "source",
+  "tags": [
+    "hld",
+    "book",
+    "part-3"
+  ],
+  "sources": [
+    {
+      "id": "pdf:HLD-Book#p102-107",
+      "title": "HLD Interview Book — Design 1 Design a URL Shortener (TinyURL / bit.ly) (pp.102–107)"
+    }
+  ],
+  "related": [],
+  "learn": [
+    {
+      "type": "callout",
+      "variant": "note",
+      "title": "Design 1",
+      "md": "Frequency: very high (often the first HLD question). What it really tests: unique key generation at scale, a read-heavy path served from cache, and storage that grows forever.",
+      "sources": [
+        "pdf:HLD-Book#p102"
+      ]
+    },
+    {
+      "type": "callout",
+      "variant": "note",
+      "title": "45-minute plan",
+      "md": "**Deep dives this problem is about:** (1) generating short codes without collisions or coordination bottlenecks, (2) making redirects fast at 100K+ QPS, (3) analytics without slowing redirects. Spend most deep-dive time on (1).",
+      "sources": [
+        "pdf:HLD-Book#p102"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "1. Requirements",
+      "id": "1-requirements",
+      "sources": [
+        "pdf:HLD-Book#p102"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**Clarifying questions (ask, then state the assumed answer):**",
+      "sources": [
+        "pdf:HLD-Book#p102"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "You ask",
+        "Assume",
+        "Why it matters"
+      ],
+      "rows": [
+        [
+          "Can users pick a custom alias?",
+          "Yes, optional",
+          "Uniqueness check on user input"
+        ],
+        [
+          "Do links expire?",
+          "Optional expiry; default never",
+          "Cleanup job, storage growth"
+        ],
+        [
+          "Do we need click analytics?",
+          "Basic counts per link",
+          "Async event pipeline"
+        ],
+        [
+          "Scale?",
+          "100M new links/day; reads ~100× writes",
+          "Sharding + caching"
+        ],
+        [
+          "Can the same long URL get different codes?",
+          "Yes (per user)",
+          "No need for reverse lookup"
+        ],
+        [
+          "Must codes be unguessable?",
+          "Should not be sequential",
+          "Encoding choice"
+        ]
+      ],
+      "sources": [
+        "pdf:HLD-Book#p102"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**Functional (in scope)** 1. Create a short URL for a long URL (optional custom alias, optional expiry). 2. Redirect a short URL to the original. 3. Show click counts per link.\n\n**Out of scope:** user accounts UI, link editing, spam/malware scanning (mention at the end).\n\n**Non-functional** - Redirect latency p99 **< 50 ms**; availability **99.99%** for redirects (a dead short link breaks someone’s campaign). - Codes unique forever; created links durable. - Eventual consistency acceptable: a new link may take ~1 s to resolve everywhere.",
+      "sources": [
+        "pdf:HLD-Book#p102"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "2. Capacity estimates",
+      "id": "2-capacity-estimates",
+      "sources": [
+        "pdf:HLD-Book#p102"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Quantity",
+        "Calculation",
+        "Result"
+      ],
+      "rows": [
+        [
+          "Writes",
+          "100M / 10⁵ s",
+          "**~1,200 /s** (peak ~3K/s)"
+        ],
+        [
+          "Reads",
+          "100 × writes",
+          "**~120K /s** (peak ~300K/s)"
+        ],
+        [
+          "Row size",
+          "code 7 B + URL ~200 B + metadata ~100 B",
+          "**~500 B**"
+        ],
+        [
+          "Storage",
+          "100M × 500 B × 365 × 5 years",
+          "**~90 TB**"
+        ],
+        [
+          "Code space",
+          "62⁷",
+          "**3.5 trillion** codes → 7 chars lasts ~95 years at this rate"
+        ],
+        [
+          "Cache",
+          "20% of a day’s reads are hot: 20% × 10B reads ≈ distinct hot links ~20M × 500 B",
+          "**~10 GB** — fits in one Redis cluster easily"
+        ]
+      ],
+      "sources": [
+        "pdf:HLD-Book#p102"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**What the numbers tell us:** heavily read-dominated → serve redirects from cache; 90 TB → shard the store; 1.2K writes/s is modest — the challenge is uniqueness, not throughput.",
+      "sources": [
+        "pdf:HLD-Book#p102"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "3. API design",
+      "id": "3-api-design",
+      "sources": [
+        "pdf:HLD-Book#p103"
+      ]
+    },
+    {
+      "type": "code",
+      "lang": "text",
+      "caption": "API",
+      "code": "POST /api/v1/urls\nAuthorization: Bearer <token>\nIdempotency-Key: 8f3c…                      # client retries won't create two links\n{ \"longUrl\": \"https://example.com/very/long/path?x=1\",\n  \"customAlias\": \"diwali-sale\",              # optional\n  \"expiresAt\": \"2027-01-01T00:00:00Z\" }      # optional\n→ 201 Created\n{ \"code\": \"diwali-sale\", \"shortUrl\": \"https://sho.rt/diwali-sale\", \"expiresAt\": \"2027-01-01T00:00:00Z\" }\n→ 409 Conflict      (alias taken)     → 400 Bad Request (invalid URL)\n\nGET /{code}\n→ 302 Found   Location: https://example.com/very/long/path?x=1\n→ 404 Not Found / 410 Gone (expired)\n\nGET /api/v1/urls/{code}/stats?from=2026-11-01&to=2026-11-14\n→ 200 { \"code\": \"...\", \"totalClicks\": 18234, \"daily\": [ {\"date\": \"2026-11-13\", \"clicks\": 1203} ] }",
+      "sources": [
+        "pdf:HLD-Book#p103"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**Say:** *“Redirect is a plain GET on the short domain; I return 302 rather than 301 so every click reaches us for analytics — I’ll come back to that trade-off.”*",
+      "sources": [
+        "pdf:HLD-Book#p103"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "4. Data model",
+      "id": "4-data-model",
+      "sources": [
+        "pdf:HLD-Book#p103"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "`urls` — the source of truth",
+      "sources": [
+        "pdf:HLD-Book#p103"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Column",
+        "Type",
+        "Notes"
+      ],
+      "rows": [
+        [
+          "`code`",
+          "varchar(16)",
+          "**Primary / partition key**"
+        ],
+        [
+          "`long_url`",
+          "text",
+          ""
+        ],
+        [
+          "`user_id`",
+          "bigint",
+          "nullable for anonymous"
+        ],
+        [
+          "`created_at`",
+          "timestamp",
+          ""
+        ],
+        [
+          "`expires_at`",
+          "timestamp",
+          "nullable"
+        ]
+      ],
+      "sources": [
+        "pdf:HLD-Book#p103"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**Access pattern:** 99% of queries are `get by code` . That’s a pure key-value lookup → **DynamoDB / Cassandra** (or sharded Postgres keyed by `code` ). Shard key = `code` (uniformly distributed). A secondary index on `user_id` serves “my links” (GSI in DynamoDB).\n\n`click_counts` — analytics aggregates: partition key `code` , clustering key `day` → counts (Cassandra or an OLAP store like ClickHouse).",
+      "sources": [
+        "pdf:HLD-Book#p103"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "5. Architecture",
+      "id": "5-architecture",
+      "sources": [
+        "pdf:HLD-Book#p104"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**Diagram** (labels as drawn): Browser / API · client · CDN / edge · (optional · hot-link cache) · Load balancer · Create service · POST /urls · Redirect service · GET /code · ID range · allocator · (ZooKeeper / DB · counter) · lease 1M IDs · URL store · (DynamoDB / · Cassandra, by · code) · put · Redis cluster · (code →longUrl) · get · on miss · Kafka: click · events · click event · Stream · aggregator · (Flink) · Click counts · (ClickHouse / · Cassandra)\n\n*Redirect path is cache-first; creation uses pre-allocated ID ranges; clicks go to Kafka asynchronously.*",
+      "sources": [
+        "pdf:HLD-Book#p104"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Component",
+        "Responsibility"
+      ],
+      "rows": [
+        [
+          "Create service",
+          "Validate URL, assign code (custom or generated), write to store, warm cache"
+        ],
+        [
+          "ID range allocator",
+          "Hands each create-service instance a block of numeric IDs"
+        ],
+        [
+          "Redirect service",
+          "Look up code (cache → DB), return 302, emit click event"
+        ],
+        [
+          "Redis",
+          "Hot `code → longUrl` mappings, LRU, TTL"
+        ],
+        [
+          "URL store",
+          "Durable, sharded by code, replicated ×3"
+        ],
+        [
+          "Kafka + Flink",
+          "Decouple and aggregate click analytics"
+        ]
+      ],
+      "sources": [
+        "pdf:HLD-Book#p104"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "6. Request flows",
+      "id": "6-request-flows",
+      "sources": [
+        "pdf:HLD-Book#p105"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**Diagram** (labels as drawn): Client · Create · URL store · Redis · 1. POST /urls · 2. next ID from leased range · 3. base62(shuffle(ID)) →\"aZ3k9Qx\" · 4. put if not exists · 5. ok · 6. set code (warm cache) · 7. 201 shortUrl\n\n*Create flow: the ID comes from a locally leased range, so no per-request coordination.*",
+      "sources": [
+        "pdf:HLD-Book#p105"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**Diagram** (labels as drawn): Browser · Redirect · Redis · Kafka · 1. GET /aZ3k9Qx · 2. GET code · 3. hit →longUrl · 4. click event (async) · 5. 302 Location\n\n*Redirect flow: one Redis hit in the common case; analytics is fire-and-forget.*",
+      "sources": [
+        "pdf:HLD-Book#p105"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "7. Deep dives",
+      "id": "7-deep-dives",
+      "sources": [
+        "pdf:HLD-Book#p105"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 3,
+      "text": "7.1 Generating short codes",
+      "id": "7-1-generating-short-codes",
+      "sources": [
+        "pdf:HLD-Book#p105"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Option",
+        "How it works",
+        "Pros",
+        "Cons"
+      ],
+      "rows": [
+        [
+          "Hash long URL (MD5/SHA → first 7 base62 chars)",
+          "Deterministic",
+          "No coordinator",
+          "Collisions → check + retry with salt; extra read per write"
+        ],
+        [
+          "Random 7 chars",
+          "`SecureRandom`",
+          "Simple, unguessable",
+          "Collision probability rises as the space fills → read-before-write"
+        ],
+        [
+          "Single DB auto-increment → base62",
+          "Central counter",
+          "Unique, simple",
+          "Bottleneck + single point of failure; sequential codes"
+        ],
+        [
+          "Leased ID ranges → base62",
+          "Each service instance leases e.g. 1M IDs from ZooKeeper/a DB row, hands them out from memory",
+          "Unique without collision checks; one coordination call per million writes; scales horizontally",
+          "Unused IDs lost on crash (fine); sequential within a range"
+        ]
+      ],
+      "sources": [
+        "pdf:HLD-Book#p105"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**Choice:** leased ranges. To avoid guessable sequential codes, apply a **reversible permutation** (e.g. multiply by a large odd constant mod 62⁷, or a Feistel cipher) before base62 encoding — still unique, no longer sequential.\n\n**Custom aliases:** conditional write `put if not exists` ; on conflict return 409. Reserve a prefix or length range so generated codes can never clash with aliases.",
+      "sources": [
+        "pdf:HLD-Book#p106"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 3,
+      "text": "7.2 Making redirects fast",
+      "id": "7-2-making-redirects-fast",
+      "sources": [
+        "pdf:HLD-Book#p106"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "- **Cache-aside in Redis**, LRU, ~10 GB; hit ratio > 95% because popularity is heavily skewed.\n- **Negative caching:** cache “not found” for 60 s to stop scans for random codes from hitting the DB.\n- **Edge caching:** the hottest links can be cached at the CDN with a short TTL (but then those clicks aren’t counted at origin — count at the edge via logs).\n- Redirect service is stateless; scale horizontally behind the LB.",
+      "sources": [
+        "pdf:HLD-Book#p106"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 3,
+      "text": "7.3 301 vs 302",
+      "id": "7-3-301-vs-302",
+      "sources": [
+        "pdf:HLD-Book#p106"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "",
+        "301 Moved Permanently",
+        "302 Found"
+      ],
+      "rows": [
+        [
+          "Browser caches redirect",
+          "Yes",
+          "No"
+        ],
+        [
+          "Load on us",
+          "Lower",
+          "Every click"
+        ],
+        [
+          "Analytics",
+          "Lost after first visit",
+          "Complete"
+        ],
+        [
+          "Change/expire link later",
+          "Hard",
+          "Easy"
+        ]
+      ],
+      "sources": [
+        "pdf:HLD-Book#p106"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**Choice:** 302 (analytics and expiry are requirements).",
+      "sources": [
+        "pdf:HLD-Book#p106"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 3,
+      "text": "7.4 Analytics without slowing redirects",
+      "id": "7-4-analytics-without-slowing-redirects",
+      "sources": [
+        "pdf:HLD-Book#p106"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "Redirect emits `{code, ts, country, referrer, uaHash}` to Kafka asynchronously (buffered producer; if Kafka is slow, drop rather than block). Flink aggregates per code per minute → ClickHouse/Cassandra. Unique visitors with HyperLogLog. Dashboards read aggregates, never raw events.",
+      "sources": [
+        "pdf:HLD-Book#p106"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 3,
+      "text": "7.5 Expiry and cleanup",
+      "id": "7-5-expiry-and-cleanup",
+      "sources": [
+        "pdf:HLD-Book#p106"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "Lazy check on read ( `expires_at < now` → 410) + a daily batch job deleting expired rows (or DynamoDB TTL). Codes are never reused.",
+      "sources": [
+        "pdf:HLD-Book#p106"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "8. Scaling and failure handling",
+      "id": "8-scaling-and-failure-handling",
+      "sources": [
+        "pdf:HLD-Book#p106"
+      ]
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Concern",
+        "Handling"
+      ],
+      "rows": [
+        [
+          "300K redirects/s peak",
+          "Stateless redirect fleet + Redis cluster (replicas per shard) + CDN for hottest"
+        ],
+        [
+          "Redis node fails",
+          "Replica promoted; misses fall back to DB briefly (DB sized for cache-miss traffic)"
+        ],
+        [
+          "DB shard fails",
+          "Replication factor 3 across AZs; quorum reads"
+        ],
+        [
+          "ID allocator down",
+          "Instances still have leased ranges for minutes/hours; allocator itself is a ZooKeeper ensemble"
+        ],
+        [
+          "Region down",
+          "Multi-region read replicas of the URL store; DNS/GSLB failover; creation can be single-region"
+        ],
+        [
+          "Abuse",
+          "Rate-limit creation per user/IP; scan URLs against malware lists asynchronously; disable code on report"
+        ]
+      ],
+      "sources": [
+        "pdf:HLD-Book#p106"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "**Monitor:** redirect p99, cache hit ratio, 404 rate (scanning), create error rate, Kafka lag.",
+      "sources": [
+        "pdf:HLD-Book#p106"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "9. Wrap-up — say this",
+      "id": "9-wrap-up-say-this",
+      "sources": [
+        "pdf:HLD-Book#p107"
+      ]
+    },
+    {
+      "type": "markdown",
+      "md": "*“Writes are cheap; uniqueness is solved with leased ID ranges plus a permutation, so no collision checks. Reads are served from Redis with a 95%+ hit ratio and scale horizontally. The store is a key-value database sharded by code with 3× replication. Analytics is fully asynchronous through Kafka so it can never slow a redirect. I chose 302 over 301 to keep analytics and expiry, at the cost of more traffic.”*",
+      "sources": [
+        "pdf:HLD-Book#p107"
+      ]
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Interviewer follow-ups",
+      "id": "interviewer-follow-ups",
+      "sources": [
+        "pdf:HLD-Book#p107"
+      ]
+    },
+    {
+      "type": "callout",
+      "variant": "interview",
+      "title": "Why not just hash the long URL?",
+      "md": "**You:** Hashing gives a deterministic code without a coordinator, but truncating a hash to 7 characters creates collisions, so every write needs a read-check and a retry with a salt — and the probability of collision grows as the table fills. It also maps the same URL to the same code, which breaks per-user links and analytics. Leased ID ranges guarantee uniqueness with no checks and one coordination call per million links.",
+      "sources": [
+        "pdf:HLD-Book#p107"
+      ]
+    },
+    {
+      "type": "callout",
+      "variant": "interview",
+      "title": "What happens if a create-service instance crashes with half its ID range unused?",
+      "md": "**You:** Those IDs are simply never used. With 3.5 trillion codes, losing a million here and there is irrelevant. That’s the trade we make to avoid coordinating on every write.",
+      "sources": [
+        "pdf:HLD-Book#p107"
+      ]
+    },
+    {
+      "type": "callout",
+      "variant": "interview",
+      "title": "How would you handle 10× more redirects, say 3 million per second?",
+      "md": "**You:** Redirects are read-only and stateless, so: add redirect servers, add Redis shards and read replicas, and push the hottest few thousand links to the CDN edge with a short TTL. The DB only sees cache misses, so it barely changes. I’d move click counting for edge-served links to CDN log processing.",
+      "sources": [
+        "pdf:HLD-Book#p107"
+      ]
+    },
+    {
+      "type": "callout",
+      "variant": "interview",
+      "title": "How do you stop someone enumerating all your short links?",
+      "md": "**You:** Codes come from a permuted ID space, so they’re not sequential; rate-limit lookups per IP; return the same 404 timing for missing and expired codes; and for private links, add an access token or require auth.",
+      "sources": [
+        "pdf:HLD-Book#p107"
+      ]
+    },
+    {
+      "type": "callout",
+      "variant": "tip",
+      "title": "How to recall this design",
+      "md": "**“Lease numbers → shuffle → base62 → store by code → cache → 302 → count later.”**",
+      "sources": [
+        "pdf:HLD-Book#p107"
+      ]
+    }
+  ],
+  "questions": [],
+  "revise": {
+    "mustKnow": [
+      "Requirements: create short URL (optional custom alias and expiry), redirect, per-link click counts; 100M new links/day, reads ~100x writes, redirect p99 under 50 ms, 99.99% availability, eventual consistency (~1 s) is fine.",
+      "Numbers: ~1,200 writes/s (peak ~3K), ~120K reads/s (peak ~300K), ~500 B/row, ~90 TB over 5 years, 62^7 = 3.5 trillion codes (7 chars lasts ~95 years), ~10 GB hot cache.",
+      "The hard part is uniqueness, not throughput: 1.2K writes/s is modest, so the deep dive is code generation.",
+      "API: POST /api/v1/urls with Idempotency-Key (201, 409 alias taken, 400 bad URL); GET /{code} returns 302 (404 missing, 410 expired); GET /urls/{code}/stats.",
+      "Data: urls table keyed and sharded by code (DynamoDB/Cassandra, replicated x3), GSI on user_id for 'my links'; click_counts keyed by code + day in ClickHouse/Cassandra.",
+      "Code generation choice: each create-service instance leases a block of ~1M numeric IDs from ZooKeeper/a DB row, hands them out from memory, then permutes and base62-encodes - unique with no collision checks.",
+      "Permute IDs with a reversible permutation (multiply by a large odd constant mod 62^7, or a Feistel cipher) so codes are not sequential or guessable; crashed instances just waste unused IDs.",
+      "Rejected options: hashing the URL (collisions, read-check and salt retry), random 7 chars (collisions rise as space fills), single auto-increment (bottleneck, SPOF, sequential).",
+      "Redirect path is cache-first: Redis cache-aside, LRU, >95% hit ratio, 60 s negative caching for missing codes, stateless redirect fleet, hottest links at the CDN edge.",
+      "Use 302 not 301: 301 is cached by the browser so later clicks are never counted and links cannot be changed or expired; 302 costs traffic but keeps analytics and expiry.",
+      "Analytics is async: redirect emits click events to Kafka (drop rather than block), Flink aggregates per code per minute, HyperLogLog for uniques, dashboards read aggregates only.",
+      "Custom alias via conditional put-if-not-exists (409 on conflict); expiry by lazy check on read (410) plus daily cleanup or DynamoDB TTL; codes never reused."
+    ],
+    "traps": [
+      "Hashing the long URL and truncating to 7 chars - collisions need read-check and salt retry.",
+      "Using 301, which loses analytics and makes expiry/edit hard.",
+      "Sequential, guessable codes from a plain counter.",
+      "Blocking the redirect on analytics writes.",
+      "Forgetting reserved prefixes so generated codes clash with custom aliases."
+    ],
+    "compare": [
+      {
+        "title": "Code generation",
+        "headers": [
+          "Option",
+          "Pro",
+          "Con"
+        ],
+        "rows": [
+          [
+            "Hash URL",
+            "No coordinator",
+            "Collisions, extra read"
+          ],
+          [
+            "Random 7 chars",
+            "Unguessable",
+            "Collisions as space fills"
+          ],
+          [
+            "DB auto-increment",
+            "Unique, simple",
+            "Bottleneck, sequential"
+          ],
+          [
+            "Leased ranges + base62",
+            "No checks, scalable",
+            "Lost IDs on crash (fine)"
+          ]
+        ]
+      },
+      {
+        "title": "301 vs 302",
+        "headers": [
+          "",
+          "301",
+          "302"
+        ],
+        "rows": [
+          [
+            "Browser caches",
+            "Yes",
+            "No"
+          ],
+          [
+            "Analytics",
+            "Lost after first visit",
+            "Complete"
+          ],
+          [
+            "Edit/expire later",
+            "Hard",
+            "Easy"
+          ]
+        ]
+      }
+    ],
+    "complexity": [
+      {
+        "op": "Writes",
+        "value": "~1,200/s (peak ~3K)",
+        "note": "100M links/day"
+      },
+      {
+        "op": "Reads",
+        "value": "~120K/s (peak ~300K)",
+        "note": "100x writes"
+      },
+      {
+        "op": "Storage",
+        "value": "~90 TB",
+        "note": "500 B x 100M x 365 x 5 yrs"
+      },
+      {
+        "op": "Code space",
+        "value": "62^7 = 3.5 trillion",
+        "note": "7 chars ~95 years"
+      },
+      {
+        "op": "Cache",
+        "value": "~10 GB",
+        "note": "~20M hot links x 500 B"
+      }
+    ],
+    "topQuestions": [
+      {
+        "q": "Why not just hash the long URL?",
+        "a": "Truncated hashes collide, forcing read-check and salt retry, and the same URL maps to the same code; leased ranges guarantee uniqueness."
+      },
+      {
+        "q": "Create-service crashes with half a range unused?",
+        "a": "Those IDs are never used; with 3.5 trillion codes losing a million is irrelevant."
+      },
+      {
+        "q": "10x more redirects (3M/s)?",
+        "a": "Stateless: add redirect servers, Redis shards/replicas, push hottest links to CDN; DB only sees misses."
+      },
+      {
+        "q": "Stop enumeration?",
+        "a": "Permuted non-sequential codes, per-IP rate limits, uniform 404 timing, access tokens for private links."
+      },
+      {
+        "q": "Why 302?",
+        "a": "Every click reaches us for analytics and expiry; 301 is cached by browsers."
+      }
+    ],
+    "memoryCue": "Lease numbers -> shuffle -> base62 -> store by code -> cache -> 302 -> count later.",
+    "sheet": [
+      "Leased 1M ID ranges + reversible permutation + base62 = unique, unguessable 7-char codes.",
+      "Redirect: Redis cache-first (>95% hit), 302, async click events via Kafka.",
+      "KV store sharded by code; ~90 TB/5 yrs; 120K reads/s vs 1.2K writes/s.",
+      "Custom alias = put-if-not-exists; expiry lazy 410 + daily cleanup."
+    ]
+  },
+  "subgroup": "Full System Designs"
+}

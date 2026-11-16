@@ -1,0 +1,361 @@
+DESIGN 1
+
+
+Design a URL Shortener (TinyURL / bit.ly)
+  Frequency: very high (often the first HLD question). What it really tests: unique key generation at scale, a read-
+  heavy path served from cache, and storage that grows forever.
+
+
+   45-MINUTE PLAN
+
+   Deep dives this problem is about: (1) generating short codes without collisions or coordination bottlenecks, (2)
+   making redirects fast at 100K+ QPS, (3) analytics without slowing redirects. Spend most deep-dive time on (1).
+
+
+
+1. Requirements
+Clarifying questions (ask, then state the assumed answer):
+
+You ask                                         Assume                                      Why it matters
+
+Can users pick a custom alias?                  Yes, optional                               Uniqueness check on user input
+
+Do links expire?                                Optional expiry; default never              Cleanup job, storage growth
+
+Do we need click analytics?                     Basic counts per link                       Async event pipeline
+
+Scale?                                          100M new links/day; reads ~100× writes      Sharding + caching
+
+Can the same long URL get different codes?      Yes (per user)                              No need for reverse lookup
+
+Must codes be unguessable?                      Should not be sequential                    Encoding choice
+
+
+Functional (in scope) 1. Create a short URL for a long URL (optional custom alias, optional expiry). 2. Redirect a
+short URL to the original. 3. Show click counts per link.
+
+Out of scope: user accounts UI, link editing, spam/malware scanning (mention at the end).
+
+Non-functional - Redirect latency p99 < 50 ms; availability 99.99% for redirects (a dead short link breaks
+someone’s campaign). - Codes unique forever; created links durable. - Eventual consistency acceptable: a new
+link may take ~1 s to resolve everywhere.
+
+
+2. Capacity estimates
+Quantity    Calculation                                                          Result
+
+Writes      100M / 10⁵ s                                                         ~1,200 /s (peak ~3K/s)
+
+Reads       100 × writes                                                         ~120K /s (peak ~300K/s)
+
+Row size    code 7 B + URL ~200 B + metadata ~100 B                              ~500 B
+
+Storage     100M × 500 B × 365 × 5 years                                         ~90 TB
+
+Code        62⁷                                                                  3.5 trillion codes → 7 chars lasts ~95 years at
+space                                                                            this rate
+
+Cache       20% of a day’s reads are hot: 20% × 10B reads ≈ distinct hot links   ~10 GB — fits in one Redis cluster easily
+            ~20M × 500 B
+
+
+What the numbers tell us: heavily read-dominated → serve redirects from cache; 90 TB → shard the store; 1.2K
+writes/s is modest — the challenge is uniqueness, not throughput.
+3. API design
+  API
+
+  POST /api/v1/urls
+  Authorization: Bearer <token>
+  Idempotency-Key: 8f3c…                      # client retries won't create two links
+  { "longUrl": "https://example.com/very/long/path?x=1",
+    "customAlias": "diwali-sale",              # optional
+    "expiresAt": "2027-01-01T00:00:00Z" }      # optional
+  → 201 Created
+  { "code": "diwali-sale", "shortUrl": "https://sho.rt/diwali-sale", "expiresAt": "2027-01-01T00:00:00Z" }
+  → 409 Conflict      (alias taken)     → 400 Bad Request (invalid URL)
+
+  GET /{code}
+  → 302 Found   Location: https://example.com/very/long/path?x=1
+  → 404 Not Found / 410 Gone (expired)
+
+  GET /api/v1/urls/{code}/stats?from=2026-11-01&to=2026-11-14
+  → 200 { "code": "...", "totalClicks": 18234, "daily": [ {"date": "2026-11-13", "clicks": 1203} ] }
+
+
+
+Say: “Redirect is a plain GET on the short domain; I return 302 rather than 301 so every click reaches us for
+analytics — I’ll come back to that trade-off.”
+
+
+4. Data model
+urls — the source of truth
+
+Column                            Type                       Notes
+
+code                              varchar(16)                Primary / partition key
+
+long_url                          text
+
+user_id                           bigint                     nullable for anonymous
+
+created_at                        timestamp
+
+expires_at                        timestamp                  nullable
+
+
+Access pattern: 99% of queries are get by code . That’s a pure key-value lookup → DynamoDB / Cassandra (or
+sharded Postgres keyed by code ). Shard key = code (uniformly distributed). A secondary index on user_id
+serves “my links” (GSI in DynamoDB).
+
+click_counts — analytics aggregates: partition key code , clustering key day → counts (Cassandra or an OLAP
+store like ClickHouse).
+5. Architecture
+
+
+                                                                 Browser / API
+                                                                    client
+
+
+
+
+                                                                  CDN / edge
+                                                                    (optional
+                                                                 hot-link cache)
+
+
+
+
+                                                                 Load balancer
+
+
+                                                                    POST /urls       GET /code
+
+
+
+                                                Create service                   Redirect service
+
+
+                                        lease 1M IDs      put                    on miss     get           click event
+
+
+
+                ID range                          URL store
+                allocator                       (DynamoDB /                        Redis cluster                     Kafka: click
+            (ZooKeeper / DB                     Cassandra, by                    (code → longUrl)                      events
+                counter)                           code)
+
+
+
+
+                                                                                                                      Stream
+                                                                                                                     aggregator
+                                                                                                                       (Flink)
+
+
+
+
+                                                                                                                     Click counts
+                                                                                                                    (ClickHouse /
+                                                                                                                     Cassandra)
+
+
+                     Redirect path is cache-first; creation uses pre-allocated ID ranges; clicks go to Kafka asynchronously.
+
+
+
+Component                   Responsibility
+
+Create service              Validate URL, assign code (custom or generated), write to store, warm cache
+
+ID range allocator          Hands each create-service instance a block of numeric IDs
+
+Redirect service            Look up code (cache → DB), return 302, emit click event
+
+Redis                       Hot code → longUrl mappings, LRU, TTL
+
+URL store                   Durable, sharded by code, replicated ×3
+Component                  Responsibility
+
+Kafka + Flink              Decouple and aggregate click analytics
+
+
+
+6. Request flows
+
+
+                Client                      Create                                                     URL store              Redis
+
+
+                          1. POST /urls
+
+
+
+                                                      2. next ID from leased range
+
+
+                                                      3. base62(shuffle(ID)) → "aZ3k9Qx"
+                                                                     4. put if not exists
+
+                                                                            5. ok
+
+                                                                                6. set code (warm cache)
+
+                         7. 201 shortUrl
+
+
+
+
+                           Create flow: the ID comes from a locally leased range, so no per-request coordination.
+
+
+
+
+                           Browser                        Redirect                          Redis                  Kafka
+
+
+                                      1. GET /aZ3k9Qx
+
+                                                                       2. GET code
+
+                                                                      3. hit → longUrl
+
+                                                                                    4. click event (async)
+
+                                        5. 302 Location
+
+
+
+
+                                Redirect flow: one Redis hit in the common case; analytics is fire-and-forget.
+
+
+
+
+7. Deep dives
+7.1 Generating short codes
+Option                   How it works                                          Pros                                    Cons
+
+Hash long URL (MD5/ Deterministic                                              No coordinator                          Collisions → check +
+SHA → first 7 base62                                                                                                   retry with salt; extra read
+chars)                                                                                                                 per write
+
+Random 7 chars           SecureRandom                                          Simple, unguessable                     Collision probability rises
+                                                                                                                       as the space fills → read-
+                                                                                                                       before-write
+
+Single DB auto-          Central counter                                       Unique, simple                          Bottleneck + single point
+increment → base62                                                                                                     of failure; sequential
+                                                                                                                       codes
+Option                 How it works                                 Pros                                  Cons
+
+Leased ID ranges →     Each service instance leases e.g. 1M         Unique without collision checks;      Unused IDs lost on crash
+base62                 IDs from ZooKeeper/a DB row, hands           one coordination call per million     (fine); sequential within a
+                       them out from memory                         writes; scales horizontally           range
+
+
+Choice: leased ranges. To avoid guessable sequential codes, apply a reversible permutation (e.g. multiply by a
+large odd constant mod 62⁷, or a Feistel cipher) before base62 encoding — still unique, no longer sequential.
+
+Custom aliases: conditional write put if not exists ; on conflict return 409. Reserve a prefix or length range so
+generated codes can never clash with aliases.
+
+7.2 Making redirects fast
+ • Cache-aside in Redis, LRU, ~10 GB; hit ratio > 95% because popularity is heavily skewed.
+ • Negative caching: cache “not found” for 60 s to stop scans for random codes from hitting the DB.
+ • Edge caching: the hottest links can be cached at the CDN with a short TTL (but then those clicks aren’t
+   counted at origin — count at the edge via logs).
+ • Redirect service is stateless; scale horizontally behind the LB.
+
+7.3 301 vs 302
+                                                          301 Moved Permanently                            302 Found
+
+Browser caches redirect                                   Yes                                              No
+
+Load on us                                                Lower                                            Every click
+
+Analytics                                                 Lost after first visit                           Complete
+
+Change/expire link later                                  Hard                                             Easy
+
+
+Choice: 302 (analytics and expiry are requirements).
+
+7.4 Analytics without slowing redirects
+Redirect emits {code, ts, country, referrer, uaHash} to Kafka asynchronously (buffered producer; if Kafka is
+slow, drop rather than block). Flink aggregates per code per minute → ClickHouse/Cassandra. Unique visitors with
+HyperLogLog. Dashboards read aggregates, never raw events.
+
+7.5 Expiry and cleanup
+Lazy check on read ( expires_at < now → 410) + a daily batch job deleting expired rows (or DynamoDB TTL).
+Codes are never reused.
+
+
+8. Scaling and failure handling
+Concern                    Handling
+
+300K redirects/s peak Stateless redirect fleet + Redis cluster (replicas per shard) + CDN for hottest
+
+Redis node fails           Replica promoted; misses fall back to DB briefly (DB sized for cache-miss traffic)
+
+DB shard fails             Replication factor 3 across AZs; quorum reads
+
+ID allocator down          Instances still have leased ranges for minutes/hours; allocator itself is a ZooKeeper ensemble
+
+Region down                Multi-region read replicas of the URL store; DNS/GSLB failover; creation can be single-region
+
+Abuse                      Rate-limit creation per user/IP; scan URLs against malware lists asynchronously; disable code on report
+
+
+Monitor: redirect p99, cache hit ratio, 404 rate (scanning), create error rate, Kafka lag.
+9. Wrap-up — say this
+“Writes are cheap; uniqueness is solved with leased ID ranges plus a permutation, so no collision checks. Reads
+are served from Redis with a 95%+ hit ratio and scale horizontally. The store is a key-value database sharded by
+code with 3× replication. Analytics is fully asynchronous through Kafka so it can never slow a redirect. I chose
+302 over 301 to keep analytics and expiry, at the cost of more traffic.”
+
+
+Interviewer follow-ups
+
+  INTERVIEWER   Why not just hash the long URL?
+
+  YO U
+
+  Hashing gives a deterministic code without a coordinator, but truncating a hash to 7 characters creates collisions,
+  so every write needs a read-check and a retry with a salt — and the probability of collision grows as the table fills.
+  It also maps the same URL to the same code, which breaks per-user links and analytics. Leased ID ranges
+  guarantee uniqueness with no checks and one coordination call per million links.
+
+
+
+  INTERVIEWER   What happens if a create-service instance crashes with half its ID range unused?
+
+  YO U
+
+  Those IDs are simply never used. With 3.5 trillion codes, losing a million here and there is irrelevant. That’s the
+  trade we make to avoid coordinating on every write.
+
+
+
+  INTERVIEWER   How would you handle 10× more redirects, say 3 million per second?
+
+  YO U
+
+  Redirects are read-only and stateless, so: add redirect servers, add Redis shards and read replicas, and push the
+  hottest few thousand links to the CDN edge with a short TTL. The DB only sees cache misses, so it barely
+  changes. I’d move click counting for edge-served links to CDN log processing.
+
+
+
+  INTERVIEWER   How do you stop someone enumerating all your short links?
+
+  YO U
+
+  Codes come from a permuted ID space, so they’re not sequential; rate-limit lookups per IP; return the same 404
+  timing for missing and expired codes; and for private links, add an access token or require auth.
+
+
+
+  HOW TO RECALL THIS DESIGN
+
+  “Lease numbers → shuffle → base62 → store by code → cache → 302 → count later.”
+
