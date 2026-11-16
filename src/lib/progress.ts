@@ -22,10 +22,20 @@ export interface Store {
   recent: string[]; // topic ids, most recent first (max 20) — derived from lastStudied
   /** User notes + edited answers (never touches source content). Keys: see src/lib/merge.js. */
   notes: Record<string, NoteEntry>;
+  plan: PlanState;
+  /** Random-flashcard state, only for cards the user acted on (src/lib/cards.js). */
+  cards: Record<string, CardState>;
   resetAt?: number; // set by Reset / replace-import (sync: older entries are dropped)
   daysFrom?: string; // set by Reset (sync: earlier streak days are dropped)
   /** Practice-mode recall state: qa[topicId][questionId]. */
   qa: Record<string, Record<string, QaState>>;
+}
+
+export interface CardState { s: 'n' | 'r' | 'k'; b: number; n: number; z: number; r: number; w: number; k: number; l: number; u: number }
+
+export interface PlanState {
+  cfg: Record<string, { v: any; t: number }>;
+  checks: Record<string, { v: boolean; t: number }>; // 'YYYY-MM-DD:warmup|drill|revise' (learn blocks derive from topic status)
 }
 
 export interface NoteEntry { md: string; use: boolean; updatedAt: number }
@@ -42,10 +52,11 @@ export const STORAGE_KEY = 'prepos:v1';
 export const CHANGE_EVENT = 'prepos:change';
 const MIGRATED_KEY = 'prepos:v1:migrated2';
 import { mergeStores, normalize } from './merge.js';
+import { rate as rateCardState, markKnown as markCardKnown } from './cards.js';
 
 export const INTERVALS = [1, 3, 7, 14, 30];
 
-const empty = (): Store => ({ version: 1, topics: {}, days: [], recent: [], qa: {}, notes: {} });
+const empty = (): Store => ({ version: 1, topics: {}, days: [], recent: [], qa: {}, notes: {}, cards: {}, plan: { cfg: {}, checks: {} } });
 let memory: Store = empty();
 
 const hasWindow = () => typeof window !== 'undefined';
@@ -270,3 +281,59 @@ export function setEntry(key: string, md: string, use = true): Store {
     s.notes[key] = { md, use, updatedAt: Math.max(Date.now(), prev + 1) };
   });
 }
+
+// ---- Daily plan settings + non-topic block checks (synced; src/lib/merge.js) ----
+export const getPlanCfg = (s: Store = load()): Record<string, any> =>
+  Object.fromEntries(Object.entries(s.plan?.cfg ?? {}).map(([k, e]) => [k, e.v]));
+
+/** Set several plan settings at once (each stamped; last write wins per field across devices). */
+export function setPlanCfg(patch: Record<string, any>): Store {
+  return update((s) => {
+    s.plan ??= { cfg: {}, checks: {} };
+    let t = Date.now();
+    for (const [k, v] of Object.entries(patch)) { s.plan.cfg[k] = { v, t: Math.max(t, (s.plan.cfg[k]?.t ?? 0) + 1) }; t++; }
+  });
+}
+
+export const planCheckKey = (date: string, kind: string) => `${date}:${kind}`;
+export const isPlanChecked = (date: string, kind: string, s: Store = load()) => !!s.plan?.checks?.[planCheckKey(date, kind)]?.v;
+export function setPlanCheck(date: string, kind: string, v: boolean): Store {
+  return update((s) => {
+    s.plan ??= { cfg: {}, checks: {} };
+    const k = planCheckKey(date, kind);
+    s.plan.checks[k] = { v, t: Math.max(Date.now(), (s.plan.checks[k]?.t ?? 0) + 1) };
+  });
+}
+
+// ---- Random flashcards ----
+export const getCard = (id: string, s: Store = load()): CardState | undefined => s.cards?.[id];
+
+/** Rate a card ('right' | 'wrong'); counts as study activity for today's streak. Returns the new state. */
+export function rateCard(id: string, outcome: 'right' | 'wrong'): CardState {
+  let out!: CardState;
+  update((s) => {
+    s.cards ??= {};
+    out = rateCardState(s.cards[id], outcome, Date.now()) as CardState;
+    s.cards[id] = out;
+    const today = todayStr();
+    if (!s.days.includes(today)) s.days = [...s.days, today].sort();
+  });
+  return out;
+}
+/** Put a card back to a previous state (undo) — `prev` undefined removes it. */
+export function restoreCard(id: string, prev: CardState | undefined) {
+  update((s) => {
+    s.cards ??= {};
+    const cur = s.cards[id];
+    if (!prev) { if (cur) s.cards[id] = { s: 'n', b: 0, n: 0, z: 0, r: 0, w: 0, k: 0, l: 0, u: Math.max(Date.now(), cur.u + 1) }; }
+    else s.cards[id] = { ...prev, u: Math.max(Date.now(), (cur?.u ?? 0) + 1) };
+  });
+}
+export function markCardKnownManually(id: string) {
+  update((s) => { s.cards ??= {}; s.cards[id] = markCardKnown(s.cards[id], Date.now()) as CardState; });
+}
+export const cardsReviewedToday = (s: Store = load()) => {
+  const t = todayStr();
+  return Object.values(s.cards ?? {}).filter((c) => c.l && todayStr(new Date(c.l)) === t).length;
+};
+export const revisionPileCount = (s: Store = load()) => Object.values(s.cards ?? {}).filter((c) => c.s === 'r').length;

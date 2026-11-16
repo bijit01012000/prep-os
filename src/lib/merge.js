@@ -10,6 +10,8 @@
 //   recent: string[],                                 // derived: topic ids by lastStudied desc (max 20)
 //   qa: { [topicId]: { [qid]: { last, streak, due, seen, updatedAt } } },  // practice state → last-write-wins by updatedAt
 //   notes: { [key]: { md, use, updatedAt } },        // user notes / edited answers, key = 'n:<topic>[#q:<qid>]' | 'e:<topic>#q:<qid>' | 'e:<topic>#b<idx>[:part]' → last-write-wins on updatedAt
+//   plan: { cfg: { [field]: { v, t } }, checks: { ['YYYY-MM-DD:kind']: { v: boolean, t } } },  // daily-plan settings + non-topic block checks → last-write-wins per entry
+//   cards: { [cardId]: { s:'n'|'r'|'k', b:0-5, n, z, r, w, k, l, u } },  // random-flashcard state (only cards the user acted on) → last-write-wins on u
 //   resetAt?: number, daysFrom?: string               // set by "Reset": older entries are dropped everywhere
 // }
 // Rules:
@@ -24,7 +26,7 @@ const DATE = /^\d{4}-\d{2}-\d{2}$/;
 const isNum = (x) => typeof x === 'number' && Number.isFinite(x);
 const isObj = (x) => x && typeof x === 'object' && !Array.isArray(x);
 const MAX_RECENT = 20;
-const MAX_MD = 50000, MAX_NOTES = 10000;
+const MAX_MD = 50000, MAX_NOTES = 10000, MAX_CARDS = 30000;
 
 function cleanField(f, v) {
   if (f === 'status') return v === 'learning' || v === 'done' ? v : 'new';
@@ -34,7 +36,7 @@ function cleanField(f, v) {
 
 /** Canonicalise any (possibly legacy / untrusted) doc. Legacy entries without `t` are stamped with lastStudied (or 1). */
 export function normalize(raw) {
-  const out = { version: 1, topics: {}, days: [], recent: [], qa: {}, notes: {} };
+  const out = { version: 1, topics: {}, days: [], recent: [], qa: {}, notes: {}, cards: {}, plan: { cfg: {}, checks: {} } };
   if (!isObj(raw)) return out;
   if (isNum(raw.resetAt)) out.resetAt = raw.resetAt;
   if (typeof raw.daysFrom === 'string' && DATE.test(raw.daysFrom)) out.daysFrom = raw.daysFrom;
@@ -68,6 +70,17 @@ export function normalize(raw) {
       if (Object.keys(m).length) out.qa[tid] = m;
     }
   }
+  out.plan = normalizePlan(raw.plan);
+  if (isObj(raw.cards)) {
+    let n = 0;
+    for (const [id, e] of Object.entries(raw.cards)) {
+      if (n >= MAX_CARDS) break;
+      if (!isObj(e) || id.length > 160 || !isNum(e.u) || !isNum(e.n)) continue;
+      const num = (x) => (isNum(x) && x >= 0 ? x : 0);
+      out.cards[id] = { s: e.s === 'r' || e.s === 'k' ? e.s : 'n', b: Math.min(5, Math.max(0, Math.round(num(e.b)))), n: e.n, z: num(e.z), r: num(e.r), w: num(e.w), k: num(e.k), l: num(e.l), u: e.u };
+      n++;
+    }
+  }
   if (isObj(raw.notes)) {
     let n = 0;
     for (const [k, e] of Object.entries(raw.notes)) {
@@ -78,6 +91,56 @@ export function normalize(raw) {
     }
   }
   return clean(applyReset(derive(out)));
+}
+
+const PLAN_FIELDS = {
+  hours: (v) => (isNum(v) ? Math.min(14, Math.max(0.5, v)) : undefined),
+  mode: (v) => (v === 'date' ? 'date' : v === 'hours' ? 'hours' : undefined),
+  targetDate: (v) => (v === '' || (typeof v === 'string' && DATE.test(v)) ? v : undefined),
+  startDate: (v) => (v === '' || (typeof v === 'string' && DATE.test(v)) ? v : undefined),
+  daysOff: (v) => (Array.isArray(v) ? [...new Set(v.filter((d) => Number.isInteger(d) && d >= 0 && d <= 6))].sort() : undefined),
+  weights: (v) => {
+    if (!isObj(v)) return undefined;
+    const o = {};
+    for (const [k, w] of Object.entries(v).slice(0, 40)) if (isNum(w) && k.length < 40) o[k] = Math.min(3, Math.max(0, w));
+    return o;
+  },
+  preset: (v) => (typeof v === 'string' && v.length <= 24 ? v : undefined),
+  baseDone: (v) => (isNum(v) ? Math.max(0, v) : undefined),
+};
+const PLAN_KEY = /^\d{4}-\d{2}-\d{2}:[a-z]{2,12}$/;
+
+function normalizePlan(raw) {
+  const out = { cfg: {}, checks: {} };
+  if (!isObj(raw)) return out;
+  if (isObj(raw.cfg)) {
+    for (const [k, e] of Object.entries(raw.cfg)) {
+      if (!PLAN_FIELDS[k] || !isObj(e) || !isNum(e.t)) continue;
+      const v = PLAN_FIELDS[k](e.v);
+      if (v !== undefined) out.cfg[k] = { v, t: e.t };
+    }
+  }
+  if (isObj(raw.checks)) {
+    let n = 0;
+    for (const [k, e] of Object.entries(raw.checks)) {
+      if (n >= 2000) break;
+      if (!PLAN_KEY.test(k) || !isObj(e) || !isNum(e.t)) continue;
+      out.checks[k] = { v: !!e.v, t: e.t };
+      n++;
+    }
+  }
+  return out;
+}
+
+function mergePlan(a, b) {
+  const out = { cfg: {}, checks: {} };
+  for (const part of ['cfg', 'checks']) {
+    for (const k of new Set([...Object.keys(a[part]), ...Object.keys(b[part])])) {
+      const x = a[part][k], y = b[part][k];
+      out[part][k] = !x ? y : !y ? x : pick(x, x.t, y, y.t)[0];
+    }
+  }
+  return out;
 }
 
 function derive(s) {
@@ -103,7 +166,11 @@ function applyReset(s) {
       if (!Object.keys(qs).length) delete s.qa[tid];
     }
   }
-  if (r !== undefined) for (const [k, e] of Object.entries(s.notes)) if (e.updatedAt <= r) delete s.notes[k];
+  if (r !== undefined) {
+    for (const [k, e] of Object.entries(s.notes)) if (e.updatedAt <= r) delete s.notes[k];
+    for (const part of ['cfg', 'checks']) for (const [k, e] of Object.entries(s.plan[part])) if (e.t <= r) delete s.plan[part][k];
+    for (const [k, e] of Object.entries(s.cards)) if (e.u <= r) delete s.cards[k];
+  }
   if (s.daysFrom) s.days = s.days.filter((d) => d >= s.daysFrom);
   return derive(s);
 }
@@ -116,7 +183,7 @@ function pick(av, at, bv, bt) {
 
 export function mergeStores(a0, b0) {
   const a = normalize(a0), b = normalize(b0);
-  const out = { version: 1, topics: {}, days: [], recent: [], qa: {}, notes: {} };
+  const out = { version: 1, topics: {}, days: [], recent: [], qa: {}, notes: {}, cards: {}, plan: mergePlan(a.plan, b.plan) };
   const ra = a.resetAt, rb = b.resetAt;
   if (ra !== undefined || rb !== undefined) out.resetAt = Math.max(ra ?? -Infinity, rb ?? -Infinity);
   const da = a.daysFrom, db = b.daysFrom;
@@ -147,6 +214,10 @@ export function mergeStores(a0, b0) {
   for (const k of new Set([...Object.keys(a.notes), ...Object.keys(b.notes)])) {
     const x = a.notes[k], y = b.notes[k];
     out.notes[k] = !x ? y : !y ? x : pick(x, x.updatedAt, y, y.updatedAt)[0];
+  }
+  for (const k of new Set([...Object.keys(a.cards), ...Object.keys(b.cards)])) {
+    const x = a.cards[k], y = b.cards[k];
+    out.cards[k] = !x ? y : !y ? x : pick(x, x.u, y, y.u)[0];
   }
   return clean(applyReset(derive(out)));
 }

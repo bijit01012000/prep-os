@@ -6,7 +6,7 @@ import { mergeStores } from './src/lib/merge.js';
 import { getStore } from './src/storage/index.js';
 
 const encoder = new TextEncoder();
-const DEFAULT_MAX_BODY = 1024 * 1024; // 1 MB (override with MAX_DOC_BYTES; KV allows up to 25 MiB per value)
+const DEFAULT_MAX_BODY = 5 * 1024 * 1024; // 5 MB (a doc with ~5,500 acted flashcards + notes is < 1 MB) (override with MAX_DOC_BYTES; KV allows up to 25 MiB per value)
 
 const json = (obj, status = 200) =>
   new Response(JSON.stringify(obj), { status, headers: { 'content-type': 'application/json', 'cache-control': 'no-store', 'x-robots-tag': 'noindex, nofollow' } });

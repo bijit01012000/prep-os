@@ -2,7 +2,7 @@
 // Dashboard island: everything derives from localStorage (`prepos:v1`) on the client.
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import {
-  load, subscribe, getTopic, isDue, streak, questionsDue, todayStr, addDays, exportJson, importJson, resetAll, type Store,
+  load, subscribe, getTopic, isDue, streak, questionsDue, revisionPileCount, cardsReviewedToday, todayStr, addDays, exportJson, importJson, resetAll, type Store,
 } from '../lib/progress';
 import { onSyncStatus, syncNow, type SyncStatus } from '../lib/sync';
 import './app-ui.css';
@@ -10,7 +10,7 @@ import './app-ui.css';
 export interface DashTopic { id: string; title: string; subject: string; learnUrl: string; reviseUrl: string; difficulty: string; minutes?: number; questions?: number }
 export interface DashSubject { id: string; label: string; glyph: string; hue: number; url: string }
 export interface DashGroup { id: string; label: string; subjects: DashSubject[] }
-interface Props { topics: DashTopic[]; groups: DashGroup[]; sheetUrl: string; searchUrl: string }
+interface Props { topics: DashTopic[]; groups: DashGroup[]; sheetUrl: string; searchUrl: string; shuffleUrl?: string }
 
 const WEEKS = 16;
 const fmtTime = (ms?: number) => (ms ? new Date(ms).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' }) : '');
@@ -56,14 +56,14 @@ function TopicList({ items, empty, meta }: { items: DashTopic[]; empty: string; 
   );
 }
 
-export default function Dashboard({ topics, groups, sheetUrl }: Props) {
+export default function Dashboard({ topics, groups, sheetUrl, shuffleUrl }: Props) {
   const [s, setS] = useState<Store | null>(null);
   const [msg, setMsg] = useState('');
   const fileRef = useRef<HTMLInputElement>(null);
   const [sync, setSync] = useState<SyncStatus>({ state: 'idle' });
   useEffect(() => onSyncStatus(setSync), []);
   useEffect(() => { setS(load()); return subscribe(setS); }, []);
-  const store: Store = s ?? { version: 1 as const, topics: {}, days: [], recent: [], qa: {}, notes: {} };
+  const store: Store = s ?? { version: 1 as const, topics: {}, days: [], recent: [], qa: {}, notes: {}, cards: {}, plan: { cfg: {}, checks: {} } };
   const byId = useMemo(() => new Map(topics.map((t) => [t.id, t])), [topics]);
   const today = todayStr();
 
@@ -192,6 +192,13 @@ export default function Dashboard({ topics, groups, sheetUrl }: Props) {
             </>
           )}
         </section>
+        {shuffleUrl && (
+          <section class="card" aria-labelledby="db-cards">
+            <div class="card__head"><h2 id="db-cards" class="card__title">Random cards</h2><span class="count-pill">{cardsReviewedToday(store)} today</span></div>
+            <p class="db-empty" style="margin:0 0 var(--space-3)">Revision pile: <b>{revisionPileCount(store)}</b> card{revisionPileCount(store) === 1 ? '' : 's'}{revisionPileCount(store) ? ' waiting' : ' — swipe left on a card you don’t remember'}.</p>
+            <div class="btn-row"><a class="btn btn--primary btn--sm" href={shuffleUrl}>Start random cards</a>{revisionPileCount(store) > 0 && <a class="btn btn--sm" href={`${shuffleUrl}?mode=revision&n=10`}>Practise the pile</a>}</div>
+          </section>
+        )}
         <section class="card" aria-labelledby="db-recent">
           <div class="card__head"><h2 id="db-recent" class="card__title">Recently studied</h2></div>
           <TopicList items={recent} empty="Topics you open will appear here." meta={(t) => rel(st(t.id).lastStudied)} />

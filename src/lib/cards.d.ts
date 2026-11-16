@@ -1,0 +1,13 @@
+export const DAY: number;
+export const BOX_DAYS: number[];
+export const TYPES: Record<string, string>;
+export type CardTuple = [id: string, type: 'q' | 'rq' | 'x' | 'd', topicId: string, front: string, back: string, followUps: string[] | 0, cueHook: string | 0, cueKeywords: string[] | 0];
+export function hashStr(s: string): string;
+export function normText(s: unknown): string;
+export function topicCards(t: { id: string; subject: string; title: string; questions?: any[]; revise?: any }): CardTuple[];
+export function rate(prev: any, outcome: 'right' | 'wrong', now?: number): any;
+export function markKnown(prev: any, now?: number): any;
+export function isDue(st: any, now?: number): boolean;
+export function weightOf(st: any, now: number, includeMastered: boolean): number;
+export function drawCard<T extends { id: string; subject: string; topic: string }>(o: { cards: T[]; states: Record<string, any>; now?: number; rng?: () => number; exclude?: Set<string>; lastId?: string; includeMastered?: boolean; revisionOnly?: boolean }): T | null;
+export function requeueGap(rng?: () => number): number;

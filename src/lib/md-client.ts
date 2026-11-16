@@ -25,3 +25,22 @@ export function renderUserMd(md: string): string {
 /** First `n` non-empty lines of markdown as plain text (for revise-page peeks). */
 export const firstLines = (md: string, n = 3) =>
   md.split('\n').map((l) => l.replace(/^[#>\-*\d.\s]+/, '').replace(/[*_`]/g, '').trim()).filter(Boolean).slice(0, n);
+
+/** Wrap cue keywords in <mark class="kw"> (text nodes only; never inside pre/code/a/mark). Same behaviour as src/lib/md.ts. */
+export function highlightKw(html: string, keywords?: string[] | 0): string {
+  const kws = [...new Set((keywords || []).map((k) => k.trim()).filter((k) => k.length > 1))].sort((a, b) => b.length - a.length);
+  if (!kws.length || !html) return html;
+  const re = new RegExp('(' + kws.map((k) => esc(k).replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/\s+/g, '\\s+')).join('|') + ')', 'gi');
+  const SKIP = new Set(['pre', 'code', 'a', 'mark', 'script', 'style', 'svg']);
+  let depth = 0;
+  return html.split(/(<[^>]*>)/).map((part) => {
+    if (part.startsWith('<')) {
+      const m = /^<\s*(\/)?\s*([a-zA-Z0-9-]+)/.exec(part);
+      if (m && SKIP.has(m[2].toLowerCase()) && !part.endsWith('/>')) depth += m[1] ? -1 : 1;
+      if (depth < 0) depth = 0;
+      return part;
+    }
+    if (depth > 0 || !part.trim()) return part;
+    return part.split(/(&[#a-zA-Z0-9]+;)/).map((seg) => (seg.startsWith('&') && seg.endsWith(';') ? seg : seg.replace(re, '<mark class="kw">$1</mark>'))).join('');
+  }).join('');
+}

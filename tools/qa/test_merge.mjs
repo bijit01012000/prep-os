@@ -12,6 +12,10 @@ const B = { version: 1, days: ['2026-11-11', '2026-11-12'], topics: {
   qa: { t1: { q1: { last: 650, streak: 0, due: '2026-11-15', seen: 3, updatedAt: 650 }, q2: { last: 1, streak: 1, due: '2026-11-16', seen: 1, updatedAt: 1 } } } };
 A.notes = { 'n:t1': { md: 'old', use: true, updatedAt: 10 }, 'e:t1#q:q1': { md: 'mine A', use: true, updatedAt: 50 } };
 B.notes = { 'n:t1': { md: 'new', use: true, updatedAt: 20 }, 'e:t1#q:q1': { md: '', use: false, updatedAt: 60 } };
+A.plan = { cfg: { hours: { v: 4, t: 10 }, daysOff: { v: [0], t: 10 }, junk: { v: 1, t: 1 } }, checks: { '2026-11-20:warmup': { v: true, t: 30 } } };
+B.plan = { cfg: { hours: { v: 6, t: 20 }, weights: { v: { hld: 2, java: 9 }, t: 5 } }, checks: { '2026-11-20:warmup': { v: false, t: 40 }, 'bad key': { v: true, t: 1 } } };
+A.cards = { 'x#q:1': { s: 'r', b: 0, n: 5, z: 1, r: 0, w: 1, k: 0, l: 100, u: 100 }, 'x#q:2': { s: 'k', b: 1, n: 9, z: 1, r: 1, w: 0, k: 1, l: 50, u: 50 } };
+B.cards = { 'x#q:1': { s: 'k', b: 1, n: 7, z: 2, r: 1, w: 1, k: 1, l: 200, u: 200 }, bad: { s: 'zz' } };
 const C = { version: 1, resetAt: 1000, topics: { t4: { status: 'learning', bookmarked: false, difficult: false, revisions: [], lastStudied: 2000, t: { status: 2000 } } }, days: [], qa: {} };
 const legacy = { version: 1, topics: { t1: { status: 'done', bookmarked: true, difficult: false, revisions: [5], lastStudied: 77 } }, days: ['2026-11-01'], recent: ['t1'], qa: {} };
 
@@ -22,6 +26,13 @@ eq(m(m(A, B), C), m(m(C, A), B), 'associative (order)');
 for (const x of [A, B, C, legacy]) { eq(m(x, x), normalize(x), 'idempotent'); eq(m(m(x, A), A), m(x, A), 'idempotent re-merge'); }
 
 const AB = m(A, B);
+assert.equal(AB.plan.cfg.hours.v, 6, 'plan cfg: newer wins');
+assert.deepEqual(AB.plan.cfg.daysOff.v, [0], 'plan cfg: field only on A kept');
+assert.equal(AB.plan.cfg.weights.v.java, 3, 'plan weights clamped');
+assert.ok(!AB.plan.cfg.junk && !AB.plan.checks['bad key'], 'unknown plan keys dropped');
+assert.equal(AB.plan.checks['2026-11-20:warmup'].v, false, 'plan check: newer wins (uncheck propagates)');
+assert.equal(AB.cards['x#q:1'].s, 'k', 'cards: newest u wins');
+assert.ok(AB.cards['x#q:2'] && !AB.cards.bad, 'cards: A-only kept, junk dropped');
 assert.equal(AB.notes['n:t1'].md, 'new', 'notes: newer wins');
 assert.equal(AB.notes['e:t1#q:q1'].md, '', 'edit reset (newer) wins');
 assert.equal(AB.topics.t1.bookmarked, false, 'B removed bookmark later (t600 > t450) → removal wins');
@@ -35,6 +46,8 @@ assert.equal(AB.qa.t1.q1.streak, 2, 'qa: A updatedAt 700 > B 650');
 assert.ok(AB.qa.t1.q2, 'qa entry from B kept');
 assert.deepEqual(AB.recent, ['t2', 't1', 't3'], 'recent derived from lastStudied');
 const ABC = m(AB, C);
+assert.ok(!ABC.plan.cfg.hours, 'reset drops older plan settings');
+assert.ok(!ABC.cards['x#q:2'], 'reset drops older cards');
 assert.ok(!ABC.notes['n:t1'], 'reset drops older notes');
 assert.ok(!ABC.topics.t2 && !ABC.topics.t3 && !ABC.qa.t1, 'reset drops older entries');
 assert.ok(ABC.topics.t4, 'post-reset entries survive');
@@ -43,3 +56,10 @@ assert.equal(m(legacy, { topics: { t1: { status: 'new', t: { status: 5000 } } } 
 // garbage in → no throw
 assert.doesNotThrow(() => m(null, { topics: 5, days: 'x', qa: [] }));
 console.log('merge tests passed');
+
+// size: 2,000 acted cards stay far below the Worker's 1 MB limit
+const big = { version: 1, cards: {} };
+for (let i = 0; i < 2000; i++) big.cards[`interview-qa.step-0${i % 9}-core-java-level-${i % 5}#q:q${String(i).padStart(4, '0')}`] = { s: 'r', b: 0, n: 1794800000000 + i, z: 12, r: 5, w: 7, k: 1, l: 1794700000000 + i, u: 1794700000000 + i };
+const bytes = JSON.stringify(m(big, null)).length;
+assert.ok(bytes < 400000, `2,000 cards doc = ${bytes} bytes`);
+console.log(`cards doc (2,000 acted cards): ${(bytes / 1024).toFixed(0)} KB`);
