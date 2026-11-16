@@ -3,35 +3,54 @@
 // simple login page. Credentials + session token are verified server-side, so the
 // static content is never served to unauthenticated visitors.
 import { mergeStores } from './src/lib/merge.js';
+import { getStore } from './src/storage/index.js';
 
 const encoder = new TextEncoder();
-const KV_KEY = 'progress:v1';
-const MAX_BODY = 1024 * 1024; // 1 MB
+const DEFAULT_MAX_BODY = 1024 * 1024; // 1 MB (override with MAX_DOC_BYTES; KV allows up to 25 MiB per value)
 
 const json = (obj, status = 200) =>
   new Response(JSON.stringify(obj), { status, headers: { 'content-type': 'application/json', 'cache-control': 'no-store', 'x-robots-tag': 'noindex, nofollow' } });
 
-// Progress sync: single-user doc in KV (binding PROGRESS). Never overwrites blindly — merges (src/lib/merge.js).
-async function progressApi(request, env) {
-  if (!env.PROGRESS) return json({ error: 'sync-not-configured' }, 501);
+// Progress sync: single-user doc behind a pluggable store (src/storage/index.js: KV today, D1/others later).
+// Never overwrites blindly — merges (src/lib/merge.js). Export/import endpoints make backend moves trivial.
+async function progressApi(request, env, url) {
+  const store = getStore(env);
+  if (!store) return json({ error: 'sync-not-configured' }, 501);
+  const maxBody = Number(env.MAX_DOC_BYTES) || DEFAULT_MAX_BODY;
+  const readBody = async () => {
+    const origin = request.headers.get('origin');
+    if (origin && origin !== url.origin) return { err: json({ error: 'bad-origin' }, 403) };
+    if (Number(request.headers.get('content-length') || 0) > maxBody) return { err: json({ error: 'too-large' }, 413) };
+    const text = await request.text();
+    if (text.length > maxBody) return { err: json({ error: 'too-large' }, 413) };
+    let body;
+    try { body = JSON.parse(text); } catch { return { err: json({ error: 'invalid-json' }, 400) }; }
+    if (!body || typeof body !== 'object' || Array.isArray(body)) return { err: json({ error: 'invalid-doc' }, 400) };
+    return { body };
+  };
+  // Backup / migration helpers (same auth): download the whole document, or load one into the current backend.
+  if (url.pathname === '/api/progress/export' && request.method === 'GET') {
+    const doc = await store.load();
+    return new Response(JSON.stringify({ backend: store.name, exportedAt: Date.now(), doc }, null, 2), {
+      headers: { 'content-type': 'application/json', 'content-disposition': 'attachment; filename="prepos-progress-export.json"', 'cache-control': 'no-store', 'x-robots-tag': 'noindex, nofollow' } });
+  }
+  if (url.pathname === '/api/progress/import' && request.method === 'POST') {
+    const { body, err } = await readBody(); if (err) return err;
+    const doc = body.doc && typeof body.doc === 'object' ? body.doc : body;      // accepts the export envelope or a bare doc
+    const merged = mergeStores(await store.load(), doc);                         // merge, never clobber
+    await store.save(merged);
+    return json({ ok: true, backend: store.name });
+  }
+  if (url.pathname !== '/api/progress') return json({ error: 'not-found' }, 404);
   if (request.method === 'GET') {
-    const doc = (await env.PROGRESS.get(KV_KEY, 'json')) ?? null;
-    return json({ doc: doc ? mergeStores(doc, null) : null, serverTime: Date.now() });
+    const doc = await store.load();
+    return json({ doc: doc ? mergeStores(doc, null) : null, serverTime: Date.now(), backend: store.name });
   }
   if (request.method === 'PUT') {
-    const origin = request.headers.get('origin');
-    if (origin && origin !== new URL(request.url).origin) return json({ error: 'bad-origin' }, 403);
-    const len = Number(request.headers.get('content-length') || 0);
-    if (len > MAX_BODY) return json({ error: 'too-large' }, 413);
-    const text = await request.text();
-    if (text.length > MAX_BODY) return json({ error: 'too-large' }, 413);
-    let body;
-    try { body = JSON.parse(text); } catch { return json({ error: 'invalid-json' }, 400); }
-    if (!body || typeof body !== 'object' || Array.isArray(body)) return json({ error: 'invalid-doc' }, 400);
-    const stored = (await env.PROGRESS.get(KV_KEY, 'json')) ?? null;
-    const merged = mergeStores(stored, body);
-    await env.PROGRESS.put(KV_KEY, JSON.stringify(merged));
-    return json({ doc: merged, serverTime: Date.now() });
+    const { body, err } = await readBody(); if (err) return err;
+    const merged = mergeStores(await store.load(), body);
+    await store.save(merged);
+    return json({ doc: merged, serverTime: Date.now(), backend: store.name });
   }
   return json({ error: 'method-not-allowed' }, 405);
 }
@@ -122,7 +141,7 @@ export default {
     const cookie = request.headers.get('cookie') || '';
     const m = cookie.match(/(?:^|;\s*)prepos=([0-9a-f]{64})/);
     const authed = !!(m && safeEqual(m[1], expected));
-    if (url.pathname === '/api/progress') return authed ? progressApi(request, env) : json({ error: 'unauthorized' }, 401);
+    if (url.pathname === '/api/progress' || url.pathname.startsWith('/api/progress/')) return authed ? progressApi(request, env, url) : json({ error: 'unauthorized' }, 401);
     if (authed) {
       const asset = await env.ASSETS.fetch(request);
       const res = new Response(asset.body, asset);

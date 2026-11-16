@@ -4,7 +4,7 @@ Progress is always saved in the browser first (`localStorage` key `prepos:v1`). 
 namespace named `PROGRESS` is bound to the Worker, every signed-in device also syncs to it automatically.
 Without the binding the site works normally (the dashboard shows "Sync not set up").
 
-## One-time setup (3 steps)
+## One-time setup (DONE for this project — KV `PROGRESS` is bound; see docs/STORAGE.md)
 1. **Create the namespace** (Cloudflare dashboard → Workers & Pages → KV → Create, name e.g. `prepos-progress`)
    or run `npx wrangler kv namespace create PROGRESS` and copy the **id**.
 2. **Paste the id** into your git-ignored `wrangler.jsonc` (snippet is in `wrangler.example.jsonc`):
