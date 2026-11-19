@@ -12,6 +12,7 @@
 //   notes: { [key]: { md, use, updatedAt } },        // user notes / edited answers, key = 'n:<topic>[#q:<qid>]' | 'e:<topic>#q:<qid>' | 'e:<topic>#b<idx>[:part]' → last-write-wins on updatedAt
 //   plan: { cfg: { [field]: { v, t } }, checks: { ['YYYY-MM-DD:kind']: { v: boolean, t } } },  // daily-plan settings + non-topic block checks → last-write-wins per entry
 //   cards: { [cardId]: { s:'n'|'r'|'k', b:0-5, n, z, r, w, k, l, u } },  // random-flashcard state (only cards the user acted on) → last-write-wins on u
+//   probs: { ['<topicId>#<unitId>']: { d, r, n, c, t, u } },  // per-problem progress (done / revise flag, next review date, revisions, title) → last-write-wins on u
 //   resetAt?: number, daysFrom?: string               // set by "Reset": older entries are dropped everywhere
 // }
 // Rules:
@@ -36,7 +37,7 @@ function cleanField(f, v) {
 
 /** Canonicalise any (possibly legacy / untrusted) doc. Legacy entries without `t` are stamped with lastStudied (or 1). */
 export function normalize(raw) {
-  const out = { version: 1, topics: {}, days: [], recent: [], qa: {}, notes: {}, cards: {}, plan: { cfg: {}, checks: {} } };
+  const out = { version: 1, topics: {}, days: [], recent: [], qa: {}, notes: {}, cards: {}, probs: {}, plan: { cfg: {}, checks: {} } };
   if (!isObj(raw)) return out;
   if (isNum(raw.resetAt)) out.resetAt = raw.resetAt;
   if (typeof raw.daysFrom === 'string' && DATE.test(raw.daysFrom)) out.daysFrom = raw.daysFrom;
@@ -71,6 +72,15 @@ export function normalize(raw) {
     }
   }
   out.plan = normalizePlan(raw.plan);
+  if (isObj(raw.probs)) {
+    let n = 0;
+    for (const [k, e] of Object.entries(raw.probs)) {
+      if (n >= MAX_CARDS) break;
+      if (!isObj(e) || k.length > 200 || !k.includes('#') || !isNum(e.u)) continue;
+      out.probs[k] = { d: !!e.d, r: !!e.r, n: typeof e.n === 'string' && DATE.test(e.n) ? e.n : '', c: isNum(e.c) ? Math.max(0, e.c) : 0, t: typeof e.t === 'string' ? e.t.slice(0, 160) : '', u: e.u };
+      n++;
+    }
+  }
   if (isObj(raw.cards)) {
     let n = 0;
     for (const [id, e] of Object.entries(raw.cards)) {
@@ -107,6 +117,7 @@ const PLAN_FIELDS = {
   },
   preset: (v) => (typeof v === 'string' && v.length <= 24 ? v : undefined),
   baseDone: (v) => (isNum(v) ? Math.max(0, v) : undefined),
+  unitMin: (v) => (isNum(v) ? Math.min(90, Math.max(3, v)) : undefined),
 };
 const PLAN_KEY = /^\d{4}-\d{2}-\d{2}:[a-z]{2,12}$/;
 
@@ -170,6 +181,7 @@ function applyReset(s) {
     for (const [k, e] of Object.entries(s.notes)) if (e.updatedAt <= r) delete s.notes[k];
     for (const part of ['cfg', 'checks']) for (const [k, e] of Object.entries(s.plan[part])) if (e.t <= r) delete s.plan[part][k];
     for (const [k, e] of Object.entries(s.cards)) if (e.u <= r) delete s.cards[k];
+    for (const [k, e] of Object.entries(s.probs)) if (e.u <= r) delete s.probs[k];
   }
   if (s.daysFrom) s.days = s.days.filter((d) => d >= s.daysFrom);
   return derive(s);
@@ -183,7 +195,7 @@ function pick(av, at, bv, bt) {
 
 export function mergeStores(a0, b0) {
   const a = normalize(a0), b = normalize(b0);
-  const out = { version: 1, topics: {}, days: [], recent: [], qa: {}, notes: {}, cards: {}, plan: mergePlan(a.plan, b.plan) };
+  const out = { version: 1, topics: {}, days: [], recent: [], qa: {}, notes: {}, cards: {}, probs: {}, plan: mergePlan(a.plan, b.plan) };
   const ra = a.resetAt, rb = b.resetAt;
   if (ra !== undefined || rb !== undefined) out.resetAt = Math.max(ra ?? -Infinity, rb ?? -Infinity);
   const da = a.daysFrom, db = b.daysFrom;
@@ -214,6 +226,10 @@ export function mergeStores(a0, b0) {
   for (const k of new Set([...Object.keys(a.notes), ...Object.keys(b.notes)])) {
     const x = a.notes[k], y = b.notes[k];
     out.notes[k] = !x ? y : !y ? x : pick(x, x.updatedAt, y, y.updatedAt)[0];
+  }
+  for (const k of new Set([...Object.keys(a.probs), ...Object.keys(b.probs)])) {
+    const x = a.probs[k], y = b.probs[k];
+    out.probs[k] = !x ? y : !y ? x : pick(x, x.u, y, y.u)[0];
   }
   for (const k of new Set([...Object.keys(a.cards), ...Object.keys(b.cards)])) {
     const x = a.cards[k], y = b.cards[k];

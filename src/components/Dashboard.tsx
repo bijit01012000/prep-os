@@ -2,7 +2,7 @@
 // Dashboard island: everything derives from localStorage (`prepos:v1`) on the client.
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import {
-  load, subscribe, getTopic, isDue, streak, questionsDue, revisionPileCount, cardsReviewedToday, todayStr, addDays, exportJson, importJson, resetAll, type Store,
+  load, subscribe, getTopic, isDue, streak, questionsDue, revisionPileCount, cardsReviewedToday, reviseUnits, todayStr, addDays, exportJson, importJson, resetAll, type Store,
 } from '../lib/progress';
 import { onSyncStatus, syncNow, type SyncStatus } from '../lib/sync';
 import './app-ui.css';
@@ -63,7 +63,7 @@ export default function Dashboard({ topics, groups, sheetUrl, shuffleUrl }: Prop
   const [sync, setSync] = useState<SyncStatus>({ state: 'idle' });
   useEffect(() => onSyncStatus(setSync), []);
   useEffect(() => { setS(load()); return subscribe(setS); }, []);
-  const store: Store = s ?? { version: 1 as const, topics: {}, days: [], recent: [], qa: {}, notes: {}, cards: {}, plan: { cfg: {}, checks: {} } };
+  const store: Store = s ?? { version: 1 as const, topics: {}, days: [], recent: [], qa: {}, notes: {}, cards: {}, probs: {}, plan: { cfg: {}, checks: {} } };
   const byId = useMemo(() => new Map(topics.map((t) => [t.id, t])), [topics]);
   const today = todayStr();
 
@@ -192,6 +192,26 @@ export default function Dashboard({ topics, groups, sheetUrl, shuffleUrl }: Prop
             </>
           )}
         </section>
+        {(() => {
+          const rv = reviseUnits(store);
+          if (!rv.length) return null;
+          const groups = new Map<string, typeof rv>();
+          rv.forEach((u) => (groups.get(u.topicId) ?? groups.set(u.topicId, []).get(u.topicId)!).push(u));
+          return (
+            <section class="card" aria-labelledby="db-dsa">
+              <div class="card__head"><h2 id="db-dsa" class="card__title">DSA revise list</h2><span class="count-pill">{rv.length}</span></div>
+              {[...groups.entries()].map(([tid, us]) => {
+                const t = byId.get(tid);
+                return (
+                  <div style="margin-bottom:var(--space-3)">
+                    <div style="font-weight:700;font-size:13.5px;margin-bottom:2px">{t ? <a href={t.learnUrl} style="color:inherit">{t.title}</a> : tid} <span class="muted" style="font-weight:500">· {us.length}</span></div>
+                    <ul class="tlist">{us.map((u) => <li><a href={t ? `${t.learnUrl}#${u.unitId}` : '#'}><span class="tlist__title">↻ {u.t || u.unitId}</span><span class="tlist__meta">{u.n && u.n <= today ? 'due' : u.n ? u.n.slice(5) : ''}</span></a></li>)}</ul>
+                  </div>
+                );
+              })}
+            </section>
+          );
+        })()}
         {shuffleUrl && (
           <section class="card" aria-labelledby="db-cards">
             <div class="card__head"><h2 id="db-cards" class="card__title">Random cards</h2><span class="count-pill">{cardsReviewedToday(store)} today</span></div>

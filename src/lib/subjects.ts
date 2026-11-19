@@ -3,6 +3,8 @@ import data from '../content/subjects.json';
 export interface Category { id: string; label: string; description: string }
 export interface Subject {
   id: string; label: string; category: string; glyph: string; hue: number; private: boolean; authored?: boolean; description: string;
+  /** Per-unit progress: 'h2' = every top-level H2 of a topic is a trackable unit (problem). */
+  unitTracking?: 'h2';
 }
 
 /** Subjects hidden when PUBLIC_BUILD=1 (CONTRACT v2: salary, behavioral, projects, tixolve). */

@@ -3,8 +3,8 @@
 import { useMemo, useState } from 'preact/hooks';
 import { usePlan } from './usePlan';
 import { Ring, CHECK, blockHref, shuffleHref, fmtDay, fmtLong, hm } from './planUi';
-import { setPlanCfg, setPlanCheck, isPlanChecked, setStatus, streak, todayStr } from '../lib/progress';
-import { PRESETS, DEFAULT_CFG, buildPlan, requiredHoursForDate, weightOf, addDays, parseDate, scopeTotals } from '../lib/plan.js';
+import { setPlanCfg, setPlanCheck, isPlanChecked, setStatus, setUnits, streak, todayStr } from '../lib/progress';
+import { PRESETS, DEFAULT_CFG, DEFAULT_UNIT_MIN, buildPlan, requiredHoursForDate, weightOf, addDays, parseDate, scopeTotals, expandUnits } from '../lib/plan.js';
 import { learnUrl, reviseUrl } from '../lib/url';
 import './plan.css';
 
@@ -55,19 +55,24 @@ function Today({ P, goOverview }: { P: any; goOverview: () => void }) {
   const subjLabel = (id: string) => P.data.subjects.find((s: any) => s.id === id)?.label ?? id;
 
   const toggle = (x: any) => {
-    if (x.b.kind === 'learn') setStatus(x.b.topicId, x.done ? 'learning' : 'done');
+    if (x.b.kind === 'learn') {
+      const t = byId.get(x.b.topicId);
+      if (t?.units) setUnits(t.parent, t.units, { d: !x.done }, t.totalUnits); // DSA problem chunk → per-problem progress
+      else setStatus(x.b.topicId, x.done ? 'learning' : 'done');
+    }
     else setPlanCheck(today, x.b.kind, !x.done);
   };
   const detail = (b: any) => {
     if (b.kind === 'learn') {
       const t = byId.get(b.topicId);
-      return <div class="pl-item__s"><span class="chip">{subjLabel(b.subject)}</span>{t?.q ? <span>{t.q} questions</span> : null}<a href={reviseUrl(t.subject, t.slug)}>Quick revise</a></div>;
+      return <div class="pl-item__s"><span class="chip">{subjLabel(b.subject)}</span>{t?.units ? <span>{t.units.length} problem{t.units.length === 1 ? '' : 's'}{t.units.some((u: any) => u.theory) ? ' (incl. theory)' : ''}</span> : null}{t?.q ? <span>{t.q} questions</span> : null}<a href={reviseUrl(t.subject, t.slug)}>Quick revise</a></div>;
     }
     if (b.kind === 'warmup') {
       const ys = (b.yesterday ?? []).slice(0, 3).map((id: string) => byId.get(id)).filter(Boolean);
       return (
         <div class="pl-item__s">
-          <span>{P.dueQuestions} practice question{P.dueQuestions === 1 ? '' : 's'} due · {P.dueTopics.length} topic{P.dueTopics.length === 1 ? '' : 's'} due for review</span>
+          <span>{P.dueQuestions} practice question{P.dueQuestions === 1 ? '' : 's'} due · {P.dueTopics.length} topic{P.dueTopics.length === 1 ? '' : 's'} due for review{P.dueUnits.length ? ` · ${P.dueUnits.length} DSA problem${P.dueUnits.length === 1 ? '' : 's'} to revise` : ''}</span>
+          <span class="pl-links">{P.dueUnits.slice(0, 4).map((u: any) => { const t = P.data.topics.find((x: any) => x.id === u.topicId); return t ? <a href={`${learnUrl(t.subject, t.slug)}#${u.unitId}`}>↻ {u.t || u.unitId}</a> : null; })}</span>
           <span class="pl-links">{ys.map((t: any) => <a href={reviseUrl(t.subject, t.slug)}>↺ {t.title}</a>)}</span>
         </div>
       );
@@ -79,7 +84,7 @@ function Today({ P, goOverview }: { P: any; goOverview: () => void }) {
     return <div class="pl-item__s pl-links">{ts.slice(0, 6).map((t: any) => <a href={reviseUrl(t.subject, t.slug)}>{t.title}</a>)}{ts.length > 6 ? <span>+{ts.length - 6} more</span> : null}</div>;
   };
   const title = (b: any) => {
-    if (b.kind === 'learn') { const t = byId.get(b.topicId); return t ? <a href={learnUrl(t.subject, t.slug)}>{t.title}</a> : b.topicId; }
+    if (b.kind === 'learn') { const t = byId.get(b.topicId); return t ? <a href={`${learnUrl(t.subject, t.slug)}${t.anchor ? `#${t.anchor}` : ''}`}>{t.title}</a> : b.topicId; }
     if (b.kind === 'warmup') return 'Warm-up recall';
     if (b.kind === 'drill') return `Question drill · ${b.items.reduce((n: number, i: any) => n + i.n, 0)} questions`;
     return b.round ? 'Revision round' : 'End-of-day quick revision';
@@ -117,7 +122,7 @@ function Today({ P, goOverview }: { P: any; goOverview: () => void }) {
           ) : (
             <div>
               <p class="muted" style="margin:0 0 var(--space-3)">{rest ? 'Scheduled rest day — your plan resumes ' : 'Nothing left to schedule.'}{upNext ? <b>{fmtDay(upNext.date, today)}</b> : null}.</p>
-              {upNext && <div class="pl-item__s pl-links">{upNext.blocks.filter((b: any) => b.kind === 'learn').map((b: any) => { const t = byId.get(b.topicId); return t ? <a href={learnUrl(t.subject, t.slug)}>{t.title}</a> : null; })}</div>}
+              {upNext && <div class="pl-item__s pl-links">{upNext.blocks.filter((b: any) => b.kind === 'learn').map((b: any) => { const t = byId.get(b.topicId); return t ? <a href={`${learnUrl(t.subject, t.slug)}${t.anchor ? `#${t.anchor}` : ''}`}>{t.title}</a> : null; })}</div>}
               {P.pace.remainingMin === 0 && <p style="font-weight:700;color:var(--success)">Everything in scope is done — use the revision rounds in Overview.</p>}
             </div>
           )}
@@ -158,11 +163,12 @@ function Today({ P, goOverview }: { P: any; goOverview: () => void }) {
 // ---------------------------------------------------------------- Overview
 function Overview({ P }: { P: any }) {
   const { plan, today, data, doneIds, cfg } = P;
+  const items = P.items;
   const [all, setAll] = useState(false);
   const days = all ? plan.days : plan.days.slice(0, 21);
   const per = useMemo(() => {
     const m = new Map<string, { total: number; done: number }>();
-    for (const t of data.topics) {
+    for (const t of items) {
       if (weightOf(cfg, t.subject) <= 0) continue;
       const e = m.get(t.subject) ?? { total: 0, done: 0 };
       const mins = Math.max(5, t.learn || 10);
@@ -170,8 +176,9 @@ function Overview({ P }: { P: any }) {
       m.set(t.subject, e);
     }
     return data.subjects.filter((s: any) => m.has(s.id)).map((s: any) => ({ s, ...m.get(s.id)! }));
-  }, [data, doneIds, cfg]);
-  const sc = scopeTotals(data.topics, doneIds, cfg);
+  }, [items, doneIds, cfg]);
+  const sc = scopeTotals(items, doneIds, cfg);
+  const us = P.unitStats;
   const s = plan.summary;
   return (
     <>
@@ -182,6 +189,7 @@ function Overview({ P }: { P: any }) {
           <div class="pl-stat"><b>{s.revisionDays}</b><span>revision days</span></div>
           <div class="pl-stat"><b>{hm(Math.max(0, sc.total - sc.done))}</b><span>left to learn</span></div>
         </div>
+        {us.problems > 0 && <p class="hint" style="margin:var(--space-3) 0 0;font-size:13.5px;color:var(--text-muted)">DSA is planned per problem: {us.done}/{us.problems} problems done · {us.problems - us.theory} × {cfg.unitMin ?? DEFAULT_UNIT_MIN} min + {us.theory} theory × 8 min = <b>{hm(us.minutes)}</b> (the per-topic estimate was {hm(us.topicMinutes)}).</p>}
       </section>
       <section class="card" aria-labelledby="pl-burn">
         <h2 id="pl-burn" class="card__title" style="margin-bottom:var(--space-3)">Progress by subject</h2>
@@ -232,13 +240,15 @@ function Setup({ P, pending, setPending, onCreated }: { P: any; pending: Record<
   const base = { ...DEFAULT_CFG, ...(configured ? P.rawCfg : {}), ...pending };
   const cfg = { ...base, startDate: base.startDate || today };
   const patch = (p: Record<string, any>) => { if (configured) setPlanCfg(p); else setPending({ ...pending, ...p }); };
-  const effHours = useMemo(() => (cfg.mode === 'date' && cfg.targetDate ? requiredHoursForDate({ topics: data.topics, doneIds, difficult, cfg, today }) : cfg.hours), [data, doneIds, cfg.mode, cfg.targetDate, cfg.hours, cfg.daysOff, cfg.weights, cfg.preset, cfg.startDate]);
-  const preview = useMemo(() => buildPlan({ topics: data.topics, doneIds, difficult, cfg: { ...cfg, hours: effHours ?? 14 }, today }), [data, doneIds, cfg.hours, cfg.daysOff, cfg.weights, cfg.preset, cfg.startDate, effHours]);
+  const ex = useMemo(() => expandUnits(data.topics, store.probs ?? {}, cfg, today, new Set([...doneIds].filter((id: string) => !id.includes('@'))), new Set()), [data, store, cfg.unitMin, doneIds]);
+  const effHours = useMemo(() => (cfg.mode === 'date' && cfg.targetDate ? requiredHoursForDate({ topics: ex.items, doneIds: ex.doneIds, difficult, cfg, today }) : cfg.hours), [ex, cfg.mode, cfg.targetDate, cfg.hours, cfg.daysOff, cfg.weights, cfg.preset, cfg.startDate]);
+  const preview = useMemo(() => buildPlan({ topics: ex.items, doneIds: ex.doneIds, difficult, cfg: { ...cfg, hours: effHours ?? 14 }, today }), [ex, cfg.hours, cfg.daysOff, cfg.weights, cfg.preset, cfg.startDate, effHours]);
   const w = (id: string) => weightOf(cfg, id);
-  const minutesBy = useMemo(() => { const m: Record<string, number> = {}; for (const t of data.topics) m[t.subject] = (m[t.subject] ?? 0) + Math.max(5, t.learn || 10); return m; }, [data]);
+  const minutesBy = useMemo(() => { const m: Record<string, number> = {}; for (const t of ex.items) m[t.subject] = (m[t.subject] ?? 0) + Math.max(5, t.learn || 10); return m; }, [ex]);
   const setWeight = (id: string, v: number) => patch({ weights: { ...(cfg.weights && Object.keys(cfg.weights).length ? cfg.weights : Object.fromEntries(data.subjects.map((s: any) => [s.id, w(s.id)]))), [id]: v }, preset: 'custom' });
   const toggleDay = (d: number) => { const off = new Set<number>(cfg.daysOff); off.has(d) ? off.delete(d) : off.add(d); patch({ daysOff: [...off].sort() }); };
-  const sc = scopeTotals(data.topics, doneIds, cfg);
+  const sc = scopeTotals(ex.items, ex.doneIds, cfg);
+  const us = ex.unitStats;
   const create = () => {
     setPlanCfg({ ...cfg, hours: cfg.hours, startDate: cfg.startDate || today, baseDone: sc.done });
     setPending({}); onCreated();
@@ -274,6 +284,17 @@ function Setup({ P, pending, setPending, onCreated }: { P: any; pending: Record<
         )}
         <span class="hint">{workdays} study day{workdays === 1 ? '' : 's'}/week · plan finishes <b>{fmtLong(finish)}</b> ({preview.summary.learnDays} learning + {preview.summary.revisionDays} revision days)</span>
       </div>
+
+      {us.problems > 0 && (
+        <div class="pl-field">
+          <label for="pl-um">DSA minutes per problem</label>
+          <div class="pl-row">
+            <input id="pl-um" class="pl-input" type="number" min="3" max="90" step="1" value={cfg.unitMin ?? DEFAULT_UNIT_MIN} style="width:96px" onChange={(e) => patch({ unitMin: Math.min(90, Math.max(3, Number((e.target as HTMLInputElement).value) || DEFAULT_UNIT_MIN)) })} />
+            <span>min (theory sections: 8 min)</span>
+          </div>
+          <span class="hint">DSA is scheduled problem by problem (1–3 per block): {us.problems} problems ({us.theory} theory) ≈ <b>{hm(us.minutes)}</b> instead of the per-topic estimate of {hm(us.topicMinutes)}.</span>
+        </div>
+      )}
 
       <div class="pl-field" role="group" aria-label="Days off">
         <span class="lbl">Days off</span>

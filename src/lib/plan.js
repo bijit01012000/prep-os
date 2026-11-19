@@ -25,7 +25,9 @@ export const PRESETS = {
   everything: { label: 'Everything', weights: {} },
 };
 
-export const DEFAULT_CFG = { hours: 5, mode: 'hours', targetDate: '', startDate: '', daysOff: [0], weights: {}, preset: 'everything', baseDone: undefined };
+export const DEFAULT_UNIT_MIN = 15;
+export const THEORY_UNIT_MIN = 8;
+export const DEFAULT_CFG = { unitMin: DEFAULT_UNIT_MIN, hours: 5, mode: 'hours', targetDate: '', startDate: '', daysOff: [0], weights: {}, preset: 'everything', baseDone: undefined };
 
 // ---------- dates (local, YYYY-MM-DD) ----------
 const pad = (n) => String(n).padStart(2, '0');
@@ -279,4 +281,51 @@ export function paceStatus(o) {
   let state = 'on';
   if (backlog > 30) state = 'behind'; else if (ahead > 30) state = 'ahead';
   return { state, backlogMin: Math.round(backlog), aheadMin: Math.round(ahead), extraPerDay: Math.round(extraPerDay), origFinish, projected, remainingMin: remaining, totalMin: total, doneMin: done, dailyLearn };
+}
+
+/**
+ * Unit-tracked topics (DSA) are scheduled at PROBLEM granularity: their units are split into fixed chunks of 1–3
+ * consecutive problems (≤ 45 min) that become plan items `${topicId}@${firstUnitId}`. Chunk boundaries come from the
+ * content only (stable while you tick problems off); a chunk's minutes = its NOT-done problems × unitMin (theory 8 min).
+ * @param {any[]} topics plan topics; a unit-tracked topic carries `units: [[id, title, theory, cardId]]`
+ * @param {Record<string, {d:boolean,u:number}>} probs
+ * @returns {{ items: any[], doneIds: Set<string>, doneToday: Set<string>, unitStats: { problems:number, theory:number, minutes:number, topicMinutes:number, done:number } }}
+ */
+export function expandUnits(topics, probs, cfg, today, topicDone, topicDoneToday) {
+  const c = cfgWith(cfg);
+  const per = c.unitMin || DEFAULT_UNIT_MIN;
+  const items = []; const doneIds = new Set(); const doneToday = new Set();
+  const stats = { problems: 0, theory: 0, minutes: 0, topicMinutes: 0, done: 0 };
+  const dayOf = (ms) => { if (!ms) return ''; const d = new Date(ms); return fmtDate(d); };
+  for (const t of topics) {
+    if (!t.units || !t.units.length) {
+      items.push(t);
+      if (topicDone.has(t.id)) doneIds.add(t.id);
+      if (topicDoneToday.has(t.id)) doneToday.add(t.id);
+      continue;
+    }
+    stats.topicMinutes += Math.max(5, t.learn || 10);
+    const units = t.units.map(([id, title, theory, cardId]) => ({ id, title, theory: !!theory, cardId: cardId || undefined, min: theory ? THEORY_UNIT_MIN : per }));
+    const chunks = [];
+    for (const u of units) {
+      const last = chunks[chunks.length - 1];
+      if (last && last.length < 3 && last.reduce((n, x) => n + x.min, 0) + u.min <= 45) last.push(u); else chunks.push([u]);
+    }
+    chunks.forEach((ch, i) => {
+      const pending = ch.filter((u) => !probs[`${t.id}#${u.id}`]?.d);
+      const doneMs = ch.map((u) => probs[`${t.id}#${u.id}`]).filter((p) => p?.d).map((p) => p.u);
+      for (const u of ch) { stats.problems++; if (u.theory) stats.theory++; stats.minutes += u.min; if (probs[`${t.id}#${u.id}`]?.d) stats.done++; }
+      const first = ch[0], lastU = ch[ch.length - 1];
+      const n0 = units.indexOf(first) + 1, n1 = units.indexOf(lastU) + 1;
+      const item = {
+        id: `${t.id}@${first.id}`, parent: t.id, subject: t.subject, slug: t.slug, ord: t.ord + (i + 1) / 1000, diff: t.diff, q: 0, revise: 1,
+        title: `${t.title} · ${n0 === n1 ? `P${n0}` : `P${n0}–${n1}`}: ${ch.map((u) => u.title).join(', ')}`,
+        units: ch, anchor: first.id, totalUnits: units.length,
+        learn: (pending.length ? pending : ch).reduce((n, u) => n + u.min, 0),
+      };
+      items.push(item);
+      if (!pending.length) { doneIds.add(item.id); if (doneMs.some((ms) => dayOf(ms) === today)) doneToday.add(item.id); }
+    });
+  }
+  return { items, doneIds, doneToday, unitStats: stats };
 }

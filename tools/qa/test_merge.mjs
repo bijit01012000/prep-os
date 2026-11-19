@@ -16,6 +16,8 @@ A.plan = { cfg: { hours: { v: 4, t: 10 }, daysOff: { v: [0], t: 10 }, junk: { v:
 B.plan = { cfg: { hours: { v: 6, t: 20 }, weights: { v: { hld: 2, java: 9 }, t: 5 } }, checks: { '2026-11-20:warmup': { v: false, t: 40 }, 'bad key': { v: true, t: 1 } } };
 A.cards = { 'x#q:1': { s: 'r', b: 0, n: 5, z: 1, r: 0, w: 1, k: 0, l: 100, u: 100 }, 'x#q:2': { s: 'k', b: 1, n: 9, z: 1, r: 1, w: 0, k: 1, l: 50, u: 50 } };
 B.cards = { 'x#q:1': { s: 'k', b: 1, n: 7, z: 2, r: 1, w: 1, k: 1, l: 200, u: 200 }, bad: { s: 'zz' } };
+A.probs = { 'dsa.x#1-a': { d: true, r: false, n: '', c: 0, t: 'A', u: 10 }, 'dsa.x#2-b': { d: false, r: true, n: '2026-11-20', c: 1, t: 'B', u: 30 } };
+B.probs = { 'dsa.x#1-a': { d: false, r: true, n: '2026-11-21', c: 0, t: 'A', u: 20 }, nohash: { d: true, u: 99 } };
 const C = { version: 1, resetAt: 1000, topics: { t4: { status: 'learning', bookmarked: false, difficult: false, revisions: [], lastStudied: 2000, t: { status: 2000 } } }, days: [], qa: {} };
 const legacy = { version: 1, topics: { t1: { status: 'done', bookmarked: true, difficult: false, revisions: [5], lastStudied: 77 } }, days: ['2026-11-01'], recent: ['t1'], qa: {} };
 
@@ -33,6 +35,9 @@ assert.ok(!AB.plan.cfg.junk && !AB.plan.checks['bad key'], 'unknown plan keys dr
 assert.equal(AB.plan.checks['2026-11-20:warmup'].v, false, 'plan check: newer wins (uncheck propagates)');
 assert.equal(AB.cards['x#q:1'].s, 'k', 'cards: newest u wins');
 assert.ok(AB.cards['x#q:2'] && !AB.cards.bad, 'cards: A-only kept, junk dropped');
+assert.deepEqual([AB.probs['dsa.x#1-a'].d, AB.probs['dsa.x#1-a'].r], [false, true], 'probs: newest u wins (un-done propagates)');
+assert.ok(AB.probs['dsa.x#2-b'] && !AB.probs.nohash, 'probs: one-sided kept, invalid key dropped');
+assert.equal(AB.plan.cfg.unitMin?.v, undefined);
 assert.equal(AB.notes['n:t1'].md, 'new', 'notes: newer wins');
 assert.equal(AB.notes['e:t1#q:q1'].md, '', 'edit reset (newer) wins');
 assert.equal(AB.topics.t1.bookmarked, false, 'B removed bookmark later (t600 > t450) → removal wins');
@@ -47,6 +52,7 @@ assert.ok(AB.qa.t1.q2, 'qa entry from B kept');
 assert.deepEqual(AB.recent, ['t2', 't1', 't3'], 'recent derived from lastStudied');
 const ABC = m(AB, C);
 assert.ok(!ABC.plan.cfg.hours, 'reset drops older plan settings');
+assert.ok(!ABC.probs['dsa.x#2-b'], 'reset drops older probs');
 assert.ok(!ABC.cards['x#q:2'], 'reset drops older cards');
 assert.ok(!ABC.notes['n:t1'], 'reset drops older notes');
 assert.ok(!ABC.topics.t2 && !ABC.topics.t3 && !ABC.qa.t1, 'reset drops older entries');

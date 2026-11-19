@@ -33,7 +33,7 @@ export function shuffleHref(b: any, byId: Map<string, any>) {
 /** Primary link for a block ("Start next"). */
 export function blockHref(b: PlanBlock, ctx: { byId: Map<string, any>; dueTopics: string[]; qDue: { topicId: string }[] }): string | null {
   const T = (id?: string) => (id ? ctx.byId.get(id) : undefined);
-  if (b.kind === 'learn') { const t = T(b.topicId); return t ? learnUrl(t.subject, t.slug) : null; }
+  if (b.kind === 'learn') { const t = T(b.topicId); return t ? `${learnUrl(t.subject, t.slug)}${t.anchor ? `#${t.anchor}` : ''}` : null; }
   if (b.kind === 'revise') { const t = T(b.topicIds[0]); return t ? reviseUrl(t.subject, t.slug) : null; }
   if (b.kind === 'drill') return shuffleHref(b, ctx.byId);
   if (b.kind === 'warmup') {

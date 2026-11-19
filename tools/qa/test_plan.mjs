@@ -1,6 +1,6 @@
 // Run: node tools/qa/test_plan.mjs — checks the plan generator on synthetic data shaped like the real corpus.
 import assert from 'node:assert/strict';
-import { buildPlan, paceStatus, requiredHoursForDate, dayBudget, addDays, weekday, DEFAULT_CFG } from '../../src/lib/plan.js';
+import { buildPlan, paceStatus, requiredHoursForDate, dayBudget, addDays, weekday, DEFAULT_CFG, expandUnits } from '../../src/lib/plan.js';
 
 // minutes per subject (hours × 60) split into topics
 const SUBJ = { hld: 50, ai: 31, lld: 19, java: 17, spring: 15, 'interview-qa': 11, dsa: 9, behavioral: 5, 'cs-fundamentals': 2.5, 'docker-k8s': 2.5, tixolve: 2, projects: 1.4, salary: 0.8 };
@@ -85,4 +85,35 @@ const finished = paceStatus({ topics, doneIds: new Set(topics.map((t) => t.id)),
 assert.equal(finished.remainingMin, 0);
 // no topics left
 assert.equal(buildPlan({ ...base, doneIds: new Set(topics.map((t) => t.id)) }).days.length, 0);
+// ---- per-problem planning (unit-tracked DSA topics) ----
+const dsaTopics = [0, 1].map((k) => ({ id: `dsa.t${k}`, subject: 'dsa', slug: `t${k}`, ord: 1000 + k, title: `DSA ${k}`, diff: 0, learn: 40, revise: 2, q: 0,
+  units: Array.from({ length: 10 }, (_, i) => [`${i + 1}-p${i}`, `Problem ${i}`, i === 0 ? 1 : 0, 0]) }));
+const others = topics.filter((t) => t.subject !== 'dsa');
+const probs0 = {};
+const E0 = expandUnits([...others, ...dsaTopics], probs0, DEFAULT_CFG, today, new Set(), new Set());
+const chunks = E0.items.filter((t) => t.parent);
+assert.ok(chunks.every((c) => c.units.length >= 1 && c.units.length <= 3), '1–3 problems per block');
+assert.ok(chunks.every((c) => c.units.reduce((n, u) => n + u.min, 0) <= 45 || c.units.length === 1), '≤ 45 min per block');
+assert.equal(E0.unitStats.problems, 20); assert.equal(E0.unitStats.theory, 2);
+assert.equal(E0.unitStats.minutes, 18 * 15 + 2 * 8, 'theory 8 min, others unitMin');
+assert.ok(E0.unitStats.minutes > E0.unitStats.topicMinutes, 'per-problem estimate raises DSA hours');
+assert.equal(chunks[0].anchor, '1-p0'); assert.ok(chunks[0].title.includes('P1'), 'chunk title names problem numbers');
+assert.ok(!E0.items.some((t) => t.id === 'dsa.t0'), 'unit-tracked topic replaced by its chunks');
+// tick problems: done ones never scheduled; chunk ids stay stable; fully done chunk leaves the plan
+const probs1 = { [`dsa.t0#1-p0`]: { d: true, u: Date.now() }, [`dsa.t0#2-p1`]: { d: true, u: Date.now() } };
+const E1 = expandUnits([...others, ...dsaTopics], probs1, DEFAULT_CFG, today, new Set(), new Set());
+assert.deepEqual(E1.items.filter((t) => t.parent).map((c) => c.id), chunks.map((c) => c.id), 'chunk ids stable');
+const c0 = E1.items.find((t) => t.id === chunks[0].id);
+const pending0 = chunks[0].units.filter((u) => !probs1[`dsa.t0#${u.id}`]);
+if (!pending0.length) assert.ok(E1.doneIds.has(c0.id), 'fully done chunk is done');
+else assert.equal(c0.learn, pending0.reduce((n, u) => n + u.min, 0), 'partially done chunk only counts remaining problems');
+const P7 = buildPlan({ topics: E1.items, doneIds: E1.doneIds, doneToday: E1.doneToday, cfg: DEFAULT_CFG, today });
+const sched = P7.days.flatMap((d) => d.blocks.filter((b) => b.kind === 'learn').map((b) => b.topicId));
+assert.ok(sched.some((id) => id.includes('@')), 'DSA scheduled as problem blocks');
+assert.ok(!sched.some((id) => E1.doneIds.has(id)), 'done problem blocks never scheduled');
+const order = sched.filter((id) => id.startsWith('dsa.t0@')); assert.deepEqual(order, [...order].sort((a, b) => E1.items.find((x) => x.id === a).ord - E1.items.find((x) => x.id === b).ord), 'problem order kept');
+const E2 = expandUnits([...others, ...dsaTopics], {}, { ...DEFAULT_CFG, unitMin: 30 }, today, new Set(), new Set());
+assert.ok(E2.unitStats.minutes > E0.unitStats.minutes, 'unitMin setting changes the estimate');
+console.log(`DSA per-problem: ${E0.unitStats.problems} problems → ${E0.unitStats.minutes} min (topic estimate ${E0.unitStats.topicMinutes} min)`);
+
 console.log(`plan tests passed — ${learn.length} learn days + ${rev.length} revision days, ${(totalMin / 60).toFixed(0)}h, finish ${P.summary.finishDate} (${weeks.toFixed(1)} weeks), mixed-day ratio ${(mixed * 100).toFixed(0)}%`);

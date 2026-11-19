@@ -25,11 +25,15 @@ export interface Store {
   plan: PlanState;
   /** Random-flashcard state, only for cards the user acted on (src/lib/cards.js). */
   cards: Record<string, CardState>;
+  /** Per-problem (unit) progress for unit-tracked subjects, key `${topicId}#${unitId}`. */
+  probs: Record<string, ProbState>;
   resetAt?: number; // set by Reset / replace-import (sync: older entries are dropped)
   daysFrom?: string; // set by Reset (sync: earlier streak days are dropped)
   /** Practice-mode recall state: qa[topicId][questionId]. */
   qa: Record<string, Record<string, QaState>>;
 }
+
+export interface ProbState { d: boolean; r: boolean; n: string; c: number; t: string; u: number }
 
 export interface CardState { s: 'n' | 'r' | 'k'; b: number; n: number; z: number; r: number; w: number; k: number; l: number; u: number }
 
@@ -56,7 +60,7 @@ import { rate as rateCardState, markKnown as markCardKnown } from './cards.js';
 
 export const INTERVALS = [1, 3, 7, 14, 30];
 
-const empty = (): Store => ({ version: 1, topics: {}, days: [], recent: [], qa: {}, notes: {}, cards: {}, plan: { cfg: {}, checks: {} } });
+const empty = (): Store => ({ version: 1, topics: {}, days: [], recent: [], qa: {}, notes: {}, cards: {}, probs: {}, plan: { cfg: {}, checks: {} } });
 let memory: Store = empty();
 
 const hasWindow = () => typeof window !== 'undefined';
@@ -337,3 +341,73 @@ export const cardsReviewedToday = (s: Store = load()) => {
   return Object.values(s.cards ?? {}).filter((c) => c.l && todayStr(new Date(c.l)) === t).length;
 };
 export const revisionPileCount = (s: Store = load()) => Object.values(s.cards ?? {}).filter((c) => c.s === 'r').length;
+
+// ---- Per-problem (unit) progress ----
+export const unitKey = (topicId: string, unitId: string) => `${topicId}#${unitId}`;
+export const getProb = (key: string, s: Store = load()): ProbState | undefined => s.probs?.[key];
+export const unitsDone = (topicId: string, s: Store = load()) =>
+  Object.entries(s.probs ?? {}).filter(([k, p]) => p.d && k.startsWith(topicId + '#')).length;
+
+export interface UnitRef { id: string; title?: string; cardId?: string }
+
+/**
+ * Set done / revise on one or more units of a topic. `total` = number of units in the topic → the topic status
+ * auto-derives (Learning when ≥ 1 done, Done when all done; a manual status stays until the counts cross those lines).
+ * Revise ON schedules the problem (next review tomorrow, then 1-3-7-14-30) and puts its random card into the revision pile;
+ * revise OFF takes it out again.
+ */
+export function setUnits(topicId: string, units: UnitRef[], patch: { d?: boolean; r?: boolean }, total: number): Store {
+  return update((s) => {
+    s.probs ??= {}; s.cards ??= {};
+    let t = Date.now();
+    const today = todayStr();
+    const before = Object.entries(s.probs).filter(([k, p]) => p.d && k.startsWith(topicId + '#')).length;
+    for (const u of units) {
+      const k = unitKey(topicId, u.id);
+      const prev = s.probs[k] ?? { d: false, r: false, n: '', c: 0, t: '', u: 0 };
+      const next: ProbState = { ...prev, t: u.title ?? prev.t, u: Math.max(t++, prev.u + 1) };
+      if (patch.d !== undefined) next.d = patch.d;
+      if (patch.r !== undefined && patch.r !== prev.r) {
+        next.r = patch.r;
+        next.n = patch.r ? addDays(today, INTERVALS[0]) : '';
+        next.c = 0;
+        if (u.cardId) {
+          const c = s.cards[u.cardId];
+          if (patch.r) s.cards[u.cardId] = { s: 'r', b: 0, n: Date.now(), z: c?.z ?? 0, r: c?.r ?? 0, w: c?.w ?? 0, k: 0, l: c?.l ?? 0, u: Math.max(Date.now(), (c?.u ?? 0) + 1) };
+          else if (c?.s === 'r') s.cards[u.cardId] = { ...c, s: 'n', k: 0, u: Math.max(Date.now(), c.u + 1) };
+        }
+      }
+      s.probs[k] = next;
+    }
+    const after = Object.entries(s.probs).filter(([k, p]) => p.d && k.startsWith(topicId + '#')).length;
+    const tp = (s.topics[topicId] ??= { status: 'new', revisions: [], t: {} });
+    const setSt = (st: Status) => { tp.status = st; tp.t = { ...(tp.t ?? {}), status: Math.max(Date.now(), (tp.t?.status ?? 0) + 1) }; };
+    if (total > 0 && after >= total && before < total) { setSt('done'); if (!tp.nextReview) { tp.nextReview = addDays(today, INTERVALS[0]); tp.t!.nextReview = Date.now(); } }
+    else if (after < total && before >= total && tp.status === 'done') setSt('learning');
+    else if (after > 0 && tp.status === 'new') setSt('learning');
+    if (after !== before) {
+      tp.lastStudied = Date.now();
+      if (!s.days.includes(today)) s.days = [...s.days, today].sort();
+    }
+  });
+}
+
+/** "Revised ✓" on a revise-marked problem: log it and push the next review out (1-3-7-14-30). */
+export function markUnitRevised(key: string): Store {
+  return update((s) => {
+    const p = s.probs?.[key]; if (!p) return;
+    const c = p.c + 1;
+    s.probs[key] = { ...p, c, n: addDays(todayStr(), INTERVALS[Math.min(c, INTERVALS.length - 1)]), u: Math.max(Date.now(), p.u + 1) };
+    const today = todayStr();
+    if (!s.days.includes(today)) s.days = [...s.days, today].sort();
+  });
+}
+
+/** Problems marked Revise (optionally only those due), sorted by next review. */
+export function reviseUnits(s: Store = load(), dueOnly = false) {
+  const today = todayStr();
+  return Object.entries(s.probs ?? {})
+    .filter(([, p]) => p.r && (!dueOnly || (p.n && p.n <= today)))
+    .map(([key, p]) => ({ key, topicId: key.slice(0, key.indexOf('#')), unitId: key.slice(key.indexOf('#') + 1), ...p }))
+    .sort((a, b) => (a.n || '').localeCompare(b.n || ''));
+}

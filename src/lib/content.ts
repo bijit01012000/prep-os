@@ -1,5 +1,6 @@
 import { getCollection, type CollectionEntry } from 'astro:content';
 import { subjects, getSubject, PRIVATE_SUBJECTS, REMOVED_SUBJECTS } from './subjects';
+import { hashStr, normText } from './cards.js';
 
 export type TopicEntry = CollectionEntry<'topics'>;
 export type Topic = TopicEntry['data'];
@@ -124,3 +125,22 @@ export function editableBlocks(topic: Topic): Map<number, 'md' | 'star'> {
   return out;
 }
 export const STAR_PARTS = ['situation', 'task', 'action', 'result', 'oneLiner'] as const;
+
+export interface Unit { id: string; title: string; theory: boolean; cardId?: string }
+/** Trackable units (problems) of a topic whose subject has `unitTracking: 'h2'`: every top-level H2.
+ *  Unit key = `${topic.id}#${unit.id}` (heading id from the content, made unique by buildToc).
+ *  `cardId` = matching random-card id (`${topic.id}#d:${hash(title)}`) when the revise bullets contain that problem. */
+export function unitsOf(topic: Topic): Unit[] {
+  if (getSubject(topic.subject)?.unitTracking !== 'h2') return [];
+  const bullets = new Map<string, string>();
+  for (const b of (topic.revise?.mustKnow ?? []) as string[]) {
+    const m = /^\*\*(.+?)\*\*\s*(?:—|–|-|:)\s*([\s\S]+)$/.exec(String(b).trim());
+    if (m) bullets.set(normText(m[1]), m[2]);
+  }
+  return buildToc(topic).filter((h) => h.level === 2).map((h) => {
+    const title = h.text.replace(/^\s*\d+\.\s*/, '').trim();
+    const rest = bullets.get(normText(title));
+    const theory = /\(theory\)/i.test(title) || (!!rest && /^[^:]{0,80}\(theory\)\s*:/i.test(rest));
+    return { id: h.id, title, theory, cardId: rest !== undefined ? `${topic.id}#d:${hashStr(normText(title))}` : undefined };
+  });
+}

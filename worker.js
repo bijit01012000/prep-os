@@ -4,6 +4,11 @@
 // static content is never served to unauthenticated visitors.
 import { mergeStores } from './src/lib/merge.js';
 import { getStore } from './src/storage/index.js';
+import { jobsApi } from './src/server/jobs/api.js';
+import { runCron } from './src/server/jobs/cron.js';
+
+// Job Hunt OS PWA files that browsers fetch WITHOUT cookies (manifest, icons) — contain no personal data.
+const PUBLIC_PWA = /^\/jobs\/(manifest\.webmanifest|icons\/[\w.-]+\.(png|svg))$/;
 
 const encoder = new TextEncoder();
 const DEFAULT_MAX_BODY = 5 * 1024 * 1024; // 5 MB (a doc with ~5,500 acted flashcards + notes is < 1 MB) (override with MAX_DOC_BYTES; KV allows up to 25 MiB per value)
@@ -142,6 +147,8 @@ export default {
     const m = cookie.match(/(?:^|;\s*)prepos=([0-9a-f]{64})/);
     const authed = !!(m && safeEqual(m[1], expected));
     if (url.pathname === '/api/progress' || url.pathname.startsWith('/api/progress/')) return authed ? progressApi(request, env, url) : json({ error: 'unauthorized' }, 401);
+    if (url.pathname === '/api/jobs' || url.pathname.startsWith('/api/jobs/')) return authed ? jobsApi(request, env, url) : json({ error: 'unauthorized' }, 401);
+    if (PUBLIC_PWA.test(url.pathname) && (request.method === 'GET' || request.method === 'HEAD')) return env.ASSETS.fetch(request);
     if (authed) {
       const asset = await env.ASSETS.fetch(request);
       const res = new Response(asset.body, asset);
@@ -154,5 +161,10 @@ export default {
       return html('', 303, { location: `/login?next=${encodeURIComponent(next)}` });
     }
     return html(page('/', 'Please sign in.'), 401, { 'www-authenticate': 'Form' });
+  },
+
+  // Cron trigger (wrangler.jsonc "triggers.crons", every 15 min): Job Hunt OS reminders → Web Push.
+  async scheduled(event, env, ctx) {
+    ctx.waitUntil(runCron(env, event.scheduledTime).then((r) => console.log('jobs cron', JSON.stringify(r))).catch((e) => console.error('jobs cron failed', String(e?.stack || e))));
   },
 };
