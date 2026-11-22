@@ -1,0 +1,397 @@
+{
+  "id": "trending.ai-backend-llmops",
+  "subject": "trending",
+  "slug": "ai-backend-llmops",
+  "title": "Backend Engineering for AI & LLMOps",
+  "summary": "Streaming transports, token quotas, async agent jobs, mid-stream failures, cancellation, conversation storage, Java concurrency, queues, metering, kill switches, Kafka pipelines and feedback loops.",
+  "difficulty": "intermediate",
+  "estMinutes": {
+    "learn": 14,
+    "revise": 3
+  },
+  "origin": "authored",
+  "tags": [
+    "ai",
+    "backend",
+    "streaming",
+    "rate-limiting",
+    "llmops",
+    "java"
+  ],
+  "group": "Senior AI Engineering",
+  "subgroup": "Backend for AI & LLMOps",
+  "order": 620,
+  "sources": [],
+  "related": [],
+  "learn": [
+    {
+      "type": "markdown",
+      "origin": "authored",
+      "md": "For a senior backend engineer moving into AI, this is where you can shine. Interviewers ask how you stream tokens to clients, enforce token-based quotas, run long agent tasks asynchronously, survive mid-stream failures, stop paying for abandoned requests, store conversations, and operate AI features safely with flags, metering and feedback loops, often expecting Java or Spring specifics."
+    }
+  ],
+  "questions": [
+    {
+      "id": "q01",
+      "q": "SSE, WebSockets or gRPC streaming: which would you use to stream LLM output, and why?",
+      "a": "- **server-sent events** (SSE): one-way server-to-client stream over standard HTTP. Simple to implement, works with most proxies and HTTP/2, has built-in reconnect with event IDs. The default for chat token streaming; most LLM provider APIs use it too.\n- **WebSockets**: full-duplex, long-lived connections. Use when the client sends data during generation: voice audio, live collaboration, interrupting the model mid-answer, or many small messages. More work for load balancing, authentication refresh and scaling sticky connections.\n- **gRPC** server streaming: efficient typed streaming between internal services (gateway to inference service), with deadlines and cancellation built in; not ideal for browsers directly.\n\nOperational must-dos for SSE: disable proxy buffering, set idle timeouts longer than the slowest token gap, send heartbeat comments, and flush after each event.",
+      "followUps": [
+        "What proxy or load balancer settings break SSE?",
+        "How do you authenticate an SSE connection?"
+      ],
+      "difficulty": "core",
+      "tag": "P0 · Very common",
+      "cue": {
+        "keywords": [
+          "server-sent events",
+          "WebSockets",
+          "gRPC"
+        ],
+        "hook": "One-way tokens over HTTP, duplex when needed",
+        "icon": "compare"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q02",
+      "q": "How do you design token-based rate limits and quotas for an LLM feature?",
+      "a": "Request counts alone are not enough: one request can cost 100 tokens or 100,000.\n\nDesign:\n1. **estimate** cost before calling: count input tokens (tokenizer or approximation) plus the max output tokens.\n2. **reserve** the estimate from a token bucket or budget atomically (for example with a Redis Lua script) per user, tenant and feature; reject or queue if insufficient.\n3. Call the model.\n4. **reconcile**: replace the reservation with actual usage from the response; release unused budget.\n\nLayers: per-second rate limits for protection, daily or monthly quotas for plan limits, spend caps per tenant, and global limits matching your provider rate limits. Return clear errors with retry-after or upgrade information, and expose usage to customers in a dashboard.",
+      "followUps": [
+        "Where do you store counters in a multi-region setup?",
+        "What do you return to a user who hits the limit?"
+      ],
+      "difficulty": "intermediate",
+      "tag": "P0 · Very common",
+      "cue": {
+        "keywords": [
+          "estimate",
+          "reserve",
+          "reconcile"
+        ],
+        "hook": "Estimate, reserve, then settle the bill",
+        "icon": "flow"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q03",
+      "q": "How would you design an API for long-running agent tasks that take minutes?",
+      "a": "Synchronous requests fail here: load balancers time out, mobile connections drop, and retries duplicate work.\n\nDesign:\n- `POST /tasks` validates input, stores the job, returns 202 with a **job ID** (use an idempotency key so client retries do not create duplicates).\n- A queue feeds **durable** workers or a workflow engine; each step checkpoints state so a crash resumes instead of restarting.\n- Progress: `GET /tasks/{id}` for polling, an SSE stream of events (steps, partial results, approval requests), or a **webhook** to the caller on completion.\n- `POST /tasks/{id}/cancel` and approval endpoints for human-in-the-loop steps.\n- Results stored with expiry; large artefacts in object storage with signed URLs.\n- Enforce timeouts, step limits and budgets per job, and record cost per job.",
+      "followUps": [
+        "How do you resume a job after a worker crash?",
+        "How do you let the user approve a step mid-job?"
+      ],
+      "difficulty": "intermediate",
+      "tag": "P0 · Very common",
+      "cue": {
+        "keywords": [
+          "job ID",
+          "durable",
+          "webhook"
+        ],
+        "hook": "Accept fast, work durably, report progress",
+        "icon": "flow"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q04",
+      "q": "The model stream fails halfway through an answer. What should the backend do?",
+      "a": "A mid-stream failure (provider error, network drop, timeout) leaves the user with half an answer. Retrying transparently would produce a different answer, so splicing two generations creates nonsense.\n\nApproach:\n- Persist the **partial output** as it streams, marked **incomplete** with the error reason.\n- Send an explicit error event to the client so the UI shows \"response interrupted\" with a retry button.\n- Retry options: regenerate from scratch (cleanest), possibly on a fallback model, or ask the model to continue from the saved partial text when consistency matters (long documents).\n- Before any automatic retry, check whether the failure was retryable and whether budget remains.\n- For agents, tool calls executed before the failure must not repeat: use an **idempotency key** per tool call and record completed steps.\n\nTrack mid-stream failure rate per provider as a reliability metric.",
+      "followUps": [
+        "How would you resume generation from the partial text?",
+        "What about agents that already called tools?"
+      ],
+      "difficulty": "intermediate",
+      "tag": "P0 · Very common",
+      "cue": {
+        "keywords": [
+          "partial output",
+          "incomplete",
+          "idempotency key"
+        ],
+        "hook": "Save what arrived, never silently splice",
+        "icon": "warn"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q05",
+      "q": "How do you stop paying for generations the user has abandoned?",
+      "a": "When a user closes the tab or presses stop, a naive backend keeps streaming from the provider until completion, paying for tokens nobody reads and occupying capacity.\n\nFix:\n- Detect client **disconnect** (closed SSE or WebSocket, request context cancelled) and handle an explicit stop button event.\n- Propagate the **cancel** **upstream**: abort the HTTP call to the provider, or cancel the request in your inference server so it frees its batch slot and KV cache.\n- In Java, tie the upstream call to the request lifecycle (for example dispose the reactive subscription, or interrupt the virtual thread and close the connection).\n- Save the partial output with a \"stopped by user\" status.\n- For async agent jobs, cancellation stops future steps; finished side effects stay recorded.\n\nMeasure abandoned-but-completed tokens before and after; on chat products this can be a noticeable share of spend.",
+      "followUps": [
+        "How do you detect a disconnect with SSE behind a proxy?",
+        "What should happen to a cancelled agent job?"
+      ],
+      "difficulty": "intermediate",
+      "tag": "P1 · Common",
+      "cue": {
+        "keywords": [
+          "disconnect",
+          "cancel",
+          "upstream"
+        ],
+        "hook": "User leaves, kitchen stops cooking",
+        "icon": "flow"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q06",
+      "q": "Design the data model for storing conversations with an AI assistant.",
+      "a": "Core tables:\n- Conversations: ID, **tenant** ID, user ID, title, created and updated times, status, retention class.\n- **messages**: ID, conversation ID, parent message ID (enables branching after edits), role (user, assistant, tool, system), content (text plus structured parts such as images or citations), created time, status (complete, incomplete, stopped).\n- **tool calls**: message ID, tool name, arguments, result reference, status, latency, idempotency key.\n- Generation metadata: model, provider, **prompt version**, parameters, token usage (input, cached, output, reasoning), cost, latency, trace ID.\n- Feedback: rating, comment, reason codes.\n- Attachments and citations referencing documents and chunk IDs.\n\nPrinciples: append-only messages, large payloads in object storage, partitioning by tenant and time, PII handling and deletion support, and indexes for loading a conversation's latest messages quickly.",
+      "followUps": [
+        "How would you support editing a previous message and branching?",
+        "What retention policy would you apply?"
+      ],
+      "difficulty": "intermediate",
+      "tag": "P1 · Common",
+      "cue": {
+        "keywords": [
+          "messages",
+          "tool calls",
+          "prompt version",
+          "tenant"
+        ],
+        "hook": "Immutable messages with full provenance",
+        "icon": "list"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q07",
+      "q": "In a Java or Spring backend, how do you call LLM APIs efficiently at high concurrency?",
+      "a": "LLM calls take seconds to minutes, so thread-per-request with platform threads exhausts pools quickly.\n\nOptions:\n- **virtual threads** (Java 21+): keep simple blocking code while supporting thousands of concurrent calls; enable them for request handling and use a blocking HTTP client.\n- Reactive: **WebClient** with Reactor for streaming responses as `Flux`, returning server-sent events from controllers.\n- Higher-level frameworks such as Spring AI provide model clients, streaming, tool calling, structured output conversion and vector store abstractions.\n\nProduction details:\n- Connection pooling and HTTP/2 to the provider or gateway.\n- Per-call **timeouts** (connect, first token, total) and cancellation.\n- Resilience patterns: retries with backoff and jitter for retryable errors, circuit breakers and bulkheads per provider.\n- Observability: trace spans with model, tokens and latency.\n- Keep business logic separate from the model client so providers can be swapped.",
+      "followUps": [
+        "How do you stream tokens to the client from a Spring controller?",
+        "How would you apply a circuit breaker here?"
+      ],
+      "difficulty": "intermediate",
+      "tag": "P0 · Very common",
+      "cue": {
+        "keywords": [
+          "virtual threads",
+          "WebClient",
+          "timeouts"
+        ],
+        "hook": "Long I/O waits need cheap concurrency",
+        "icon": "list"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q08",
+      "q": "How do you protect limited model capacity with queues and backpressure?",
+      "a": "Model capacity (provider rate limits or your GPUs) is fixed in the short term. Without control, a spike or one heavy tenant causes timeouts for everyone.\n\nDesign:\n- A dispatcher in front of the model with bounded queues and concurrency limits that match capacity.\n- **per-tenant fairness**: weighted fair queueing so one tenant's batch job cannot starve others.\n- **priority** tiers: interactive chat above background jobs; paid plans above free.\n- Queue deadlines: drop requests that would exceed their latency budget instead of serving them late.\n- When saturated, **shed load** gracefully: reject with retry-after, switch to a smaller model, shorten outputs, or disable optional features (suggestions, auto-summaries).\n- Autoscale self-hosted capacity on queue depth and waiting tokens.\n\nExpose queue depth, wait time and shed counts as metrics and alerts.",
+      "followUps": [
+        "How do you set queue timeouts?",
+        "What does a degraded mode look like?"
+      ],
+      "difficulty": "advanced",
+      "tag": "P1 · Common",
+      "cue": {
+        "keywords": [
+          "per-tenant fairness",
+          "priority",
+          "shed load"
+        ],
+        "hook": "Queue fairly, prioritise, degrade before collapse",
+        "icon": "flow"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q09",
+      "q": "How do you meter and bill usage of AI features?",
+      "a": "Emit **usage events** for every model call: tenant, user, feature, model, input, cached, output and reasoning tokens, tool and retrieval costs, request ID, timestamp. Publish them to a durable stream (for example Kafka) and aggregate into per-tenant counters and billing records.\n\nPrinciples:\n- **idempotent** processing keyed by request ID so retries and replays do not double-bill.\n- Price tables versioned over time, since provider prices change.\n- **reconcile** your totals against provider invoices regularly.\n- Customer-facing units can differ from tokens: credits, tasks or seats with fair-use limits are easier to understand.\n- Real-time aggregates feed quota enforcement; batch aggregates feed invoices.\n- Alerts on unusual spend per tenant.\n\nKeep raw events long enough for disputes, with PII-free payloads.",
+      "followUps": [
+        "Would you bill customers by tokens or by tasks?",
+        "How do you show usage in real time?"
+      ],
+      "difficulty": "intermediate",
+      "tag": "P1 · Common",
+      "cue": {
+        "keywords": [
+          "usage events",
+          "idempotent",
+          "reconcile"
+        ],
+        "hook": "Record every token as a billable event",
+        "icon": "list"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q10",
+      "q": "What operational controls should every production AI feature have?",
+      "a": "- A **kill switch**: disable the AI feature instantly and fall back to a non-AI path (manual workflow, search results, a \"temporarily unavailable\" message).\n- **feature flags** for model choice, prompt version, rollout percentage, tenant allowlists and optional steps (reranker, guardrail strictness), all changeable **without a deploy**.\n- Per-tenant and per-feature budget caps and rate limits.\n- Version pinning of model, prompt and retrieval configuration, logged with every response.\n- Fast rollback to the previous configuration bundle.\n- Dashboards for quality signals, cost, latency and error rates, with on-call alerts.\n- A runbook covering provider outage, quality regression, data leak and cost spike.\n\nTest the fallback and kill switch regularly; an untested switch often fails during the incident it was built for.",
+      "followUps": [
+        "Who is allowed to flip the kill switch?",
+        "How do you test the fallback path?"
+      ],
+      "difficulty": "core",
+      "tag": "P1 · Common",
+      "cue": {
+        "keywords": [
+          "kill switch",
+          "feature flags",
+          "without a deploy"
+        ],
+        "hook": "Turn it off, roll it back, dial it down",
+        "icon": "list"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q11",
+      "q": "How would you build an event-driven AI pipeline on Kafka, for example enriching every new ticket?",
+      "a": "Flow: ticket service publishes `ticket.created`; an enrichment **consumer** calls the model (classify, extract, summarise), validates output, and publishes `ticket.enriched` or writes results to the ticket store.\n\nKey concerns:\n- Kafka delivers at least once, so **dedupe** by ticket ID plus pipeline version; store results with an upsert so reprocessing is safe and repeated LLM calls are avoided.\n- Throughput is bounded by model rate limits, not partitions; use a concurrency limiter shared across consumers and pause partitions on throttling.\n- Retries with backoff for transient errors; send poison messages to a **dead-letter** topic with the error.\n- Version the prompt and model in the output event so consumers know what produced it.\n- Backfills: replay from the topic or a snapshot through a separate consumer group using the batch API to save cost.\n- Monitor consumer lag, error rates and cost per event.",
+      "followUps": [
+        "How do you reprocess all tickets after a prompt change?",
+        "How do you handle provider rate limits in consumers?"
+      ],
+      "difficulty": "intermediate",
+      "tag": "P1 · Common",
+      "cue": {
+        "keywords": [
+          "consumer",
+          "dedupe",
+          "dead-letter"
+        ],
+        "hook": "At-least-once events, idempotent AI processing",
+        "icon": "flow"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q12",
+      "q": "How do you build a feedback loop that improves an AI feature over time?",
+      "a": "1. **capture** signals linked to trace IDs: explicit ratings and comments, implicit signals (edits to drafts, copy, regenerate, abandon, escalation to a human, follow-up questions that repeat the request).\n2. **triage**: sample negative and random interactions weekly; label failure modes (retrieval miss, wrong tool, tone, outdated document).\n3. Fix at the right layer: data and documents, retrieval, prompts, tools, guardrails, or model choice.\n4. Turn each confirmed failure into a case in the **eval set**, so the fix is protected from regression.\n5. Optionally use curated corrections as few-shot examples or fine-tuning data, with consent and privacy review.\n6. Report trends: failure-mode counts, satisfaction, resolution rate.\n\nThe loop matters more than any single model choice; teams that review real failures weekly improve fastest.",
+      "followUps": [
+        "How do you get feedback when users rarely click thumbs?",
+        "How do you prioritise what to fix?"
+      ],
+      "difficulty": "intermediate",
+      "tag": "P1 · Common",
+      "cue": {
+        "keywords": [
+          "capture",
+          "triage",
+          "eval set"
+        ],
+        "hook": "Every complaint becomes a test case",
+        "icon": "flow"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q13",
+      "q": "How do you handle document uploads for a RAG feature at scale?",
+      "a": "- Client requests a **pre-signed** URL and uploads directly to object storage, keeping large files off API servers.\n- An upload event triggers a pipeline: **malware scan**, file type validation (by content, not extension), size and page limits per plan.\n- Parsing workers extract text, tables and images (OCR when needed), then chunk, enrich, embed and index, each stage idempotent and retried.\n- Track **status** per document (uploaded, scanning, parsing, indexed, failed with reason) and expose it to the UI, so users know when they can ask questions.\n- For immediate questions, offer a fallback that reads the uploaded file directly while indexing completes.\n- Apply tenant and permission metadata from the start; encrypt at rest; support deletion end to end.\n\nMonitor time from upload to searchable and failure rates by file type.",
+      "followUps": [
+        "How do you handle a 2,000-page PDF?",
+        "What limits would you set per tenant?"
+      ],
+      "difficulty": "intermediate",
+      "tag": "P2 · Senior deep-dive",
+      "cue": {
+        "keywords": [
+          "pre-signed",
+          "malware scan",
+          "status"
+        ],
+        "hook": "Upload direct, scan, parse async, report status",
+        "icon": "flow"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q14",
+      "q": "How would you design your product's chat API contract?",
+      "a": "- **versioned** endpoints or schemas (`/v1/conversations/{id}/messages`), independent of any provider's API format, so you can switch models without breaking clients.\n- Request: conversation ID, message with typed **content parts** (text, file reference, image), client request ID for idempotency, optional settings the product allows (mode, language).\n- Streaming response as typed **events**: message started, text delta, tool activity or status, citation, approval required, message completed (with usage), error.\n- Final message resource stored and fetchable, including citations, feedback endpoint and trace ID for support.\n- Errors with stable codes (quota exceeded, content blocked, upstream unavailable) and retry guidance.\n- Cancellation endpoint or stream-close semantics.\n\nKeep provider-specific details (raw prompts, model internals) out of the public contract.",
+      "followUps": [
+        "How do you evolve the event types without breaking clients?",
+        "How do you expose citations?"
+      ],
+      "difficulty": "intermediate",
+      "tag": "P2 · Senior deep-dive",
+      "cue": {
+        "keywords": [
+          "versioned",
+          "content parts",
+          "events"
+        ],
+        "hook": "Stable contract, typed parts, streamed events",
+        "icon": "list"
+      },
+      "origin": "authored"
+    }
+  ],
+  "revise": {
+    "mustKnow": [
+      "Server-sent events suit one-way token streaming over plain HTTP, while WebSockets suit bidirectional or voice sessions and gRPC streaming suits service-to-service calls.",
+      "Token quotas need estimating before the call, reserving budget, and reconciling with actual usage reported after the response.",
+      "Long agent tasks should return a job ID immediately, run on durable workers, and report progress by polling, server-sent events or webhooks.",
+      "A stream that fails midway cannot be transparently retried, so persist partial output, mark it incomplete and resume or regenerate explicitly.",
+      "Propagate client disconnects to cancel upstream generation, otherwise abandoned requests keep consuming tokens and GPU time.",
+      "Store conversations as immutable messages with roles, tool calls, model and prompt versions, token usage and tenant scope.",
+      "Java services calling LLMs benefit from virtual threads or reactive clients because calls are long, I/O-bound and highly concurrent.",
+      "Put a queue with per-tenant fairness and priority tiers in front of limited model capacity, shedding or degrading load when it saturates.",
+      "Every AI feature needs a kill switch and feature flags for model, prompt and rollout percentage, changeable without a deploy."
+    ],
+    "traps": [
+      "Holding an HTTP request open for a five-minute agent run behind a load balancer with a 60-second timeout.",
+      "Charging quota only after the response, letting one user burst far past their limit.",
+      "Retrying a failed stream automatically and showing the user two different half-answers."
+    ],
+    "compare": [],
+    "complexity": [],
+    "codePatterns": [],
+    "topQuestions": [
+      {
+        "q": "SSE, WebSockets or gRPC streaming: which would you use to stream LLM output, and why?",
+        "a": "Server-sent events for one-way token streaming to browsers (plain HTTP, simple, proxy-friendly); WebSockets for bidirectional or voice sessions; gRPC streaming between backend services.",
+        "followUps": [
+          "What proxy or load balancer settings break SSE?"
+        ]
+      },
+      {
+        "q": "How do you design token-based rate limits and quotas for an LLM feature?",
+        "a": "Limit both requests and tokens per user, tenant and feature: estimate input plus max output before the call, reserve that budget atomically, then reconcile with actual usage afterwards.",
+        "followUps": [
+          "Where do you store counters in a multi-region setup?"
+        ]
+      },
+      {
+        "q": "How would you design an API for long-running agent tasks that take minutes?",
+        "a": "Return 202 with a job ID immediately, persist the job, run it on durable workers with checkpoints, and expose progress by polling, SSE or webhooks, with cancel and result endpoints.",
+        "followUps": [
+          "How do you resume a job after a worker crash?"
+        ]
+      },
+      {
+        "q": "The model stream fails halfway through an answer. What should the backend do?",
+        "a": "Do not blindly retry and splice: persist the partial output marked incomplete, tell the client, and either regenerate from scratch or explicitly continue; side-effecting tool calls need idempotency keys.",
+        "followUps": [
+          "How would you resume generation from the partial text?"
+        ]
+      },
+      {
+        "q": "In a Java or Spring backend, how do you call LLM APIs efficiently at high concurrency?",
+        "a": "LLM calls are long and I/O-bound, so use virtual threads or a reactive client to avoid exhausting thread pools; add pooled connections, per-call timeouts, circuit breakers, bulkheads and streaming responses.",
+        "followUps": [
+          "How do you stream tokens to the client from a Spring controller?"
+        ]
+      }
+    ],
+    "memoryCue": "A food-delivery app for tokens: orders stream live on a tracking screen (SSE), each customer has a monthly snack budget (token quota), big catering orders get a ticket number and a callback (async job), a cancelled order stops the kitchen at once (cancellation), and every delivery is billed by weight (metering).",
+    "sheet": [
+      "Transport: SSE for tokens, WebSocket for duplex or voice, gRPC between services.",
+      "Quotas: estimate, reserve, reconcile; per user, tenant and feature.",
+      "Long work: 202 + job ID + durable worker + progress channel.",
+      "Failures: persist partials, cancel on disconnect, idempotency keys on actions.",
+      "Operate: kill switch, flags, metering, feedback capture, traces."
+    ],
+    "origin": "authored"
+  }
+}

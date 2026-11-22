@@ -1,0 +1,418 @@
+{
+  "id": "trending.ai-vector-databases",
+  "subject": "trending",
+  "slug": "ai-vector-databases",
+  "title": "Vector Databases & ANN Indexes",
+  "summary": "IVF and HNSW tuning, quantization, recall measurement, filtering, multi-tenancy, deletes, sharding and billion-scale memory math.",
+  "difficulty": "intermediate",
+  "estMinutes": {
+    "learn": 15,
+    "revise": 3
+  },
+  "origin": "authored",
+  "tags": [
+    "ai",
+    "vector-database",
+    "ann",
+    "hnsw",
+    "search"
+  ],
+  "group": "Senior AI Engineering",
+  "subgroup": "Vector databases & ANN",
+  "order": 540,
+  "sources": [],
+  "related": [],
+  "learn": [
+    {
+      "type": "markdown",
+      "origin": "authored",
+      "md": "Vector search questions in 2026 are framed as **recall versus latency versus memory**. Interviewers expect you to know the tuning knobs (HNSW M and ef, IVF nlist and nprobe, quantization bits), how to measure recall against exact search, how filters and tenants interact with the index, and what happens operationally with deletes, sharding and very large collections."
+    }
+  ],
+  "questions": [
+    {
+      "id": "q01",
+      "q": "When is exact (brute-force) vector search good enough, and when do you need ANN?",
+      "a": "Exact search computes the distance from the query to every vector. Cost is linear in N times dimensions, but it gives perfect recall and needs no index build.\n\nGood enough when:\n- The collection is small (up to a few hundred thousand vectors on CPU; more with SIMD or GPUs).\n- Queries hit a small **filtered subset** (one tenant's 20k documents), where scanning that subset beats traversing a global graph with filters.\n- You need the **ground truth** to measure ANN recall, or for offline evaluation.\n\nMove to ANN (HNSW, IVF, disk-based graphs) when N reaches millions and latency targets are tens of milliseconds at high query rates. Many systems combine both: ANN for broad queries and **brute-force** scanning when filters reduce the candidate set enough.",
+      "followUps": [
+        "How fast is a GPU scan of 1M vectors?",
+        "Why keep an exact index even when you use ANN?"
+      ],
+      "difficulty": "core",
+      "tag": "P1 · Common",
+      "cue": {
+        "keywords": [
+          "brute-force",
+          "ground truth",
+          "filtered subset"
+        ],
+        "hook": "Small or filtered sets: just scan everything",
+        "icon": "compare"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q02",
+      "q": "Explain IVF indexing and its main tuning knobs.",
+      "a": "Inverted file (IVF) indexing:\n1. Train **k-means** on a sample to get centroids.\n2. Assign every vector to its nearest centroid's list (the inverted lists).\n3. At query time, find the closest centroids and scan only those lists.\n\nKnobs:\n- **nlist** (number of clusters): a common rule of thumb is around the square root of N. More lists mean smaller lists and faster scans, but a higher chance the true neighbour sits in an unscanned list.\n- **nprobe** (lists scanned per query): the main recall and latency dial at query time.\n- Combined with product quantization (IVF-PQ) for memory savings.\n\nTrade-offs versus HNSW: lower memory, faster builds, easy to shard, but usually lower recall at equal latency, and centroids can become stale when data drifts, requiring retraining.",
+      "followUps": [
+        "What happens when the data distribution drifts after training?",
+        "How do you choose nlist for 10M vectors?"
+      ],
+      "difficulty": "intermediate",
+      "tag": "P0 · Very common",
+      "cue": {
+        "keywords": [
+          "k-means",
+          "nlist",
+          "nprobe"
+        ],
+        "hook": "Cluster into rooms, search only nearby rooms",
+        "icon": "flow"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q03",
+      "q": "How do you tune HNSW parameters?",
+      "a": "- **M**: neighbours per node. Higher M gives better recall, especially in high dimensions, but more memory per vector and slower inserts. Typical values range from 16 to 64.\n- **efConstruction**: candidate list size during build. Higher values give a better graph and higher recall at the cost of slower indexing. Set it once, generously, if build time allows.\n- **efSearch**: candidate list size during queries, and it must be at least k. It is the main runtime dial: raise it until recall meets the target, then stop, since latency grows with it.\n\nMethod: build with sensible M and efConstruction, sweep efSearch on a sample of real queries against exact results, plot recall at k against p95 latency, and pick the cheapest point that meets the recall target. Re-run the sweep when data size or embedding model changes.",
+      "followUps": [
+        "Can you change efSearch per query?",
+        "What does high M cost in memory?"
+      ],
+      "difficulty": "intermediate",
+      "tag": "P0 · Very common",
+      "cue": {
+        "keywords": [
+          "efSearch",
+          "efConstruction",
+          "M"
+        ],
+        "hook": "M builds roads, ef decides how far you look",
+        "icon": "number"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q04",
+      "q": "Compare product, scalar and binary quantization for vectors.",
+      "a": "- **Scalar quantization**: map each float32 dimension to int8 (sometimes 4 bits). About 4x less memory, small recall loss, fast integer distance math.\n- **Product quantization**: split each vector into m sub-vectors and replace each with the ID of its nearest centroid in a small codebook. Compression of 10–50x, enabling billion-scale indexes in RAM, with larger recall loss.\n- **Binary quantization**: keep one bit per dimension (the sign) and compare with Hamming distance. 32x smaller and very fast, but works well only with high-dimensional embedding models trained to tolerate it.\n\nStandard pattern: search on compressed codes, over-fetch (for example 4x k), then **rescore** those candidates using full-precision vectors stored on disk or in cheaper memory. This recovers most recall at a fraction of the memory.",
+      "followUps": [
+        "Which embedding models tolerate binary quantization?",
+        "Where do you keep the full-precision vectors?"
+      ],
+      "difficulty": "advanced",
+      "tag": "P0 · Very common",
+      "cue": {
+        "keywords": [
+          "Scalar quantization",
+          "Product quantization",
+          "Binary quantization",
+          "rescore"
+        ],
+        "hook": "Smaller codes, then rescore the shortlist",
+        "icon": "compare"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q05",
+      "q": "How do you measure and monitor recall of an ANN index in production?",
+      "a": "Recall here means \"did the index return the true nearest neighbours\", not \"were the results relevant\".\n\nMethod:\n1. **sample** a few hundred to a few thousand real queries (with their filters).\n2. Run each through the ANN index and through **exact search** over the same filtered data.\n3. **recall@k** = overlap of the two top-k sets divided by k.\n4. Report it alongside latency for the same parameter settings.\n\nOperationalise: run it nightly or after rebuilds, inserts in bulk, parameter changes or embedding upgrades; alert on drops; and break it down by filter type and tenant size, since filtered queries often have much worse recall than unfiltered ones. Measure relevance separately with labelled data, because perfect ANN recall over a poor embedding model still gives poor answers.",
+      "followUps": [
+        "Why is ANN recall different from retrieval relevance?",
+        "What alert threshold would you set?"
+      ],
+      "difficulty": "intermediate",
+      "tag": "P0 · Very common",
+      "cue": {
+        "keywords": [
+          "exact search",
+          "recall@k",
+          "sample"
+        ],
+        "hook": "Compare against brute force on real queries",
+        "icon": "number"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q06",
+      "q": "What are the strategies for filtered vector search, and when do you use each?",
+      "a": "- **pre-filter**: compute the matching IDs first (from a metadata index), then search only among them; exact scanning if the set is small. Correct, but slow if the filter matches most of the data and the ANN index cannot use the ID set.\n- **post-filter**: run ANN, then drop non-matching results. Fast, but with restrictive filters it returns too few results and can leak counts.\n- **filter-aware** traversal: the engine checks filters during graph or list traversal, skipping non-matching nodes. Modern vector databases do this, but very restrictive filters can disconnect the graph and hurt recall.\n- Partitioning: separate indexes per high-cardinality key (tenant, language).\n\nChoose by filter **selectivity**: very selective filters work best with pre-filter plus brute force; broad filters with filter-aware ANN. Good engines switch automatically; still test recall per filter type.",
+      "followUps": [
+        "How does a filter affect HNSW graph connectivity?",
+        "How would you index a date-range filter?"
+      ],
+      "difficulty": "advanced",
+      "tag": "P1 · Common",
+      "cue": {
+        "keywords": [
+          "pre-filter",
+          "post-filter",
+          "filter-aware",
+          "selectivity"
+        ],
+        "hook": "Selectivity decides: scan, traverse, or partition",
+        "icon": "compare"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q07",
+      "q": "How do you design multi-tenancy in a vector store?",
+      "a": "Options:\n- **shared index** with a tenant ID field and mandatory filtering. Efficient for thousands of small tenants; but isolation depends on every query carrying the filter, and big tenants dominate the graph.\n- One **namespace** or collection per tenant. Clean isolation, easy deletion and per-tenant tuning; overhead grows with tenant count.\n- Dedicated cluster for very large or regulated tenants (data residency, contractual isolation, encryption keys).\n\nMost SaaS systems use a hybrid: shared for the long tail, dedicated for the top tenants. Enforce the tenant filter in a server-side data access layer, never from model output; use per-tenant encryption where required; watch for **noisy neighbour** effects on latency; and test isolation with automated cross-tenant queries that must return nothing.",
+      "followUps": [
+        "How do you move a tenant that outgrows the shared index?",
+        "How do you prove isolation to an auditor?"
+      ],
+      "difficulty": "intermediate",
+      "tag": "P0 · Very common",
+      "cue": {
+        "keywords": [
+          "shared index",
+          "namespace",
+          "noisy neighbour"
+        ],
+        "hook": "Many small tenants share; big or regulated get their own",
+        "icon": "compare"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q08",
+      "q": "How are deletes and updates handled in an HNSW index, and what problems do they cause?",
+      "a": "Removing a node from a navigation graph cleanly is hard, so most engines mark it with a **tombstone**: it is skipped in results but may still be traversed and still uses memory.\n\nProblems with heavy churn:\n- Memory and latency grow with dead nodes.\n- Recall degrades because the graph's links route through deleted regions.\n- An update to a vector is usually a delete plus an insert.\n\nMitigations:\n- Periodic **compaction**, or repairing neighbour links, where supported.\n- Segment-based designs (many engines write immutable segments and merge them in the background, like a log-structured store).\n- A scheduled **rebuild** into a new index, then an atomic alias swap.\n- Monitor deleted-ratio and recall per segment.\n\nMetadata-only updates are cheaper when stored separately from the graph.",
+      "followUps": [
+        "How would you schedule rebuilds without downtime?",
+        "How do updates of metadata differ from updates of vectors?"
+      ],
+      "difficulty": "advanced",
+      "tag": "P1 · Common",
+      "cue": {
+        "keywords": [
+          "tombstone",
+          "compaction",
+          "rebuild"
+        ],
+        "hook": "Deleted nodes linger until you compact",
+        "icon": "warn"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q09",
+      "q": "What is a disk-based ANN index such as DiskANN, and when would you use one?",
+      "a": "Disk-based graph indexes keep the full graph and full-precision vectors on **SSD**, with only **compressed vectors in memory** (for example product-quantized codes). A search walks the graph using the compressed vectors to choose directions, reading a few SSD blocks per hop, then reranks with full vectors.\n\nUse when:\n- Collections reach hundreds of millions to a **billion** vectors and in-memory HNSW would need terabytes of RAM.\n- Latency targets of a few milliseconds to tens of milliseconds are acceptable.\n- Cost matters more than the last few milliseconds.\n\nRequirements: fast NVMe SSDs with good random-read performance, careful graph layout to minimise reads per hop, and slower index builds. It is a cost play: much cheaper per vector than RAM-only indexes at similar recall.",
+      "followUps": [
+        "What latency would you expect versus in-memory HNSW?",
+        "Why do SSD random reads matter?"
+      ],
+      "difficulty": "advanced",
+      "tag": "P2 · Senior deep-dive",
+      "cue": {
+        "keywords": [
+          "SSD",
+          "compressed vectors in memory",
+          "billion"
+        ],
+        "hook": "Graph on SSD, compressed copy in RAM",
+        "icon": "flow"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q10",
+      "q": "How do you shard and replicate a large vector index?",
+      "a": "- Sharding splits data across nodes for size. Random or hash sharding spreads load evenly, but every query must **scatter-gather** to all shards and merge top-k results, so tail latency is set by the slowest shard.\n- Choosing a **shard key** such as tenant or region lets most queries hit one shard and suits isolation, but risks hot shards.\n- **replicas** copy each shard to add query throughput and availability; reads go to any replica, writes go to all.\n\nOperational points:\n- Over-fetch per shard slightly so the merged top-k stays accurate.\n- Set per-shard timeouts and decide whether partial results are acceptable.\n- Rebuild or re-embed shard by shard behind an alias for zero-downtime migrations.\n- Monitor per-shard latency, size and recall.",
+      "followUps": [
+        "Why does sharding by tenant help filters?",
+        "How do you rebalance shards?"
+      ],
+      "difficulty": "intermediate",
+      "tag": "P1 · Common",
+      "cue": {
+        "keywords": [
+          "scatter-gather",
+          "replicas",
+          "shard key"
+        ],
+        "hook": "Split for size, copy for throughput",
+        "icon": "flow"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q11",
+      "q": "What are Matryoshka embeddings, and how can they cut cost?",
+      "a": "Matryoshka-trained embedding models pack the most important information into the leading dimensions, so you can **truncate** a 1024-dimension vector to its first 256 or 128 **prefix dimensions** and still get useful similarity.\n\nUses:\n- Smaller indexes: 4x fewer dimensions means roughly 4x less memory and faster distance computation.\n- **two-stage** search: search with short vectors, then rescore the shortlist with full vectors.\n- Per-tier choices: short vectors for a cheap broad index, full vectors for premium tenants.\n\nNotes: only models trained this way degrade gracefully; arbitrary models lose much more. Re-normalise after truncation when using cosine similarity. Measure recall and answer quality at each size on your own data before choosing; combining truncation with scalar quantization often gives large savings.",
+      "followUps": [
+        "How much recall do you lose at 256 dimensions?",
+        "Does truncation require re-normalising?"
+      ],
+      "difficulty": "advanced",
+      "tag": "P2 · Senior deep-dive",
+      "cue": {
+        "keywords": [
+          "truncate",
+          "prefix dimensions",
+          "two-stage"
+        ],
+        "hook": "Use the first dimensions first, refine later",
+        "icon": "number"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q12",
+      "q": "What are sparse learned vectors and multi-vector (late interaction) retrieval?",
+      "a": "- Learned **sparse** vectors (SPLADE-style): a model outputs weights over vocabulary terms, including related terms not present in the text. They work with inverted indexes like BM25 but capture some semantics, and they handle exact identifiers well. Good for hybrid search.\n- Multi-vector **late interaction** (ColBERT-style): store one vector per token (**token vectors**) for each passage; score a query by matching each query token to its best passage token and summing. Much more precise than a single vector, close to cross-encoder quality, but storage is many times larger and requires specialised indexes.\n\nWhen to use: sparse vectors for domains with jargon and codes; late interaction when precision matters and you can afford storage, or as a reranker over a candidate set. Many teams get most of the benefit from dense plus BM25 plus a cross-encoder.",
+      "followUps": [
+        "Which would you add first to a dense-only system?",
+        "How much more storage does late interaction need?"
+      ],
+      "difficulty": "advanced",
+      "tag": "P2 · Senior deep-dive",
+      "cue": {
+        "keywords": [
+          "sparse",
+          "late interaction",
+          "token vectors"
+        ],
+        "hook": "Learned keywords, or one vector per token",
+        "icon": "compare"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q13",
+      "q": "How do you choose a vector store for a new product?",
+      "a": "Criteria:\n- Scale and growth: vectors now and in two years, write rate, query rate.\n- **filtering** needs: rich metadata filters, hybrid keyword search, permissions.\n- Latency and recall targets.\n- **operational** model: managed service versus self-hosted, backup, multi-region, cost model.\n- Tenancy and compliance: isolation, encryption, data residency (for example data that must stay in India).\n- Ecosystem: client libraries, observability, team skills.\n\nTypical choices: an **existing database** extension (Postgres with pgvector) for up to a few million vectors with transactional metadata; a search engine (Elasticsearch, OpenSearch) when keyword search, aggregations and filters dominate; a dedicated vector database for large-scale, high-QPS, filter-heavy vector workloads. Benchmark on your own data and queries before committing.",
+      "followUps": [
+        "When does pgvector stop being enough?",
+        "What would make you pick a search engine over a vector database?"
+      ],
+      "difficulty": "core",
+      "tag": "P1 · Common",
+      "cue": {
+        "keywords": [
+          "filtering",
+          "operational",
+          "existing database"
+        ],
+        "hook": "Start with what you run; move when limits hit",
+        "icon": "list"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q14",
+      "q": "Estimate memory for one billion 768-dimension embeddings and show how to reduce it.",
+      "a": "Raw size: 1,000,000,000 x 768 x 4 bytes (float32) = about 3.07 TB, call it **3 TB**, before index overhead. HNSW adds neighbour lists: with M = 32, roughly 2 x 32 x 4 bytes = 256 bytes per vector, about 0.25 TB more.\n\nReduction options:\n- float16: about 1.5 TB.\n- int8 scalar quantization: about 0.77 TB.\n- Matryoshka truncation to 256 dimensions plus int8: about 0.26 TB.\n- **product quantization** with 64 bytes per vector: about 64 GB, fitting in RAM on a few nodes.\n- Binary quantization: 96 bytes per vector, about 96 GB.\n\nKeep full vectors on **disk** or object storage for rescoring the shortlist. A practical design: IVF-PQ or a disk-based graph in memory-light mode, sharded across nodes, with replicas for throughput.",
+      "followUps": [
+        "How many machines would that need?",
+        "What recall loss would you accept?"
+      ],
+      "difficulty": "advanced",
+      "tag": "P1 · Common",
+      "cue": {
+        "keywords": [
+          "3 TB",
+          "product quantization",
+          "disk"
+        ],
+        "hook": "Bytes = count x dims x 4, then compress",
+        "icon": "number"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q15",
+      "q": "How soon is an upserted vector searchable, and why does it matter?",
+      "a": "Many vector stores are **eventual**: writes land in a buffer or new segment and become searchable after a **refresh**, flush or background index build, which can take from milliseconds to minutes under load. Bulk inserts can also lag behind real-time upserts.\n\nWhy it matters:\n- A user uploads a document and asks about it immediately; the answer says \"not found\".\n- Deleted or permission-revoked content stays visible until the change propagates, a security issue.\n\nMitigations:\n- For **read-your-writes** UX, search the user's just-uploaded chunks directly (in a small session cache or brute-force over the new chunks) and merge with index results.\n- Apply permission revocation at query time from the source of truth, not only from index metadata.\n- Monitor ingestion lag (event time to searchable time) as an SLO.",
+      "followUps": [
+        "How do you handle a user who uploads a file and asks about it immediately?",
+        "How do you test index freshness?"
+      ],
+      "difficulty": "intermediate",
+      "tag": "P2 · Senior deep-dive",
+      "cue": {
+        "keywords": [
+          "eventual",
+          "refresh",
+          "read-your-writes"
+        ],
+        "hook": "Indexed later than written; plan for it",
+        "icon": "warn"
+      },
+      "origin": "authored"
+    }
+  ],
+  "revise": {
+    "mustKnow": [
+      "Exact brute-force search is the ground truth and is fine for up to roughly hundreds of thousands of vectors or heavily filtered subsets.",
+      "IVF clusters vectors into nlist lists and searches only the nprobe nearest lists; raising nprobe raises recall and latency.",
+      "HNSW quality is driven by M (links per node), efConstruction (build effort) and efSearch (query candidate list size).",
+      "Product quantization splits vectors into sub-vectors encoded with small codebooks, shrinking memory by 10 to 50 times at some recall cost.",
+      "Quantized search usually over-fetches candidates and rescores them with full-precision vectors to recover recall.",
+      "Measure recall at k by comparing ANN results with exact search on a sample of real queries, and track it after every index change.",
+      "Shared indexes with tenant filters are efficient for many small tenants; dedicated namespaces suit large or regulated tenants.",
+      "HNSW deletes are usually tombstones; heavy churn degrades the graph and needs compaction or rebuilds.",
+      "One billion 768-dimension float32 vectors need about 3 TB before index overhead, so billion scale needs quantization or disk-based indexes."
+    ],
+    "traps": [
+      "Quoting an ANN latency without the recall it was measured at.",
+      "Using tiny filtered result sets with post-filtering and returning empty results.",
+      "Forgetting that soft-deleted vectors still cost memory and can still be traversed."
+    ],
+    "compare": [],
+    "complexity": [],
+    "codePatterns": [],
+    "topQuestions": [
+      {
+        "q": "Explain IVF indexing and its main tuning knobs.",
+        "a": "IVF trains k-means centroids, assigns each vector to its nearest list, and at query time scans only the nprobe closest lists; nlist sets granularity, nprobe trades recall for latency.",
+        "followUps": [
+          "What happens when the data distribution drifts after training?"
+        ]
+      },
+      {
+        "q": "How do you tune HNSW parameters?",
+        "a": "M sets links per node (recall and memory), efConstruction sets build quality (build time), efSearch sets query-time candidates (recall versus latency, tunable per query).",
+        "followUps": [
+          "Can you change efSearch per query?"
+        ]
+      },
+      {
+        "q": "Compare product, scalar and binary quantization for vectors.",
+        "a": "Scalar cuts each float to int8 (about 4x), product quantization encodes sub-vectors with codebooks (10–50x), binary keeps signs (32x); over-fetch then rescore with full vectors.",
+        "followUps": [
+          "Which embedding models tolerate binary quantization?"
+        ]
+      },
+      {
+        "q": "How do you measure and monitor recall of an ANN index in production?",
+        "a": "Sample real queries, run both ANN and exact search, compute recall@k as the overlap, and track it as a metric after every index, data or parameter change.",
+        "followUps": [
+          "Why is ANN recall different from retrieval relevance?"
+        ]
+      },
+      {
+        "q": "How do you design multi-tenancy in a vector store?",
+        "a": "Many small tenants share one index with a mandatory tenant filter enforced server-side; large or regulated tenants get their own namespace, collection or cluster.",
+        "followUps": [
+          "How do you move a tenant that outgrows the shared index?"
+        ]
+      }
+    ],
+    "memoryCue": "A huge library: IVF is grouping books into rooms and only searching the nearest few rooms (nprobe), HNSW is a web of \"see also\" links you hop along (ef), quantization is replacing each book with a short index card, and the librarian occasionally checks against reading every book (exact search) to measure recall.",
+    "sheet": [
+      "Flat = exact, small scale; IVF = clusters + nprobe; HNSW = graph + M/ef.",
+      "PQ/scalar/binary quantization cut memory; rescore top candidates with full vectors.",
+      "Recall@k vs exact search on sampled real queries, tracked as a metric.",
+      "Tenancy: shared index + filter for many small; namespace per large/regulated tenant.",
+      "Memory: N x dims x 4 bytes, plus graph links; quantize or go disk-based at billions."
+    ],
+    "origin": "authored"
+  }
+}

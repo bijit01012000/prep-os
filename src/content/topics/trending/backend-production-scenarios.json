@@ -1,0 +1,397 @@
+{
+  "id": "trending.backend-production-scenarios",
+  "subject": "trending",
+  "slug": "backend-production-scenarios",
+  "title": "Production Debugging Scenarios",
+  "summary": "\"What would you do?\" incidents: latency after deploy, OOMKilled loops, database at 100% CPU, hung threads, duplicate payments, bad data, 502s and traffic spikes.",
+  "difficulty": "intermediate",
+  "estMinutes": {
+    "learn": 15,
+    "revise": 3
+  },
+  "origin": "authored",
+  "tags": [
+    "backend",
+    "debugging",
+    "incidents",
+    "scenarios"
+  ],
+  "group": "Senior Backend",
+  "subgroup": "Operations",
+  "order": 120,
+  "sources": [],
+  "related": [],
+  "learn": [
+    {
+      "type": "markdown",
+      "origin": "authored",
+      "md": "Scenario questions are now a staple of senior loops, often after the coding round: the interviewer describes a production symptom and keeps removing the obvious cause. They want a calm, structured approach — scope the impact, mitigate first, form hypotheses from data, confirm with evidence, then fix and prevent. Name the exact tools and metrics you would look at."
+    }
+  ],
+  "questions": [
+    {
+      "id": "q01",
+      "q": "p99 latency doubled right after a deploy, but error rates are normal and health checks are green. What do you do?",
+      "a": "1. **Scope**: which endpoints, all pods or only new ones, all regions? Compare old vs new version side by side if a canary is still running.\n2. **Mitigate**: if the correlation with the deploy is clear and impact is significant, **roll back first** and investigate afterwards. Rollback is cheap; prolonged latency is not.\n3. **Find what changed**: the diff, dependency upgrades, configuration (pool sizes, timeouts, log level), feature flags switched with the release.\n4. **Use the data**: traces for slow requests (which span grew?), DB metrics (a new query or missing index, an N+1 introduced), JVM metrics (GC pauses, heap, thread pool saturation), downstream latency, cache hit ratio (a key format change empties the cache).\n5. **Check cold-start effects**: JIT warm-up, empty local caches, connection pools filling — latency that improves over 10–20 minutes points here.\n6. Fix, redeploy through a canary, and add a latency gate to the rollout so it is caught automatically next time.",
+      "followUps": [
+        "The rollback did not fix it. What now?",
+        "How would you tell a JIT warm-up problem from a real regression?"
+      ],
+      "difficulty": "intermediate",
+      "tag": "P0 · Very common",
+      "cue": {
+        "keywords": [
+          "Scope",
+          "roll back first",
+          "cold-start effects"
+        ],
+        "hook": "Scope, roll back, diff, traces, warm-up",
+        "icon": "flow"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q02",
+      "q": "Pods are restarting in a loop with OOMKilled, but the heap looks fine in metrics. How do you investigate?",
+      "a": "**OOMKilled** means the kernel killed the container because total process memory exceeded the container limit; the Java heap is only one part.\n\nInvestigate:\n1. `kubectl describe pod` shows the reason and exit code 137; compare the memory limit with `-Xmx` or `MaxRAMPercentage`.\n2. Account for **non-heap memory**: metaspace, thread stacks (hundreds of threads × 1 MB), code cache, GC structures, direct buffers (Netty, NIO), and native allocations from libraries. Enable **Native Memory Tracking** (`-XX:NativeMemoryTracking=summary`, then `jcmd <pid> VM.native_memory summary`).\n3. Check what changed: a higher heap percentage, a new library using off-heap buffers, more threads, a bigger traffic burst, or a reduced limit.\n\nFix: leave 25–40% of the container for non-heap memory, cap direct memory and thread counts, fix the leaking component, or raise the limit. Add `-XX:+ExitOnOutOfMemoryError` so true heap OOMs restart cleanly as well.",
+      "followUps": [
+        "Why can glibc malloc arenas inflate native memory?",
+        "How do you size memory requests vs limits?"
+      ],
+      "difficulty": "advanced",
+      "tag": "P0 · Very common",
+      "cue": {
+        "keywords": [
+          "OOMKilled",
+          "non-heap memory",
+          "Native Memory Tracking"
+        ],
+        "hook": "Kernel kill: count everything outside the heap",
+        "icon": "warn"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q03",
+      "q": "The primary database hits 100% CPU and every service starts timing out. Walk me through it.",
+      "a": "1. **Stabilise**: shed or rate-limit non-critical traffic (reports, batch jobs, search), pause heavy background jobs, and enable fallbacks or cached responses so user-facing flows survive.\n2. **Find the top consumers**: `pg_stat_statements` or Performance Schema sorted by total time, plus `pg_stat_activity` to see what is running now, long-running queries and lock waits.\n3. Typical culprits: a new query without an index from a recent deploy, a plan flip after stale statistics, a cache outage sending all reads to the DB, a retry storm multiplying traffic, a runaway job or report, or connection storms after a restart.\n4. **Act on the cause**: kill runaway queries, roll back the offending deploy, add the missing index (concurrently), restore the cache, cut retries.\n5. **Prevent**: statement timeouts per role, query review for new endpoints, read replicas for heavy reads, connection limits per service, load tests including cold-cache scenarios, and alerts on DB CPU and slow-query count.",
+      "followUps": [
+        "How do you add an index safely while the database is already overloaded?",
+        "Why does a cache outage often look like a database problem?"
+      ],
+      "difficulty": "advanced",
+      "tag": "P0 · Very common",
+      "cue": {
+        "keywords": [
+          "Stabilise",
+          "pg_stat_statements",
+          "retry storm"
+        ],
+        "hook": "Shed load, find top queries, remove the cause",
+        "icon": "flow"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q04",
+      "q": "Errors affect only about 2% of requests. How do you find the pattern?",
+      "a": "Small error rates usually have a **common dimension**. Slice the failing requests by:\n- Pod, node, zone and version (one bad pod, a node with a full disk, an old version left behind).\n- Endpoint, client app version, tenant or customer, payload size, locale or region.\n- Downstream dependency and its specific instance (one bad replica behind a load balancer).\n- Time pattern (every hour → a cron job or token expiry; every 5 minutes → a cache TTL).\n\nTools: structured logs with consistent fields queried in your log platform, traces filtered by error status, and **exemplars** linking error metrics to example traces.\n\nThen reproduce with the specific input, add a targeted log or metric if needed, fix and verify that the error rate drops to the baseline. If one pod is bad, remove it from rotation immediately while you investigate.",
+      "followUps": [
+        "What if the failing requests have no obvious common attribute?",
+        "Why do structured logs matter for this?"
+      ],
+      "difficulty": "intermediate",
+      "tag": "P1 · Common",
+      "cue": {
+        "keywords": [
+          "common dimension",
+          "one bad replica",
+          "exemplars"
+        ],
+        "hook": "Slice by every dimension until the pattern appears",
+        "icon": "flow"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q05",
+      "q": "Requests hang and time out, CPU is low, and there are no errors in the logs. What do you check?",
+      "a": "Low CPU with hanging requests means threads are **waiting**, not working.\n1. Take several **thread dumps** a few seconds apart (`jcmd <pid> Thread.print` or the Actuator `threaddump` endpoint). Look for many threads stuck in the same place:\n   - waiting for a JDBC connection (`HikariPool.getConnection`) → pool exhausted by slow queries or leaks;\n   - blocked on a lock (`BLOCKED`, `parkAndCheckInterrupt`) → contention or a deadlock;\n   - in socket reads with no timeout → a downstream service that never answers.\n2. Check pool metrics: Hikari pending threads, HTTP client pool leases, executor queue depth.\n3. Check dependencies: database locks (`pg_locks`), downstream latency, DNS resolution.\n4. Fix the cause and add guards: timeouts on every network call, pool acquisition timeouts, bulkheads per dependency, and alerts on pool saturation.\n\nA missing read timeout is the most common root cause.",
+      "followUps": [
+        "How does the picture change with virtual threads?",
+        "What does a deadlock look like in a thread dump?"
+      ],
+      "difficulty": "intermediate",
+      "tag": "P0 · Very common",
+      "cue": {
+        "keywords": [
+          "waiting",
+          "thread dumps",
+          "read timeout"
+        ],
+        "hook": "Low CPU means waiting; thread dumps show where",
+        "icon": "flow"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q06",
+      "q": "Customers report being charged twice for one order. How do you investigate and fix it?",
+      "a": "1. **Contain**: identify affected payments from gateway records vs your orders, refund duplicates proactively and communicate with support. If the cause is clearly a recent change, disable or roll it back.\n2. **Trace the path**: for a few affected orders, follow trace ids and logs from the client tap to the gateway call. Usual causes:\n   - The client or a proxy retried a POST after a timeout, and the server had no **idempotency key**.\n   - A Kafka consumer reprocessed a \"capture payment\" event after a rebalance and the consumer was not idempotent.\n   - A timeout on the gateway call was treated as failure and retried, although the first charge succeeded.\n3. **Fix**: idempotency keys end to end (client → API → gateway's own idempotency key), dedupe of events in the same transaction as the state change, and treat timeouts as \"unknown\", resolved by querying the gateway status before retrying.\n4. **Prevent**: a daily **reconciliation** job comparing your ledger with gateway settlements, alerting on mismatches.",
+      "followUps": [
+        "Why is a timeout neither success nor failure?",
+        "How does reconciliation catch issues the code missed?"
+      ],
+      "difficulty": "advanced",
+      "tag": "P0 · Very common",
+      "cue": {
+        "keywords": [
+          "idempotency key",
+          "Usual causes",
+          "reconciliation"
+        ],
+        "hook": "Contain, trace one order, idempotency everywhere, reconcile",
+        "icon": "flow"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q07",
+      "q": "A nightly batch job that used to take one hour now takes six. How do you approach it?",
+      "a": "- **Compare runs**: data volume processed, per-step timings, and when the slowdown began (gradual growth vs a sudden jump tied to a change).\n- **Gradual**: data growth exposing an O(n²) step, queries without indexes on a now-large table, OFFSET pagination getting slower with depth, or one transaction growing huge.\n- **Sudden**: a deploy, a new index or constraint slowing writes, plan changes, a dependency rate limit, contention with another job or with daytime traffic moving into the window.\n- Profile the slowest step: query plans, JFR on the worker, DB wait events, lock waits.\n\nTypical fixes: keyset pagination or chunking by id ranges, bulk operations instead of row-by-row calls (batch inserts, `COPY`), parallel workers over partitions, incremental processing (only changed rows since the last run, watermarks), and moving heavy reads to a replica. Make it **restartable** with checkpoints so a failure at hour five does not restart from zero.",
+      "followUps": [
+        "How would you make the job incremental?",
+        "How do you run it in parallel without double-processing rows?"
+      ],
+      "difficulty": "intermediate",
+      "tag": "P1 · Common",
+      "cue": {
+        "keywords": [
+          "Compare runs",
+          "keyset pagination",
+          "restartable"
+        ],
+        "hook": "Compare runs, find the step, chunk, parallelise, checkpoint",
+        "icon": "list"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q08",
+      "q": "Your load balancer shows intermittent 502 errors, but the application logs show no errors. What could cause it?",
+      "a": "The 502 is produced by the proxy, often when a connection to the backend fails before the app logs anything:\n- **Keep-alive timeout mismatch**: the app server closes idle connections (for example after 60 s) before the load balancer does (for example 350 s or a mismatched default); the LB reuses a connection the backend just closed and gets a reset. Fix: backend idle timeout **longer** than the load balancer's.\n- **Pods terminating** during deploys or scale-in: traffic still routed to a pod that has stopped; fix with graceful shutdown, readiness and a preStop delay.\n- Response headers too large for the proxy's buffer, or invalid HTTP responses.\n- The app crashing or being OOMKilled mid-request.\n- Network-level limits: conntrack table full, SNAT port exhaustion on NAT gateways.\n\nCorrelate 502 timestamps with deploys, pod restarts and connection reuse; the LB's access logs usually include a reason code.",
+      "followUps": [
+        "Why must the backend idle timeout exceed the load balancer's?",
+        "What is SNAT port exhaustion?"
+      ],
+      "difficulty": "advanced",
+      "tag": "P2 · Senior deep-dive",
+      "cue": {
+        "keywords": [
+          "Keep-alive timeout mismatch",
+          "Pods terminating",
+          "conntrack"
+        ],
+        "hook": "Proxy errors: idle timeouts, dying pods, network limits",
+        "icon": "warn"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q09",
+      "q": "The database disk is almost full and growing fast. What do you do right now and afterwards?",
+      "a": "Right now:\n1. Find what is growing: data or index size per table, WAL or binlog files, temporary files, logs.\n2. Common emergencies: **WAL retained** by an inactive replication slot or a lagging replica (drop or fix the slot), archiving failing, a runaway insert loop or audit table, bloat from a long-running transaction blocking vacuum, huge temporary files from a bad query.\n3. Buy time safely: expand the volume (most cloud disks grow online), purge old logs, stop the runaway writer. Do **not** delete database files by hand.\n\nAfterwards:\n- Alert on disk usage growth rate (time-to-full), not just a fixed percentage.\n- Monitor replication slots and WAL size.\n- Add retention: partition time-series tables and drop old partitions; archive cold data.\n- Capacity forecasts in regular operations reviews.",
+      "followUps": [
+        "Why can an unused replication slot fill a disk?",
+        "What alert would have caught this days earlier?"
+      ],
+      "difficulty": "intermediate",
+      "tag": "P2 · Senior deep-dive",
+      "cue": {
+        "keywords": [
+          "WAL retained",
+          "replication slot",
+          "time-to-full"
+        ],
+        "hook": "Find the growth, free safely, alert on time-to-full",
+        "icon": "flow"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q10",
+      "q": "A configuration change took down the service in every region at once. How do you prevent this class of incident?",
+      "a": "Configuration is code and needs the same safety as code:\n- Store it **as code** in Git with review, schema validation and automated tests (a typo in a YAML key or a bad regex should fail in CI).\n- **Roll out progressively**: one canary instance, one zone, one region, with health and SLO checks between steps and automatic rollback, exactly like binaries. A global push of configuration is the most common cause of global outages.\n- Make the system validate configuration at load time and **keep the last known good** version if the new one is invalid, instead of crashing.\n- Feature flags and dynamic config systems need the same staged targeting and audit logs.\n- Fast rollback: one command or a Git revert.\n- Separate blast radius: per-region configuration where possible, and limit who can change global settings.\n\nIn the postmortem, ask why the change could reach every region before any signal stopped it.",
+      "followUps": [
+        "How do you canary a configuration change for a shared gateway?",
+        "What should happen when a service receives invalid config at runtime?"
+      ],
+      "difficulty": "intermediate",
+      "tag": "P1 · Common",
+      "cue": {
+        "keywords": [
+          "as code",
+          "Roll out progressively",
+          "keep the last known good"
+        ],
+        "hook": "Config is code: review, stage, validate, fall back",
+        "icon": "list"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q11",
+      "q": "A bug wrote wrong prices for two hours before anyone noticed. How do you recover the data?",
+      "a": "1. **Stop the bleeding**: roll back or disable the bug; decide whether to pause affected flows (checkout for affected products).\n2. **Scope**: exactly which rows changed and when; use audit tables, CDC streams, Kafka topics or the database's WAL and point-in-time recovery to see before and after values.\n3. **Reconstruct correct values**: restore a point-in-time copy to a separate instance and compare, or replay the correct events through the fixed code. Never overwrite production blindly.\n4. **Repair with a reviewed script**: idempotent, batched, logged, tested on a copy first, with counts checked before and after.\n5. **Handle downstream effects**: orders placed at wrong prices, caches, search indexes, partner feeds, invoices; agree with business and finance how to treat affected customers.\n6. **Prevent and detect**: validation rules (price cannot drop 90% without approval), anomaly alerts on business metrics, audit history on critical tables and data-quality checks.",
+      "followUps": [
+        "How does point-in-time recovery help without rolling back the whole database?",
+        "Which business metric alert would have caught this within minutes?"
+      ],
+      "difficulty": "advanced",
+      "tag": "P1 · Common",
+      "cue": {
+        "keywords": [
+          "Stop the bleeding",
+          "point-in-time recovery",
+          "reviewed script"
+        ],
+        "hook": "Stop, scope, reconstruct off-prod, repair carefully, detect next time",
+        "icon": "flow"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q12",
+      "q": "A TLS certificate expired in production and broke calls between services. How do you respond and prevent it?",
+      "a": "Respond:\n- Issue and deploy a valid certificate immediately (the CA or ACME client, cert-manager in Kubernetes, the cloud certificate manager), then restart or reload components that cache certificates, including clients that pin them.\n- Check every place the same certificate or CA was used, including truststores bundled in Java images.\n\nPrevent:\n- **Automate issuance and renewal** (ACME, cert-manager, mesh-issued short-lived certificates) so humans do not renew certificates.\n- **Monitor expiry**: alert at 30, 14 and 7 days for every endpoint and certificate in inventory, including internal and third-party ones; synthetic checks that inspect the certificate chain.\n- Keep an inventory of certificates and owners.\n- Shorter lifetimes are fine when automated: public certificate lifetimes are being reduced in steps over the next few years, so manual renewal will become impossible anyway.\n- Test renewal paths regularly, including Java truststore updates.",
+      "followUps": [
+        "Why do Java services sometimes keep failing after the certificate is replaced?",
+        "How do service meshes avoid this problem?"
+      ],
+      "difficulty": "core",
+      "tag": "P2 · Senior deep-dive",
+      "cue": {
+        "keywords": [
+          "Automate issuance and renewal",
+          "Monitor expiry",
+          "inventory"
+        ],
+        "hook": "Renew now; automate renewal; alert well before expiry",
+        "icon": "list"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q13",
+      "q": "Backend dashboards look healthy, but users say the app is slow. What do you look at?",
+      "a": "Server metrics measure only time inside your services; users feel the whole path.\n- **Measure from the client**: real user monitoring (RUM) and mobile performance SDKs for time to first byte, page or screen load, and API latency as seen by devices, sliced by region, network type and app version.\n- **Network and edge**: DNS resolution, TLS handshakes, CDN cache misses, routing to a distant region, mobile networks in specific areas.\n- **Chatty clients**: a screen making 15 sequential calls; each is fast but the total is slow. Look at traces from the client and consider a BFF or batching.\n- **Percentiles hidden by averages**: check p95/p99 and the long tail for specific customers.\n- Front-end issues: large bundles, heavy rendering, third-party scripts.\n- Measurement gaps: the load balancer may queue requests before your app timer starts; compare LB latency with app latency.\n\nAdd synthetic monitoring from user regions and an SLO defined at the edge.",
+      "followUps": [
+        "How would you measure latency for users on slow mobile networks?",
+        "Where does request queueing hide from app metrics?"
+      ],
+      "difficulty": "intermediate",
+      "tag": "P2 · Senior deep-dive",
+      "cue": {
+        "keywords": [
+          "Measure from the client",
+          "Chatty clients",
+          "synthetic monitoring"
+        ],
+        "hook": "Measure where users are, not just in the server",
+        "icon": "list"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q14",
+      "q": "Traffic suddenly jumps 20× within minutes. How do you tell a bot attack from real demand, and what do you do?",
+      "a": "1. **Characterise the traffic**: which endpoints, user agents, IP ranges and ASNs, geographic spread, logged-in vs anonymous, conversion rate. Real demand follows normal user journeys and converts; bots hammer a few endpoints (login, search, OTP, inventory) with odd patterns.\n2. **Protect the core**: turn on stricter rate limits and WAF rules, bot management or challenges at the CDN for suspicious traffic, and shed non-critical features. Keep checkout and payment capacity for real users.\n3. If it is **real** (a viral post, a marketing push nobody told you about): scale out, raise minimum replicas, enable waiting rooms or queues for hot items, and serve cached pages for anonymous browsing.\n4. If it is an **attack**: block at the edge (cheapest place), coordinate with the CDN or cloud provider's DDoS response, and watch for the attack shifting endpoints.\n5. Afterwards: tune autoscaling, add per-endpoint limits and set up a channel with marketing for planned campaigns.",
+      "followUps": [
+        "Which endpoints are usually targeted by bots in Indian consumer apps?",
+        "Why block at the edge rather than in the application?"
+      ],
+      "difficulty": "intermediate",
+      "tag": "P1 · Common",
+      "cue": {
+        "keywords": [
+          "Characterise the traffic",
+          "Protect the core",
+          "block at the edge"
+        ],
+        "hook": "Characterise, protect core, scale or block",
+        "icon": "flow"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q15",
+      "q": "Some pods of the same deployment are consistently much slower than others. What could explain it?",
+      "a": "Same code, different behaviour points at the **environment** or at uneven load:\n- **CPU throttling**: pods near their CPU limit get throttled by CFS quotas in short bursts, visible as `container_cpu_cfs_throttled_periods_total`; latency spikes with modest average CPU. Fix by raising limits or removing CPU limits while keeping requests.\n- **Noisy neighbours** on the node: another workload saturating CPU, memory bandwidth, disk or network. Compare node-level metrics and spread pods with anti-affinity.\n- Different node types or older hardware after a node-pool upgrade; zone differences such as a cross-zone hop to the database.\n- **Uneven load balancing**: long-lived HTTP/2 or gRPC connections, or sticky sessions, sending more traffic to some pods.\n- A pod-specific state: a cold local cache, a full disk, a slow DNS resolver, or a larger heap with longer GC pauses.\n\nCompare slow and fast pods side by side by node, zone, request rate, throttling and GC, then fix the outlier dimension.",
+      "followUps": [
+        "Should Java services have CPU limits at all?",
+        "How do you spot uneven gRPC load across pods?"
+      ],
+      "difficulty": "advanced",
+      "tag": "P2 · Senior deep-dive",
+      "cue": {
+        "keywords": [
+          "environment",
+          "CPU throttling",
+          "Uneven load balancing"
+        ],
+        "hook": "Same code, different node, throttling or load skew",
+        "icon": "list"
+      },
+      "origin": "authored"
+    }
+  ],
+  "revise": {
+    "origin": "authored",
+    "mustKnow": [
+      "Start every incident by scoping impact: which endpoints, pods, versions and regions.",
+      "If latency jumps right after a deploy, roll back first and investigate afterwards.",
+      "Use traces to find which span grew, then check queries, GC, pools and cache hit ratio.",
+      "OOMKilled is the kernel enforcing the container limit; count native memory with Native Memory Tracking.",
+      "When the database is saturated, shed load first, then find top queries in pg_stat_statements.",
+      "Low CPU with hanging requests means threads are waiting; thread dumps show on what.",
+      "A missing read timeout is the most common cause of hung request threads.",
+      "Duplicate charges usually come from retries without idempotency or timeouts treated as failures.",
+      "Small error rates have a shared dimension: pod, node, version, tenant or dependency instance.",
+      "Configuration changes need staged rollout and last-known-good fallback, just like code."
+    ],
+    "traps": [
+      "Chasing the root cause while users are still affected.",
+      "Treating a timeout from a payment provider as a definite failure.",
+      "Deleting database files by hand when a disk fills up."
+    ],
+    "topQuestions": [
+      {
+        "q": "p99 latency doubled right after a deploy, but error rates are normal and health checks are green. What do you do?",
+        "a": "Scope the impact, roll back if the deploy correlates, then compare traces, queries, GC, pools and cache hit ratio."
+      },
+      {
+        "q": "Pods are restarting in a loop with OOMKilled, but the heap looks fine in metrics. How do you investigate?",
+        "a": "Total process memory exceeded the limit; check native memory, threads and direct buffers and leave non-heap headroom."
+      },
+      {
+        "q": "The primary database hits 100% CPU and every service starts timing out. Walk me through it.",
+        "a": "Shed non-critical load, find top queries and lock waits, remove the cause such as a missing index or retry storm."
+      },
+      {
+        "q": "Requests hang and time out, CPU is low, and there are no errors in the logs. What do you check?",
+        "a": "Threads are waiting: take thread dumps, check pool saturation and locks, and add timeouts to every network call."
+      },
+      {
+        "q": "Customers report being charged twice for one order. How do you investigate and fix it?",
+        "a": "Contain and refund, trace an affected order, add end-to-end idempotency keys and reconcile daily with the gateway."
+      }
+    ],
+    "memoryCue": "Scope it, stop it, slice it, prove it, prevent it.",
+    "sheet": [
+      "Scope, mitigate, find what changed, confirm with data, prevent.",
+      "Memory: heap vs native; OOMKilled is the kernel.",
+      "Waiting vs working: thread dumps, pools, timeouts.",
+      "Money bugs: idempotency, unknown timeouts, reconciliation."
+    ]
+  }
+}

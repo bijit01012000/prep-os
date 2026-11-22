@@ -1,0 +1,419 @@
+{
+  "id": "trending.backend-databases",
+  "subject": "trending",
+  "slug": "backend-databases",
+  "title": "Databases: Indexing, Tuning, MVCC & Migrations",
+  "summary": "B-tree and composite indexes, EXPLAIN-driven tuning, LSM vs B-tree, PostgreSQL MVCC and vacuum, zero-downtime migrations, pools and lost updates.",
+  "difficulty": "intermediate",
+  "estMinutes": {
+    "learn": 16,
+    "revise": 3
+  },
+  "origin": "authored",
+  "tags": [
+    "backend",
+    "databases",
+    "sql",
+    "postgresql"
+  ],
+  "group": "Senior Backend",
+  "subgroup": "Data",
+  "order": 70,
+  "sources": [],
+  "related": [],
+  "learn": [
+    {
+      "type": "markdown",
+      "origin": "authored",
+      "md": "Database questions in senior rounds are practical: why is this query slow, which index would you add and in what column order, how do you stop overselling, and how do you add a column to a billion-row table without downtime. PostgreSQL and MySQL internals (MVCC, vacuum, WAL) come up as follow-ups, and NoSQL questions test whether you model around access patterns."
+    }
+  ],
+  "questions": [
+    {
+      "id": "q01",
+      "q": "How does a B-tree index work, and how does column order in a composite index affect which queries can use it?",
+      "a": "A B-tree index keeps keys **sorted** in a balanced tree of pages; a lookup or range scan costs O(log n) page reads, and leaf pages point to table rows (or, in MySQL InnoDB, secondary indexes store the primary key).\n\nA composite index `(customer_id, status, created_at)` is sorted by customer, then status within customer, then date. It serves:\n- `WHERE customer_id = ?` (the **leftmost prefix**)\n- `WHERE customer_id = ? AND status = ?`\n- `WHERE customer_id = ? AND status = ? ORDER BY created_at DESC` without a sort\n\nIt does not help `WHERE status = ?` alone. Rule of thumb: **equality columns first, then the range or sort column**. If the index also contains every selected column (`INCLUDE` in PostgreSQL), it is a **covering index** and the database can do an index-only scan.",
+      "followUps": [
+        "Why does a range condition on the second column stop the third column from being used for filtering?",
+        "What is the cost of adding many indexes?"
+      ],
+      "difficulty": "intermediate",
+      "tag": "P0 · Very common",
+      "cue": {
+        "keywords": [
+          "sorted",
+          "leftmost prefix",
+          "covering index"
+        ],
+        "hook": "Sorted tree; equality first, range last; cover the select",
+        "icon": "flow"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q02",
+      "q": "A query that used to take 20 ms now takes 4 seconds. How do you diagnose it?",
+      "a": "1. Get the actual plan: `EXPLAIN (ANALYZE, BUFFERS)` in PostgreSQL or `EXPLAIN ANALYZE` in MySQL 8.\n2. Compare **estimated vs actual rows** at each node. Large gaps mean stale or missing statistics; run `ANALYZE`, or add extended statistics for correlated columns.\n3. Look for a **sequential scan** on a big table, a nested loop over many rows, or sorts and hashes spilling to disk (`work_mem`).\n4. Ask what changed: data growth or skew (one customer with 10 million rows), a new deploy changing the query or parameters, a dropped index, plan flips caused by generic plans for prepared statements.\n5. Check it is not waiting rather than working: lock waits (`pg_stat_activity`, `pg_locks`), I/O saturation, table bloat.\n6. Fix the root cause: a better index, a rewritten query (avoid functions on indexed columns, use keyset pagination), or batching.\n\nUse `pg_stat_statements` to find which queries actually consume the most total time.",
+      "followUps": [
+        "Why can a prepared statement suddenly pick a bad plan?",
+        "How do you tell lock waiting from slow execution?"
+      ],
+      "difficulty": "intermediate",
+      "tag": "P0 · Very common",
+      "cue": {
+        "keywords": [
+          "estimated vs actual rows",
+          "sequential scan",
+          "pg_stat_statements"
+        ],
+        "hook": "EXPLAIN ANALYZE, estimates vs actuals, what changed",
+        "icon": "flow"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q03",
+      "q": "B-tree storage engines vs LSM trees: how do they differ and when would you choose each?",
+      "a": "- **B-tree** (PostgreSQL, MySQL InnoDB): updates pages in place. Reads are predictable (one path down the tree); writes cause random I/O and page splits. Good for read-heavy OLTP with range queries.\n- **LSM tree** (RocksDB, Cassandra, ScyllaDB, many time-series stores): writes go to a memory table plus a log, then flush as immutable sorted files (SSTables) that are **compacted** in the background. Writes are sequential and very fast; reads may check several files (helped by **bloom filters**), and compaction uses CPU and disk bandwidth.\n\nAmplification trade-offs: LSM has lower write amplification but higher read and space amplification until compaction; B-trees the opposite.\n\nChoose LSM for write-heavy workloads (events, metrics, messages, IoT); B-tree for mixed transactional workloads with complex queries.",
+      "followUps": [
+        "What is the difference between size-tiered and leveled compaction?",
+        "Why do LSM stores use bloom filters?"
+      ],
+      "difficulty": "advanced",
+      "tag": "P1 · Common",
+      "cue": {
+        "keywords": [
+          "B-tree",
+          "compacted",
+          "bloom filters"
+        ],
+        "hook": "B-tree updates in place; LSM appends and compacts",
+        "icon": "compare"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q04",
+      "q": "How does MVCC work in PostgreSQL, and why do vacuum and long-running transactions matter?",
+      "a": "PostgreSQL never updates a row in place. An `UPDATE` writes a **new row version** and marks the old one with the deleting transaction id; every version carries `xmin` (creator) and `xmax` (deleter). Each transaction reads with a **snapshot** and sees only versions committed before it, so readers never block writers.\n\nOld versions that no transaction can see any more are dead tuples. **VACUUM** (usually autovacuum) reclaims them and also freezes old transaction ids to prevent wraparound.\n\nProblems:\n- A **long-running transaction** (or an idle-in-transaction session, or a stale replication slot) holds back the oldest visible snapshot, so vacuum cannot clean anything newer and tables and indexes **bloat**.\n- Hot, frequently updated tables need tuned autovacuum thresholds.\n\nMonitor `n_dead_tup`, transaction age and long `idle in transaction` sessions; set `idle_in_transaction_session_timeout`.",
+      "followUps": [
+        "How does MySQL InnoDB implement MVCC differently (undo logs)?",
+        "What is transaction id wraparound?"
+      ],
+      "difficulty": "advanced",
+      "tag": "P1 · Common",
+      "cue": {
+        "keywords": [
+          "new row version",
+          "VACUUM",
+          "long-running transaction"
+        ],
+        "hook": "New version per update; vacuum cleans; long transactions block it",
+        "icon": "warn"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q05",
+      "q": "How do you run schema migrations on a large production table with zero downtime?",
+      "a": "Use **expand and contract** so old and new application versions both work at every step:\n1. **Expand**: add the new column as nullable (or with a constant default, which is metadata-only in PostgreSQL 11+ and MySQL 8 instant DDL). Add indexes with `CREATE INDEX CONCURRENTLY` (or online DDL / gh-ost / pt-online-schema-change in MySQL).\n2. Deploy code that **writes both** old and new columns.\n3. **Backfill** existing rows in small batches (for example 5,000 rows per transaction, with pauses) to avoid long locks and replica lag.\n4. Switch reads to the new column; verify.\n5. **Contract**: stop writing the old column, then drop it in a later release.\n\nAlso: set `lock_timeout` so a migration waiting for a lock does not queue every query behind it, run migrations with Flyway or Liquibase as a separate step, add `NOT NULL` via a validated check constraint first, and never rename a column in one step.",
+      "followUps": [
+        "Why can a simple ALTER TABLE block all reads?",
+        "How do you roll back a migration halfway through?"
+      ],
+      "difficulty": "advanced",
+      "tag": "P0 · Very common",
+      "cue": {
+        "keywords": [
+          "expand and contract",
+          "CONCURRENTLY",
+          "Backfill"
+        ],
+        "hook": "Expand, dual write, backfill, switch, contract",
+        "icon": "flow"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q06",
+      "q": "How do you size a database connection pool such as HikariCP, and what does pool exhaustion look like?",
+      "a": "Bigger is not better: a database with 8 cores can only execute a limited number of queries at once, and extra connections add context switching and lock contention. A common starting point is about **(2 × cores) + effective disks** for the whole database, then divide by the number of application instances. Ten pods with 50 connections each can overwhelm a database that is fastest at 30 active connections.\n\n**Exhaustion** symptoms: requests wait in `getConnection`, `SQLTransientConnectionException: Connection is not available, request timed out`, rising latency with low database CPU, high `hikaricp_connections_pending`.\n\nCauses: slow queries, transactions held open during remote HTTP calls, leaks (connections not closed), sudden concurrency jumps (virtual threads).\n\nSet `connectionTimeout`, `maxLifetime` below the database or proxy timeout, monitor pending/active metrics, and use **PgBouncer** in transaction mode when many services share one PostgreSQL.",
+      "followUps": [
+        "Why is calling an external API inside a transaction dangerous?",
+        "What breaks with PgBouncer transaction pooling (prepared statements, session state)?"
+      ],
+      "difficulty": "intermediate",
+      "tag": "P1 · Common",
+      "cue": {
+        "keywords": [
+          "(2 × cores) + effective disks",
+          "Exhaustion",
+          "PgBouncer"
+        ],
+        "hook": "Small pool, total across pods, watch pending",
+        "icon": "number"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q07",
+      "q": "How do you prevent overselling when many users buy the last units of a product at the same moment?",
+      "a": "The bug is a lost update: two transactions read stock = 1, both decrement, both succeed.\n\nOptions:\n- **Atomic conditional update** (simplest, best for counters):\n```sql\nUPDATE inventory SET qty = qty - :n\nWHERE sku = :sku AND qty >= :n;\n```\nIf zero rows are updated, it is sold out. No read-modify-write race.\n- **Pessimistic lock**: `SELECT ... FOR UPDATE` then update in the same transaction; good when several rows or rules must be checked together, but serialises buyers on hot rows.\n- **Optimistic lock**: a version column; retry on conflict. Works when conflicts are rare, poorly for flash sales.\n- For flash sales at large scale: pre-split stock into buckets, or decrement in Redis with a Lua script as a fast gate and confirm in the database asynchronously, with reconciliation.\n\nAdd a `CHECK (qty >= 0)` constraint as a safety net.",
+      "followUps": [
+        "How do reservations with expiry work for a checkout flow?",
+        "How would you handle a sale with 100,000 buyers per second for one SKU?"
+      ],
+      "difficulty": "intermediate",
+      "tag": "P0 · Very common",
+      "cue": {
+        "keywords": [
+          "Atomic conditional update",
+          "FOR UPDATE",
+          "CHECK (qty >= 0)"
+        ],
+        "hook": "Update where qty >= n; lock or version when rules are complex",
+        "icon": "compare"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q08",
+      "q": "How do database deadlocks occur in application code, and how do you investigate and prevent them?",
+      "a": "Typical cause: two transactions lock the same rows in **different orders** (transfer A→B locks A then B, transfer B→A locks B then A). Others: lock escalation from range or gap locks (MySQL `REPEATABLE READ` next-key locks), missing indexes making an update lock many rows, and foreign-key checks taking locks on parent rows.\n\nThe database detects the cycle and aborts one transaction with a deadlock error (PostgreSQL `40P01`, MySQL 1213).\n\nInvestigate: PostgreSQL logs both statements with `log_lock_waits`; MySQL `SHOW ENGINE INNODB STATUS` shows the latest deadlock with locks held and waited for.\n\nPrevent:\n- Lock rows in a **consistent order** (sort ids first).\n- Keep transactions short; no network calls inside them.\n- Index foreign keys and the columns used in `WHERE` for updates.\n- **Retry** deadlock-aborted transactions automatically, a few times — it is an expected, retryable error.",
+      "followUps": [
+        "What are gap locks in MySQL?",
+        "Why do missing indexes increase deadlocks?"
+      ],
+      "difficulty": "intermediate",
+      "tag": "P1 · Common",
+      "cue": {
+        "keywords": [
+          "different orders",
+          "consistent order",
+          "Retry"
+        ],
+        "hook": "Same rows, different order; sort, shorten, index, retry",
+        "icon": "flow"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q09",
+      "q": "When would you use table partitioning, and how is it different from sharding?",
+      "a": "**Partitioning** splits one logical table into child tables **inside one database server**, typically by range of time (`orders_2026_01`, `orders_2026_02`), by list (region) or by hash.\n- **Partition pruning**: a query with `WHERE created_at >= '2026-03-01'` touches only relevant partitions.\n- **Retention** becomes cheap: drop or detach an old partition instead of deleting millions of rows (no bloat, no long vacuum).\n- Indexes per partition are smaller.\n- It does not add CPU, memory or write capacity beyond one server.\n\n**Sharding** splits data **across servers**, each holding a subset of keys, which scales writes and storage but brings cross-shard queries, distributed transactions, resharding and operational complexity (or a distributed database such as Citus, Vitess or CockroachDB).\n\nUse partitioning first for large time-series or log-like tables; shard only when one primary truly cannot handle the write load.",
+      "followUps": [
+        "What happens to queries that do not include the partition key?",
+        "How would you reshard with minimal downtime?"
+      ],
+      "difficulty": "intermediate",
+      "tag": "P1 · Common",
+      "cue": {
+        "keywords": [
+          "inside one database server",
+          "Partition pruning",
+          "across servers"
+        ],
+        "hook": "Partition within a server; shard across servers",
+        "icon": "compare"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q10",
+      "q": "How do you model data in DynamoDB using single-table design?",
+      "a": "Start from **access patterns**, not entities: list every query the application needs (\"get order by id\", \"orders for a customer by date\", \"open orders by status\").\n\nThen design keys so each pattern is one `Query`:\n- **Partition key** spreads load and groups related items: `PK = CUSTOMER#123`.\n- **Sort key** orders and filters inside the group: `SK = ORDER#2026-03-01#987`, `SK = PROFILE`.\n- Different entity types share the table, so one query can fetch a customer and their recent orders together.\n- **Global secondary indexes** support other patterns (`GSI1PK = STATUS#OPEN`), possibly sparse (only items with that attribute).\n\nAvoid scans and hot partitions (do not use a date alone as partition key); use write sharding with a random suffix for very hot keys. Trade-off: very fast and predictable at any scale, but rigid — new access patterns may need new indexes or a backfill, and ad hoc analytics belong elsewhere.",
+      "followUps": [
+        "How do you handle a many-to-many relationship in DynamoDB?",
+        "When would you not use single-table design?"
+      ],
+      "difficulty": "advanced",
+      "tag": "P2 · Senior deep-dive",
+      "cue": {
+        "keywords": [
+          "access patterns",
+          "Partition key",
+          "Global secondary indexes"
+        ],
+        "hook": "Queries first; PK groups, SK orders, GSIs for the rest",
+        "icon": "flow"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q11",
+      "q": "When should you use JSONB columns in PostgreSQL, and what are the pitfalls?",
+      "a": "Good uses: truly variable attributes (product specifications per category, integration payloads, user settings), storing an external document as-is, or fields you read whole but rarely filter on.\n\nQuerying: operators such as `@>` (contains) and `->>` work with a **GIN index** (`jsonb_path_ops` for containment); for one frequently filtered key, an expression index on `(data->>'brand')` is smaller and faster.\n\nPitfalls:\n- No schema enforcement or foreign keys inside the document; validate in the application or with check constraints.\n- Planner statistics are weak for JSON fields, so estimates can be poor.\n- Updating one key rewrites the whole value (large documents cause write amplification and bloat).\n- Core relational fields (status, amount, customer id) hidden in JSON make queries and constraints harder.\n\nRule: keep fields you filter, join or constrain on as real columns; put the long tail in JSONB.",
+      "followUps": [
+        "GIN index vs expression index: when each?",
+        "Why might a JSONB-heavy table bloat faster?"
+      ],
+      "difficulty": "intermediate",
+      "tag": "P2 · Senior deep-dive",
+      "cue": {
+        "keywords": [
+          "GIN index",
+          "expression index",
+          "real columns"
+        ],
+        "hook": "Long tail in JSONB, core fields as columns",
+        "icon": "warn"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q12",
+      "q": "Why might a database not use your index, and when do partial or expression indexes help?",
+      "a": "Common reasons an index is ignored:\n- A **function or cast on the column**: `WHERE lower(email) = ?` or comparing a varchar to a number.\n- Leading wildcard: `LIKE '%gmail.com'`.\n- Low selectivity: if a query matches 30% of rows, a sequential scan is cheaper.\n- Leading column of a composite index not in the filter.\n- `OR` across different columns (sometimes solved with UNION or bitmap scans).\n- Stale statistics, or parameter types that do not match the column type.\n\nHelpful specialised indexes:\n- **Expression index**: `CREATE INDEX ON users (lower(email))` to match the function in the query.\n- **Partial index**: `CREATE INDEX ON orders (created_at) WHERE status = 'PENDING'` — small and fast when queries target a small subset.\n- Trigram (`pg_trgm`) GIN indexes for substring search.\n\nAlways confirm with `EXPLAIN` after adding an index.",
+      "followUps": [
+        "Why can an index make a query slower?",
+        "How would you index an email lookup that must be case-insensitive?"
+      ],
+      "difficulty": "intermediate",
+      "tag": "P0 · Very common",
+      "cue": {
+        "keywords": [
+          "function or cast on the column",
+          "Expression index",
+          "Partial index"
+        ],
+        "hook": "Functions, wildcards, low selectivity; match with expression or partial",
+        "icon": "warn"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q13",
+      "q": "How does a relational database guarantee durability after a crash?",
+      "a": "Through the **write-ahead log**: before a change to a data page is written, a log record describing it is appended to the WAL and flushed with `fsync`. A transaction is durable once its **commit record is on disk**; data pages can be written lazily later.\n\nAfter a crash, recovery starts at the last **checkpoint** and replays WAL records to bring pages up to date (redo); InnoDB also uses undo logs to roll back uncommitted changes.\n\nKnobs and trade-offs:\n- PostgreSQL `synchronous_commit = off` or MySQL `innodb_flush_log_at_trx_commit = 2` acknowledge before the flush: faster, but the last few hundred milliseconds of commits can be lost on a crash.\n- Group commit batches many transactions into one flush.\n- Durability across machines needs synchronous replication, because a disk can be lost too.\n- The same WAL feeds replication, point-in-time recovery and CDC.",
+      "followUps": [
+        "What does a checkpoint do?",
+        "What is the difference between crash recovery and point-in-time recovery?"
+      ],
+      "difficulty": "advanced",
+      "tag": "P2 · Senior deep-dive",
+      "cue": {
+        "keywords": [
+          "write-ahead log",
+          "commit record is on disk",
+          "checkpoint"
+        ],
+        "hook": "Log first, flush commit, replay from checkpoint",
+        "icon": "flow"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q14",
+      "q": "Auto-increment bigint, UUIDv4 or UUIDv7 for primary keys: what are the trade-offs?",
+      "a": "- **Bigint auto-increment / sequence**: compact (8 bytes), sequential inserts keep B-tree indexes tight and fast. Downsides: ids are guessable and leak volume, they need a central generator (awkward across shards or offline clients), and merging databases is painful.\n- **UUIDv4** (random): generated anywhere without coordination and not guessable, but 16 bytes and **random insert positions** fragment B-tree indexes, causing page splits, cache misses and write amplification on large tables.\n- **UUIDv7** (time-ordered, RFC 9562): keeps the decentralised generation of UUIDs while being roughly sequential, so index locality is close to bigint. It does reveal the creation time.\n- Alternatives: Snowflake-style 64-bit ids (timestamp + machine + sequence) or ULIDs.\n\nA common choice: bigint internally for joins and a separate public opaque id, or UUIDv7 everywhere for distributed systems.",
+      "followUps": [
+        "Why do random keys hurt InnoDB more than PostgreSQL heap tables?",
+        "How does a Snowflake id avoid collisions?"
+      ],
+      "difficulty": "intermediate",
+      "tag": "P1 · Common",
+      "cue": {
+        "keywords": [
+          "Bigint",
+          "random insert positions",
+          "UUIDv7"
+        ],
+        "hook": "Sequential is index-friendly; v7 gives both",
+        "icon": "compare"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q15",
+      "q": "Why should you not run analytics on your OLTP primary, and how do you feed a data warehouse?",
+      "a": "**OLTP** databases are optimised for many small, indexed reads and writes with low latency. Analytical queries scan and aggregate millions of rows, consuming I/O, CPU and buffer cache, holding old snapshots (bloat in PostgreSQL) and slowing user-facing traffic.\n\n**OLAP** stores (BigQuery, Snowflake, Redshift, ClickHouse) use columnar storage and massive parallelism, which suits scans and aggregations.\n\nWays to feed them:\n- **CDC**: stream row changes from the WAL or binlog with Debezium into Kafka, then into the warehouse or a lakehouse table format (Iceberg, Delta). Near real time and low impact on the primary.\n- Batch exports from a **read replica** at night (simpler, staler).\n- Publish domain events and build analytics from those.\n\nFor in-app dashboards needing fresh aggregates, maintain pre-aggregated tables or use a real-time OLAP engine rather than querying the primary.",
+      "followUps": [
+        "Why does columnar storage speed up aggregation?",
+        "How do you handle schema changes flowing through CDC?"
+      ],
+      "difficulty": "core",
+      "tag": "P1 · Common",
+      "cue": {
+        "keywords": [
+          "OLTP",
+          "OLAP",
+          "CDC"
+        ],
+        "hook": "Rows for transactions, columns for analytics, CDC in between",
+        "icon": "compare"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q16",
+      "q": "How do you delete or archive billions of old rows without hurting production?",
+      "a": "A single `DELETE FROM events WHERE created_at < ...` creates a huge transaction: long locks, enormous WAL or undo volume, replica lag and, in PostgreSQL, massive bloat that vacuum must then clean up.\n\nBetter options:\n- If the table is **partitioned by time**, simply detach and drop old partitions — instant and clean. This is the strongest argument for partitioning log-like tables up front.\n- Otherwise delete in **small batches** by primary key range (for example 5,000 rows per transaction), with sleeps between batches, during low traffic, monitoring replica lag.\n- To archive, copy batches to cheap storage (object storage as Parquet, or a warehouse) before deleting, and verify counts.\n- For keeping only a small fraction, create a new table with the rows to keep and swap names.\n\nThen run `VACUUM` / `OPTIMIZE TABLE`, and add a retention job so the backlog never builds up again.",
+      "followUps": [
+        "Why does a giant delete cause replica lag?",
+        "How would you add retention to an unpartitioned 2 TB table?"
+      ],
+      "difficulty": "intermediate",
+      "tag": "P2 · Senior deep-dive",
+      "cue": {
+        "keywords": [
+          "partitioned by time",
+          "small batches",
+          "retention job"
+        ],
+        "hook": "Drop partitions, or delete in small batches",
+        "icon": "list"
+      },
+      "origin": "authored"
+    }
+  ],
+  "revise": {
+    "origin": "authored",
+    "mustKnow": [
+      "A B-tree index keeps keys sorted, so lookups and range scans cost O(log n) page reads.",
+      "Composite indexes serve their leftmost prefix; put equality columns first and the range or sort column last.",
+      "Diagnose slow queries with EXPLAIN ANALYZE, comparing estimated and actual rows.",
+      "LSM trees favour write-heavy workloads; B-trees favour mixed reads and range queries.",
+      "PostgreSQL MVCC creates a new row version per update; long transactions block vacuum and cause bloat.",
+      "Zero-downtime migrations use expand and contract with batched backfills and concurrent index builds.",
+      "Keep connection pools small and size them across all pods, not per pod.",
+      "Prevent overselling with an atomic conditional UPDATE, or locks when several rows must be checked.",
+      "Deadlocks come from locking rows in different orders; sort, shorten transactions and retry.",
+      "Partition big time-series tables so old data can be dropped instead of deleted.",
+      "Functions, casts, wildcards and low selectivity stop index use; expression and partial indexes help."
+    ],
+    "traps": [
+      "Running a single giant DELETE or ALTER on a busy table.",
+      "Calling remote services while holding a database transaction open.",
+      "Random UUIDv4 primary keys on very large B-tree tables."
+    ],
+    "topQuestions": [
+      {
+        "q": "How does a B-tree index work, and how does column order in a composite index affect which queries can use it?",
+        "a": "Sorted balanced tree; a composite index is usable by its leftmost prefix, equality columns first, range or sort last."
+      },
+      {
+        "q": "A query that used to take 20 ms now takes 4 seconds. How do you diagnose it?",
+        "a": "Run EXPLAIN ANALYZE, compare estimates with actual rows, look for scans and spills, and ask what changed."
+      },
+      {
+        "q": "How do you run schema migrations on a large production table with zero downtime?",
+        "a": "Expand and contract: add nullable columns, build indexes concurrently, backfill in batches, switch reads, then drop."
+      },
+      {
+        "q": "How do you prevent overselling when many users buy the last units of a product at the same moment?",
+        "a": "UPDATE stock SET qty = qty - n WHERE qty >= n; use FOR UPDATE or a version when rules span rows."
+      },
+      {
+        "q": "Why might a database not use your index, and when do partial or expression indexes help?",
+        "a": "Functions or casts on the column, wildcards, low selectivity or a missing leading column; add expression or partial indexes."
+      }
+    ],
+    "memoryCue": "Sorted tree, left prefix first; expand before you contract.",
+    "sheet": [
+      "Index: sorted, leftmost prefix, equality then range, covering.",
+      "Tuning: EXPLAIN ANALYZE, estimates vs actuals, pg_stat_statements.",
+      "Migrations: expand, dual write, backfill, switch, contract.",
+      "Concurrency: conditional UPDATE, FOR UPDATE, version column."
+    ]
+  }
+}

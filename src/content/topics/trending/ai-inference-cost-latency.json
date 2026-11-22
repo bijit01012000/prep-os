@@ -1,0 +1,395 @@
+{
+  "id": "trending.ai-inference-cost-latency",
+  "subject": "trending",
+  "slug": "ai-inference-cost-latency",
+  "title": "Inference Cost & Latency Engineering",
+  "summary": "Serving metrics, GPU memory math, speculative decoding, quantization formats, parallelism, batch APIs, provisioned throughput, distillation, output-token economics and capacity planning.",
+  "difficulty": "intermediate",
+  "estMinutes": {
+    "learn": 14,
+    "revise": 3
+  },
+  "origin": "authored",
+  "tags": [
+    "ai",
+    "inference",
+    "latency",
+    "cost",
+    "serving"
+  ],
+  "group": "Senior AI Engineering",
+  "subgroup": "Inference cost & latency",
+  "order": 600,
+  "sources": [],
+  "related": [],
+  "learn": [
+    {
+      "type": "markdown",
+      "origin": "authored",
+      "md": "Senior candidates are expected to put numbers on the table: how much GPU memory a model needs, what TTFT and inter-token latency mean for the user, when batch or provisioned capacity is cheaper, and which optimisation fixes which bottleneck. Interviewers like back-of-envelope maths followed by the trade-off you would choose."
+    }
+  ],
+  "questions": [
+    {
+      "id": "q01",
+      "q": "Which latency and throughput metrics matter for LLM serving, and what do they tell you?",
+      "a": "- **time to first token** (TTFT): queueing plus prefill. Dominates perceived responsiveness in chat; grows with prompt length and load.\n- **inter-token latency** (ITL, also called time per output token): gap between streamed tokens; determines reading smoothness. Grows with batch size and model size.\n- End-to-end latency: TTFT plus output tokens times ITL; what matters for non-streaming APIs and agents.\n- Throughput: total tokens per second per GPU or cluster; drives cost.\n- **goodput**: requests per second served while meeting latency targets, the honest capacity number.\n\nReport percentiles (p50, p95, p99), not averages, and always pair throughput with the latency at which it was measured, since batching raises throughput while degrading per-request latency.",
+      "followUps": [
+        "Which metric would a chat user notice most?",
+        "Why can throughput rise while user experience gets worse?"
+      ],
+      "difficulty": "core",
+      "tag": "P0 · Very common",
+      "cue": {
+        "keywords": [
+          "time to first token",
+          "inter-token latency",
+          "goodput"
+        ],
+        "hook": "First word fast, steady flow, within SLO",
+        "icon": "list"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q02",
+      "q": "Estimate the GPU memory needed to serve a 70B-parameter model.",
+      "a": "Weights: 70 billion x 2 bytes (16-bit) = about **140 GB**. At 8-bit about 70 GB; at **4-bit** about 35–40 GB including overheads.\n\n**KV cache** per token = 2 (key and value) x layers x KV heads x head dimension x bytes. For a typical 70B GQA design (80 layers, 8 KV heads, 128 head dimension, 16-bit): 2 x 80 x 8 x 128 x 2 = about 0.33 MB per token.\n\nConcurrency: 32 requests x 8,000 tokens = 256k tokens x 0.33 MB = about 85 GB.\n\nTotal at 16-bit: about 225 GB plus activations and runtime overhead, so four 80 GB GPUs with tensor parallelism. With 4-bit weights and 8-bit KV cache, it can fit on one or two GPUs, at some quality and throughput trade-off.",
+      "followUps": [
+        "How many concurrent 8k-token requests fit on 4 x 80 GB?",
+        "How does GQA change the numbers?"
+      ],
+      "difficulty": "intermediate",
+      "tag": "P0 · Very common",
+      "cue": {
+        "keywords": [
+          "140 GB",
+          "KV cache",
+          "4-bit"
+        ],
+        "hook": "Weights by bytes, then add cache for concurrency",
+        "icon": "number"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q03",
+      "q": "How does speculative decoding work, and why does it not change output quality?",
+      "a": "Decode is bandwidth-bound: each step reads all weights to produce one token. Speculative decoding exploits spare compute:\n\n1. A cheap **draft model** (or extra prediction heads, or n-gram lookup from the prompt) proposes k tokens.\n2. The large model **verifies** all k in one forward pass, computing its own probabilities at each position.\n3. Tokens are accepted left to right using a rejection-sampling rule; at the first rejection, a corrected token is sampled from the large model and the rest are discarded.\n\nThe acceptance rule guarantees the final output has exactly the large model's distribution, so quality is unchanged.\n\nSpeed-up depends on the **acceptance rate**: high for predictable text (code, extraction, repeating context), low for creative text. At large batch sizes the GPU is already busy, so gains shrink or reverse.",
+      "followUps": [
+        "What determines the speed-up?",
+        "When does it make things slower?"
+      ],
+      "difficulty": "intermediate",
+      "tag": "P0 · Very common",
+      "cue": {
+        "keywords": [
+          "draft model",
+          "verifies",
+          "acceptance rate"
+        ],
+        "hook": "Apprentice guesses ahead, chef approves in one look",
+        "icon": "flow"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q04",
+      "q": "When should you use batch APIs or offline inference instead of real-time calls?",
+      "a": "Many providers offer batch endpoints at a substantial **discount** (often around half price) with completion within a day, plus higher rate limits. Self-hosted, offline jobs can run at large batch sizes on otherwise idle GPUs.\n\nGood fits, where there is **no user waiting**:\n- Backfilling classifications, tags or summaries on historical data.\n- Generating embeddings for a re-index.\n- Running evaluation suites and LLM-judge grading.\n- Nightly report generation, translation of catalogues, synthetic data.\n\nDesign: write jobs as **idempotent** units with request IDs, store inputs and outputs, retry failed items only, validate outputs before writing them back, and track cost per job. Keep real-time capacity for interactive traffic so offline work never steals it.",
+      "followUps": [
+        "How do you handle partial failures in a batch job?",
+        "How would you design a nightly enrichment pipeline?"
+      ],
+      "difficulty": "core",
+      "tag": "P0 · Very common",
+      "cue": {
+        "keywords": [
+          "discount",
+          "no user waiting",
+          "idempotent"
+        ],
+        "hook": "If nobody is waiting, batch it",
+        "icon": "compare"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q05",
+      "q": "When does provisioned or reserved throughput beat pay-per-token pricing?",
+      "a": "Provisioned capacity (reserved model units, dedicated endpoints or your own GPUs) gives predictable latency and guaranteed throughput, but you pay whether or not it is used.\n\nCompare effective cost: provisioned monthly price divided by tokens actually served. If average **utilisation** is low, per-token pricing wins.\n\nProvisioned makes sense when:\n- Traffic is steady and high (internal platform, high-volume classification).\n- Latency guarantees matter and shared endpoints are noisy.\n- You need throughput beyond on-demand rate limits.\n\nOn-demand suits **spiky** or early-stage products. A common hybrid: reserve for the predictable baseline, route overflow as **spillover** to on-demand, and send offline work to batch endpoints. Re-evaluate every quarter as volumes and prices change.",
+      "followUps": [
+        "How would you size the reservation?",
+        "What happens when you exceed provisioned capacity?"
+      ],
+      "difficulty": "intermediate",
+      "tag": "P0 · Very common",
+      "cue": {
+        "keywords": [
+          "utilisation",
+          "spiky",
+          "spillover"
+        ],
+        "hook": "Reserve the baseline, pay per token for peaks",
+        "icon": "compare"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q06",
+      "q": "Compare weight-only 4-bit quantization, FP8 and KV cache quantization.",
+      "a": "- **weight-only** 4-bit methods (activation-aware or GPTQ-style) store weights in 4 bits and dequantize during computation. They cut memory about 4x versus 16-bit and speed up bandwidth-bound decode, especially at small batch sizes. Prefill speeds up less because math still runs at higher precision.\n- **FP8** for weights and activations uses native 8-bit tensor cores on recent GPUs, speeding both prefill and decode with small quality loss, about 2x memory reduction.\n- **KV cache quantization** (8-bit or lower) halves or more the cache size, allowing longer contexts or more concurrent requests; it matters most for long-context, high-concurrency serving.\n\nThey combine. Always evaluate on your own tasks, since quantization loss shows up unevenly: maths, code, long reasoning and non-English languages often degrade first.",
+      "followUps": [
+        "How do you evaluate quality loss from quantization?",
+        "Which would you choose for long-context chat?"
+      ],
+      "difficulty": "advanced",
+      "tag": "P1 · Common",
+      "cue": {
+        "keywords": [
+          "weight-only",
+          "FP8",
+          "KV cache quantization"
+        ],
+        "hook": "Shrink weights, shrink math, or shrink memory",
+        "icon": "compare"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q07",
+      "q": "Explain tensor, pipeline and data parallelism for inference.",
+      "a": "- **Tensor parallelism**: each layer's matrices are split across GPUs, which compute in parallel and exchange results every layer. Lowers per-token latency and pools memory, but needs fast interconnects (within one server); scaling beyond about 8 GPUs gets inefficient.\n- **Pipeline parallelism**: consecutive groups of layers live on different GPUs or nodes. Fits huge models across servers with less communication, but adds latency per stage and needs many requests in flight to keep all stages busy.\n- Data parallelism: independent **replicas** of the whole model serve different requests; scales throughput linearly with no communication between replicas.\n\nTypical setup: tensor parallelism within a node to fit the model and hit latency targets, replicas behind a load balancer for throughput, pipeline parallelism only for models too large for a single node.",
+      "followUps": [
+        "Why does tensor parallelism need fast interconnects?",
+        "How does expert parallelism differ?"
+      ],
+      "difficulty": "intermediate",
+      "tag": "P1 · Common",
+      "cue": {
+        "keywords": [
+          "Tensor parallelism",
+          "Pipeline parallelism",
+          "replicas"
+        ],
+        "hook": "Split layers sideways, split layers in sequence, or copy",
+        "icon": "compare"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q08",
+      "q": "What is disaggregated prefill and decode serving?",
+      "a": "Prefill is compute-bound and bursty; decode is bandwidth-bound and steady. On the same GPU, a big incoming prefill stalls ongoing decodes, causing **interference**: inter-token latency spikes for everyone.\n\nDisaggregation runs them on **separate pools**: prefill GPUs process prompts and build the KV cache, then **transfer** it over fast networking to decode GPUs that stream tokens. Each pool can be sized, batched and even use different hardware for its own bottleneck.\n\nBenefits: stable inter-token latency, better goodput at strict latency targets, independent scaling for long-prompt workloads (RAG, agents). Costs: KV cache transfer bandwidth, more complex scheduling and routing. A lighter alternative is chunked prefill, which splits long prompts into pieces interleaved with decode steps on the same GPU.",
+      "followUps": [
+        "When is it not worth the complexity?",
+        "How does chunked prefill solve a similar problem?"
+      ],
+      "difficulty": "advanced",
+      "tag": "P2 · Senior deep-dive",
+      "cue": {
+        "keywords": [
+          "separate pools",
+          "transfer",
+          "interference"
+        ],
+        "hook": "Separate the readers from the typists",
+        "icon": "flow"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q09",
+      "q": "How can distillation cut inference cost, and what are the risks?",
+      "a": "Distillation trains a small **student** model to imitate a large **teacher** on your task:\n1. Run the teacher (strong model, good prompt) on many real inputs.\n2. Filter outputs for quality with checks, judges or human review.\n3. Fine-tune the student on these input and output pairs.\n4. Evaluate the student against the teacher on held-out data.\n\nWorks best for a **narrow task** with high volume: classification, extraction, routing, fixed-format summaries. The student can be many times cheaper and faster, and can be self-hosted.\n\nRisks: the student inherits teacher errors and loses on rare or out-of-distribution inputs; it must be refreshed when the task changes; provider terms may restrict using outputs to train competing models. Keep a fallback route to the teacher for low-confidence cases.",
+      "followUps": [
+        "How much data do you need?",
+        "How do you keep the student up to date?"
+      ],
+      "difficulty": "intermediate",
+      "tag": "P1 · Common",
+      "cue": {
+        "keywords": [
+          "teacher",
+          "student",
+          "narrow task"
+        ],
+        "hook": "Big model teaches, small model works",
+        "icon": "flow"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q10",
+      "q": "Why do output tokens matter more than input tokens for cost and latency?",
+      "a": "**output tokens** usually cost several times more per token than input, and they are generated **sequentially**, one decode step each, while input is processed in parallel during prefill. So 500 output tokens often add more latency than 5,000 input tokens.\n\nImplications:\n- Ask for **concise** formats: bullet points, structured fields, no restating the question.\n- Avoid generating content the code can produce (repeating input data, boilerplate).\n- For extraction, return IDs or spans rather than copying long text.\n- Reasoning models bill hidden thinking tokens as output; set effort levels per task.\n- Stream long outputs so users start reading early.\n- Track output tokens per request by feature; increases after prompt or model changes are a common silent cost regression.",
+      "followUps": [
+        "How do reasoning tokens change this?",
+        "How would you cut output length without hurting quality?"
+      ],
+      "difficulty": "core",
+      "tag": "P1 · Common",
+      "cue": {
+        "keywords": [
+          "output tokens",
+          "sequential",
+          "concise"
+        ],
+        "hook": "Every written word is slow and pricey",
+        "icon": "warn"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q11",
+      "q": "What tricks improve perceived latency even when total latency stays the same?",
+      "a": "- **stream** tokens as they are generated, so users read while the model writes.\n- Show **progress** for multi-step work: \"Searching policies\", \"Checking your order\", the agent's todo list, sources as they are found.\n- Return fast partial results first: citations or a short direct answer, then details.\n- Do **optimistic** or speculative work: start retrieval while the user is still typing, prefetch likely data, warm caches.\n- Use a quick acknowledgement from a small model while a larger model works, for voice and chat.\n- Put the answer first in the output format, explanation after.\n- Run independent steps in parallel to cut actual latency too.\n\nMeasure with user-centric metrics: time to first meaningful content and abandonment rate, not only end-to-end latency.",
+      "followUps": [
+        "What can break when you stream structured output?",
+        "How do you stream in a multi-step agent?"
+      ],
+      "difficulty": "core",
+      "tag": "P1 · Common",
+      "cue": {
+        "keywords": [
+          "stream",
+          "progress",
+          "optimistic"
+        ],
+        "hook": "Show something useful immediately",
+        "icon": "list"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q12",
+      "q": "How do you handle cold starts when self-hosting models with autoscaling?",
+      "a": "A new GPU replica must start the container, pull an image of many gigabytes, perform **weight loading** of tens to hundreds of gigabytes into GPU memory, and warm up kernels and caches. This can take minutes, far longer than a traffic spike.\n\nMitigations:\n- Keep a **warm pool** of minimum replicas sized for baseline plus a buffer.\n- Scale on leading signals (queue depth, pending tokens, TTFT) rather than GPU utilisation alone.\n- Speed up loading: weights on fast local NVMe or cached on nodes, streaming loaders, smaller quantized checkpoints, pre-pulled images.\n- Use **scale to zero** only for rarely used models where a slow first request is acceptable.\n- Spill over to a hosted API during spikes.\n- Pre-scale before known peaks (business hours, sale events).",
+      "followUps": [
+        "How would you autoscale on queue depth instead of CPU?",
+        "When is serverless GPU a good fit?"
+      ],
+      "difficulty": "advanced",
+      "tag": "P2 · Senior deep-dive",
+      "cue": {
+        "keywords": [
+          "weight loading",
+          "warm pool",
+          "scale to zero"
+        ],
+        "hook": "Loading weights takes minutes; keep some warm",
+        "icon": "warn"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q13",
+      "q": "How do you do capacity planning for a self-hosted LLM endpoint?",
+      "a": "Start from the workload: requests per second at peak, input and output token distributions, latency targets.\n\n**Little's law**: average **concurrency** = arrival rate x average request duration. Example: 20 requests per second, each taking 6 s end to end, means about 120 concurrent sequences.\n\nThen:\n1. Benchmark one replica with realistic prompt and output lengths: find the maximum concurrent sequences it sustains while meeting TTFT and inter-token latency targets (its goodput).\n2. Check KV cache memory: concurrency x average tokens per sequence must fit.\n3. Replicas = peak concurrency divided by per-replica capacity, plus **headroom** (often 30–50%) for spikes and failures.\n\nRe-run when prompts lengthen (RAG, agents) since longer contexts reduce concurrency per GPU.",
+      "followUps": [
+        "How do you load-test realistically?",
+        "What changes when prompts get longer?"
+      ],
+      "difficulty": "advanced",
+      "tag": "P2 · Senior deep-dive",
+      "cue": {
+        "keywords": [
+          "Little's law",
+          "concurrency",
+          "headroom"
+        ],
+        "hook": "Arrival rate times duration equals concurrency",
+        "icon": "number"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q14",
+      "q": "How would you build a cost model for an AI feature and decide where to optimise first?",
+      "a": "Define the unit of value: a resolved ticket, a processed document, an answered question. Compute **cost per task**, including every model call (retries, judges, guardrails, embeddings), retrieval and reranking infrastructure, tool and API calls, and human review time.\n\nGet a **breakdown** from traces: tokens per step by type (input, cached input, output, reasoning), calls per task, and failure retries.\n\nThen attack the **biggest line** first. Typical wins:\n- Long prompts: trim context, cache stable prefixes.\n- Too many calls: merge steps, cut agent loops.\n- Strong model everywhere: route easy cases to smaller models.\n- Long outputs: tighten formats.\n- Offline work at real-time prices: move to batch.\n\nCompare against the value of the task and the cost of the human alternative.",
+      "followUps": [
+        "How do you include human review costs?",
+        "How do you set a cost budget per feature?"
+      ],
+      "difficulty": "intermediate",
+      "tag": "P1 · Common",
+      "cue": {
+        "keywords": [
+          "cost per task",
+          "breakdown",
+          "biggest line"
+        ],
+        "hook": "Price one task, then attack the biggest line",
+        "icon": "number"
+      },
+      "origin": "authored"
+    }
+  ],
+  "revise": {
+    "mustKnow": [
+      "Track time to first token, inter-token latency, end-to-end latency, throughput in tokens per second and goodput, the requests served within the latency target.",
+      "Weights need parameters times bytes per parameter, so a 70B model needs about 140 GB at 16-bit and about 35 to 40 GB at 4-bit, before KV cache.",
+      "KV cache per token equals 2 times layers times KV heads times head dimension times bytes, and it grows with context length and concurrency.",
+      "Speculative decoding lets a small draft model propose several tokens that the large model verifies in one pass, keeping the output distribution unchanged.",
+      "Weight-only 4-bit formats save memory for bandwidth-bound decoding, while FP8 for weights and activations speeds both prefill and decode on supporting GPUs.",
+      "Tensor parallelism splits each layer across GPUs to cut latency, pipeline parallelism splits layers into stages, and replicas add throughput.",
+      "Batch APIs trade latency of hours for substantially lower prices and are ideal for offline enrichment, evaluation and backfills.",
+      "Provisioned throughput pays off only with steady, high utilisation, while pay-per-token suits spiky or uncertain traffic.",
+      "Output tokens usually cost several times more than input tokens and are generated sequentially, so cutting output length saves both money and time."
+    ],
+    "traps": [
+      "Quoting throughput without the latency it was measured at.",
+      "Forgetting KV cache when sizing GPUs, then running out of memory at real concurrency.",
+      "Buying reserved capacity for traffic that is idle most of the day."
+    ],
+    "compare": [],
+    "complexity": [],
+    "codePatterns": [],
+    "topQuestions": [
+      {
+        "q": "Which latency and throughput metrics matter for LLM serving, and what do they tell you?",
+        "a": "TTFT (wait before text starts), inter-token latency (streaming smoothness), end-to-end latency, throughput in tokens per second, and goodput (requests meeting the latency target).",
+        "followUps": [
+          "Which metric would a chat user notice most?"
+        ]
+      },
+      {
+        "q": "Estimate the GPU memory needed to serve a 70B-parameter model.",
+        "a": "Weights alone are about 140 GB at 16-bit (about 35–40 GB at 4-bit); add KV cache of roughly 0.3 MB per token for a GQA model, so 32 concurrent 8k-token requests need about 85 GB more.",
+        "followUps": [
+          "How many concurrent 8k-token requests fit on 4 x 80 GB?"
+        ]
+      },
+      {
+        "q": "How does speculative decoding work, and why does it not change output quality?",
+        "a": "A small draft model proposes several tokens; the big model verifies them in one forward pass, keeps the accepted prefix and samples a correction, so outputs follow the big model's distribution exactly while decode steps drop.",
+        "followUps": [
+          "What determines the speed-up?"
+        ]
+      },
+      {
+        "q": "When should you use batch APIs or offline inference instead of real-time calls?",
+        "a": "Whenever no user is waiting: document enrichment, classification backfills, embeddings, eval runs, summaries; batch endpoints usually give a large discount and higher limits in exchange for completion within hours.",
+        "followUps": [
+          "How do you handle partial failures in a batch job?"
+        ]
+      },
+      {
+        "q": "When does provisioned or reserved throughput beat pay-per-token pricing?",
+        "a": "Only with steady, high utilisation and strict latency needs; spiky or uncertain traffic is cheaper per token. A common design reserves the baseline and spills peaks to on-demand.",
+        "followUps": [
+          "How would you size the reservation?"
+        ]
+      }
+    ],
+    "memoryCue": "A restaurant kitchen: the head chef (big model) checks dishes a fast apprentice (draft model) prepares ahead (speculative decoding), ingredients are vacuum-packed to fit the fridge (quantization), several stoves share one big order (tensor parallelism), catering orders are cooked overnight at a discount (batch API), and a reserved banquet hall costs money even when empty (provisioned throughput).",
+    "sheet": [
+      "Metrics: TTFT, ITL, end-to-end, throughput, goodput at SLO.",
+      "Memory: weights (params x bytes) + KV (2 x layers x kv_heads x head_dim x bytes x tokens).",
+      "Speed decode: quantization, GQA, speculative decoding, batching.",
+      "Speed prefill: shorter prompts, prefix caching, FP8, chunked prefill.",
+      "Spend: batch for offline, provisioned for steady load, distil for high volume."
+    ],
+    "origin": "authored"
+  }
+}

@@ -8,7 +8,8 @@ import { jobsApi } from './src/server/jobs/api.js';
 import { runCron } from './src/server/jobs/cron.js';
 
 // Job Hunt OS PWA files that browsers fetch WITHOUT cookies (manifest, icons) — contain no personal data.
-const PUBLIC_PWA = /^\/jobs\/(manifest\.webmanifest|icons\/[\w.-]+\.(png|svg))$/;
+// Install assets only (no content): Jobs app + Prep/Reels app manifests and icons.
+const PUBLIC_PWA = /^\/(jobs\/(manifest\.webmanifest|icons\/[\w.-]+\.(png|svg))|pwa\/(manifest\.webmanifest|icons\/[\w.-]+\.png))$/;
 
 const encoder = new TextEncoder();
 const DEFAULT_MAX_BODY = 5 * 1024 * 1024; // 5 MB (a doc with ~5,500 acted flashcards + notes is < 1 MB) (override with MAX_DOC_BYTES; KV allows up to 25 MiB per value)

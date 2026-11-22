@@ -1,0 +1,419 @@
+{
+  "id": "trending.backend-api-design",
+  "subject": "trending",
+  "slug": "backend-api-design",
+  "title": "API Design: REST, gRPC, GraphQL",
+  "summary": "Idempotent writes, pagination, versioning, status codes, long-running operations, webhooks, rate limits and choosing REST vs gRPC vs GraphQL.",
+  "difficulty": "intermediate",
+  "estMinutes": {
+    "learn": 16,
+    "revise": 3
+  },
+  "origin": "authored",
+  "tags": [
+    "backend",
+    "api",
+    "rest",
+    "grpc",
+    "graphql"
+  ],
+  "group": "Senior Backend",
+  "subgroup": "APIs",
+  "order": 40,
+  "sources": [],
+  "related": [],
+  "learn": [
+    {
+      "type": "markdown",
+      "origin": "authored",
+      "md": "API design shows up both as its own round and inside every system design interview. Interviewers look for safe retries (idempotency), evolvable contracts (versioning, additive change), scalable reads (cursor pagination, caching with ETags) and clear failure semantics (status codes, rate-limit headers). Senior candidates are expected to justify REST vs gRPC vs GraphQL for a specific client, not recite definitions."
+    }
+  ],
+  "questions": [
+    {
+      "id": "q01",
+      "q": "Design idempotency for a create-payment endpoint end to end. What exactly do you store, and how do you handle two concurrent retries?",
+      "a": "1. The client generates an **`Idempotency-Key`** (UUID) per logical operation and resends it on every retry.\n2. The server stores a record keyed by (client id, key): a **hash of the request body**, status (`IN_PROGRESS`/`DONE`), the final response and an expiry (for example 24 h).\n3. Insert the record with a **unique constraint** before doing work. If the insert fails because the key exists:\n   - same body hash and `DONE` → replay the stored response;\n   - `IN_PROGRESS` → return 409 or 425 and let the client retry later;\n   - different body → 422, the key was reused for a different request.\n4. Do the business write and mark the key `DONE` in the same DB transaction when possible, so a crash cannot leave a charge without a record.\n5. Downstream calls (payment gateway) also get an idempotency key derived from ours.",
+      "followUps": [
+        "Why must the record be written before calling the payment gateway?",
+        "Where would you store keys at very high volume: DB or Redis?"
+      ],
+      "difficulty": "advanced",
+      "tag": "P0 · Very common",
+      "cue": {
+        "keywords": [
+          "Idempotency-Key",
+          "hash of the request body",
+          "unique constraint"
+        ],
+        "hook": "Key, body hash, unique insert first, replay response",
+        "icon": "flow"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q02",
+      "q": "How do you implement keyset (cursor) pagination when the sort column is not unique, and what goes inside the cursor?",
+      "a": "Sort by the column plus a unique tiebreaker, and continue strictly after the last row seen:\n```sql\nSELECT * FROM orders\nWHERE (created_at, id) < (:lastCreatedAt, :lastId)\nORDER BY created_at DESC, id DESC\nLIMIT 50;\n```\nBack it with a composite index on `(created_at, id)`, so each page is an index range scan regardless of depth, unlike `OFFSET 100000`, which reads and throws away 100k rows.\n\nThe **cursor** is an opaque, base64-encoded token containing the last row's sort values (and filters or sort direction), optionally signed so clients cannot tamper with it. Return it as `next_cursor`; a missing cursor means the last page.\n\nTrade-offs: no \"jump to page 37\" and total counts are expensive, but results stay stable when rows are inserted while paging.",
+      "followUps": [
+        "How do you support both forward and backward paging?",
+        "Why does OFFSET pagination show duplicates when new rows arrive?"
+      ],
+      "difficulty": "intermediate",
+      "tag": "P0 · Very common",
+      "cue": {
+        "keywords": [
+          "unique tiebreaker",
+          "composite index",
+          "opaque"
+        ],
+        "hook": "Sort plus id, seek after last, opaque cursor",
+        "icon": "flow"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q03",
+      "q": "How do you version an API and evolve it without breaking existing clients?",
+      "a": "Prefer **evolution over versions**: most changes should be additive and backward compatible.\n- Safe: adding optional fields, new endpoints, new enum values (if clients were told to tolerate unknown ones).\n- Breaking: removing or renaming fields, changing types or meaning, making optional fields required, changing status codes or error formats.\n\nRules: clients are **tolerant readers** (ignore unknown fields); servers accept old request shapes.\n\nWhen a breaking change is unavoidable, add a major version:\n- URI path (`/v2/orders`): explicit and cache friendly; most common for public APIs.\n- Header or media type (`Accept: application/vnd.acme.v2+json`): cleaner URLs, harder to test and route.\n\nRun old and new versions side by side, announce deprecation with the `Deprecation` and `Sunset` headers, track usage per client and remove only when traffic is gone. Detect breaking changes automatically by diffing OpenAPI specs in CI.",
+      "followUps": [
+        "Is adding an enum value a breaking change?",
+        "How does Spring Framework 7 support API versioning?"
+      ],
+      "difficulty": "intermediate",
+      "tag": "P0 · Very common",
+      "cue": {
+        "keywords": [
+          "tolerant readers",
+          "Sunset",
+          "OpenAPI"
+        ],
+        "hook": "Additive first; v2 only for breaking; sunset with data",
+        "icon": "list"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q04",
+      "q": "REST, gRPC or GraphQL: which would you choose for a public API, internal service calls and a mobile app backend?",
+      "a": "- **Public/partner API → REST + JSON (OpenAPI)**: universally understood, works with any language, HTTP caching, easy to debug with curl.\n- **Internal service-to-service → gRPC**: Protobuf contracts with code generation, compact binary payloads, HTTP/2 multiplexing, deadlines and streaming built in. Downsides: not browser-native, needs L7 load balancing and tooling to inspect.\n- **Mobile or web frontend aggregating many entities → GraphQL** (or a REST BFF): the client asks for exactly the fields it needs in one round trip, which suits varied screens and slow networks. Downsides: caching is harder, query cost must be limited, and N+1 resolvers need batching.\n\nMany companies mix them: gRPC inside, REST at the edge, GraphQL or a BFF for the app. The deciding factors are the client, the team's tooling and how much the contract changes.",
+      "followUps": [
+        "Why does gRPC need special load-balancing configuration?",
+        "When would you choose a BFF instead of GraphQL?"
+      ],
+      "difficulty": "intermediate",
+      "tag": "P0 · Very common",
+      "cue": {
+        "keywords": [
+          "OpenAPI",
+          "gRPC",
+          "GraphQL"
+        ],
+        "hook": "REST outside, gRPC inside, GraphQL for many-screen clients",
+        "icon": "compare"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q05",
+      "q": "Which HTTP status codes do people commonly get wrong, and how do you choose between them?",
+      "a": "- **201 Created** with a `Location` header for creates; **202 Accepted** when work is queued; **204 No Content** for successful deletes or updates with no body.\n- **400** malformed request; **422** well-formed but fails validation or business rules (many teams use 400 for both; be consistent).\n- **401** not authenticated (missing or invalid token) vs **403** authenticated but not allowed. Return 404 instead of 403 when even revealing existence is a leak.\n- **409 Conflict** for state conflicts (duplicate, version mismatch); **412 Precondition Failed** when `If-Match` fails.\n- **429 Too Many Requests** with `Retry-After`.\n- **502** bad upstream response, **503** temporarily unavailable (also with `Retry-After`), **504** upstream timeout.\n\nNever return 200 with an error in the body; retries, caches and monitoring rely on correct codes.",
+      "followUps": [
+        "Should a search with no results return 404?",
+        "Which status codes are safe for a client to retry automatically?"
+      ],
+      "difficulty": "core",
+      "tag": "P0 · Very common",
+      "cue": {
+        "keywords": [
+          "202 Accepted",
+          "422",
+          "429 Too Many Requests"
+        ],
+        "hook": "201/202/204, 401 vs 403, 409/412, 429, 502/503/504",
+        "icon": "list"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q06",
+      "q": "PUT vs PATCH vs POST: what are their idempotency semantics, and how do you implement partial updates?",
+      "a": "- **PUT** replaces the whole resource at a known URI; idempotent, because repeating it gives the same state. Missing fields mean \"clear them\", which surprises clients.\n- **PATCH** applies a partial change; not guaranteed idempotent (for example \"increment by 1\").\n- **POST** creates a subordinate resource or triggers an action; not idempotent unless you add an idempotency key.\n\nPartial update formats:\n- **JSON Merge Patch** (`application/merge-patch+json`): send only changed fields, `null` means remove. Simple, but cannot express \"set to null\" separately from \"remove\" or update array elements.\n- **JSON Patch** (`application/json-patch+json`): a list of operations (`add`, `replace`, `remove`, `test`). Precise, more verbose.\n\nCombine PATCH with `If-Match` and an ETag to avoid lost updates from concurrent editors.",
+      "followUps": [
+        "Why is DELETE idempotent even though the second call returns 404?",
+        "How do you distinguish \"absent\" from \"null\" in a Java DTO?"
+      ],
+      "difficulty": "core",
+      "tag": "P1 · Common",
+      "cue": {
+        "keywords": [
+          "PUT",
+          "JSON Merge Patch",
+          "If-Match"
+        ],
+        "hook": "PUT replaces, PATCH changes, POST creates; guard with If-Match",
+        "icon": "compare"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q07",
+      "q": "How do you design an API for a long-running operation such as a report export or video transcoding?",
+      "a": "Do not hold the HTTP request open for minutes.\n1. `POST /exports` validates the input, enqueues a job and returns **202 Accepted** with `Location: /operations/{id}` (accept an idempotency key so retries do not create duplicates).\n2. `GET /operations/{id}` returns status (`PENDING`, `RUNNING`, `SUCCEEDED`, `FAILED`), progress, and on success a link to the result (often a **pre-signed URL** to object storage).\n3. Clients poll with back-off (send `Retry-After`), or register a **webhook** to be notified, or subscribe through SSE/WebSocket for live progress.\n4. Support cancellation (`POST /operations/{id}:cancel` or `DELETE`) and define how long results are kept.\n\nWorkers pull from a durable queue, update status in a database, and are idempotent so a crashed job can safely re-run.",
+      "followUps": [
+        "Polling vs webhooks vs SSE: trade-offs?",
+        "How do you keep the operation status consistent if a worker crashes?"
+      ],
+      "difficulty": "intermediate",
+      "tag": "P1 · Common",
+      "cue": {
+        "keywords": [
+          "202 Accepted",
+          "pre-signed URL",
+          "webhook"
+        ],
+        "hook": "202 plus operation resource, poll or webhook, idempotent workers",
+        "icon": "flow"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q08",
+      "q": "How do you design reliable webhooks for your customers?",
+      "a": "- **Sign** every payload with HMAC-SHA256 using a per-customer secret, include a timestamp in the signed content and reject old timestamps to block replays; support secret rotation with two active secrets.\n- Deliver **at least once** from a durable queue (outbox), with exponential back-off and jitter for hours or days, then a dead-letter state the customer can see and replay.\n- Include a unique **event id** so receivers can de-duplicate; tell them to respond 2xx quickly and process asynchronously.\n- Do not promise ordering; include a sequence number or `updated_at` so receivers can discard stale events, or send thin events and let them fetch the latest state.\n- Keep payloads versioned, time out slow endpoints (5–10 s), and isolate each customer so one slow endpoint cannot block deliveries to others.",
+      "followUps": [
+        "Thin vs fat webhook payloads: which do you prefer?",
+        "How do you stop a broken customer endpoint from filling your retry queue?"
+      ],
+      "difficulty": "intermediate",
+      "tag": "P1 · Common",
+      "cue": {
+        "keywords": [
+          "HMAC-SHA256",
+          "at least once",
+          "event id"
+        ],
+        "hook": "Sign, retry with back-off, event id, no ordering promise",
+        "icon": "list"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q09",
+      "q": "How do you represent money, time and identifiers in an API so they do not cause bugs later?",
+      "a": "- **Money**: never use floating point. Send an amount in **minor units** as an integer (`\"amount\": 49900` paise for Rs 499.00) or a decimal string, always with an ISO 4217 `currency` code. Define rounding rules (for example for GST splits) on the server.\n- **Time**: use **ISO 8601** timestamps in UTC with an offset (`2026-03-01T10:15:30Z`); store instants, convert to IST or the user's zone only for display. For dates without time (birthdays, billing dates) use plain `YYYY-MM-DD`.\n- **Identifiers**: expose opaque string ids, not auto-increment integers that leak volume and invite enumeration; UUIDv7 or prefixed ids (`ord_...`) sort well and are easy to debug.\n- **Enums**: strings, not numbers, and document that new values can appear.\n- 64-bit integers as strings for JavaScript clients, which lose precision above 2^53.",
+      "followUps": [
+        "Why is a double unsafe for money even for display?",
+        "Why are sequential ids a security risk?"
+      ],
+      "difficulty": "core",
+      "tag": "P1 · Common",
+      "cue": {
+        "keywords": [
+          "minor units",
+          "ISO 8601",
+          "opaque string ids"
+        ],
+        "hook": "Integer minor units, UTC ISO times, opaque ids",
+        "icon": "list"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q10",
+      "q": "How do ETags and conditional requests help with both caching and concurrency control?",
+      "a": "An **ETag** is a version identifier for a representation (a hash, or the entity's version column).\n\nCaching (reads):\n- Client sends `If-None-Match: \"v42\"`. If unchanged, the server answers **304 Not Modified** with no body, saving bandwidth and serialisation. Combine with `Cache-Control` so CDNs and browsers reuse responses.\n\nConcurrency (writes):\n- Client sends `PUT` or `PATCH` with `If-Match: \"v42\"`. If someone else updated it (now `v43`), the server returns **412 Precondition Failed** instead of silently overwriting — optimistic locking over HTTP, preventing lost updates.\n- Servers can require `If-Match` on updates (428 Precondition Required if missing).\n\nUse strong ETags for byte-identical content and weak (`W/\"...\"`) when semantically equivalent is enough.",
+      "followUps": [
+        "How do you generate ETags cheaply for large resources?",
+        "How do ETags interact with JPA @Version?"
+      ],
+      "difficulty": "intermediate",
+      "tag": "P1 · Common",
+      "cue": {
+        "keywords": [
+          "If-None-Match",
+          "304 Not Modified",
+          "412 Precondition Failed"
+        ],
+        "hook": "If-None-Match for reads, If-Match for writes",
+        "icon": "compare"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q11",
+      "q": "How do you avoid chatty APIs, and when do you offer batch or bulk endpoints?",
+      "a": "Chatty APIs force clients into many round trips (fetch order, then each item, then each product), which hurts mobile clients and multiplies load.\n\nTechniques:\n- Design resources around **use cases**, not tables; allow embedding related data (`?include=items`) or sparse fieldsets (`?fields=id,total`).\n- Use a **BFF** or GraphQL layer that aggregates for a particular client.\n- Offer **batch endpoints** for repeated operations: `POST /orders:batchGet` with ids, or bulk create with up to N items.\n\nBatch design details: cap the batch size, decide between all-or-nothing and **partial success** (return per-item results with status, for example HTTP 207 or 200 with an array of item results), make each item idempotent, and process large batches asynchronously.",
+      "followUps": [
+        "All-or-nothing vs partial success for bulk create?",
+        "Why must batch size be capped?"
+      ],
+      "difficulty": "intermediate",
+      "tag": "P2 · Senior deep-dive",
+      "cue": {
+        "keywords": [
+          "use cases",
+          "batch endpoints",
+          "partial success"
+        ],
+        "hook": "Shape around use cases; batch with caps and per-item results",
+        "icon": "list"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q12",
+      "q": "What do you need to know about gRPC in production: schema evolution, deadlines, streaming and load balancing?",
+      "a": "- **Schema evolution**: Protobuf fields are identified by number. Add new fields with new numbers; never change or reuse a number or type; mark removed fields `reserved`. Old and new clients then interoperate.\n- **Deadlines**: every call should carry a deadline; it propagates to downstream calls so work is cancelled once the original caller has given up.\n- **Streaming**: unary, server streaming, client streaming and bidirectional streaming, useful for feeds and large transfers.\n- **Load balancing**: gRPC multiplexes many calls over one long-lived HTTP/2 connection, so an L4 load balancer pins a client to one backend. Use L7 balancing (Envoy, service mesh) or client-side balancing with periodic reconnects.\n- Use rich status codes (`UNAVAILABLE` is retryable, `INVALID_ARGUMENT` is not) and health checking via the standard health service.",
+      "followUps": [
+        "Why can gRPC traffic stay unbalanced after scaling up pods?",
+        "How do you expose a gRPC service to browsers?"
+      ],
+      "difficulty": "advanced",
+      "tag": "P2 · Senior deep-dive",
+      "cue": {
+        "keywords": [
+          "reserved",
+          "deadline",
+          "L7 balancing"
+        ],
+        "hook": "Numbers are forever, deadlines propagate, balance at L7",
+        "icon": "list"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q13",
+      "q": "What are the main production pitfalls of GraphQL, and how do you address them?",
+      "a": "- **N+1 resolvers**: resolving `orders { customer }` calls the customer service once per order. Fix with **DataLoader**-style batching and caching per request.\n- **Expensive queries**: clients can request deep nested trees. Enforce depth and complexity limits, timeouts, pagination on every list, and **persisted queries** (an allow-list of known queries) for first-party apps.\n- **Caching**: everything is a POST to one endpoint, so HTTP caching does not apply by default. Use persisted queries over GET, response caching per field, or client-side normalised caches.\n- **Authorization**: must be checked per field and per object in resolvers, not just at the endpoint.\n- **Errors**: responses are often 200 with an `errors` array, so monitoring must parse them.\n- Schema evolution: deprecate fields with `@deprecated` instead of versioning.",
+      "followUps": [
+        "How do you compute query complexity?",
+        "How does federation split a schema across teams?"
+      ],
+      "difficulty": "advanced",
+      "tag": "P2 · Senior deep-dive",
+      "cue": {
+        "keywords": [
+          "DataLoader",
+          "persisted queries",
+          "Authorization"
+        ],
+        "hook": "Batch resolvers, cap complexity, persisted queries, per-field auth",
+        "icon": "warn"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q14",
+      "q": "API gateway, BFF and service mesh: what belongs in each?",
+      "a": "- **API gateway** (edge, north-south traffic): TLS termination, authentication and token validation, rate limiting, routing, request size limits, WAF integration, API keys and usage plans. Keep business logic out of it.\n- **BFF (backend for frontend)**: a thin service per client type (mobile, web, partner) that aggregates downstream calls and shapes responses for that UI. Owned by the team that owns the client.\n- **Service mesh** (east-west traffic between services, via sidecars or ambient mode): **mTLS** between services, retries and timeouts, traffic splitting for canaries, and uniform telemetry, without changing application code.\n\nCommon mistake: putting retries in the gateway, the mesh and the client library at the same time, multiplying load during an outage. Decide which layer owns retries and timeouts.",
+      "followUps": [
+        "When is a service mesh not worth the complexity?",
+        "How do you avoid the gateway becoming a monolith?"
+      ],
+      "difficulty": "intermediate",
+      "tag": "P1 · Common",
+      "cue": {
+        "keywords": [
+          "API gateway",
+          "BFF",
+          "mTLS"
+        ],
+        "hook": "Gateway guards the edge, BFF shapes, mesh secures the middle",
+        "icon": "compare"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q15",
+      "q": "How do you run contract-first API development and catch breaking changes before release?",
+      "a": "1. Write the **OpenAPI** (or Protobuf) spec first and review it like code: naming, errors, pagination, auth scopes.\n2. Generate server stubs and client SDKs from it, or validate the implementation against the spec in tests, so the spec and the code cannot drift.\n3. In CI, **diff the spec** against the last released version with a breaking-change checker (removed fields, new required parameters, changed types) and fail the build.\n4. Use **consumer-driven contract tests** (Pact or Spring Cloud Contract) for internal APIs: each consumer publishes the interactions it relies on, and the provider verifies them before deploying.\n5. Publish documentation and examples from the same spec, and lint it with a style guide (for example Spectral rules).",
+      "followUps": [
+        "Code-first vs spec-first: what are the trade-offs?",
+        "How do consumer-driven contracts differ from integration tests?"
+      ],
+      "difficulty": "intermediate",
+      "tag": "P1 · Common",
+      "cue": {
+        "keywords": [
+          "OpenAPI",
+          "diff the spec",
+          "consumer-driven contract tests"
+        ],
+        "hook": "Spec first, generate, diff in CI, consumer contracts",
+        "icon": "flow"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q16",
+      "q": "How do you design file upload and download APIs for large files?",
+      "a": "Keep large bytes off your application servers:\n1. Client calls `POST /uploads` with metadata; the service checks permissions and quotas and returns a **pre-signed URL** (S3, GCS, Azure Blob) valid for a few minutes, plus an upload id.\n2. The client uploads directly to object storage; for big files use **multipart or resumable uploads** so failed parts are retried individually.\n3. Object storage sends an event (or the client calls `POST /uploads/{id}:complete`); a worker verifies size and checksum, scans for malware, extracts metadata and marks the file ready.\n4. Downloads also use short-lived pre-signed URLs or a CDN with signed URLs.\n\nIf files must pass through the service, stream them (no full buffering in memory) and enforce size limits early.",
+      "followUps": [
+        "How do you prevent users from uploading to someone else's path?",
+        "How do you resume a failed 5 GB upload?"
+      ],
+      "difficulty": "intermediate",
+      "tag": "P2 · Senior deep-dive",
+      "cue": {
+        "keywords": [
+          "pre-signed URL",
+          "multipart or resumable uploads",
+          "checksum"
+        ],
+        "hook": "Presign, upload direct, verify async, presign download",
+        "icon": "flow"
+      },
+      "origin": "authored"
+    }
+  ],
+  "revise": {
+    "origin": "authored",
+    "mustKnow": [
+      "An idempotency key plus a stored body hash and response lets clients retry POSTs safely.",
+      "Insert the idempotency record with a unique constraint before doing the work, so concurrent retries cannot both run.",
+      "Keyset pagination seeks after the last sort values plus a unique tiebreaker, backed by a composite index.",
+      "Prefer additive, backward-compatible changes; clients must tolerate unknown fields.",
+      "Add a new major version only for breaking changes, and announce removal with Deprecation and Sunset headers.",
+      "REST suits public APIs, gRPC suits internal calls, GraphQL or a BFF suits clients aggregating many entities.",
+      "Use 202 with an operation resource for long-running work, and 429 with Retry-After for rate limits.",
+      "ETags give 304 responses on reads and 412 Precondition Failed on conflicting writes.",
+      "Webhooks must be signed, retried with back-off, carry an event id and promise no ordering.",
+      "Represent money as integer minor units with a currency code and time as UTC ISO 8601."
+    ],
+    "traps": [
+      "Returning 200 with an error body, which breaks retries and monitoring.",
+      "OFFSET pagination on deep pages of large tables.",
+      "Retrying non-idempotent calls at several layers at once."
+    ],
+    "topQuestions": [
+      {
+        "q": "Design idempotency for a create-payment endpoint end to end. What exactly do you store, and how do you handle two concurrent retries?",
+        "a": "Client sends an Idempotency-Key; store key, body hash, status and response under a unique constraint, replay on duplicates and reject mismatched bodies."
+      },
+      {
+        "q": "How do you implement keyset (cursor) pagination when the sort column is not unique, and what goes inside the cursor?",
+        "a": "Order by the column plus id, filter strictly after the last pair, index both, and return them as an opaque cursor."
+      },
+      {
+        "q": "How do you version an API and evolve it without breaking existing clients?",
+        "a": "Make changes additive, keep clients tolerant, version only for breaking changes and sunset old versions using usage data."
+      },
+      {
+        "q": "REST, gRPC or GraphQL: which would you choose for a public API, internal service calls and a mobile app backend?",
+        "a": "REST for public APIs, gRPC for internal service calls, GraphQL or a BFF for clients that need many entities per screen."
+      },
+      {
+        "q": "Which HTTP status codes do people commonly get wrong, and how do you choose between them?",
+        "a": "201, 202, 204; 401 vs 403; 409 and 412 for conflicts; 422 for validation; 429 with Retry-After; 502, 503, 504 for upstream issues."
+      }
+    ],
+    "memoryCue": "Same key, same answer; new field fine, removed field breaks.",
+    "sheet": [
+      "Writes: idempotency key, body hash, unique insert, replay.",
+      "Reads: keyset cursors, ETags, CDN caching.",
+      "Evolution: additive changes, tolerant readers, spec diff in CI.",
+      "Choice: REST outside, gRPC inside, GraphQL for many-screen clients."
+    ]
+  }
+}

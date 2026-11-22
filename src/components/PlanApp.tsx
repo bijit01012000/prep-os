@@ -5,7 +5,7 @@ import { usePlan } from './usePlan';
 import { Ring, CHECK, blockHref, shuffleHref, fmtDay, fmtLong, hm } from './planUi';
 import { setPlanCfg, setPlanCheck, isPlanChecked, setStatus, setUnits, streak, todayStr } from '../lib/progress';
 import { PRESETS, DEFAULT_CFG, DEFAULT_UNIT_MIN, buildPlan, requiredHoursForDate, weightOf, addDays, parseDate, scopeTotals, expandUnits } from '../lib/plan.js';
-import { learnUrl, reviseUrl } from '../lib/url';
+import { learnUrl, reviseUrl, href } from '../lib/url';
 import './plan.css';
 
 const DOW = [['Mon', 1], ['Tue', 2], ['Wed', 3], ['Thu', 4], ['Fri', 5], ['Sat', 6], ['Sun', 0]] as const;
@@ -72,6 +72,7 @@ function Today({ P, goOverview }: { P: any; goOverview: () => void }) {
       return (
         <div class="pl-item__s">
           <span>{P.dueQuestions} practice question{P.dueQuestions === 1 ? '' : 's'} due · {P.dueTopics.length} topic{P.dueTopics.length === 1 ? '' : 's'} due for review{P.dueUnits.length ? ` · ${P.dueUnits.length} DSA problem${P.dueUnits.length === 1 ? '' : 's'} to revise` : ''}</span>
+          <span class="pl-links"><a href={href('/reels/')}><b>▶ 10 reels</b></a></span>
           <span class="pl-links">{P.dueUnits.slice(0, 4).map((u: any) => { const t = P.data.topics.find((x: any) => x.id === u.topicId); return t ? <a href={`${learnUrl(t.subject, t.slug)}#${u.unitId}`}>↻ {u.t || u.unitId}</a> : null; })}</span>
           <span class="pl-links">{ys.map((t: any) => <a href={reviseUrl(t.subject, t.slug)}>↺ {t.title}</a>)}</span>
         </div>

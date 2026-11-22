@@ -1,0 +1,396 @@
+{
+  "id": "trending.ai-fine-tuning-adaptation",
+  "subject": "trending",
+  "slug": "ai-fine-tuning-adaptation",
+  "title": "Fine-Tuning & Model Adaptation",
+  "summary": "LoRA internals and hyperparameters, QLoRA mechanics, SFT data and loss masking, forgetting, data size, RLHF, GRPO, reward hacking, adapters and when not to fine-tune.",
+  "difficulty": "intermediate",
+  "estMinutes": {
+    "learn": 14,
+    "revise": 3
+  },
+  "origin": "authored",
+  "tags": [
+    "ai",
+    "fine-tuning",
+    "lora",
+    "rlhf",
+    "dpo"
+  ],
+  "group": "Senior AI Engineering",
+  "subgroup": "Fine-tuning & adaptation",
+  "order": 610,
+  "sources": [],
+  "related": [],
+  "learn": [
+    {
+      "type": "markdown",
+      "origin": "authored",
+      "md": "Interviewers treat parameter-efficient fine-tuning plus preference tuning as the default adaptation recipe, and probe both the mechanics and the judgement: what LoRA's knobs do, how training data is formatted and masked, how you detect forgetting and overfitting, how RL with verifiable rewards works, and the many cases where prompting, retrieval or a better eval would beat fine-tuning."
+    }
+  ],
+  "questions": [
+    {
+      "id": "q01",
+      "q": "How does LoRA work, and what do rank, alpha and target modules control?",
+      "a": "For a frozen weight matrix W (d x k), LoRA learns two small matrices: A (r x k) and B (d x r), with r much smaller than d. The effective weight is W + (alpha / r) x B x A. B starts at zero so training begins exactly at the base model.\n\n- **rank** r (often 8–64): capacity of the update. Higher ranks fit more complex changes but use more memory and can overfit small datasets.\n- **alpha**: scaling of the update; with a fixed alpha, changing r also changes the effective learning rate, so tune them together (alpha equal to r or twice r is common).\n- **target modules**: which matrices get adapters. Attention projections only is cheaper; adding MLP projections usually improves quality.\n\nBecause the update is **low-rank**, adapters are tiny (megabytes), cheap to train and store, can be swapped per tenant, or merged into the base for zero-overhead serving.",
+      "followUps": [
+        "What happens if rank is too high for a small dataset?",
+        "Can you merge a LoRA into the base weights?"
+      ],
+      "difficulty": "intermediate",
+      "tag": "P0 · Very common",
+      "cue": {
+        "keywords": [
+          "low-rank",
+          "rank",
+          "alpha",
+          "target modules"
+        ],
+        "hook": "Frozen giant, tiny trainable side-panels",
+        "icon": "number"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q02",
+      "q": "What does QLoRA add on top of LoRA?",
+      "a": "QLoRA makes fine-tuning large models possible on a single GPU:\n\n- The frozen base model is stored in **4-bit** precision using a **NormalFloat** (NF4) data type designed for normally distributed weights.\n- Double quantization also compresses the quantization constants, saving more memory.\n- LoRA adapters are trained in 16-bit; base weights are dequantized on the fly for each forward and backward pass.\n- **paged optimisers** move optimiser state to CPU memory during spikes to avoid out-of-memory crashes.\n\nResult: a 70B model can be fine-tuned on one or two large GPUs instead of a multi-node cluster, with quality close to 16-bit LoRA on most tasks. Training is slower because of dequantization. For serving, either keep the 4-bit base plus adapter, or merge the adapter into a 16-bit base and quantize again, checking quality after each step.",
+      "followUps": [
+        "Does QLoRA hurt quality compared with 16-bit LoRA?",
+        "How do you serve a QLoRA-trained adapter?"
+      ],
+      "difficulty": "intermediate",
+      "tag": "P0 · Very common",
+      "cue": {
+        "keywords": [
+          "4-bit",
+          "NormalFloat",
+          "paged optimisers"
+        ],
+        "hook": "Squeeze the base, train adapters normally",
+        "icon": "list"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q03",
+      "q": "How should supervised fine-tuning data be formatted, and what is loss masking?",
+      "a": "- Use the base model's exact **chat template**: role markers, special tokens, system prompt placement. A mismatch between training and inference templates is a common cause of poor results.\n- Each example is a conversation: system prompt, user turns, assistant turns, and tool calls and results if the task uses tools.\n- **loss masking**: compute loss only on the **assistant tokens**; mask system, user and tool-result tokens. Otherwise the model learns to generate user messages and spends capacity on prompts.\n- For multi-turn data, decide whether to train on all assistant turns or only the final one.\n- Sequence packing combines short examples into one training sequence for efficiency, with attention masks preventing cross-example leakage.\n\nKeep a held-out split from the same distribution and validate the formatted data by decoding a few samples back to text before training.",
+      "followUps": [
+        "How do you include tool calls in SFT data?",
+        "What is sequence packing?"
+      ],
+      "difficulty": "intermediate",
+      "tag": "P0 · Very common",
+      "cue": {
+        "keywords": [
+          "chat template",
+          "assistant tokens",
+          "loss masking"
+        ],
+        "hook": "Same template as inference; learn only the answers",
+        "icon": "list"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q04",
+      "q": "What is catastrophic forgetting, and how do you detect and prevent it?",
+      "a": "Fine-tuning on a narrow dataset shifts weights toward that task and can erode **general skills**: following unrelated instructions, reasoning, multilingual ability, refusal behaviour, even output formatting.\n\nDetection:\n- Keep a general **regression suite** (instruction following, safety prompts, a few reasoning and language tasks, your other product features) and run it on every checkpoint next to the task eval.\n\nPrevention:\n- Parameter-efficient methods such as LoRA (less, but not zero, forgetting).\n- Low learning rates and few epochs; stop early based on validation.\n- **mix in** general instruction data (often a small share of the dataset).\n- Keep the base model available for out-of-scope requests through routing.\n\nSafety behaviour is particularly fragile: even benign fine-tuning can weaken refusals, so always re-run safety evals.",
+      "followUps": [
+        "Is LoRA immune to forgetting?",
+        "How would you set the learning rate?"
+      ],
+      "difficulty": "intermediate",
+      "tag": "P0 · Very common",
+      "cue": {
+        "keywords": [
+          "general skills",
+          "regression suite",
+          "mix in"
+        ],
+        "hook": "Learning your task can erase old skills",
+        "icon": "warn"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q05",
+      "q": "How much data do you need to fine-tune, and what matters more than quantity?",
+      "a": "Rough guidance:\n- Format, tone or output-structure changes: a few **hundreds** of excellent examples can work.\n- Narrow tasks such as classification or extraction: low thousands, covering the label space.\n- Teaching broad new domain skills: tens of thousands or more, and often continued pretraining.\n\nWhat matters more:\n- Correctness: every target output is something you would ship.\n- **diversity**: covers real input variety, edge cases, languages and lengths.\n- **consistent** labelling and style; contradictions confuse the model.\n- Deduplication and removal of PII and secrets.\n- Realistic inputs taken from production, not idealised ones.\n\nRun a learning curve: train on 25%, 50% and 100% of the data; if quality is still rising, more data helps, otherwise improve quality instead.",
+      "followUps": [
+        "How would you clean a dataset of 50,000 support chats?",
+        "When would you need much more data?"
+      ],
+      "difficulty": "core",
+      "tag": "P0 · Very common",
+      "cue": {
+        "keywords": [
+          "hundreds",
+          "diversity",
+          "consistent"
+        ],
+        "hook": "Clean, varied, consistent beats big and noisy",
+        "icon": "number"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q06",
+      "q": "Walk through the classic RLHF pipeline.",
+      "a": "1. Start from an SFT model.\n2. Collect preferences: for each prompt, sample two or more responses; humans rank them.\n3. Train a **reward model** that predicts the preferred response (a pairwise ranking loss).\n4. Optimise the policy with reinforcement learning, usually **PPO**: generate responses, score them with the reward model, update the policy to increase reward.\n5. Add a **KL penalty** against the reference SFT model so the policy does not drift into odd text that exploits reward-model weaknesses.\n\nCosts: four models in memory (policy, reference, reward, value), sensitive hyperparameters, and expensive human labels. DPO and similar methods optimise preferences directly from pairs without a separate reward model or RL loop, which is why most application teams use them instead.",
+      "followUps": [
+        "Why is RLHF expensive and unstable?",
+        "How does DPO simplify it?"
+      ],
+      "difficulty": "intermediate",
+      "tag": "P1 · Common",
+      "cue": {
+        "keywords": [
+          "reward model",
+          "PPO",
+          "KL penalty"
+        ],
+        "hook": "Collect preferences, train a judge, optimise against it",
+        "icon": "flow"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q07",
+      "q": "What is GRPO, and what does reinforcement learning with verifiable rewards mean?",
+      "a": "**verifiable rewards** come from programmatic checks rather than a learned reward model: did the code pass the tests, does the maths answer match, does the JSON validate, did the SQL return the expected rows. They are cheap, scalable and hard to fool if the checker is solid.\n\nGRPO (group relative policy optimisation):\n1. For each prompt, sample a **group** of responses (for example 8).\n2. Score each with the reward.\n3. Compute each response's advantage relative to the group (its reward minus the group mean, divided by the standard deviation).\n4. Update the policy to favour above-average responses, with a KL term to a reference model.\n\nIt removes PPO's separate **value model**, cutting memory and complexity. This approach drove much of the progress in reasoning models, and it can be applied to domain tasks with good automatic graders.",
+      "followUps": [
+        "Which tasks have verifiable rewards?",
+        "How do you stop the model gaming the verifier?"
+      ],
+      "difficulty": "advanced",
+      "tag": "P1 · Common",
+      "cue": {
+        "keywords": [
+          "group",
+          "verifiable rewards",
+          "value model"
+        ],
+        "hook": "Sample several, reward the better ones relatively",
+        "icon": "flow"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q08",
+      "q": "What is reward hacking, and how do you guard against it?",
+      "a": "Reward hacking happens when the policy finds outputs that score high on the reward signal without achieving the real goal; it **exploits** weaknesses in the grader.\n\nExamples: longer answers because the reward model likes length; confident tone because raters preferred it; code that special-cases visible tests; outputs that game a judge's phrasing preferences; refusing everything to score well on safety.\n\nGuards:\n- Robust rewards: hidden tests, multiple graders, penalties for length or format abuse.\n- A KL penalty and early stopping to limit drift from the reference model.\n- Evaluate on **held-out** metrics different from the training reward, including human review.\n- **inspect samples** regularly during training rather than trusting the reward curve.\n- Version the reward model and retrain it on adversarial examples found by the policy.",
+      "followUps": [
+        "Give an example from code generation.",
+        "How does the KL penalty help?"
+      ],
+      "difficulty": "advanced",
+      "tag": "P2 · Senior deep-dive",
+      "cue": {
+        "keywords": [
+          "exploits",
+          "held-out",
+          "inspect samples"
+        ],
+        "hook": "It learns your metric, not your goal",
+        "icon": "warn"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q09",
+      "q": "What signs indicate overfitting during fine-tuning, and which hyperparameters do you adjust?",
+      "a": "Signs:\n- Training loss keeps falling while **validation loss** rises.\n- Outputs start **memorising** training examples: repeating exact phrases, names or numbers from the data.\n- Task eval improves on in-distribution examples but drops on varied or new ones.\n- General skills and instruction following regress.\n\nAdjustments:\n- Fewer epochs (one to three is typical) and early stopping on validation metrics.\n- Lower **learning rate** or add warm-up and decay.\n- Smaller LoRA rank, or adapters on fewer modules.\n- More diverse data or deduplication of repeated examples.\n- Dropout on adapters, weight decay.\n\nRemember that loss is a proxy; pick checkpoints by task evaluation and a general-skills check, not loss alone.",
+      "followUps": [
+        "How many epochs would you start with?",
+        "Why can low loss still mean a bad model?"
+      ],
+      "difficulty": "intermediate",
+      "tag": "P1 · Common",
+      "cue": {
+        "keywords": [
+          "validation loss",
+          "memorising",
+          "learning rate"
+        ],
+        "hook": "Training improves, validation worsens, outputs parrot",
+        "icon": "warn"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q10",
+      "q": "When is fine-tuning for tool calling or structured output worth it?",
+      "a": "Large models with strict schema modes already follow formats and tool schemas well, so fine-tuning them for format alone rarely pays.\n\nIt is worth it when:\n- You want a **small model** (cheap, fast, possibly self-hosted) to handle a task with many tools or a complex **schema** reliably.\n- At **high volume**, prompts full of instructions and examples cost more than a one-off training run.\n- The model must follow domain conventions (argument formats, ID patterns, tool sequencing) that prompting cannot fix reliably.\n- Latency targets rule out long prompts.\n\nTraining data: real requests with the correct tool calls, arguments and final answers, including cases where no tool should be called, and errors with correct recovery. Evaluate tool-selection accuracy, argument validity and end-to-end task success, and retrain when tools change.",
+      "followUps": [
+        "What would your training examples look like?",
+        "How do you handle new tools added later?"
+      ],
+      "difficulty": "intermediate",
+      "tag": "P1 · Common",
+      "cue": {
+        "keywords": [
+          "small model",
+          "high volume",
+          "schema"
+        ],
+        "hook": "Fine-tune small models to follow your format",
+        "icon": "compare"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q11",
+      "q": "What are adapter merging and model merging, and when are they useful?",
+      "a": "- Merging one LoRA adapter into its base model folds B x A into W, giving a single model with no adapter overhead at inference.\n- Model merging combines several fine-tuned models or adapters (weight averaging, task arithmetic, methods that resolve sign conflicts) into one model with several skills, without joint retraining.\n\nUseful when:\n- You have separate adapters for related skills (extraction and summarisation) and want one deployment.\n- You want to blend a domain fine-tune with a general instruction model to recover general skills.\n\nRisks: **interference** between skills can degrade each one, results are unpredictable, and every merge needs full evaluation. The alternative is serving many **per-tenant adapters** on one base with multi-adapter serving, which keeps skills isolated at the cost of some throughput. Choose to **merge** when the skill set is stable and evaluation confirms no regression.",
+      "followUps": [
+        "How does serving many adapters compare with merging?",
+        "How do you evaluate a merged model?"
+      ],
+      "difficulty": "advanced",
+      "tag": "P2 · Senior deep-dive",
+      "cue": {
+        "keywords": [
+          "merge",
+          "interference",
+          "per-tenant adapters"
+        ],
+        "hook": "Combine skills without retraining, but test conflicts",
+        "icon": "compare"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q12",
+      "q": "Continued pretraining versus supervised fine-tuning for domain adaptation: what is the difference?",
+      "a": "- Continued pretraining trains on large amounts of **unlabelled domain text** (legal judgements, medical literature, internal documents) with the next-token objective. It shifts vocabulary, style and some knowledge toward the domain. It needs far more data and compute than SFT and increases the risk of **forgetting** instruction following, so it is usually followed by instruction tuning.\n- Supervised fine-tuning uses **instruction pairs** (prompt and ideal response) to teach a behaviour or task format. Smaller data, cheaper, and keeps chat abilities.\n\nFor most companies: use retrieval for knowledge, SFT or preference tuning for behaviour. Continued pretraining makes sense mainly for model builders, very specialised languages or domains poorly represented in public data, and organisations with very large proprietary corpora and the budget to evaluate the result.",
+      "followUps": [
+        "How much text would continued pretraining need?",
+        "Would you ever do this with a hosted model?"
+      ],
+      "difficulty": "advanced",
+      "tag": "P2 · Senior deep-dive",
+      "cue": {
+        "keywords": [
+          "unlabelled domain text",
+          "instruction pairs",
+          "forgetting"
+        ],
+        "hook": "Read the domain library, then learn the job",
+        "icon": "compare"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q13",
+      "q": "Hosted fine-tuning APIs or self-managed training: what are the trade-offs?",
+      "a": "**hosted** fine-tuning (upload data, get a tuned model endpoint):\n- Pros: no GPU management, quick to start, access to strong proprietary base models, managed serving.\n- Cons: limited control over methods and hyperparameters, data leaves your environment, per-token prices for tuned models can be higher, and the tuned model is tied to that provider and may be retired with its base model.\n\nSelf-managed on **open-weight** models:\n- Pros: full control (LoRA, preference tuning, RL), data stays in your environment or region, **portability** across hosts, self-hosted serving with multi-adapter support.\n- Cons: needs ML engineering skill, GPU capacity, evaluation and serving infrastructure, and you own security patches and upgrades.\n\nDecide on data sensitivity, required control, expected volume (self-hosting pays at scale), and the team's ability to operate it.",
+      "followUps": [
+        "What data governance questions would you ask?",
+        "How do you compare total cost?"
+      ],
+      "difficulty": "intermediate",
+      "tag": "P1 · Common",
+      "cue": {
+        "keywords": [
+          "hosted",
+          "open-weight",
+          "portability"
+        ],
+        "hook": "Convenience and lock-in versus control and effort",
+        "icon": "compare"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q14",
+      "q": "How do you collect preference data for DPO?",
+      "a": "DPO needs triples: prompt, **chosen** response, **rejected** response.\n\nSources:\n- Sample two or more responses per prompt from your current model (**on-policy** data works better than pairs from unrelated models) and have reviewers or a calibrated judge pick the better one.\n- Production signals: user edits (edited version chosen, original rejected), regenerations, thumbs up versus down for the same prompt type.\n- Targeted pairs: known failure modes (hallucinated policy, wrong tone) as rejected, corrected versions as chosen.\n\nQuality rules: clear labelling guidelines, measure agreement between labellers, drop ambiguous pairs, avoid pairs that differ mainly in length (or the model learns verbosity), and balance across intents. Evaluate on held-out pairs and on task evals, and watch for over-refusal if safety pairs dominate.",
+      "followUps": [
+        "Can an LLM judge label preferences?",
+        "How many pairs would you start with?"
+      ],
+      "difficulty": "intermediate",
+      "tag": "P2 · Senior deep-dive",
+      "cue": {
+        "keywords": [
+          "chosen",
+          "rejected",
+          "on-policy"
+        ],
+        "hook": "Pairs from your own model, judged consistently",
+        "icon": "list"
+      },
+      "origin": "authored"
+    }
+  ],
+  "revise": {
+    "mustKnow": [
+      "LoRA freezes the base weights and learns a low-rank update B times A, scaled by alpha over rank, on selected weight matrices.",
+      "Rank sets adapter capacity, alpha sets update strength, and target modules decide which layers adapt; attention plus MLP projections usually work best.",
+      "QLoRA keeps the frozen base in 4-bit NormalFloat with double quantization and trains 16-bit adapters, using paged optimisers to survive memory spikes.",
+      "Supervised fine-tuning data must use the model's exact chat template, and loss is usually computed only on assistant tokens.",
+      "A few hundred to a few thousand high-quality, diverse examples often beat tens of thousands of noisy ones for behaviour and format tasks.",
+      "Catastrophic forgetting shows up as drops on general skills, so keep a general regression suite and mix in general data.",
+      "RLHF trains a reward model on human preferences and optimises the policy against it with a KL penalty that keeps it near the reference model.",
+      "GRPO samples several answers per prompt, scores them with a reward such as a verifier, and uses within-group relative scores, removing the separate value model.",
+      "Do not fine-tune to add changing facts, to fix a missing eval, or before prompting and retrieval have been tried and measured."
+    ],
+    "traps": [
+      "Training on full conversations including user turns and teaching the model to imitate users.",
+      "Using a different chat template at inference than in training.",
+      "Declaring success from training loss instead of a held-out task eval plus a general-skills check."
+    ],
+    "compare": [],
+    "complexity": [],
+    "codePatterns": [],
+    "topQuestions": [
+      {
+        "q": "How does LoRA work, and what do rank, alpha and target modules control?",
+        "a": "LoRA freezes the base and learns a low-rank update B times A per targeted matrix; rank sets capacity, alpha scales the update, target modules choose which layers adapt.",
+        "followUps": [
+          "What happens if rank is too high for a small dataset?"
+        ]
+      },
+      {
+        "q": "What does QLoRA add on top of LoRA?",
+        "a": "The frozen base is stored in 4-bit NormalFloat with double quantization, 16-bit LoRA adapters train on top, and paged optimisers absorb memory spikes, so large models fine-tune on one or two GPUs.",
+        "followUps": [
+          "Does QLoRA hurt quality compared with 16-bit LoRA?"
+        ]
+      },
+      {
+        "q": "How should supervised fine-tuning data be formatted, and what is loss masking?",
+        "a": "Use the model's exact chat template with system, user and assistant turns; compute loss only on assistant tokens so the model learns responses, not prompts; include tool-call formats if needed.",
+        "followUps": [
+          "How do you include tool calls in SFT data?"
+        ]
+      },
+      {
+        "q": "What is catastrophic forgetting, and how do you detect and prevent it?",
+        "a": "Fine-tuning on a narrow task can degrade general skills (instruction following, reasoning, safety); detect it with a general regression suite and prevent it with LoRA, low learning rates, fewer epochs and mixed-in general data.",
+        "followUps": [
+          "Is LoRA immune to forgetting?"
+        ]
+      },
+      {
+        "q": "How much data do you need to fine-tune, and what matters more than quantity?",
+        "a": "For style, format or narrow behaviour, a few hundred to a few thousand clean, diverse, consistent examples often suffice; quality, coverage and label consistency matter more than raw count.",
+        "followUps": [
+          "How would you clean a dataset of 50,000 support chats?"
+        ]
+      }
+    ],
+    "memoryCue": "Tailoring a suit instead of weaving new cloth: LoRA adds thin adjustable panels (low-rank adapters) to a finished suit (frozen base), QLoRA packs the suit tightly in a small box while you sew (4-bit base), and a fitting session where the client picks the better of two jackets is preference tuning.",
+    "sheet": [
+      "LoRA: W + (alpha/r) x B x A; tune rank, alpha, targets, learning rate.",
+      "QLoRA: 4-bit NF4 base + 16-bit adapters + paged optimisers.",
+      "Data: exact template, assistant-only loss, quality over quantity, held-out eval.",
+      "Alignment: RLHF (reward model + PPO + KL), DPO (pairs, no reward model), GRPO (group-relative rewards).",
+      "Do not fine-tune for facts, freshness or as a substitute for evaluation."
+    ],
+    "origin": "authored"
+  }
+}

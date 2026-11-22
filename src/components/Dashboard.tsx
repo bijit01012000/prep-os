@@ -2,7 +2,7 @@
 // Dashboard island: everything derives from localStorage (`prepos:v1`) on the client.
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import {
-  load, subscribe, getTopic, isDue, streak, questionsDue, revisionPileCount, cardsReviewedToday, reviseUnits, todayStr, addDays, exportJson, importJson, resetAll, type Store,
+  load, subscribe, getTopic, isDue, streak, questionsDue, revisionPileCount, cardsReviewedToday, reviseUnits, reelsDaily, reelsGoal, todayStr, addDays, exportJson, importJson, resetAll, type Store,
 } from '../lib/progress';
 import { onSyncStatus, syncNow, type SyncStatus } from '../lib/sync';
 import './app-ui.css';
@@ -63,7 +63,7 @@ export default function Dashboard({ topics, groups, sheetUrl, shuffleUrl }: Prop
   const [sync, setSync] = useState<SyncStatus>({ state: 'idle' });
   useEffect(() => onSyncStatus(setSync), []);
   useEffect(() => { setS(load()); return subscribe(setS); }, []);
-  const store: Store = s ?? { version: 1 as const, topics: {}, days: [], recent: [], qa: {}, notes: {}, cards: {}, probs: {}, plan: { cfg: {}, checks: {} } };
+  const store: Store = s ?? { version: 1 as const, topics: {}, days: [], recent: [], qa: {}, notes: {}, cards: {}, probs: {}, p0s: {}, reels: { t: {}, d: {}, x: {} }, plan: { cfg: {}, checks: {} } };
   const byId = useMemo(() => new Map(topics.map((t) => [t.id, t])), [topics]);
   const today = todayStr();
 
@@ -209,6 +209,18 @@ export default function Dashboard({ topics, groups, sheetUrl, shuffleUrl }: Prop
                   </div>
                 );
               })}
+            </section>
+          );
+        })()}
+        {shuffleUrl && (() => {
+          const reelsUrl = shuffleUrl.replace(/shuffle\/$/, 'reels/');
+          const c = reelsDaily(store)[today]?.c ?? 0, g = reelsGoal(store);
+          return (
+            <section class="card" aria-labelledby="db-reels">
+              <div class="card__head"><h2 id="db-reels" class="card__title">Reels</h2><span class="count-pill">{c}/{g} today</span></div>
+              <div class="bar" aria-hidden="true" style="margin-bottom:var(--space-3)"><span style={`width:${Math.min(100, (c / g) * 100)}%`} /></div>
+              <p class="db-empty" style="margin:0 0 var(--space-3)">Scroll questions like a feed — double-tap what you know, ↻ what you don’t.</p>
+              <div class="btn-row"><a class="btn btn--primary btn--sm" href={reelsUrl}>Open Reels</a><a class="btn btn--sm" href={`${reelsUrl}stats/`}>Coverage</a></div>
             </section>
           );
         })()}

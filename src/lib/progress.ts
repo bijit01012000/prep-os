@@ -27,10 +27,21 @@ export interface Store {
   cards: Record<string, CardState>;
   /** Per-problem (unit) progress for unit-tracked subjects, key `${topicId}#${unitId}`. */
   probs: Record<string, ProbState>;
+  /** User P0 stars (cards). */
+  p0s: Record<string, { v: boolean; u: number }>;
+  /** Reels activity log (per-topic totals + per-device daily counts), hidden cards, daily goal. */
+  reels: ReelsLog;
   resetAt?: number; // set by Reset / replace-import (sync: older entries are dropped)
   daysFrom?: string; // set by Reset (sync: earlier streak days are dropped)
   /** Practice-mode recall state: qa[topicId][questionId]. */
   qa: Record<string, Record<string, QaState>>;
+}
+
+export interface ReelsLog {
+  t: Record<string, { s: number; c: number; r: number; l: number; u: number }>;
+  d: Record<string, Record<string, { s: number; c: number; r: number; u: number }>>;
+  x: Record<string, { v: boolean; u: number }>;
+  g?: { v: number; u: number };
 }
 
 export interface ProbState { d: boolean; r: boolean; n: string; c: number; t: string; u: number }
@@ -60,7 +71,7 @@ import { rate as rateCardState, markKnown as markCardKnown } from './cards.js';
 
 export const INTERVALS = [1, 3, 7, 14, 30];
 
-const empty = (): Store => ({ version: 1, topics: {}, days: [], recent: [], qa: {}, notes: {}, cards: {}, probs: {}, plan: { cfg: {}, checks: {} } });
+const empty = (): Store => ({ version: 1, topics: {}, days: [], recent: [], qa: {}, notes: {}, cards: {}, probs: {}, p0s: {}, reels: { t: {}, d: {}, x: {} }, plan: { cfg: {}, checks: {} } });
 let memory: Store = empty();
 
 const hasWindow = () => typeof window !== 'undefined';
@@ -411,3 +422,42 @@ export function reviseUnits(s: Store = load(), dueOnly = false) {
     .map(([key, p]) => ({ key, topicId: key.slice(0, key.indexOf('#')), unitId: key.slice(key.indexOf('#') + 1), ...p }))
     .sort((a, b) => (a.n || '').localeCompare(b.n || ''));
 }
+
+// ---- Reels ----
+/** Stable per-browser device id (NOT synced) — daily reel counts are stored per device so devices never overwrite each other. */
+export function deviceId(): string {
+  try {
+    let id = localStorage.getItem('prepos:device');
+    if (!id) { id = `d${Math.random().toString(36).slice(2, 10)}${Date.now().toString(36).slice(-4)}`; localStorage.setItem('prepos:device', id); }
+    return id;
+  } catch { return 'dmemory'; }
+}
+export const DEFAULT_REELS_GOAL = 30;
+export const reelsGoal = (s: Store = load()) => s.reels?.g?.v ?? DEFAULT_REELS_GOAL;
+export function setReelsGoal(n: number) { update((s) => { s.reels.g = { v: Math.min(500, Math.max(1, Math.round(n))), u: Math.max(Date.now(), (s.reels.g?.u ?? 0) + 1) }; }); }
+
+/** Count a reel event for a topic: 's' seen (scrolled past), 'c' covered, 'r' remind. delta -1 = undo. */
+export function logReel(topicId: string, kind: 's' | 'c' | 'r', delta = 1) {
+  update((s) => {
+    const now = Date.now();
+    const e = s.reels.t[topicId] ?? { s: 0, c: 0, r: 0, l: 0, u: 0 };
+    s.reels.t[topicId] = { ...e, [kind]: Math.max(0, e[kind] + delta), l: delta > 0 ? now : e.l, u: Math.max(now, e.u + 1) };
+    const dev = deviceId(), day = todayStr();
+    const days = (s.reels.d[dev] ??= {});
+    const d = days[day] ?? { s: 0, c: 0, r: 0, u: 0 };
+    days[day] = { ...d, [kind]: Math.max(0, d[kind] + delta), u: Math.max(now, d.u + 1) };
+    if (delta > 0 && kind !== 's' && !s.days.includes(day)) s.days = [...s.days, day].sort();
+  });
+}
+/** Per-day totals across all devices. */
+export function reelsDaily(s: Store = load()): Record<string, { s: number; c: number; r: number }> {
+  const out: Record<string, { s: number; c: number; r: number }> = {};
+  for (const days of Object.values(s.reels?.d ?? {})) for (const [d, e] of Object.entries(days)) {
+    const o = (out[d] ??= { s: 0, c: 0, r: 0 }); o.s += e.s; o.c += e.c; o.r += e.r;
+  }
+  return out;
+}
+export const isStarred = (id: string, s: Store = load()) => !!s.p0s?.[id]?.v;
+export function setStar(id: string, v: boolean) { update((s) => { s.p0s[id] = { v, u: Math.max(Date.now(), (s.p0s[id]?.u ?? 0) + 1) }; }); }
+export const isHidden = (id: string, s: Store = load()) => !!s.reels?.x?.[id]?.v;
+export function setHidden(id: string, v: boolean) { update((s) => { s.reels.x[id] = { v, u: Math.max(Date.now(), (s.reels.x[id]?.u ?? 0) + 1) }; }); }

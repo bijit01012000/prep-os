@@ -13,6 +13,10 @@
 //   plan: { cfg: { [field]: { v, t } }, checks: { ['YYYY-MM-DD:kind']: { v: boolean, t } } },  // daily-plan settings + non-topic block checks → last-write-wins per entry
 //   cards: { [cardId]: { s:'n'|'r'|'k', b:0-5, n, z, r, w, k, l, u } },  // random-flashcard state (only cards the user acted on) → last-write-wins on u
 //   probs: { ['<topicId>#<unitId>']: { d, r, n, c, t, u } },  // per-problem progress (done / revise flag, next review date, revisions, title) → last-write-wins on u
+//   p0s: { [cardId]: { v, u } }   // user P0 stars → last-write-wins on u
+//   reels: { t: { [topicId]: { s, c, r, l, u } },          // per-topic seen/covered/remind totals → last-write-wins on u
+//            d: { [deviceId]: { 'YYYY-MM-DD': { s, c, r, u } } },  // per-DEVICE daily counts (each device only writes its own) → newest-wins per device-day; summed for display; 400 days kept
+//            x: { [cardId]: { v, u } },  g?: { v, u } }       // hidden cards, daily goal
 //   resetAt?: number, daysFrom?: string               // set by "Reset": older entries are dropped everywhere
 // }
 // Rules:
@@ -37,7 +41,7 @@ function cleanField(f, v) {
 
 /** Canonicalise any (possibly legacy / untrusted) doc. Legacy entries without `t` are stamped with lastStudied (or 1). */
 export function normalize(raw) {
-  const out = { version: 1, topics: {}, days: [], recent: [], qa: {}, notes: {}, cards: {}, probs: {}, plan: { cfg: {}, checks: {} } };
+  const out = { version: 1, topics: {}, days: [], recent: [], qa: {}, notes: {}, cards: {}, probs: {}, p0s: {}, reels: { t: {}, d: {}, x: {} }, plan: { cfg: {}, checks: {} } };
   if (!isObj(raw)) return out;
   if (isNum(raw.resetAt)) out.resetAt = raw.resetAt;
   if (typeof raw.daysFrom === 'string' && DATE.test(raw.daysFrom)) out.daysFrom = raw.daysFrom;
@@ -72,6 +76,8 @@ export function normalize(raw) {
     }
   }
   out.plan = normalizePlan(raw.plan);
+  if (isObj(raw.p0s)) for (const [k, e] of Object.entries(raw.p0s).slice(0, MAX_CARDS)) if (isObj(e) && isNum(e.u) && k.length <= 160) out.p0s[k] = { v: !!e.v, u: e.u };
+  out.reels = normalizeReels(raw.reels);
   if (isObj(raw.probs)) {
     let n = 0;
     for (const [k, e] of Object.entries(raw.probs)) {
@@ -154,6 +160,41 @@ function mergePlan(a, b) {
   return out;
 }
 
+const cnt = (x) => (isNum(x) && x >= 0 ? Math.floor(x) : 0);
+function normalizeReels(raw) {
+  const out = { t: {}, d: {}, x: {} };
+  if (!isObj(raw)) return out;
+  if (isObj(raw.t)) for (const [k, e] of Object.entries(raw.t).slice(0, 5000)) if (isObj(e) && isNum(e.u) && k.length <= 160) out.t[k] = { s: cnt(e.s), c: cnt(e.c), r: cnt(e.r), l: cnt(e.l), u: e.u };
+  if (isObj(raw.d)) {
+    for (const [dev, days] of Object.entries(raw.d).slice(0, 20)) {
+      if (!isObj(days) || !/^[a-z0-9-]{4,40}$/i.test(dev)) continue;
+      const keep = Object.keys(days).filter((d) => DATE.test(d)).sort().slice(-400);
+      const o = {};
+      for (const d of keep) { const e = days[d]; if (isObj(e) && isNum(e.u)) o[d] = { s: cnt(e.s), c: cnt(e.c), r: cnt(e.r), u: e.u }; }
+      out.d[dev] = o;
+    }
+  }
+  if (isObj(raw.x)) for (const [k, e] of Object.entries(raw.x).slice(0, MAX_CARDS)) if (isObj(e) && isNum(e.u)) out.x[k] = { v: !!e.v, u: e.u };
+  if (isObj(raw.g) && isNum(raw.g.u) && isNum(raw.g.v)) out.g = { v: Math.min(500, Math.max(1, Math.round(raw.g.v))), u: raw.g.u };
+  return out;
+}
+
+function mergeReels(a, b) {
+  const lww = (x, y) => (!x ? y : !y ? x : pick(x, x.u, y, y.u)[0]);
+  const out = { t: {}, d: {}, x: {} };
+  for (const k of new Set([...Object.keys(a.t), ...Object.keys(b.t)])) out.t[k] = lww(a.t[k], b.t[k]);
+  for (const k of new Set([...Object.keys(a.x), ...Object.keys(b.x)])) out.x[k] = lww(a.x[k], b.x[k]);
+  for (const dev of new Set([...Object.keys(a.d), ...Object.keys(b.d)])) {
+    const da = a.d[dev] ?? {}, db = b.d[dev] ?? {};
+    const o = {};
+    for (const d of new Set([...Object.keys(da), ...Object.keys(db)])) o[d] = lww(da[d], db[d]);
+    const keep = Object.keys(o).sort().slice(-400);
+    out.d[dev] = Object.fromEntries(keep.map((d) => [d, o[d]]));
+  }
+  const g = lww(a.g, b.g); if (g) out.g = g;
+  return out;
+}
+
 function derive(s) {
   s.recent = Object.entries(s.topics)
     .filter(([, t]) => t.lastStudied !== undefined)
@@ -182,6 +223,9 @@ function applyReset(s) {
     for (const part of ['cfg', 'checks']) for (const [k, e] of Object.entries(s.plan[part])) if (e.t <= r) delete s.plan[part][k];
     for (const [k, e] of Object.entries(s.cards)) if (e.u <= r) delete s.cards[k];
     for (const [k, e] of Object.entries(s.probs)) if (e.u <= r) delete s.probs[k];
+    for (const [k, e] of Object.entries(s.p0s)) if (e.u <= r) delete s.p0s[k];
+    for (const part of ['t', 'x']) for (const [k, e] of Object.entries(s.reels[part])) if (e.u <= r) delete s.reels[part][k];
+    for (const days of Object.values(s.reels.d)) for (const [d, e] of Object.entries(days)) if (e.u <= r) delete days[d];
   }
   if (s.daysFrom) s.days = s.days.filter((d) => d >= s.daysFrom);
   return derive(s);
@@ -195,7 +239,7 @@ function pick(av, at, bv, bt) {
 
 export function mergeStores(a0, b0) {
   const a = normalize(a0), b = normalize(b0);
-  const out = { version: 1, topics: {}, days: [], recent: [], qa: {}, notes: {}, cards: {}, probs: {}, plan: mergePlan(a.plan, b.plan) };
+  const out = { version: 1, topics: {}, days: [], recent: [], qa: {}, notes: {}, cards: {}, probs: {}, p0s: {}, reels: mergeReels(a.reels, b.reels), plan: mergePlan(a.plan, b.plan) };
   const ra = a.resetAt, rb = b.resetAt;
   if (ra !== undefined || rb !== undefined) out.resetAt = Math.max(ra ?? -Infinity, rb ?? -Infinity);
   const da = a.daysFrom, db = b.daysFrom;
@@ -226,6 +270,10 @@ export function mergeStores(a0, b0) {
   for (const k of new Set([...Object.keys(a.notes), ...Object.keys(b.notes)])) {
     const x = a.notes[k], y = b.notes[k];
     out.notes[k] = !x ? y : !y ? x : pick(x, x.updatedAt, y, y.updatedAt)[0];
+  }
+  for (const k of new Set([...Object.keys(a.p0s), ...Object.keys(b.p0s)])) {
+    const x = a.p0s[k], y = b.p0s[k];
+    out.p0s[k] = !x ? y : !y ? x : pick(x, x.u, y, y.u)[0];
   }
   for (const k of new Set([...Object.keys(a.probs), ...Object.keys(b.probs)])) {
     const x = a.probs[k], y = b.probs[k];
