@@ -390,7 +390,14 @@ function Reel({ c, boss, st, active, acted, expanded, onExpand, onCover, onRemin
   const state = st.cards?.[c.id] as CardState | undefined;
   const p0 = !!c.p0 || !!st.p0s?.[c.id]?.v;
   const known = state?.s === 'k', rev = state?.s === 'r';
-  useEffect(() => { const el = capRef.current; if (el) setLong(el.scrollHeight > el.clientHeight + 8); }, [c.id]);
+  useEffect(() => {
+    const el = capRef.current; if (!el) return;
+    const measure = () => setLong(el.scrollHeight > el.clientHeight + 8);
+    measure();
+    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(measure) : null;
+    ro?.observe(el); window.addEventListener('resize', measure);
+    return () => { ro?.disconnect(); window.removeEventListener('resize', measure); };
+  }, [c.id]);
 
   // double-tap (≤ 300 ms, ≤ 40 px) anywhere on the reel except controls → covered, burst at the tap point
   const down = (e: PointerEvent) => { tap.current.down = Date.now(); tap.current.dx = e.clientX; tap.current.dy = e.clientY; };
@@ -412,7 +419,7 @@ function Reel({ c, boss, st, active, acted, expanded, onExpand, onCover, onRemin
       </header>
       <div class="rl-body">
         <h2 class="rl-q" dangerouslySetInnerHTML={{ __html: renderUserMd(c.front).replace(/^<p>|<\/p>\s*$/g, '') }} />
-        <div class={`rl-cap${expanded ? ' is-open' : ''}`} ref={capRef}>
+        <div class={`rl-cap${expanded ? ' is-open' : long ? ' is-clamped' : ''}`} ref={capRef}>
           {mine?.md && mine.use && <span class="rl-mine">My version</span>}
           <div class="rl-a" dangerouslySetInnerHTML={{ __html: html }} />
           {c.hook && <p class="rl-hook">💡 {c.hook}</p>}
