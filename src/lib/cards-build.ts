@@ -1,25 +1,41 @@
 // Build-time card generation (Astro side). Cards live in lazy per-subject JSON; a tiny manifest holds counts + topic→subject.
 import { getTopics } from './content';
 import { subjects } from './subjects';
-import { topicCards } from './cards.js';
+import { topicCards, attachExcerpts } from './cards.js';
 import { annotateP0 } from './p0.js';
-import { unitsOf } from './content';
+import { unitsOf, buildToc } from './content';
 
 const real = async () => (await getTopics()).filter((t) => !/fixture/i.test(t.id));
 
 /** Cards of one topic: base tuple [0..7] + [8] P0 flag (0 | 1 source | 2 rule) + [9] anchor (DSA problem heading id) | 0. */
-export function cardsOf(t: any) {
+/** Excerpt length per subject — lowered for a subject whose card file would exceed ~1.5 MB. */
+const EXCERPT_WORDS: Record<string, number> = {};
+export function cardsOf(t: any, maxWords = EXCERPT_WORDS[t.subject] ?? 160) {
   const anchors = new Map(unitsOf(t).filter((u) => u.cardId).map((u) => [u.cardId!, u.id]));
   const base = topicCards({ id: t.id, subject: t.subject, title: t.title, questions: t.questions as any[], revise: t.revise });
-  return annotateP0(t, base).map((c) => { c[9] = c[1] === 'd' ? anchors.get(c[0]) ?? 0 : 0; return c; });
+  const withP0 = annotateP0(t, base).map((c) => { c[9] = c[1] === 'd' ? anchors.get(c[0]) ?? 0 : 0; return c; });
+  // [10] = verbatim "From the lesson" excerpt [sectionTitle, anchorId, markdown] | 0 (thin answers only)
+  return attachExcerpts(t, withP0, maxWords);
 }
 
 export async function subjectCards(subject: string) {
+  // keep each lazy subject file under ~1.5 MB: shorten the excerpts for big subjects (160 → 110 → 80 words)
+  let out: any;
+  for (const w of [160, 110, 80]) {
+    EXCERPT_WORDS[subject] = w;
+    out = await buildSubject(subject, w);
+    if (new TextEncoder().encode(JSON.stringify(out)).length <= 1_500_000) break;
+  }
+  return out;
+}
+
+async function buildSubject(subject: string, maxWords: number) {
   const topics = (await real()).filter((t) => t.subject === subject);
   const meta: Record<string, [string, string, string]> = {};
   const cards: unknown[] = [];
   for (const t of topics) {
-    const cs = cardsOf(t);
+    buildToc(t);
+    const cs = cardsOf(t, maxWords);
     if (!cs.length) continue;
     meta[t.id] = [t.title, t.slug, t.group ?? ''];
     cards.push(...cs);

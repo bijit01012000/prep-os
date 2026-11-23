@@ -9,7 +9,7 @@ import { href, learnUrl } from '../lib/url';
 import './shuffle.css';
 
 // ---------------------------------------------------------------- data
-interface Card { id: string; type: string; topic: string; subject: string; front: string; back: string; fu: string[]; hook: string; kw: string[]; title: string; slug: string; group: string }
+interface Card { id: string; type: string; topic: string; subject: string; front: string; back: string; fu: string[]; hook: string; kw: string[]; title: string; slug: string; group: string; ex: [string, string, string] | null }
 interface Manifest { subjects: [string, string, number, string, Record<string, number>][]; topics: [string, string][] }
 interface Filters { subjects: string[]; types: string[]; revisionOnly: boolean; includeMastered: boolean; n: number }
 const ALL_TYPES = ['q', 'rq', 'x', 'd'];
@@ -35,7 +35,7 @@ function loadSubject(id: string): Promise<Card[]> {
     subjP.set(id, fetchJson(href(`/cards/${id}.json`)).then((d) =>
       d.c.map((c: any[]) => {
         const m = d.t[c[2]] ?? ['', '', ''];
-        return { id: c[0], type: c[1], topic: c[2], subject: id, front: c[3], back: c[4], fu: c[5] || [], hook: c[6] || '', kw: c[7] || [], title: m[0], slug: m[1], group: m[2] } as Card;
+        return { id: c[0], type: c[1], topic: c[2], subject: id, front: c[3], back: c[4], fu: c[5] || [], hook: c[6] || '', kw: c[7] || [], ex: c[10] || null, title: m[0], slug: m[1], group: m[2] } as Card;
       })).catch((e) => { subjP.delete(id); throw e; }));
   }
   return subjP.get(id)!;
@@ -293,6 +293,13 @@ function Play({ S, bump, onEnd, onSetup }: { S: Session; bump: () => void; onEnd
             ) : null}
             <div class="prose sh-a" dangerouslySetInnerHTML={{ __html: backHtml }} />
             {card.hook ? <p class="sh-cue">💡 {card.hook}</p> : null}
+            {card.ex ? (
+              <section class="sh-lesson" aria-label={`From the lesson: ${card.ex[0]}`}>
+                <p class="sh-lesson__k">From the lesson · {card.ex[0]}</p>
+                <div class="prose sh-a" dangerouslySetInnerHTML={{ __html: renderUserMd(card.ex[2]) }} />
+                <a href={`${learnUrl(card.subject, card.slug)}#${card.ex[1]}`} data-noswipe>Read the full section →</a>
+              </section>
+            ) : null}
             {card.fu.length ? (
               <div class="sh-fu" data-noswipe>
                 {card.fu.slice(0, fuShown).map((q) => <p class="sh-fu__q">↳ {q}</p>)}

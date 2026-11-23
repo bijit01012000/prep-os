@@ -37,6 +37,7 @@ function sourceUrl(c: RCard) {
   const base = learnUrl(c.subject, c.slug);
   if (c.type === 'q') return `${base}#q-${c.id.split('#q:')[1]}`;
   if (c.type === 'd' && c.anchor) return `${base}#${c.anchor}`;
+  if (c.ex?.[1]) return `${base}#${c.ex[1]}`; // quick-recall / explain cards → the matching lesson section
   return base;
 }
 
@@ -424,6 +425,13 @@ function Reel({ c, boss, st, active, acted, expanded, onExpand, onCover, onRemin
           <div class="rl-a" dangerouslySetInnerHTML={{ __html: html }} />
           {c.hook && <p class="rl-hook">💡 {c.hook}</p>}
           {c.fu.length > 0 && <p class="rl-fu">↳ Follow-up: {c.fu[0]}</p>}
+          {c.ex && (
+            <section class="rl-lesson" aria-label={`From the lesson: ${c.ex[0]}`}>
+              <p class="rl-lesson__k">From the lesson · {c.ex[0]}</p>
+              <div class="rl-a rl-lesson__a" dangerouslySetInnerHTML={{ __html: renderUserMd(c.ex[2]) }} />
+              <a class="rl-lesson__go" href={`${learnUrl(c.subject, c.slug)}#${c.ex[1]}`}>Read the full section →</a>
+            </section>
+          )}
         </div>
         {long && !expanded && <button type="button" class="rl-more" onClick={onExpand}>… more</button>}
       </div>

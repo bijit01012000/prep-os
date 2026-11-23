@@ -132,3 +132,119 @@ export function drawCard(o) {
 
 /** In-session re-queue distance after a ✗ (or an unfinished revision ✓): 3–6 other cards. */
 export const requeueGap = (rng = Math.random) => 3 + Math.floor(rng() * 4);
+
+// ---------------------------------------------------------------- "From the lesson" excerpts
+// Thin answers (every `rq` and `d` card, and `q` cards with < 40 words) get a VERBATIM excerpt from the same topic's
+// learn content: `d` → the problem's own H2 section; others → best-matching H2/H3 section (keyword overlap with heading
+// ×3 + section text ×1, ties → earlier; fallback = first section with prose). Paragraphs, bullets and small tables in
+// order; code > 12 lines skipped; cut at a paragraph/bullet/sentence boundary (never mid-word) at ~maxWords.
+// Stored as tuple[10] = [sectionTitle, anchorId, markdown] | 0. Card ids are untouched.
+
+export const slugifyId = (s) =>
+  String(s ?? '').toLowerCase().replace(/<[^>]+>/g, '').replace(/[`*_]/g, '').replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 64) || 'section';
+const STOP = new Set('this that with from what when which where your have been will they them their there than then into does each also about only more most other such some very just like these those were here over make made used uses using must should would could while what does mean between difference explain'.split(' '));
+const words = (s) => String(s ?? '').replace(/[`*_#>|]/g, ' ').split(/\s+/).filter(Boolean);
+const keywords = (s) => new Set((String(s ?? '').toLowerCase().match(/[a-z][a-z0-9+#.-]{3,}/g) ?? []).map((w) => w.replace(/[.-]+$/, '')).filter((w) => w.length >= 4 && !STOP.has(w)));
+
+/** Top-level sections of a topic: { title, level, id, units: string[] (markdown units in order) }. */
+export function lessonSections(t) {
+  const out = [];
+  const used = new Set();
+  let cur = null;
+  const unitsOf = (b) => {
+    const u = [];
+    const md = (s) => {
+      for (const para of String(s ?? '').split(/\n{2,}/)) {
+        const p = para.trim(); if (!p) continue;
+        if (/^```/.test(p)) { const n = p.split('\n').length - 2; if (n <= 12) u.push(p); continue; }
+        if (/^(\s*([-*+]|\d+\.)\s)/.test(p)) { for (const li of p.split(/\n(?=\s*(?:[-*+]|\d+\.)\s)/)) if (li.trim()) u.push(li.trim()); }
+        else if (/^\|/.test(p)) { if (p.split('\n').length <= 10) u.push(p); }
+        else u.push(p);
+      }
+    };
+    if (b.type === 'markdown') md(b.md);
+    else if (b.type === 'callout') md(b.md);
+    else if (b.type === 'code') { if (String(b.code ?? '').split('\n').length <= 12) u.push('```' + (b.lang ?? '') + '\n' + String(b.code ?? '').replace(/\n+$/, '') + '\n```'); }
+    else if (b.type === 'table' && Array.isArray(b.rows) && b.rows.length <= 8 && Array.isArray(b.headers)) {
+      const row = (r) => `| ${r.map((c) => String(c ?? '').replace(/\|/g, '\\|').replace(/\n/g, ' ')).join(' | ')} |`;
+      u.push([row(b.headers), `|${b.headers.map(() => ' --- ').join('|')}|`, ...b.rows.map(row)].join('\n'));
+    } else if (b.type === 'steps') for (const it of b.items ?? []) u.push(`- **${it.title ?? ''}** ${String(it.md ?? '').replace(/\n+/g, ' ')}`.trim());
+    else if (b.type === 'compare') for (const it of b.items ?? []) u.push(`- **${it.label ?? ''}** ${String(it.md ?? '').replace(/\n+/g, ' ')}`.trim());
+    return u;
+  };
+  for (const b of t.learn ?? []) {
+    if (!b || typeof b !== 'object') continue;
+    if (b.type === 'heading') {
+      // same id rule as the rendered page (Blocks.astro/buildToc): content id or slug of the text, made unique
+      let id = b.id ? slugifyId(b.id) : slugifyId(b.text);
+      const base = id; let n = 2;
+      while (used.has(id) || id === 'questions' || id === 'related') id = `${base}-${n++}`;
+      used.add(id);
+      cur = { title: String(b.text ?? '').trim(), level: b.level === 3 ? 3 : 2, id, units: [], sub: [] };
+      out.push(cur);
+      continue;
+    }
+    if (cur) cur.units.push(...unitsOf(b));
+  }
+  // an H2 also owns its H3 subsections (for the DSA problem section and for scoring)
+  out.forEach((s, i) => { if (s.level === 2) for (let j = i + 1; j < out.length && out[j].level === 3; j++) s.sub.push(out[j]); });
+  return out;
+}
+
+/** Excerpt markdown from units, ≤ maxWords, cut only at unit / sentence boundaries. */
+export function cutUnits(units, maxWords = 160) {
+  const out = []; let n = 0;
+  for (const u of units) {
+    const w = words(u).length;
+    if (/^(```|\|)/.test(u) && w > maxWords * 0.8) continue; // a big table / code block doesn't fit an excerpt: skip it
+    if (n + w <= maxWords) { out.push(u); n += w; continue; }
+    if (!out.length || n < maxWords * 0.5) {
+      if (/^(```|\|)/.test(u)) { if (!out.length) { out.push(u); n += w; } break; }
+      // take whole sentences of this unit
+      const sent = u.split(/(?<=[.!?])\s+(?=[A-Z(`*"])/);
+      const take = [];
+      for (const s of sent) { const sw = words(s).length; if (n + sw > maxWords && (take.length || out.length)) break; take.push(s); n += sw; }
+      if (take.length) out.push(take.join(' '));
+    }
+    break;
+  }
+  while (out.length > 1 && /:\s*$/.test(out[out.length - 1])) out.pop(); // don't end on a lead-in ("The full pairing:")
+  return out.join('\n\n');
+}
+
+const sectionUnits = (s) => [...s.units, ...s.sub.flatMap((x) => [`**${x.title}**`, ...x.units])];
+
+/** Excerpt for one card tuple, or 0. */
+export function lessonExcerpt(t, card, maxWords = 160) {
+  const [, type, , front, back] = card;
+  const needs = type === 'rq' || type === 'd' || (type === 'q' && words(back).length < 40);
+  if (!needs || !(t.learn ?? []).length) return 0;
+  const secs = lessonSections(t);
+  if (!secs.length) return 0;
+  const cands = [];
+  if (type === 'd') {
+    const title = normText(String(front).replace(/^Idea \+ complexity:\s*/, ''));
+    const own = secs.find((s) => s.level === 2 && normText(s.title.replace(/^\s*\d+\.\s*/, '')) === title);
+    if (own) cands.push(own);
+  }
+  const kw = keywords(`${front} ${back}`);
+  const scored = secs.map((s, i) => {
+    if (!s.units.length && !s.sub.length) return null;
+    const head = s.title.toLowerCase(), body = sectionUnits(s).join(' ').toLowerCase();
+    let score = 0;
+    for (const k of kw) { if (head.includes(k)) score += 3; if (body.includes(k)) score += 1; }
+    return { s, i, score };
+  }).filter(Boolean).sort((a, b) => b.score - a.score || a.i - b.i);
+  for (const x of scored) if (x.score > 0 || type === 'rq' || type === 'd') cands.push(x.s); // rq/d fall back to the first prose sections
+  for (const best of cands) {
+    const md = cutUnits(best.level === 2 ? sectionUnits(best) : best.units, maxWords);
+    if (!md.trim() || normText(md) === normText(back) || /^\*\*[^*]+\*\*$/.test(md.trim())) continue;
+    return [best.title.replace(/^\s*\d+\.\s*/, '') || t.title, best.id, md];
+  }
+  return 0;
+}
+
+/** Attach excerpts (tuple[10]) to a topic's cards. */
+export function attachExcerpts(t, cards, maxWords = 160) {
+  return cards.map((c) => { const out = c.slice(); while (out.length < 10) out.push(0); out[10] = lessonExcerpt(t, c, maxWords); return out; });
+}

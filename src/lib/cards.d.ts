@@ -11,3 +11,8 @@ export function isDue(st: any, now?: number): boolean;
 export function weightOf(st: any, now: number, includeMastered: boolean): number;
 export function drawCard<T extends { id: string; subject: string; topic: string }>(o: { cards: T[]; states: Record<string, any>; now?: number; rng?: () => number; exclude?: Set<string>; lastId?: string; includeMastered?: boolean; revisionOnly?: boolean }): T | null;
 export function requeueGap(rng?: () => number): number;
+export function slugifyId(s: unknown): string;
+export function lessonSections(t: any): { title: string; level: number; id: string; units: string[]; sub: any[] }[];
+export function cutUnits(units: string[], maxWords?: number): string;
+export function lessonExcerpt(t: any, card: any[], maxWords?: number): [string, string, string] | 0;
+export function attachExcerpts(t: any, cards: any[], maxWords?: number): any[];

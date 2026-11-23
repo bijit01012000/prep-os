@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { topicCards, rate, markKnown, drawCard, weightOf, requeueGap, DAY, BOX_DAYS, hashStr, TYPES } from '../../src/lib/cards.js';
+import { topicCards, rate, markKnown, drawCard, weightOf, requeueGap, DAY, BOX_DAYS, hashStr, TYPES, attachExcerpts, lessonSections } from '../../src/lib/cards.js';
 
 const root = new URL('../../src/content/topics/', import.meta.url).pathname;
 const subj = JSON.parse(fs.readFileSync(new URL('../../src/content/subjects.json', import.meta.url))).subjects.map((s) => s.id);
@@ -10,11 +10,36 @@ const files = [];
 (function walk(d) { for (const f of fs.readdirSync(d, { withFileTypes: true })) { const p = path.join(d, f.name); f.isDirectory() ? walk(p) : p.endsWith('.json') && files.push(p); } })(root);
 
 const all = []; const ids = new Set(); const byS = {}; const byT = { q: 0, rq: 0, x: 0, d: 0 }; let topics = 0;
+const EX = { need: 0, got: 0, missingWithProse: [], words: [], bySub: {} };
+const norm = (x) => String(x).replace(/\s+/g, ' ').trim();
+const corpusOf = (learn) => { const out = []; (function walk(v) { if (typeof v === 'string') out.push(v); else if (Array.isArray(v)) v.forEach(walk); else if (v && typeof v === 'object') Object.values(v).forEach(walk); })(learn); return norm(out.join(' \n ')); };
+const verbatim = (corpus, md) => md.split(/\n{2,}/).every((unit) => {
+  if (corpus.includes(norm(unit))) return true;
+  const frags = unit.replace(/^```\w*\n|\n```$/g, '').split(/\*\*|\n|(?<!\\)\||^- /).map((f) => norm(f.replace(/\\\|/g, '|'))).filter((f) => f.length >= 3 && !/^-+$/.test(f) && !/^(---\s*)+$/.test(f));
+  return frags.every((f) => corpus.includes(f));
+});
 for (const f of files) {
   const t = JSON.parse(fs.readFileSync(f, 'utf8'));
   if (!subj.includes(t.subject) || String(t.id).includes('fixture')) continue;
   topics++;
-  for (const c of topicCards({ ...t, revise: t.revise ?? {}, questions: t.questions ?? [] })) {
+  const base = topicCards({ ...t, revise: t.revise ?? {}, questions: t.questions ?? [] });
+  const withEx = attachExcerpts(t, base);
+  assert.deepEqual(withEx.map((c) => c[0]), base.map((c) => c[0]), `excerpts must not change card ids (${t.id})`);
+  const corpus = corpusOf(t.learn ?? []);
+  const hasProse = lessonSections(t).some((sec) => sec.units.some((u) => !/^```/.test(u)));
+  for (const c of withEx) {
+    if (c[1] !== 'rq' && c[1] !== 'd') { if (c[10]) { assert.ok(verbatim(corpus, c[10][2]), `q excerpt not verbatim ${c[0]}`); } continue; }
+    EX.need++;
+    const sb = (EX.bySub[t.subject] ??= { need: 0, got: 0 }); sb.need++;
+    if (!c[10]) { if (hasProse) EX.missingWithProse.push(c[0]); continue; }
+    EX.got++; sb.got++;
+    const [title, anchor, md] = c[10];
+    assert.ok(title && anchor && md.trim(), `empty excerpt ${c[0]}`);
+    assert.ok(verbatim(corpus, md), `excerpt not verbatim ${c[0]}: ${md.slice(0, 120)}`);
+    assert.ok(!/\S…\S/.test(md) || corpus.includes('…'), `inserted ellipsis ${c[0]}`);
+    EX.words.push(md.split(/\s+/).length);
+  }
+  for (const c of base) {
     const [id, type, p, front, back] = c;
     assert.ok(front.trim() && back.trim(), `empty front/back ${id}`);
     assert.ok(!ids.has(id), `duplicate id ${id}`); ids.add(id);
@@ -74,5 +99,8 @@ for (let i = 0; i < 3000; i++) if (drawCard({ cards: small, states: stR, now, rn
 assert.ok(rev / 3000 > 1.2 / small.length, 'revision card boosted');
 
 const rows = Object.entries(byS).sort((a, b) => (b[1].q + b[1].rq + b[1].x + b[1].d) - (a[1].q + a[1].rq + a[1].x + a[1].d));
+assert.equal(EX.missingWithProse.length, 0, `rq/d cards without an excerpt although the topic has prose: ${EX.missingWithProse.slice(0, 5).join(', ')}`);
+EX.words.sort((a, b) => a - b);
+console.log(`excerpts: ${EX.got}/${EX.need} rq+d cards (median ${EX.words[Math.floor(EX.words.length / 2)]} words, max ${EX.words[EX.words.length - 1]}); per subject ${JSON.stringify(Object.fromEntries(Object.entries(EX.bySub).map(([k, v]) => [k, `${v.got}/${v.need}`])))}`);
 console.log(`cards tests passed — ${topics} topics, ${all.length} cards`);
 console.table(Object.fromEntries([...rows.map(([k, v]) => [k, { ...v, total: v.q + v.rq + v.x + v.d }]), ['TOTAL', { ...byT, total: all.length }]]));

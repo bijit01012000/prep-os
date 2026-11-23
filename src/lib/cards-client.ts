@@ -2,7 +2,9 @@
 // Network first, Cache API fallback → works offline after the first load.
 import { href } from './url';
 
-export interface RCard { id: string; type: string; topic: string; subject: string; front: string; back: string; fu: string[]; hook: string; kw: string[]; p0: number; anchor: string; title: string; slug: string; group: string }
+export interface RCard { id: string; type: string; topic: string; subject: string; front: string; back: string; fu: string[]; hook: string; kw: string[]; p0: number; anchor: string; title: string; slug: string; group: string;
+  /** Verbatim "From the lesson" excerpt for thin answers: [section title, section anchor id, markdown]. */
+  ex: [string, string, string] | null }
 export type ManTopic = [id: string, subject: string, cards: number, p0: number, title: string, group: string, subgroup: string, slug: string];
 export interface RManifest { subjects: [string, string, number, string, Record<string, number>][]; topics: ManTopic[] }
 
@@ -28,7 +30,7 @@ export function loadSubject(id: string): Promise<RCard[]> {
     subj.set(id, fetchJson(href(`/cards/${id}.json`)).then((d) =>
       d.c.map((c: any[]) => {
         const m = d.t[c[2]] ?? ['', '', ''];
-        return { id: c[0], type: c[1], topic: c[2], subject: id, front: c[3], back: c[4], fu: c[5] || [], hook: c[6] || '', kw: c[7] || [], p0: c[8] || 0, anchor: c[9] || '', title: m[0], slug: m[1], group: m[2] } as RCard;
+        return { id: c[0], type: c[1], topic: c[2], subject: id, front: c[3], back: c[4], fu: c[5] || [], hook: c[6] || '', kw: c[7] || [], p0: c[8] || 0, anchor: c[9] || '', ex: c[10] || null, title: m[0], slug: m[1], group: m[2] } as RCard;
       })).catch((e) => { subj.delete(id); throw e; }));
   }
   return subj.get(id)!;
