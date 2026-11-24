@@ -1,0 +1,204 @@
+{
+  "topicId": "tixolve/s04-auth-and-security",
+  "hook": "Explain the auth flow end to end.",
+  "mentalModel": {
+    "analogy": "Keycloak is the passport office, the gateway is border control that stamps your visa, and each service is a room that checks the stamp against its own rules.",
+    "chunks": [
+      "Auth Code + PKCE: verifier → challenge",
+      "Access token in memory, refresh in cookie",
+      "Gateway validates via cached JWKS",
+      "Authorize per service with @PreAuthorize",
+      "tenant_id from JWT, never from client",
+      "Keycloak = who; auth-service = what"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "login",
+      "title": "Login and the token",
+      "kind": "flow",
+      "source": "4-auth-security",
+      "legend": ["request", "response", "handshake", "error"],
+      "nodes": [
+        { "id": "spa", "label": "React SPA", "icon": "browser", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "mem", "label": "JS memory", "icon": "lock", "shape": "note", "x": 0, "y": 0, "tier": "edge" },
+        { "id": "kc", "label": "Keycloak", "icon": "key", "shape": "hex", "x": 2, "y": 0, "tier": "ext" },
+        { "id": "ls", "label": "localStorage", "icon": "file", "shape": "note", "x": 0, "y": 4, "tier": "ext", "rejected": true },
+        { "id": "cookie", "label": "httpOnly cookie", "icon": "lock", "shape": "note", "x": 1, "y": 4, "tier": "edge" },
+        { "id": "attacker", "label": "Attacker", "icon": "warning", "shape": "actor", "x": 2, "y": 4, "tier": "ext", "rejected": true },
+        { "id": "gw", "label": "api-gateway", "icon": "gateway", "shape": "hex", "x": 4, "y": 2, "tier": "edge" },
+        { "id": "svc", "label": "Services", "icon": "server", "shape": "stack", "x": 6, "y": 2, "tier": "app" }
+      ],
+      "edges": [
+        { "id": "spa-kc", "from": "spa", "to": "kc", "label": "Auth Code + PKCE" },
+        { "id": "spa-mem", "from": "spa", "to": "mem", "label": "access token" },
+        { "id": "spa-ls", "from": "spa", "to": "ls", "style": "dashed", "rejected": true },
+        { "id": "spa-cookie", "from": "spa", "to": "cookie", "label": "refresh token" },
+        { "id": "att-kc", "from": "attacker", "to": "kc", "label": "stolen code", "style": "dashed", "rejected": true },
+        { "id": "spa-gw", "from": "spa", "to": "gw", "label": "Bearer header" },
+        { "id": "gw-kc", "from": "gw", "to": "kc", "label": "cached JWKS", "style": "dashed" },
+        { "id": "gw-svc", "from": "gw", "to": "svc", "label": "trusted headers" }
+      ],
+      "steps": [
+        {
+          "title": "Code + PKCE for tokens",
+          "tag": "key",
+          "text": "Frontend does Keycloak Authorization Code + PKCE login. Keycloak returns an auth code; the frontend exchanges it (with the PKCE `code_verifier` ) for tokens.",
+          "keyIdea": "Send a hashed code_challenge, get an auth code, then exchange code + original code_verifier for tokens.",
+          "show": ["spa", "mem", "kc", "ls", "cookie", "attacker", "gw", "svc"],
+          "focus": ["spa", "kc"],
+          "flow": [
+            { "edge": "spa-kc", "dir": "fwd", "kind": "handshake", "label": "code_challenge" },
+            { "edge": "spa-kc", "dir": "back", "kind": "response", "label": "auth code" },
+            { "edge": "spa-kc", "dir": "fwd", "kind": "request", "label": "code + verifier" },
+            { "edge": "spa-kc", "dir": "back", "kind": "response", "label": "tokens" }
+          ],
+          "source": "questions"
+        },
+        {
+          "title": "Stolen code is useless",
+          "tag": "trap",
+          "text": "An attacker who steals the code (logs, redirect, shared device) can't exchange it without the verifier. SPAs need it because they can't keep a `client_secret` — it'd be visible in the JS bundle.",
+          "keyIdea": "PKCE stops code interception: without the verifier the code can't be exchanged. SPAs can't hide a client_secret.",
+          "focus": ["attacker", "kc"],
+          "flow": [ { "edge": "att-kc", "dir": "fwd", "kind": "error", "label": "no verifier" } ],
+          "source": "questions"
+        },
+        {
+          "title": "Where each token lives",
+          "tag": "solution",
+          "text": "The access token (short-lived JWT) lives in JavaScript memory; the refresh token lives in an httpOnly cookie. Every API call sends the access token as a Bearer header.",
+          "keyIdea": "Short-lived access JWT in memory, refresh token in an httpOnly cookie; every call sends the Bearer header.",
+          "focus": ["spa", "mem", "cookie", "gw"],
+          "flow": [
+            { "edge": "spa-mem", "dir": "fwd", "kind": "request", "label": "access token" },
+            { "edge": "spa-cookie", "dir": "fwd", "kind": "request", "label": "refresh token" },
+            { "edge": "spa-gw", "dir": "fwd", "kind": "request", "label": "Bearer header" }
+          ],
+          "source": "questions"
+        },
+        {
+          "title": "Why not localStorage?",
+          "tag": "trap",
+          "text": "localStorage is readable by any script on the page — one XSS from a compromised dependency exfiltrates the token. In-memory means it lives in a closure that injected scripts can't reach.",
+          "keyIdea": "Any script can read localStorage — one XSS steals the token. A closure in memory is out of reach.",
+          "focus": ["spa", "ls", "mem"],
+          "flow": [ { "edge": "spa-ls", "dir": "fwd", "kind": "error", "label": "XSS exfiltrates" } ],
+          "source": "questions"
+        },
+        {
+          "title": "Token lost on page refresh",
+          "tag": "tradeoff",
+          "text": "The cost is the token vanishes on refresh, which I handle with silent refresh via the httpOnly refresh cookie.",
+          "keyIdea": "Memory storage loses the token on reload; a silent refresh with the httpOnly cookie gets a new one.",
+          "focus": ["spa", "cookie", "kc"],
+          "flow": [
+            { "edge": "spa-cookie", "dir": "back", "kind": "response", "label": "refresh cookie" },
+            { "edge": "spa-kc", "dir": "fwd", "kind": "request", "label": "silent refresh" },
+            { "edge": "spa-kc", "dir": "back", "kind": "response", "label": "new access token" }
+          ],
+          "source": "questions"
+        },
+        {
+          "title": "Gateway checks, services trust",
+          "tag": "key",
+          "text": "The gateway validates the signature against Keycloak's cached JWKS, extracts `userId` / `tenantId` /role, and forwards trusted headers. Downstream services do no JWT validation — they trust the gateway.",
+          "keyIdea": "Signature checked against cached JWKS (no Keycloak call per request); services only see trusted headers.",
+          "focus": ["gw", "kc", "svc"],
+          "flow": [
+            { "edge": "spa-gw", "dir": "fwd", "kind": "request", "label": "Bearer JWT" },
+            { "edge": "gw-kc", "dir": "fwd", "kind": "request", "label": "cached JWKS" },
+            { "edge": "gw-svc", "dir": "fwd", "kind": "request", "label": "userId, tenantId, role" }
+          ],
+          "annotations": [ { "node": "svc", "text": "no JWT validation" } ],
+          "source": "questions"
+        }
+      ]
+    },
+    {
+      "id": "authorize",
+      "title": "Authorize inside each service",
+      "kind": "flow",
+      "source": "4-auth-security",
+      "legend": ["request", "response", "error"],
+      "nodes": [
+        { "id": "kc", "label": "Keycloak", "icon": "key", "shape": "hex", "x": 0, "y": 0, "tier": "ext" },
+        { "id": "gw", "label": "api-gateway", "icon": "gateway", "shape": "hex", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "gaf", "label": "Auth filter", "icon": "shield", "shape": "box", "x": 2, "y": 2, "tier": "app" },
+        { "id": "svc", "label": "ticket-service", "icon": "server", "shape": "box", "x": 4, "y": 2, "tier": "app" },
+        { "id": "auth", "label": "auth-service", "icon": "people", "shape": "box", "x": 4, "y": 0, "tier": "app" },
+        { "id": "db", "label": "ticket_db", "icon": "db", "shape": "cylinder", "x": 6, "y": 2, "tier": "data" },
+        { "id": "direct", "label": "Direct call", "icon": "warning", "shape": "actor", "x": 4, "y": 4, "tier": "ext", "rejected": true },
+        { "id": "param", "label": "Tenant param", "icon": "file", "shape": "note", "x": 6, "y": 4, "tier": "ext", "rejected": true }
+      ],
+      "edges": [
+        { "id": "gw-kc", "from": "gw", "to": "kc", "label": "who you are", "style": "dashed" },
+        { "id": "gw-gaf", "from": "gw", "to": "gaf", "label": "X-User-Role" },
+        { "id": "gaf-svc", "from": "gaf", "to": "svc", "label": "Authentication" },
+        { "id": "svc-auth", "from": "svc", "to": "auth", "label": "what you are", "style": "dashed" },
+        { "id": "svc-db", "from": "svc", "to": "db", "label": "WHERE tenant_id" },
+        { "id": "direct-svc", "from": "direct", "to": "svc", "label": "forged X-User-Id", "style": "dashed", "rejected": true },
+        { "id": "param-svc", "from": "param", "to": "svc", "style": "dashed", "rejected": true }
+      ],
+      "steps": [
+        {
+          "title": "AuthN central, AuthZ per service",
+          "tag": "key",
+          "text": "So authentication is centralized at the gateway; authorization is enforced per-service where the business rules live.",
+          "keyIdea": "GatewayAuthenticationFilter rebuilds an Authentication from the headers so @PreAuthorize (ROLE_USER / AGENT / ADMIN) works in each service.",
+          "show": ["kc", "gw", "gaf", "svc", "auth", "db", "direct", "param"],
+          "focus": ["gw", "gaf", "svc"],
+          "flow": [
+            { "edge": "gw-gaf", "dir": "fwd", "kind": "request", "label": "X-User-Role" },
+            { "edge": "gaf-svc", "dir": "fwd", "kind": "request", "label": "Authentication" }
+          ],
+          "annotations": [ { "node": "svc", "text": "@PreAuthorize ROLE_AGENT" } ],
+          "source": "questions"
+        },
+        {
+          "title": "Every query filters tenant",
+          "tag": "solution",
+          "text": "Every row carries a `tenant_id`, and every query filters on it — e.g. `findByIdAndTenantId(...)` in ticket-service, and the search SQL has `WHERE d.tenant_id = ?`.",
+          "keyIdea": "Every row has tenant_id and every query filters on it: findByIdAndTenantId, WHERE d.tenant_id = ?.",
+          "focus": ["svc", "db"],
+          "flow": [
+            { "edge": "svc-db", "dir": "fwd", "kind": "request", "label": "findByIdAndTenantId" },
+            { "edge": "svc-db", "dir": "back", "kind": "response", "label": "own tenant only" }
+          ],
+          "source": "questions"
+        },
+        {
+          "title": "Change the ID, see others?",
+          "tag": "trap",
+          "text": "The tenant comes from the validated JWT claim via the gateway header, never from a client-supplied parameter, so a user can't request another tenant's data by changing an ID.",
+          "keyIdea": "Tenant comes only from the JWT claim via the gateway header — a client-supplied tenant parameter is never used.",
+          "focus": ["param", "svc", "gw"],
+          "flow": [ { "edge": "param-svc", "dir": "fwd", "kind": "error", "label": "ignored" } ],
+          "source": "questions"
+        },
+        {
+          "title": "Keycloak and auth-service?",
+          "tag": "tradeoff",
+          "text": "Clean separation: Keycloak = who you are, auth-service = what you are in *this* app.",
+          "keyIdea": "Keycloak owns credentials, tokens, OIDC. auth-service owns app metadata, tenant mapping and role-to-permission mapping.",
+          "focus": ["kc", "auth", "gw", "svc"],
+          "flow": [
+            { "edge": "gw-kc", "dir": "fwd", "kind": "request", "label": "who you are" },
+            { "edge": "svc-auth", "dir": "fwd", "kind": "request", "label": "what you are" }
+          ],
+          "source": "questions"
+        },
+        {
+          "title": "Bypass the gateway",
+          "tag": "trap",
+          "text": "The risk is that if a service is reachable *without* going through the gateway, the header-trust model breaks — anyone could forge `X-User-Id`. The mitigation in real prod is network isolation (private subnets/security groups so services only accept traffic from the gateway) plus mTLS.",
+          "keyIdea": "The whole model assumes services are unreachable except via the gateway — enforce with private subnets, security groups and mTLS.",
+          "focus": ["direct", "svc"],
+          "flow": [ { "edge": "direct-svc", "dir": "fwd", "kind": "error", "label": "forged X-User-Id" } ],
+          "annotations": [ { "node": "direct", "text": "private subnets + mTLS" } ],
+          "source": "questions"
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,173 @@
+{
+  "topicId": "tixolve/s13-notification-service-and-websocket",
+  "hook": "How do notifications reach the browser?",
+  "mentalModel": {
+    "analogy": "A mailroom that logs every letter in a ledger, files a copy in your pigeonhole, and rings your desk phone if you happen to be in — the pigeonhole copy is what counts.",
+    "chunks": [
+      "Kafka → persist row → STOMP push",
+      "processed_events: check, then record",
+      "WebSocket for notifications, SSE for chat",
+      "Handshake binds user ID as Principal",
+      "Offline? DB row, fetch unread later"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "delivery",
+      "title": "Event to browser",
+      "kind": "flow",
+      "source": "13-notification-service-websocket",
+      "legend": ["request", "response", "async", "error"],
+      "nodes": [
+        { "id": "kafka", "label": "Kafka", "icon": "queue", "shape": "box", "x": 0, "y": 2, "tier": "async" },
+        { "id": "notif", "label": "notification svc", "icon": "server", "shape": "box", "x": 2, "y": 2, "tier": "app" },
+        { "id": "pe", "label": "processed_events", "icon": "db", "shape": "cylinder", "x": 2, "y": 0, "tier": "data" },
+        { "id": "ndb", "label": "notification_db", "icon": "db", "shape": "cylinder", "x": 2, "y": 4, "tier": "data" },
+        { "id": "stomp", "label": "STOMP WebSocket", "icon": "bolt", "shape": "hex", "x": 4, "y": 2, "tier": "edge" },
+        { "id": "sse", "label": "SSE stream", "icon": "chat", "shape": "box", "x": 4, "y": 4, "tier": "ext", "rejected": true },
+        { "id": "browser", "label": "Browser", "icon": "browser", "shape": "actor", "x": 6, "y": 2, "tier": "edge" }
+      ],
+      "edges": [
+        { "id": "k-n", "from": "kafka", "to": "notif", "label": "ticket.created" },
+        { "id": "n-pe", "from": "notif", "to": "pe", "label": "check eventId" },
+        { "id": "n-db", "from": "notif", "to": "ndb", "label": "Notification row" },
+        { "id": "n-s", "from": "notif", "to": "stomp", "label": "push" },
+        { "id": "s-b", "from": "stomp", "to": "browser", "label": "user destination" },
+        { "id": "sse-b", "from": "sse", "to": "browser", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "Consume, persist, push",
+          "tag": "key",
+          "text": "notification-service consumes `ticket.created` / `ticket.status-changed` from Kafka, persists a `Notification` row, and pushes it over a STOMP-over-WebSocket connection to that specific user. The frontend subscribes to a user-scoped destination and updates in real time.",
+          "keyIdea": "Consume ticket events, save a Notification row, push over STOMP to that one user's destination.",
+          "show": ["kafka", "notif", "pe", "ndb", "stomp", "sse", "browser"],
+          "focus": ["kafka", "notif", "ndb", "stomp", "browser"],
+          "flow": [
+            { "edge": "k-n", "dir": "fwd", "kind": "async", "label": "status-changed" },
+            { "edge": "n-db", "dir": "fwd", "kind": "request", "label": "Notification row" },
+            { "edge": "n-s", "dir": "fwd", "kind": "request", "label": "push" },
+            { "edge": "s-b", "dir": "fwd", "kind": "response", "label": "real time" }
+          ],
+          "source": "questions"
+        },
+        {
+          "title": "Check, then record",
+          "tag": "solution",
+          "text": "A `processed_events` table keyed by `eventId`. Before handling, check for the ID; after handling, record it in the same transaction.",
+          "keyIdea": "Look up eventId before handling; record it after, in the same transaction.",
+          "focus": ["kafka", "notif", "pe"],
+          "flow": [
+            { "edge": "k-n", "dir": "fwd", "kind": "async", "label": "eventId" },
+            { "edge": "n-pe", "dir": "fwd", "kind": "request", "label": "seen?" },
+            { "edge": "n-pe", "dir": "fwd", "kind": "request", "label": "record" }
+          ],
+          "source": "questions"
+        },
+        {
+          "title": "Kafka redelivers",
+          "tag": "trap",
+          "text": "At-least-once delivery + this check = effectively-once notifications, so a Kafka redelivery doesn't double-notify.",
+          "keyIdea": "At-least-once + the eventId check = effectively-once: a redelivery never double-notifies.",
+          "focus": ["kafka", "notif", "pe"],
+          "flow": [
+            { "edge": "k-n", "dir": "fwd", "kind": "error", "label": "redelivery" },
+            { "edge": "n-pe", "dir": "back", "kind": "response", "label": "seen → skip" }
+          ],
+          "annotations": [ { "node": "pe", "text": "effectively-once" } ],
+          "source": "questions"
+        },
+        {
+          "title": "WebSocket here, SSE for chat",
+          "tag": "tradeoff",
+          "text": "Notifications are a persistent, multiplexed channel the user keeps open across the whole app to receive arbitrary server-initiated messages — WebSocket/STOMP fits, and STOMP gives per-user destinations and subscription semantics for free. Chat streaming is a single request/response that streams tokens then ends — SSE is simpler and proxy-friendly.",
+          "keyIdea": "Long-lived, app-wide channel → WebSocket/STOMP with per-user destinations. One streamed answer → SSE. Match transport to interaction shape.",
+          "focus": ["stomp", "sse", "browser"],
+          "flow": [
+            { "edge": "s-b", "dir": "fwd", "kind": "response", "label": "per-user" },
+            { "edge": "sse-b", "dir": "fwd", "kind": "error", "label": "streams, then ends" }
+          ],
+          "annotations": [ { "node": "stomp", "text": "persistent, multiplexed channel" } ],
+          "source": "questions"
+        }
+      ]
+    },
+    {
+      "id": "routing",
+      "title": "The right user's socket",
+      "kind": "flow",
+      "source": "13-notification-service-websocket",
+      "legend": ["request", "response", "error"],
+      "nodes": [
+        { "id": "browser", "label": "Browser", "icon": "browser", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "gw", "label": "Gateway JWT", "icon": "shield", "shape": "hex", "x": 2, "y": 0, "tier": "edge" },
+        { "id": "hs", "label": "Handshake handler", "icon": "key", "shape": "hex", "x": 2, "y": 2, "tier": "app" },
+        { "id": "dest", "label": "User destination", "icon": "user", "shape": "note", "x": 4, "y": 2, "tier": "app" },
+        { "id": "notif", "label": "notification svc", "icon": "server", "shape": "box", "x": 6, "y": 2, "tier": "app" },
+        { "id": "ndb", "label": "notification_db", "icon": "db", "shape": "cylinder", "x": 6, "y": 4, "tier": "data" }
+      ],
+      "edges": [
+        { "id": "b-gw", "from": "browser", "to": "gw", "label": "token" },
+        { "id": "gw-hs", "from": "gw", "to": "hs", "label": "validated user" },
+        { "id": "b-hs", "from": "browser", "to": "hs", "label": "WS connect" },
+        { "id": "hs-d", "from": "hs", "to": "dest", "label": "Principal bound" },
+        { "id": "n-d", "from": "notif", "to": "dest", "label": "send to user" },
+        { "id": "n-db", "from": "notif", "to": "ndb", "label": "persist" }
+      ],
+      "steps": [
+        {
+          "title": "Which socket is this user?",
+          "tag": "problem",
+          "text": "A handshake interceptor + a custom `UserPrincipalHandshakeHandler` bind the authenticated user ID as the WebSocket `Principal` at connection time, so I can send to a user-specific destination.",
+          "keyIdea": "At connect, UserPrincipalHandshakeHandler binds the user ID as the WebSocket Principal → sends go to that user's destination.",
+          "show": ["browser", "gw", "hs", "dest", "notif", "ndb"],
+          "focus": ["browser", "hs", "dest"],
+          "flow": [
+            { "edge": "b-hs", "dir": "fwd", "kind": "request", "label": "WS connect" },
+            { "edge": "hs-d", "dir": "fwd", "kind": "request", "label": "Principal bound" }
+          ],
+          "annotations": [ { "node": "hs", "text": "binds user ID as Principal" } ],
+          "source": "questions"
+        },
+        {
+          "title": "Identity from the gateway",
+          "tag": "key",
+          "text": "The identity again originates from the gateway-validated token.",
+          "keyIdea": "The user ID comes from the token the gateway already validated.",
+          "focus": ["browser", "gw", "hs"],
+          "flow": [
+            { "edge": "b-gw", "dir": "fwd", "kind": "request", "label": "token" },
+            { "edge": "gw-hs", "dir": "fwd", "kind": "request", "label": "validated user" }
+          ],
+          "source": "questions"
+        },
+        {
+          "title": "Push to one user",
+          "tag": "solution",
+          "text": "The frontend subscribes to a user-scoped destination and updates in real time.",
+          "keyIdea": "notification-service sends to the user destination; the browser's subscription updates in real time.",
+          "focus": ["notif", "dest", "hs", "browser"],
+          "flow": [
+            { "edge": "n-d", "dir": "fwd", "kind": "request", "label": "send to user" },
+            { "edge": "hs-d", "dir": "back", "kind": "response" },
+            { "edge": "b-hs", "dir": "back", "kind": "response", "label": "notification" }
+          ],
+          "source": "questions"
+        },
+        {
+          "title": "User is offline",
+          "tag": "trap",
+          "text": "It's persisted in `notification_db` regardless of socket state, so when they reconnect the frontend can fetch unread ones. The WebSocket push is best-effort real-time delivery; the DB row is the durable source of truth.",
+          "keyIdea": "The row is saved whatever the socket state; on reconnect the frontend fetches unread. Push is best-effort; the DB row is the truth.",
+          "focus": ["notif", "ndb", "dest"],
+          "flow": [
+            { "edge": "n-db", "dir": "fwd", "kind": "request", "label": "persist" },
+            { "edge": "n-d", "dir": "fwd", "kind": "error", "label": "no socket" }
+          ],
+          "annotations": [ { "node": "ndb", "text": "durable source of truth" } ],
+          "source": "questions"
+        }
+      ]
+    }
+  ]
+}

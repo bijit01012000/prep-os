@@ -1,0 +1,191 @@
+{
+  "topicId": "tixolve/outbox-dual-write",
+  "hook": "What's the dual-write problem?",
+  "mentalModel": {
+    "analogy": "Instead of signing the contract and phoning the courier separately, you staple the courier slip to the contract before it is filed — a clerk later collects every stapled slip and sends it.",
+    "chunks": [
+      "DB + Kafka = two independent writes",
+      "Same transaction: entity + outbox row",
+      "Poller publishes, then marks published",
+      "Crash in between → duplicate",
+      "At-least-once → idempotent consumers",
+      "Outbox ≠ audit trail: two tables"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "dual-write",
+      "title": "Why dual-write breaks",
+      "kind": "flow",
+      "source": "6-outbox-pattern-dual-write",
+      "legend": ["request", "async", "error"],
+      "nodes": [
+        { "id": "svc", "label": "ticket-service", "icon": "server", "shape": "box", "x": 0, "y": 2, "tier": "app" },
+        { "id": "trycatch", "label": "try/catch", "icon": "code", "shape": "note", "x": 0, "y": 4, "tier": "ext", "rejected": true },
+        { "id": "db", "label": "ticket_db", "icon": "db", "shape": "cylinder", "x": 3, "y": 1, "tier": "data" },
+        { "id": "kafka", "label": "Kafka", "icon": "queue", "shape": "stack", "x": 3, "y": 3, "tier": "async" },
+        { "id": "down", "label": "Downstream", "icon": "bolt", "shape": "box", "x": 6, "y": 3, "tier": "app" }
+      ],
+      "edges": [
+        { "id": "svc-db", "from": "svc", "to": "db", "label": "commit" },
+        { "id": "svc-kafka", "from": "svc", "to": "kafka", "label": "publish" },
+        { "id": "kafka-down", "from": "kafka", "to": "down", "style": "dashed" },
+        { "id": "try-svc", "from": "trycatch", "to": "svc", "style": "dashed", "rejected": true }
+      ],
+      "steps": [
+        {
+          "title": "Two writes, two systems",
+          "tag": "problem",
+          "text": "When one operation must write to two systems — the DB and Kafka — they're independent I/O calls, so any failure between them causes divergence.",
+          "keyIdea": "The DB write and the Kafka publish are independent calls — a failure between them makes the two diverge.",
+          "show": ["svc", "trycatch", "db", "kafka", "down"],
+          "focus": ["svc", "db", "kafka"],
+          "flow": [
+            { "edge": "svc-db", "dir": "fwd", "kind": "request", "label": "commit" },
+            { "edge": "svc-kafka", "dir": "fwd", "kind": "async", "label": "publish" }
+          ],
+          "source": "questions"
+        },
+        {
+          "title": "Commit, then Kafka is down",
+          "tag": "trap",
+          "text": "DB commits but Kafka is down → the event is lost forever and downstream never finds out.",
+          "keyIdea": "The row is committed, the event is lost forever, and downstream never finds out.",
+          "focus": ["svc", "db", "kafka", "down"],
+          "flow": [
+            { "edge": "svc-db", "dir": "fwd", "kind": "request", "label": "committed" },
+            { "edge": "svc-kafka", "dir": "fwd", "kind": "error", "label": "Kafka down" },
+            { "edge": "kafka-down", "dir": "fwd", "kind": "error", "label": "never finds out" }
+          ],
+          "source": "questions"
+        },
+        {
+          "title": "Publish, then DB rolls back",
+          "tag": "trap",
+          "text": "Or Kafka publishes but the DB rolls back → you announced a change that doesn't exist.",
+          "keyIdea": "Downstream reacts to an event for a change that was rolled back.",
+          "focus": ["svc", "db", "kafka", "down"],
+          "flow": [
+            { "edge": "svc-kafka", "dir": "fwd", "kind": "async", "label": "published" },
+            { "edge": "kafka-down", "dir": "fwd", "kind": "async", "label": "phantom change" },
+            { "edge": "svc-db", "dir": "fwd", "kind": "error", "label": "rollback" }
+          ],
+          "source": "questions"
+        },
+        {
+          "title": "Just wrap it in try/catch?",
+          "tag": "trap",
+          "text": "There's no way to make two separate systems atomic with a plain try/catch.",
+          "keyIdea": "No try/catch makes two separate systems atomic — the fix has to be structural.",
+          "focus": ["trycatch", "svc"],
+          "flow": [ { "edge": "try-svc", "dir": "fwd", "kind": "error", "label": "not atomic" } ],
+          "source": "questions"
+        }
+      ]
+    },
+    {
+      "id": "outbox",
+      "title": "Outbox: one transaction",
+      "kind": "flow",
+      "source": "6-outbox-pattern-dual-write",
+      "legend": ["request", "response", "async", "error"],
+      "nodes": [
+        { "id": "svc", "label": "ticket-svc", "icon": "server", "shape": "box", "x": 0, "y": 2, "tier": "app" },
+        { "id": "tickets", "label": "tickets", "icon": "db", "shape": "cylinder", "x": 2, "y": 0, "tier": "data" },
+        { "id": "outbox", "label": "outbox_events", "icon": "file", "shape": "cylinder", "x": 2, "y": 2, "tier": "data" },
+        { "id": "audit", "label": "audit trail", "icon": "book", "shape": "cylinder", "x": 2, "y": 4, "tier": "data" },
+        { "id": "poller", "label": "Poller", "icon": "clock", "shape": "hex", "x": 4, "y": 2, "tier": "async" },
+        { "id": "kafka", "label": "Kafka", "icon": "queue", "shape": "stack", "x": 6, "y": 2, "tier": "async" },
+        { "id": "cons", "label": "Consumers", "icon": "worker", "shape": "stack", "x": 6, "y": 0, "tier": "app" }
+      ],
+      "edges": [
+        { "id": "svc-tickets", "from": "svc", "to": "tickets", "label": "save(ticket)" },
+        { "id": "svc-outbox", "from": "svc", "to": "outbox", "label": "save(OutboxEvent)" },
+        { "id": "svc-audit", "from": "svc", "to": "audit", "label": "ticket_events", "style": "dashed" },
+        { "id": "outbox-poller", "from": "outbox", "to": "poller", "label": "unpublished rows" },
+        { "id": "poller-kafka", "from": "poller", "to": "kafka", "label": "send" },
+        { "id": "kafka-cons", "from": "kafka", "to": "cons", "label": "at-least-once", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "Entity + outbox row, together",
+          "tag": "solution",
+          "text": "Write the business entity *and* an `outbox_events` row in the **same DB transaction**. Both commit or both roll back — you can never have a committed business change without its pending event.",
+          "keyIdea": "One DB transaction writes the ticket and its outbox row: both commit or both roll back.",
+          "show": ["svc", "tickets", "outbox", "audit", "poller", "kafka", "cons"],
+          "focus": ["svc", "tickets", "outbox"],
+          "flow": [
+            { "edge": "svc-tickets", "dir": "fwd", "kind": "request", "label": "save(ticket)" },
+            { "edge": "svc-outbox", "dir": "fwd", "kind": "request", "label": "same transaction" }
+          ],
+          "annotations": [ { "node": "svc", "text": "one @Transactional method" } ],
+          "source": "questions"
+        },
+        {
+          "title": "Poller publishes committed rows",
+          "tag": "key",
+          "text": "A separate scheduled poller reads unpublished rows, sends them to Kafka, and marks them published. The Kafka publish becomes a *consequence* of a committed row, not a competing write.",
+          "keyIdea": "A scheduled poller reads unpublished rows, sends them, marks them published — publishing follows a committed row.",
+          "focus": ["outbox", "poller", "kafka", "cons"],
+          "flow": [
+            { "edge": "outbox-poller", "dir": "fwd", "kind": "request", "label": "unpublished rows" },
+            { "edge": "poller-kafka", "dir": "fwd", "kind": "async", "label": "send" },
+            { "edge": "outbox-poller", "dir": "back", "kind": "response", "label": "mark published" },
+            { "edge": "kafka-cons", "dir": "fwd", "kind": "async" }
+          ],
+          "annotations": [ { "node": "poller", "text": "OutboxEventPoller, scheduled" } ],
+          "source": "questions"
+        },
+        {
+          "title": "Where it lives in code",
+          "tag": "key",
+          "text": "In `TicketService.createTicket` — inside one `@Transactional` method I `ticketRepository.save(ticket)` and `outboxEventRepository.save(new OutboxEvent(...))`.",
+          "keyIdea": "createTicket saves the ticket and the OutboxEvent together — same for status changes, handleEscalation and completeIngestion.",
+          "focus": ["svc", "tickets", "outbox"],
+          "flow": [
+            { "edge": "svc-tickets", "dir": "fwd", "kind": "request", "label": "save(ticket)" },
+            { "edge": "svc-outbox", "dir": "fwd", "kind": "request", "label": "save(OutboxEvent)" }
+          ],
+          "source": "questions"
+        },
+        {
+          "title": "Exactly-once? No",
+          "tag": "trap",
+          "text": "If it crashes after publishing but before marking published, it republishes on restart — a duplicate. So the delivery guarantee is at-least-once, and consumers must be idempotent to get effectively-once.",
+          "keyIdea": "Crash after send, before mark → republish on restart. At-least-once; idempotent consumers make it effectively-once.",
+          "focus": ["poller", "kafka", "cons", "outbox"],
+          "flow": [
+            { "edge": "poller-kafka", "dir": "fwd", "kind": "async", "label": "sent" },
+            { "edge": "outbox-poller", "dir": "back", "kind": "error", "label": "crash before mark" },
+            { "edge": "poller-kafka", "dir": "fwd", "kind": "error", "label": "duplicate" }
+          ],
+          "annotations": [ { "node": "cons", "text": "must be idempotent" } ],
+          "source": "questions"
+        },
+        {
+          "title": "Why not one events table?",
+          "tag": "tradeoff",
+          "text": "Merging them would put a meaningless `published` column on your audit log and make your outbox queries scan audit-only rows.",
+          "keyIdea": "outbox_events is delivery (ends at Kafka); ticket_events is the audit trail (kept indefinitely). Different purpose, retention, queries.",
+          "focus": ["outbox", "audit", "svc"],
+          "flow": [ { "edge": "svc-audit", "dir": "fwd", "kind": "request", "label": "ticket_events" } ],
+          "annotations": [
+            { "node": "audit", "text": "kept indefinitely" },
+            { "node": "outbox", "text": "lifecycle ends at Kafka" }
+          ],
+          "source": "questions"
+        },
+        {
+          "title": "Kafka as a config swap",
+          "tag": "key",
+          "text": "Everything else — scheduling, the unpublished query, mark-published, at-least-once retry — stayed identical. That's the payoff of building the outbox structure first: Kafka is a config swap, not a rewrite.",
+          "keyIdea": "Early on the poller only logged; wiring Kafka swapped that line for kafkaTemplate.send(eventType, aggregateId, payload).",
+          "focus": ["poller", "kafka"],
+          "flow": [ { "edge": "poller-kafka", "dir": "fwd", "kind": "async", "label": "kafkaTemplate.send" } ],
+          "annotations": [ { "node": "kafka", "text": "keyed by aggregateId" } ],
+          "source": "questions"
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,355 @@
+{
+  "topicId": "hld/q-design-url-shortener",
+  "hook": "A URL shortener is a read-heavy key-value system.",
+  "mentalModel": {
+    "analogy": "A cloakroom: issue a unique ticket, hang the coat on a numbered hook, and hand coats back from the front rail — counting visitors happens later, in the back office.",
+    "chunks": [
+      "Unique code → conditional put",
+      "Shard KV by hash(code)",
+      "Redirect: cache first, KV on miss",
+      "301 vs 302 decides analytics",
+      "Clicks → queue → workers, async"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "big-picture",
+      "title": "Big picture",
+      "kind": "flow",
+      "source": "5-architecture-diagram",
+      "metrics": [
+        { "id": "writes", "label": "Writes", "unit": "/s" },
+        { "id": "reads", "label": "Redirects", "unit": "/s" },
+        { "id": "links", "label": "Links in 5 years" },
+        { "id": "storage", "label": "Storage" }
+      ],
+      "legend": ["request", "response", "async", "error"],
+      "nodes": [
+        { "id": "client", "label": "Client", "icon": "browser", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "gateway", "label": "API gateway", "icon": "gateway", "shape": "hex", "x": 1, "y": 2, "tier": "edge" },
+        { "id": "urlsvc", "label": "URL service", "icon": "server", "shape": "stack", "x": 3, "y": 2, "tier": "app" },
+        { "id": "idgen", "label": "ID generator", "icon": "counter", "shape": "hex", "x": 3, "y": 0, "tier": "app" },
+        { "id": "cache", "label": "Cache", "icon": "cache", "shape": "cylinder", "x": 5, "y": 1, "tier": "data" },
+        { "id": "kv", "label": "KV store", "icon": "db", "shape": "cylinder", "x": 5, "y": 3, "tier": "data" },
+        { "id": "queue", "label": "Click queue", "icon": "queue", "shape": "box", "x": 2, "y": 4, "tier": "async" },
+        { "id": "workers", "label": "Workers", "icon": "worker", "shape": "box", "x": 4, "y": 4, "tier": "async" },
+        { "id": "analytics", "label": "Analytics DB", "icon": "chart", "shape": "cylinder", "x": 6, "y": 4, "tier": "data" }
+      ],
+      "edges": [
+        { "id": "c-gw", "from": "client", "to": "gateway" },
+        { "id": "gw-svc", "from": "gateway", "to": "urlsvc", "label": "POST · GET" },
+        { "id": "id-svc", "from": "idgen", "to": "urlsvc", "label": "only on create" },
+        { "id": "svc-cache", "from": "urlsvc", "to": "cache", "label": "get / set" },
+        { "id": "svc-kv", "from": "urlsvc", "to": "kv", "label": "put · on miss" },
+        { "id": "svc-q", "from": "urlsvc", "to": "queue", "label": "click event", "style": "dashed" },
+        { "id": "q-w", "from": "queue", "to": "workers", "style": "dashed" },
+        { "id": "w-a", "from": "workers", "to": "analytics", "label": "aggregate", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "Reads dominate",
+          "tag": "problem",
+          "text": "What matters is the ratio: reads dominate, so the redirect path gets the cache and the simplest lookup. Analytics and other slow work stay off that path.",
+          "keyIdea": "~100 redirects per write: the redirect path gets the cache and the simplest lookup; slow work stays off it.",
+          "show": ["client", "gateway", "urlsvc", "idgen", "cache", "kv", "queue", "workers", "analytics"],
+          "focus": ["client", "urlsvc", "cache", "kv"],
+          "metrics": { "writes": "~1.2k", "reads": "~116k", "links": "~183B", "storage": "~300 TB" },
+          "annotations": [
+            { "node": "kv", "text": "~300 TB → shard" },
+            { "node": "urlsvc", "text": "stateless; scales horizontally" },
+            { "node": "client", "text": "peak ~350k redirects/sec" }
+          ],
+          "source": "assumptions-and-estimates"
+        },
+        {
+          "title": "Create: code, store, cache",
+          "tag": "solution",
+          "text": "The write path validates the URL, generates a unique short code, stores `code → long URL` in a sharded, replicated KV store, and caches it.",
+          "keyIdea": "Validate, get a unique code, store code → long URL in the sharded KV store, then cache it.",
+          "focus": ["client", "gateway", "urlsvc", "idgen", "kv", "cache"],
+          "flow": [
+            { "edge": "c-gw", "dir": "fwd", "kind": "request" },
+            { "edge": "gw-svc", "dir": "fwd", "kind": "request", "label": "POST /urls" },
+            { "edge": "id-svc", "dir": "fwd", "kind": "response", "label": "unique code" },
+            { "edge": "svc-kv", "dir": "fwd", "kind": "request", "label": "conditional put" },
+            { "edge": "svc-cache", "dir": "fwd", "kind": "request", "label": "set" },
+            { "edge": "gw-svc", "dir": "back", "kind": "response", "label": "201 shortUrl" }
+          ],
+          "annotations": [ { "node": "idgen", "text": "only on create" } ],
+          "source": "6-write-flow-create-a-short-link"
+        },
+        {
+          "title": "Redirect: cache first",
+          "tag": "solution",
+          "text": "The redirect path reads the cache, falls back to the KV store on a miss, returns a 301 or 302, and publishes the click event asynchronously.",
+          "keyIdea": "Read the cache, fall back to KV on a miss, return 301/302, publish the click asynchronously.",
+          "focus": ["client", "gateway", "urlsvc", "cache", "kv", "queue"],
+          "flow": [
+            { "edge": "gw-svc", "dir": "fwd", "kind": "request", "label": "GET /{code}" },
+            { "edge": "svc-cache", "dir": "fwd", "kind": "request", "label": "get code" },
+            { "edge": "svc-kv", "dir": "fwd", "kind": "request", "label": "on miss" },
+            { "edge": "svc-q", "dir": "fwd", "kind": "async", "label": "click event" },
+            { "edge": "gw-svc", "dir": "back", "kind": "response", "label": "302 Location" }
+          ],
+          "annotations": [ { "node": "cache", "text": "absorbs hot-link traffic" } ],
+          "source": "7-redirect-flow-the-hot-path"
+        },
+        {
+          "title": "Analytics off the critical path",
+          "tag": "key",
+          "text": "Analytics lag does not break redirects.",
+          "keyIdea": "Clicks go to a queue; workers aggregate into the analytics DB. A backlog only delays counts.",
+          "focus": ["urlsvc", "queue", "workers", "analytics"],
+          "flow": [
+            { "edge": "svc-q", "dir": "fwd", "kind": "async", "label": "click event" },
+            { "edge": "q-w", "dir": "fwd", "kind": "async" },
+            { "edge": "w-a", "dir": "fwd", "kind": "async", "label": "aggregate" }
+          ],
+          "annotations": [ { "node": "queue", "text": "backlog = analytics lag only" } ],
+          "source": "5-architecture-diagram"
+        },
+        {
+          "title": "Cache down? Fall back",
+          "tag": "trap",
+          "text": "Fall back to the KV store with timeouts and a circuit breaker; serve stale if the product allows it.",
+          "keyIdea": "No cache fallback is a classic trap: go to KV with timeouts and a circuit breaker.",
+          "focus": ["urlsvc", "cache", "kv"],
+          "flow": [
+            { "edge": "svc-cache", "dir": "fwd", "kind": "error", "label": "cache node down" },
+            { "edge": "svc-kv", "dir": "fwd", "kind": "request", "label": "fallback + timeout" }
+          ],
+          "annotations": [
+            { "node": "kv", "text": "replica promotion on failover" },
+            { "node": "cache", "text": "replicas, timeouts" }
+          ],
+          "source": "failure-modes"
+        }
+      ]
+    },
+    {
+      "id": "create-path",
+      "title": "Create a link",
+      "kind": "flow",
+      "source": "short-code-generation",
+      "metrics": [
+        { "id": "writes", "label": "Peak writes", "unit": "/s" },
+        { "id": "space", "label": "Code space" },
+        { "id": "len", "label": "Code length", "unit": "chars" }
+      ],
+      "legend": ["request", "response", "error"],
+      "nodes": [
+        { "id": "client", "label": "Client", "icon": "user", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "urlsvc", "label": "URL service", "icon": "server", "shape": "stack", "x": 2, "y": 2, "tier": "app" },
+        { "id": "idgen", "label": "Counter ranges", "icon": "counter", "shape": "hex", "x": 2, "y": 0, "tier": "app" },
+        { "id": "codec", "label": "base62 encode", "icon": "code", "shape": "note", "x": 4, "y": 0, "tier": "app" },
+        { "id": "kv", "label": "KV store", "icon": "db", "shape": "cylinder", "x": 5, "y": 2, "tier": "data" },
+        { "id": "cache", "label": "Cache", "icon": "cache", "shape": "cylinder", "x": 5, "y": 4, "tier": "data" },
+        { "id": "hash", "label": "Hash + check", "icon": "key", "shape": "box", "x": 0, "y": 4, "tier": "ext", "rejected": true },
+        { "id": "autoinc", "label": "Raw auto-increment", "icon": "db", "shape": "box", "x": 2, "y": 4, "tier": "ext", "rejected": true }
+      ],
+      "edges": [
+        { "id": "c-svc", "from": "client", "to": "urlsvc", "label": "POST /urls" },
+        { "id": "id-svc", "from": "idgen", "to": "urlsvc", "label": "next ID" },
+        { "id": "svc-codec", "from": "urlsvc", "to": "codec", "label": "encode" },
+        { "id": "svc-kv", "from": "urlsvc", "to": "kv", "label": "conditional put" },
+        { "id": "svc-cache", "from": "urlsvc", "to": "cache", "label": "best-effort set", "style": "dashed" },
+        { "id": "hash-svc", "from": "hash", "to": "urlsvc", "label": "N chars of hash", "style": "dashed" },
+        { "id": "auto-svc", "from": "autoinc", "to": "urlsvc", "label": "sequential IDs", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "✓ Counter ranges + base62",
+          "tag": "solution",
+          "text": "Use a counter with preallocated ranges when you want no collisions; use random codes when guessability and central coordination matter. Always enforce uniqueness with a conditional write.",
+          "keyIdea": "7 base62 chars ≈ 3.5 trillion codes. Preallocated counter ranges → no collisions; uniqueness still enforced by a conditional write.",
+          "show": ["client", "urlsvc", "idgen", "codec", "kv", "cache", "hash", "autoinc"],
+          "focus": ["client", "urlsvc", "idgen", "codec", "kv"],
+          "flow": [
+            { "edge": "c-svc", "dir": "fwd", "kind": "request", "label": "POST /urls" },
+            { "edge": "id-svc", "dir": "fwd", "kind": "response", "label": "next ID" },
+            { "edge": "svc-codec", "dir": "fwd", "kind": "request", "label": "encode" },
+            { "edge": "svc-codec", "dir": "back", "kind": "response", "label": "\"aB3xK9p\"" },
+            { "edge": "svc-kv", "dir": "fwd", "kind": "request", "label": "conditional put" }
+          ],
+          "metrics": { "writes": "~3.5k", "space": "≈ 3.5 trillion", "len": "7" },
+          "annotations": [ { "node": "idgen", "text": "preallocated per instance" } ],
+          "source": "short-code-generation"
+        },
+        {
+          "title": "✗ Hash + collision check",
+          "tag": "trap",
+          "text": "No ID service; collisions and extra writes.",
+          "keyIdea": "Hash the URL and take N chars: no ID service, but collisions force retries and extra writes.",
+          "focus": ["hash", "urlsvc", "kv"],
+          "flow": [
+            { "edge": "hash-svc", "dir": "fwd", "kind": "request", "label": "N chars of hash" },
+            { "edge": "svc-kv", "dir": "fwd", "kind": "request", "label": "check" },
+            { "edge": "svc-kv", "dir": "back", "kind": "error", "label": "collision → retry" }
+          ],
+          "source": "short-code-generation"
+        },
+        {
+          "title": "✗ Raw auto-increment ID",
+          "tag": "trap",
+          "text": "Using a raw auto-increment ID, leaking volume and order.",
+          "keyIdea": "A raw auto-increment ID leaks how many links exist and in what order.",
+          "focus": ["autoinc", "urlsvc"],
+          "flow": [ { "edge": "auto-svc", "dir": "fwd", "kind": "error", "label": "leaks volume" } ],
+          "source": "traps"
+        },
+        {
+          "title": "Persist before success",
+          "tag": "key",
+          "text": "I generate a unique code, write it with a conditional put, and only then return success. Cache population is an optimization, not the source of truth.",
+          "keyIdea": "Return 201 only after the KV write succeeds; the cache set is best-effort.",
+          "focus": ["client", "urlsvc", "kv", "cache"],
+          "flow": [
+            { "edge": "svc-kv", "dir": "fwd", "kind": "request", "label": "conditional put" },
+            { "edge": "svc-kv", "dir": "back", "kind": "response", "label": "ok" },
+            { "edge": "svc-cache", "dir": "fwd", "kind": "request", "label": "best-effort set" },
+            { "edge": "c-svc", "dir": "back", "kind": "response", "label": "201 Created" }
+          ],
+          "annotations": [ { "node": "kv", "text": "source of truth" } ],
+          "source": "what-can-go-wrong"
+        },
+        {
+          "title": "Alias taken or retried",
+          "tag": "trap",
+          "text": "Use a conditional put on the alias; return 409 instead of overwriting.",
+          "keyIdea": "Custom alias conflict → 409, never overwrite. Duplicate create → Idempotency-Key or unique (owner_id, long_url).",
+          "focus": ["client", "urlsvc", "kv"],
+          "flow": [
+            { "edge": "c-svc", "dir": "fwd", "kind": "request", "label": "customAlias" },
+            { "edge": "svc-kv", "dir": "fwd", "kind": "request", "label": "conditional put" },
+            { "edge": "svc-kv", "dir": "back", "kind": "error", "label": "conflict" },
+            { "edge": "c-svc", "dir": "back", "kind": "error", "label": "409 Conflict" }
+          ],
+          "source": "9-follow-ups-one-line-answers"
+        },
+        {
+          "title": "ID service down",
+          "tag": "tradeoff",
+          "text": "Preallocate ranges per instance; if exhausted, fall back to random codes with retries.",
+          "keyIdea": "Random codes are hard to guess and need no counter, but collision checks grow with volume.",
+          "focus": ["idgen", "urlsvc", "kv"],
+          "flow": [
+            { "edge": "id-svc", "dir": "fwd", "kind": "error", "label": "ID service down" },
+            { "edge": "svc-kv", "dir": "fwd", "kind": "request", "label": "random + retry" }
+          ],
+          "annotations": [ { "node": "idgen", "text": "ranges exhausted → random" } ],
+          "source": "9-follow-ups-one-line-answers"
+        }
+      ]
+    },
+    {
+      "id": "redirect-path",
+      "title": "Follow a link",
+      "kind": "flow",
+      "source": "7-redirect-flow-the-hot-path",
+      "metrics": [
+        { "id": "p99", "label": "Redirect p99" },
+        { "id": "reads", "label": "Peak redirects", "unit": "/s" },
+        { "id": "ratio", "label": "Read : write" }
+      ],
+      "legend": ["request", "response", "async", "error"],
+      "nodes": [
+        { "id": "browser", "label": "Browser", "icon": "browser", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "bcache", "label": "Browser / CDN", "icon": "cdn", "shape": "note", "x": 0, "y": 0, "tier": "edge" },
+        { "id": "urlsvc", "label": "URL service", "icon": "server", "shape": "stack", "x": 2, "y": 2, "tier": "app" },
+        { "id": "cache", "label": "Cache", "icon": "cache", "shape": "cylinder", "x": 5, "y": 1, "tier": "data" },
+        { "id": "kv", "label": "KV store", "icon": "db", "shape": "cylinder", "x": 5, "y": 3, "tier": "data" },
+        { "id": "queue", "label": "Click queue", "icon": "queue", "shape": "box", "x": 2, "y": 4, "tier": "async" }
+      ],
+      "edges": [
+        { "id": "b-svc", "from": "browser", "to": "urlsvc", "label": "GET /aB3xK9p" },
+        { "id": "b-cache", "from": "browser", "to": "bcache", "label": "301 cached", "style": "dashed" },
+        { "id": "svc-cache", "from": "urlsvc", "to": "cache", "label": "get code" },
+        { "id": "svc-kv", "from": "urlsvc", "to": "kv", "label": "on miss", "style": "dashed" },
+        { "id": "svc-q", "from": "urlsvc", "to": "queue", "label": "click event", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "Redirects must stay fast",
+          "tag": "problem",
+          "text": "Redirect p99 under ~100–200 ms.",
+          "keyIdea": "~100 redirects per write, ~350k/sec at peak, p99 under ~100–200 ms — and never dependent on analytics.",
+          "show": ["browser", "bcache", "urlsvc", "cache", "kv", "queue"],
+          "focus": ["browser", "urlsvc"],
+          "flow": [ { "edge": "b-svc", "dir": "fwd", "kind": "request", "label": "GET /aB3xK9p" } ],
+          "metrics": { "p99": "~100–200 ms", "reads": "~350k", "ratio": "100:1" },
+          "source": "1-requirements"
+        },
+        {
+          "title": "Hit: answer, publish click",
+          "tag": "solution",
+          "text": "URL service reads the code from cache.",
+          "keyIdea": "Cache hit → return 301/302 immediately and publish the click event without waiting.",
+          "focus": ["browser", "urlsvc", "cache", "queue"],
+          "flow": [
+            { "edge": "svc-cache", "dir": "fwd", "kind": "request", "label": "get code" },
+            { "edge": "svc-cache", "dir": "back", "kind": "response", "label": "hit → long URL" },
+            { "edge": "svc-q", "dir": "fwd", "kind": "async", "label": "click event" },
+            { "edge": "b-svc", "dir": "back", "kind": "response", "label": "302 Location" }
+          ],
+          "source": "7-redirect-flow-the-hot-path"
+        },
+        {
+          "title": "Miss: KV, then repopulate",
+          "tag": "key",
+          "text": "Repopulate cache with a TTL.",
+          "keyIdea": "Read the KV store by code, repopulate the cache with a TTL; unknown → 404, expired → 410.",
+          "focus": ["urlsvc", "cache", "kv", "browser"],
+          "flow": [
+            { "edge": "svc-cache", "dir": "back", "kind": "response", "label": "miss" },
+            { "edge": "svc-kv", "dir": "fwd", "kind": "request", "label": "get by code" },
+            { "edge": "svc-kv", "dir": "back", "kind": "response", "label": "long URL" },
+            { "edge": "svc-cache", "dir": "fwd", "kind": "request", "label": "set with TTL" },
+            { "edge": "b-svc", "dir": "back", "kind": "error", "label": "404 / 410" }
+          ],
+          "annotations": [ { "node": "kv", "text": "sharded by hash(code)" } ],
+          "source": "7-redirect-flow-the-hot-path"
+        },
+        {
+          "title": "301 or 302?",
+          "tag": "tradeoff",
+          "text": "301 is cacheable and fewer origin hits; 302 keeps control and analytics visibility.",
+          "keyIdea": "301: browser/CDN caches it, fewer hits, clicks lost. 302: every click reaches us. Default 302.",
+          "focus": ["browser", "bcache", "urlsvc"],
+          "flow": [
+            { "edge": "b-cache", "dir": "fwd", "kind": "response", "label": "301 cached" },
+            { "edge": "b-svc", "dir": "fwd", "kind": "request", "label": "every click" },
+            { "edge": "b-svc", "dir": "back", "kind": "response", "label": "302 Found" }
+          ],
+          "annotations": [ { "node": "bcache", "text": "301 → less click visibility" } ],
+          "source": "8-optimisation-and-trade-offs"
+        },
+        {
+          "title": "Viral link stampede",
+          "tag": "trap",
+          "text": "Cache hot codes, use request coalescing or a short lock against stampedes, add jitter to TTLs, and negative-cache missing codes briefly. A viral link should not turn into thousands of identical KV reads.",
+          "keyIdea": "Coalesce requests or take a short lock, jitter TTLs, negative-cache missing codes.",
+          "focus": ["browser", "urlsvc", "cache", "kv"],
+          "flow": [
+            { "edge": "b-svc", "dir": "fwd", "kind": "request", "label": "viral link" },
+            { "edge": "svc-kv", "dir": "fwd", "kind": "error", "label": "identical KV reads" },
+            { "edge": "svc-cache", "dir": "fwd", "kind": "request", "label": "coalesced get" }
+          ],
+          "annotations": [ { "node": "cache", "text": "jitter TTLs" } ],
+          "source": "7-redirect-flow-the-hot-path"
+        },
+        {
+          "title": "Analytics on the redirect",
+          "tag": "trap",
+          "text": "Writing analytics synchronously on the redirect path.",
+          "keyIdea": "Never write analytics synchronously: publish to a queue and aggregate asynchronously.",
+          "focus": ["urlsvc", "queue"],
+          "flow": [
+            { "edge": "svc-q", "dir": "fwd", "kind": "error", "label": "sync write ✗" },
+            { "edge": "svc-q", "dir": "fwd", "kind": "async", "label": "fire and forget" }
+          ],
+          "source": "traps"
+        }
+      ]
+    }
+  ]
+}

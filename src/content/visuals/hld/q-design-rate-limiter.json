@@ -1,0 +1,221 @@
+{
+  "topicId": "hld/q-design-rate-limiter",
+  "hook": "Count requests per key in Redis with one atomic token-bucket script, keep versioned rules in a local policy cache, and pick fail-open or fail-closed per route so the limiter never becomes the outage.",
+  "mentalModel": {
+    "analogy": "A turnstile with a coin jar per visitor: the jar refills at a steady drip, each entry takes one coin, and if the jar room goes dark the guard waves through browsers but stops anyone heading to the vault.",
+    "chunks": [
+      "Middleware at the gateway",
+      "Rules: local, versioned cache",
+      "One atomic Lua token bucket",
+      "TTL on every counter key",
+      "Fail-open or fail-closed per route"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "big-picture",
+      "title": "Big picture",
+      "kind": "flow",
+      "source": "architecture",
+      "metrics": [
+        { "id": "checks", "label": "Peak checks", "unit": "/s" },
+        { "id": "keys", "label": "Active keys" },
+        { "id": "mem", "label": "Bucket memory" },
+        { "id": "added", "label": "Added p99" }
+      ],
+      "legend": ["request", "response", "async", "error"],
+      "nodes": [
+        { "id": "client", "label": "Client", "icon": "phone", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "gateway", "label": "API gateway", "icon": "gateway", "shape": "hex", "x": 1, "y": 2, "tier": "edge" },
+        { "id": "mw", "label": "Limiter middleware", "icon": "shield", "shape": "hex", "x": 3, "y": 2, "tier": "edge" },
+        { "id": "policy", "label": "Policy cache", "icon": "file", "shape": "box", "x": 3, "y": 0, "tier": "app" },
+        { "id": "ruledb", "label": "Rule DB", "icon": "db", "shape": "cylinder", "x": 5, "y": 0, "tier": "data" },
+        { "id": "redis", "label": "Redis buckets", "icon": "cache", "shape": "stack", "x": 5, "y": 2, "tier": "data" },
+        { "id": "fallback", "label": "Local fallback", "icon": "counter", "shape": "box", "x": 3, "y": 4, "tier": "app" },
+        { "id": "metrics", "label": "Metrics pipeline", "icon": "queue", "shape": "box", "x": 5, "y": 4, "tier": "async" },
+        { "id": "dash", "label": "Dashboards", "icon": "chart", "shape": "box", "x": 6, "y": 3, "tier": "async" }
+      ],
+      "edges": [
+        { "id": "c-gw", "from": "client", "to": "gateway" },
+        { "id": "gw-mw", "from": "gateway", "to": "mw", "label": "every request" },
+        { "id": "mw-policy", "from": "mw", "to": "policy", "label": "load rules" },
+        { "id": "policy-db", "from": "policy", "to": "ruledb", "label": "pub/sub reload", "style": "dashed" },
+        { "id": "mw-redis", "from": "mw", "to": "redis", "label": "atomic Lua check" },
+        { "id": "mw-fb", "from": "mw", "to": "fallback", "label": "Redis down", "style": "dashed" },
+        { "id": "mw-metrics", "from": "mw", "to": "metrics", "label": "sampled events", "style": "dashed" },
+        { "id": "metrics-dash", "from": "metrics", "to": "dash", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "On every request's hot path",
+          "tag": "problem",
+          "text": "Add no more than a few milliseconds at p99 to every request; the limiter is on the hot path.",
+          "keyIdea": "100k checks/sec, 20M active keys, and only a few milliseconds of p99 budget per request.",
+          "show": ["client", "gateway", "mw", "policy", "ruledb", "redis", "fallback", "metrics", "dash"],
+          "focus": ["client", "gateway", "mw", "redis"],
+          "metrics": { "checks": "100k", "keys": "20M", "mem": "a few GB", "added": "few ms" },
+          "annotations": [
+            { "node": "redis", "text": "~100 bytes per key" },
+            { "node": "mw", "text": "middleware or sidecar" }
+          ],
+          "source": "requirements"
+        },
+        {
+          "title": "One atomic check in Redis",
+          "tag": "solution",
+          "text": "Execute refill and consume in one Lua script. Read the clock inside Redis, not in the application, so multiple gateway hosts do not disagree about elapsed time.",
+          "keyIdea": "One round trip, one Lua script, Redis server time. Deny → 429 with Retry-After and limit headers.",
+          "focus": ["client", "gateway", "mw", "redis"],
+          "flow": [
+            { "edge": "c-gw", "dir": "fwd", "kind": "request" },
+            { "edge": "gw-mw", "dir": "fwd", "kind": "request", "label": "every request" },
+            { "edge": "mw-redis", "dir": "fwd", "kind": "request", "label": "EVAL token bucket" },
+            { "edge": "mw-redis", "dir": "back", "kind": "response", "label": "allow or deny" },
+            { "edge": "gw-mw", "dir": "back", "kind": "error", "label": "deny" },
+            { "edge": "c-gw", "dir": "back", "kind": "error", "label": "429 + Retry-After" }
+          ],
+          "source": "architecture"
+        },
+        {
+          "title": "Rules from a local cache",
+          "tag": "key",
+          "text": "Load the matching rule from an in-process cache keyed by route and identity type; rebuild the cache on a version change delivered by pub/sub, not on every request.",
+          "keyIdea": "The check path never queries the rule DB; versioned rules reach all gateways within seconds via pub/sub.",
+          "focus": ["mw", "policy", "ruledb"],
+          "flow": [
+            { "edge": "policy-db", "dir": "back", "kind": "async", "label": "new version" },
+            { "edge": "mw-policy", "dir": "fwd", "kind": "request", "label": "map lookup" }
+          ],
+          "annotations": [ { "node": "ruledb", "text": "SQL = source of truth" } ],
+          "source": "architecture"
+        },
+        {
+          "title": "Redis down: open or closed?",
+          "tag": "trap",
+          "text": "Put a circuit breaker around Redis with a short timeout. When it opens, switch to the local fallback for routes marked fail-open and reject fail-closed routes immediately with 503, not 429.",
+          "keyIdea": "Decide per route: browsing fails open to a local bucket; login and payments fail closed with 503.",
+          "focus": ["mw", "redis", "fallback", "gateway"],
+          "flow": [
+            { "edge": "mw-redis", "dir": "fwd", "kind": "error", "label": "timeout → breaker" },
+            { "edge": "mw-fb", "dir": "fwd", "kind": "request", "label": "fail-open routes" },
+            { "edge": "gw-mw", "dir": "back", "kind": "error", "label": "503 fail-closed" },
+            { "edge": "c-gw", "dir": "back", "kind": "error", "label": "503" }
+          ],
+          "annotations": [ { "node": "fallback", "text": "conservative, approximate limits" } ],
+          "source": "architecture"
+        },
+        {
+          "title": "Synchronous log per check",
+          "tag": "trap",
+          "text": "Emit counters and sampled decision events asynchronously; never write an audit row synchronously per check.",
+          "keyIdea": "A synchronous write per check multiplies latency; sample decisions and aggregate allow/deny counts.",
+          "focus": ["mw", "metrics", "dash"],
+          "flow": [
+            { "edge": "mw-metrics", "dir": "fwd", "kind": "async", "label": "sampled events" },
+            { "edge": "metrics-dash", "dir": "fwd", "kind": "async" }
+          ],
+          "source": "model"
+        }
+      ]
+    },
+    {
+      "id": "bucket-check",
+      "title": "Inside the bucket check",
+      "kind": "flow",
+      "source": "model",
+      "metrics": [
+        { "id": "rate", "label": "Sustained rate" },
+        { "id": "burst", "label": "Burst" },
+        { "id": "ttl", "label": "TTL, 1-day window" }
+      ],
+      "legend": ["request", "response", "error"],
+      "nodes": [
+        { "id": "hostA", "label": "Gateway A", "icon": "gateway", "shape": "hex", "x": 0, "y": 1, "tier": "edge" },
+        { "id": "hostB", "label": "Gateway B", "icon": "gateway", "shape": "hex", "x": 0, "y": 3, "tier": "edge" },
+        { "id": "lua", "label": "Atomic Lua script", "icon": "code", "shape": "note", "x": 3, "y": 2, "tier": "app" },
+        { "id": "bucket", "label": "Bucket hash", "icon": "cache", "shape": "cylinder", "x": 5, "y": 2, "tier": "data" },
+        { "id": "getset", "label": "GET then SET", "icon": "bolt", "shape": "box", "x": 3, "y": 0, "tier": "ext", "rejected": true },
+        { "id": "fixed", "label": "Fixed window", "icon": "clock", "shape": "box", "x": 5, "y": 4, "tier": "ext", "rejected": true },
+        { "id": "local", "label": "Local counters", "icon": "counter", "shape": "box", "x": 2, "y": 4, "tier": "ext", "rejected": true }
+      ],
+      "edges": [
+        { "id": "a-lua", "from": "hostA", "to": "lua", "label": "EVAL" },
+        { "id": "b-lua", "from": "hostB", "to": "lua", "label": "EVAL" },
+        { "id": "lua-bucket", "from": "lua", "to": "bucket", "label": "refill + consume" },
+        { "id": "a-getset", "from": "hostA", "to": "getset", "label": "read tokens", "style": "dashed" },
+        { "id": "getset-bucket", "from": "getset", "to": "bucket", "label": "write back", "style": "dashed" },
+        { "id": "fixed-bucket", "from": "fixed", "to": "bucket", "label": "boundary burst", "style": "dashed" },
+        { "id": "local-b", "from": "local", "to": "hostB", "label": "per instance", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "✓ Refill, cap, take one",
+          "tag": "solution",
+          "text": "Use token bucket state of tokens and last_refill_ms; on each check add elapsed time times the refill rate, cap at burst, and subtract one only if a token is available.",
+          "keyIdea": "Two numbers per key. Add elapsed × rate, cap at burst, take one token if available — all inside one script.",
+          "show": ["hostA", "hostB", "lua", "bucket", "getset", "fixed", "local"],
+          "focus": ["hostA", "lua", "bucket"],
+          "flow": [
+            { "edge": "a-lua", "dir": "fwd", "kind": "request", "label": "EVAL" },
+            { "edge": "lua-bucket", "dir": "fwd", "kind": "request", "label": "refill + consume" },
+            { "edge": "lua-bucket", "dir": "back", "kind": "response", "label": "allow, remaining" }
+          ],
+          "metrics": { "rate": "100 / minute", "burst": "20", "ttl": "25-hour" },
+          "annotations": [ { "node": "bucket", "text": "tokens, last_refill_ms" } ],
+          "source": "architecture"
+        },
+        {
+          "title": "✗ GET then SET",
+          "tag": "trap",
+          "text": "GET then SET has a race where two gateway hosts both read the same token count and both allow, so the refill and consume must be one atomic operation.",
+          "keyIdea": "Read-then-write lets two gateways admit the same last token. The refill and consume must be atomic.",
+          "focus": ["hostA", "getset", "bucket"],
+          "flow": [
+            { "edge": "a-getset", "dir": "fwd", "kind": "request", "label": "read tokens" },
+            { "edge": "getset-bucket", "dir": "fwd", "kind": "error", "label": "both allow" }
+          ],
+          "source": "followups"
+        },
+        {
+          "title": "✗ Fixed window everywhere",
+          "tag": "trap",
+          "text": "A fixed window lets a client send two full quotas around the boundary, while token bucket smooths the rate and still permits a bounded burst.",
+          "keyIdea": "Fixed windows allow two full quotas at the boundary; keep them only for coarse daily quotas.",
+          "focus": ["fixed", "bucket"],
+          "flow": [ { "edge": "fixed-bucket", "dir": "fwd", "kind": "error", "label": "two full quotas" } ],
+          "source": "followups"
+        },
+        {
+          "title": "✗ Local-only counters",
+          "tag": "trap",
+          "text": "Each instance enforces its own limit, so the effective global limit is the per-instance limit times the fleet size and drifts as instances scale.",
+          "keyIdea": "Fast and independent, but the real limit becomes per-instance limit × fleet size.",
+          "focus": ["local", "hostB"],
+          "flow": [ { "edge": "local-b", "dir": "fwd", "kind": "error", "label": "limit × fleet size" } ],
+          "source": "tradeoffs"
+        },
+        {
+          "title": "Burst spent instantly",
+          "tag": "tradeoff",
+          "text": "A key can spend its whole burst instantly, so downstream capacity must tolerate that spike; the bucket is not a strict per-second guarantee.",
+          "keyIdea": "Token bucket gives a smooth long-run rate, not a strict per-second guarantee — size downstream for the burst.",
+          "focus": ["hostB", "lua", "bucket"],
+          "flow": [
+            { "edge": "b-lua", "dir": "fwd", "kind": "request", "label": "burst of 20" },
+            { "edge": "lua-bucket", "dir": "fwd", "kind": "request", "label": "refill + consume" }
+          ],
+          "source": "tradeoffs"
+        },
+        {
+          "title": "Counters without a TTL",
+          "tag": "trap",
+          "text": "Forgetting TTLs on counter keys, so Redis memory grows with every IP and one-off API key forever.",
+          "keyIdea": "TTL = longest window + safety margin; a 1-day window needs a 25-hour TTL.",
+          "focus": ["bucket"],
+          "annotations": [ { "node": "bucket", "text": "1-day window → 25-hour TTL" } ],
+          "source": "traps"
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,201 @@
+{
+  "topicId": "ai/m-05-structured-outputs-validation",
+  "hook": "Get reliable JSON from a model, validate it, repair it safely, and explain why “valid JSON” is not the same as “correct.”",
+  "mentalModel": {
+    "analogy": "The model is a fast junior filling in a form: the form layout stops scribbles, but a supervisor still checks the numbers before anything is filed.",
+    "chunks": [
+      "Schema is the contract",
+      "Strongest mechanism, then validate anyway",
+      "Generate → parse → types → business rules",
+      "Repair once or twice, then fallback",
+      "Valid ≠ correct: the system verifies"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "validate-pipeline",
+      "title": "Validate syntax, then meaning",
+      "kind": "flow",
+      "source": "4-validate-syntax-then-meaning",
+      "legend": ["request", "response", "error"],
+      "nodes": [
+        { "id": "llm", "label": "Model + schema", "icon": "cloud", "shape": "box", "x": 0, "y": 2, "tier": "ext" },
+        { "id": "parse", "label": "Parse", "icon": "code", "shape": "hex", "x": 1, "y": 2, "tier": "app" },
+        { "id": "types", "label": "Type check", "icon": "check", "shape": "hex", "x": 2, "y": 2, "tier": "app" },
+        { "id": "repair", "label": "Repair prompt", "icon": "gear", "shape": "box", "x": 1, "y": 0, "tier": "app" },
+        { "id": "rules", "label": "Business rules", "icon": "shield", "shape": "hex", "x": 4, "y": 2, "tier": "app" },
+        { "id": "db", "label": "Order DB", "icon": "db", "shape": "cylinder", "x": 4, "y": 4, "tier": "data" },
+        { "id": "app", "label": "Downstream code", "icon": "server", "shape": "box", "x": 6, "y": 2, "tier": "app" },
+        { "id": "dlq", "label": "Human / DLQ", "icon": "queue", "shape": "box", "x": 6, "y": 4, "tier": "async" }
+      ],
+      "edges": [
+        { "id": "l-p", "from": "llm", "to": "parse", "label": "raw text" },
+        { "id": "p-t", "from": "parse", "to": "types", "label": "object" },
+        { "id": "t-r", "from": "types", "to": "rules", "label": "typed" },
+        { "id": "r-a", "from": "rules", "to": "app", "label": "verified" },
+        { "id": "r-db", "from": "rules", "to": "db", "label": "ID exists?" },
+        { "id": "t-rep", "from": "types", "to": "repair", "label": "validation error", "style": "dashed" },
+        { "id": "rep-l", "from": "repair", "to": "llm", "label": "retry with error", "style": "dashed" },
+        { "id": "r-dlq", "from": "rules", "to": "dlq", "label": "fallback", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "Shape and meaning",
+          "tag": "problem",
+          "text": "But there is a trap: a model can return perfectly valid JSON with the wrong values. This module teaches both halves: **shape** and **meaning**.",
+          "keyIdea": "Six steps: generate, parse, validate types, validate business rules, repair (bounded), fallback.",
+          "show": ["llm", "parse", "types", "repair", "rules", "db", "app", "dlq"],
+          "focus": ["llm", "parse", "types", "rules", "app"],
+          "flow": [
+            { "edge": "l-p", "dir": "fwd", "kind": "request", "label": "raw text" },
+            { "edge": "p-t", "dir": "fwd", "kind": "request", "label": "object" },
+            { "edge": "t-r", "dir": "fwd", "kind": "request", "label": "typed" },
+            { "edge": "r-a", "dir": "fwd", "kind": "response", "label": "verified" }
+          ],
+          "source": "1-why-this-module-exists"
+        },
+        {
+          "title": "Schema-valid, still wrong",
+          "tag": "trap",
+          "text": "It may still be the wrong amount. Recompute totals, check the order ID against the database, and reject impossible dates. The model proposes; the system verifies.",
+          "keyIdea": "{\"amount\": 4200} passes the schema yet may be wrong — recompute totals, check IDs, reject impossible dates.",
+          "focus": ["rules", "db"],
+          "flow": [
+            { "edge": "r-db", "dir": "fwd", "kind": "request", "label": "order ID?" },
+            { "edge": "r-db", "dir": "back", "kind": "error", "label": "not found" }
+          ],
+          "annotations": [
+            { "node": "rules", "text": "valid ≠ correct" }
+          ],
+          "source": "4-validate-syntax-then-meaning"
+        },
+        {
+          "title": "Send the error back",
+          "tag": "solution",
+          "text": "A repair loop sends the validation error back to the model and asks for a corrected output. It is useful, but it must be bounded: one or two attempts, then fallback.",
+          "keyIdea": "Feed the validation error into a repair prompt — one or two attempts, then fallback.",
+          "focus": ["types", "repair", "llm"],
+          "flow": [
+            { "edge": "t-rep", "dir": "fwd", "kind": "error", "label": "schema error" },
+            { "edge": "rep-l", "dir": "fwd", "kind": "request", "label": "“Return only JSON.”" }
+          ],
+          "annotations": [
+            { "node": "repair", "text": "range(2) attempts" }
+          ],
+          "source": "5-the-repair-loop"
+        },
+        {
+          "title": "Repairing forever",
+          "tag": "trap",
+          "text": "Unbounded repair can burn tokens and still fail.",
+          "keyIdea": "Unbounded repair spikes cost and latency; route failures to a human, a default or a dead-letter queue.",
+          "focus": ["repair", "rules", "dlq"],
+          "flow": [
+            { "edge": "rep-l", "dir": "fwd", "kind": "error", "label": "burns tokens" },
+            { "edge": "r-dlq", "dir": "fwd", "kind": "async", "label": "ReviewRequired" }
+          ],
+          "annotations": [
+            { "node": "dlq", "text": "one bad doc ≠ crash" }
+          ],
+          "source": "5-the-repair-loop"
+        },
+        {
+          "title": "Which layer to fix?",
+          "tag": "key",
+          "text": "Log the failure category: parse error, schema error, business-rule error, refusal, truncation. That tells you whether to change the prompt, the schema, the model or the input.",
+          "keyIdea": "Log parse, schema, business-rule, refusal or truncation — the category says whether to fix prompt, schema, model or input.",
+          "focus": ["parse", "types", "rules"],
+          "source": "5-the-repair-loop"
+        }
+      ]
+    },
+    {
+      "id": "getting-structure",
+      "title": "Three ways to get structure",
+      "kind": "flow",
+      "source": "3-three-ways-to-get-structure",
+      "legend": ["request", "response", "error"],
+      "nodes": [
+        { "id": "code", "label": "Pydantic / Zod", "icon": "code", "shape": "box", "x": 0, "y": 2, "tier": "app" },
+        { "id": "schema", "label": "JSON schema", "icon": "file", "shape": "note", "x": 2, "y": 2, "tier": "app" },
+        { "id": "pj", "label": "Prompt-only JSON", "icon": "chat", "shape": "box", "x": 4, "y": 0, "tier": "ext", "rejected": true },
+        { "id": "jm", "label": "JSON mode", "icon": "cloud", "shape": "box", "x": 4, "y": 2, "tier": "ext" },
+        { "id": "cd", "label": "Constrained decode", "icon": "lock", "shape": "box", "x": 4, "y": 4, "tier": "ext" },
+        { "id": "out", "label": "Typed output", "icon": "check", "shape": "box", "x": 6, "y": 2, "tier": "app" }
+      ],
+      "edges": [
+        { "id": "c-s", "from": "code", "to": "schema", "label": "source of truth" },
+        { "id": "s-pj", "from": "schema", "to": "pj", "label": "example only", "rejected": true },
+        { "id": "s-jm", "from": "schema", "to": "jm", "label": "bias to schema" },
+        { "id": "s-cd", "from": "schema", "to": "cd", "label": "grammar mask" },
+        { "id": "pj-o", "from": "pj", "to": "out", "rejected": true },
+        { "id": "jm-o", "from": "jm", "to": "out" },
+        { "id": "cd-o", "from": "cd", "to": "out" }
+      ],
+      "steps": [
+        {
+          "title": "The contract matters",
+          "tag": "solution",
+          "text": "In Python, a Pydantic model is often the source of truth; in TypeScript, Zod; in Java, a record plus a validator. The exact library does not matter. The contract does.",
+          "keyIdea": "One schema (fields, types, allowed values) is the contract; the library is a detail.",
+          "show": ["code", "schema", "pj", "jm", "cd", "out"],
+          "focus": ["code", "schema"],
+          "flow": [
+            { "edge": "c-s", "dir": "fwd", "kind": "request", "label": "source of truth" }
+          ],
+          "annotations": [
+            { "node": "schema", "text": "enum, priority 1–5, required" }
+          ],
+          "source": "2-the-output-contract"
+        },
+        {
+          "title": "Just ask for JSON",
+          "tag": "trap",
+          "text": "Weak. The model may add prose, fences or the wrong fields.",
+          "keyIdea": "Prompt-only JSON is the weakest guarantee: prose, code fences or wrong fields slip through.",
+          "focus": ["schema", "pj", "out"],
+          "flow": [
+            { "edge": "s-pj", "dir": "fwd", "kind": "request", "label": "example only" },
+            { "edge": "pj-o", "dir": "fwd", "kind": "error", "label": "prose + fences" }
+          ],
+          "source": "3-three-ways-to-get-structure"
+        },
+        {
+          "title": "Provider JSON mode",
+          "tag": "key",
+          "text": "Usually valid syntax; values can still be wrong.",
+          "keyIdea": "Structured output constrains or biases generation to the schema — syntax is usually valid, values are not guaranteed.",
+          "focus": ["schema", "jm", "out"],
+          "flow": [
+            { "edge": "s-jm", "dir": "fwd", "kind": "request", "label": "bias to schema" },
+            { "edge": "jm-o", "dir": "fwd", "kind": "response", "label": "valid syntax" }
+          ],
+          "source": "3-three-ways-to-get-structure"
+        },
+        {
+          "title": "Grammar masks tokens",
+          "tag": "key",
+          "text": "Strongest syntactic guarantee; can still produce empty or wrong values.",
+          "keyIdea": "Constrained decoding masks tokens that would break the schema — strongest syntax, still syntactic not semantic.",
+          "focus": ["schema", "cd", "out"],
+          "flow": [
+            { "edge": "s-cd", "dir": "fwd", "kind": "request", "label": "grammar mask" },
+            { "edge": "cd-o", "dir": "fwd", "kind": "response", "label": "strongest syntax" }
+          ],
+          "annotations": [
+            { "node": "out", "text": "validate anyway" }
+          ],
+          "source": "3-three-ways-to-get-structure"
+        },
+        {
+          "title": "A schema too complex",
+          "tag": "tradeoff",
+          "text": "Quality drops; the model spends capacity on structure.",
+          "keyIdea": "No schema breaks downstream code; an over-complex one makes the model spend capacity on structure instead of quality.",
+          "focus": ["schema"],
+          "source": "6-production-consequences"
+        }
+      ]
+    }
+  ]
+}

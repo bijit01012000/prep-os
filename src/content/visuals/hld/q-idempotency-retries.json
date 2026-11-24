@@ -1,0 +1,319 @@
+{
+  "topicId": "hld/q-idempotency-retries",
+  "hook": "Duplicates are guaranteed, so make the effect idempotent, record the key atomically with the effect, and retry only transient failures with backoff, jitter, and a budget.",
+  "mentalModel": {
+    "analogy": "A cloakroom ticket is stapled to the coat in the same motion, so showing the same ticket twice gets you the same coat back, never a second coat.",
+    "chunks": [
+      "Duplicates are expected, not edge cases",
+      "Key + effect in one transaction",
+      "Unique insert: the first request wins",
+      "Consumers dedupe, ack after commit",
+      "Retry transient only: backoff, jitter, budget",
+      "Poison messages go to a DLQ"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "big-picture",
+      "title": "Big picture",
+      "kind": "flow",
+      "source": "architecture",
+      "metrics": [
+        { "id": "writes", "label": "Payment writes", "unit": "/s peak" },
+        { "id": "retries", "label": "Retries", "unit": "/s" },
+        { "id": "hot", "label": "Hot keys (24 h)" },
+        { "id": "lookup", "label": "Key lookup p99" }
+      ],
+      "legend": ["request", "response", "async", "error"],
+      "nodes": [
+        { "id": "client", "label": "Client", "icon": "phone", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "gw", "label": "API gateway", "icon": "gateway", "shape": "hex", "x": 1, "y": 2, "tier": "edge" },
+        { "id": "pay", "label": "Payment service", "icon": "server", "shape": "stack", "x": 2, "y": 2, "tier": "app" },
+        { "id": "provider", "label": "Provider", "icon": "money", "shape": "box", "x": 2, "y": 0, "tier": "ext" },
+        { "id": "db", "label": "Payments DB", "icon": "db", "shape": "cylinder", "x": 3, "y": 1, "tier": "data" },
+        { "id": "outbox", "label": "Outbox relay", "icon": "queue", "shape": "box", "x": 3, "y": 3, "tier": "async" },
+        { "id": "consumer", "label": "Consumer", "icon": "worker", "shape": "box", "x": 4, "y": 3, "tier": "async" },
+        { "id": "dedupe", "label": "Dedupe table", "icon": "key", "shape": "cylinder", "x": 4, "y": 1, "tier": "data" },
+        { "id": "notif", "label": "Notification", "icon": "file", "shape": "box", "x": 5, "y": 3, "tier": "ext" },
+        { "id": "dlq", "label": "Dead letter", "icon": "queue", "shape": "box", "x": 4, "y": 4, "tier": "async" }
+      ],
+      "edges": [
+        { "id": "c-gw", "from": "client", "to": "gw" },
+        { "id": "gw-pay", "from": "gw", "to": "pay", "label": "POST /v1/payments" },
+        { "id": "pay-provider", "from": "pay", "to": "provider", "label": "charge + key" },
+        { "id": "provider-pay", "from": "provider", "to": "pay", "label": "webhook", "style": "dashed" },
+        { "id": "pay-db", "from": "pay", "to": "db", "label": "key + payment" },
+        { "id": "pay-outbox", "from": "pay", "to": "outbox", "label": "outbox row" },
+        { "id": "outbox-consumer", "from": "outbox", "to": "consumer", "label": "event bus", "style": "dashed" },
+        { "id": "consumer-dedupe", "from": "consumer", "to": "dedupe", "label": "message_id" },
+        { "id": "consumer-notif", "from": "consumer", "to": "notif", "label": "send once" },
+        { "id": "consumer-dlq", "from": "consumer", "to": "dlq", "label": "poison", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "Duplicates come from everywhere",
+          "tag": "problem",
+          "text": "Name the duplicate sources first: client retries, gateway retries, queue redelivery, producer retries, replays, and a crash after the effect but before the acknowledgement.",
+          "keyIdea": "A client cannot tell a lost request from a lost response, so it retries; queues redeliver after a crash.",
+          "show": ["client", "gw", "pay", "provider", "db", "outbox", "consumer", "dedupe", "notif", "dlq"],
+          "focus": ["client", "gw", "outbox", "consumer"],
+          "metrics": { "writes": "500", "retries": "~25", "hot": "~22 GB", "lookup": "< 10 ms" },
+          "annotations": [
+            { "node": "gw", "text": "gateway retries" },
+            { "node": "consumer", "text": "queue redelivery" }
+          ],
+          "source": "architecture"
+        },
+        {
+          "title": "Key and effect, one transaction",
+          "tag": "solution",
+          "text": "The key record and the business effect must share one transaction; separating them creates a window for either a duplicate or a lost request.",
+          "keyIdea": "Unique (scope, key) row, the payment and the outbox row commit together — no window for a duplicate.",
+          "focus": ["client", "gw", "pay", "db", "outbox"],
+          "flow": [
+            { "edge": "c-gw", "dir": "fwd", "kind": "request", "label": "Idempotency-Key" },
+            { "edge": "gw-pay", "dir": "fwd", "kind": "request", "label": "POST /v1/payments" },
+            { "edge": "pay-db", "dir": "fwd", "kind": "request", "label": "key + payment" },
+            { "edge": "pay-outbox", "dir": "fwd", "kind": "request", "label": "outbox row" },
+            { "edge": "c-gw", "dir": "back", "kind": "response", "label": "stored response" }
+          ],
+          "annotations": [ { "node": "db", "text": "unique (scope, key)" } ],
+          "source": "architecture"
+        },
+        {
+          "title": "A retry replays the result",
+          "tag": "key",
+          "text": "Create a payment; requires Idempotency-Key, returns the stored result on a replay, and 409 for a payload mismatch.",
+          "keyIdea": "Same key → the stored response, no second charge. Same key with a different payload → 409 conflict.",
+          "focus": ["client", "gw", "pay", "db"],
+          "flow": [
+            { "edge": "c-gw", "dir": "fwd", "kind": "request", "label": "retry, same key" },
+            { "edge": "gw-pay", "dir": "fwd", "kind": "request" },
+            { "edge": "pay-db", "dir": "fwd", "kind": "request", "label": "lookup key" },
+            { "edge": "pay-db", "dir": "back", "kind": "response", "label": "completed" },
+            { "edge": "c-gw", "dir": "back", "kind": "response", "label": "stored result" }
+          ],
+          "annotations": [ { "node": "pay", "text": "409 on payload mismatch" } ],
+          "source": "api"
+        },
+        {
+          "title": "Consumers dedupe, then ack",
+          "tag": "solution",
+          "text": "Consumers acknowledge only after the effect and the dedupe row commit, so a crash causes redelivery that is now safe.",
+          "keyIdea": "Unique (consumer_group, message_id) in the same transaction as the effect: at-least-once becomes effectively-once.",
+          "focus": ["outbox", "consumer", "dedupe", "notif"],
+          "flow": [
+            { "edge": "outbox-consumer", "dir": "fwd", "kind": "async", "label": "event_id" },
+            { "edge": "consumer-dedupe", "dir": "fwd", "kind": "request", "label": "insert message_id" },
+            { "edge": "consumer-notif", "dir": "fwd", "kind": "request", "label": "send once" },
+            { "edge": "outbox-consumer", "dir": "back", "kind": "response", "label": "ack after commit" }
+          ],
+          "annotations": [ { "node": "dedupe", "text": "effectively-once, not exactly-once" } ],
+          "source": "architecture"
+        },
+        {
+          "title": "Provider timeout, double charge",
+          "tag": "trap",
+          "text": "The provider can receive the same charge twice across a timeout; its own key plus reconciliation is the only reliable guard.",
+          "keyIdea": "Pass an idempotency key to the provider and reconcile its ledger against yours.",
+          "focus": ["pay", "provider"],
+          "flow": [
+            { "edge": "pay-provider", "dir": "fwd", "kind": "request", "label": "charge + key" },
+            { "edge": "pay-provider", "dir": "back", "kind": "error", "label": "timeout" },
+            { "edge": "provider-pay", "dir": "fwd", "kind": "async", "label": "webhook" }
+          ],
+          "annotations": [ { "node": "provider", "text": "reconcile the ledgers" } ],
+          "source": "model"
+        }
+      ]
+    },
+    {
+      "id": "concurrent-retries",
+      "title": "Two retries at once",
+      "kind": "flow",
+      "source": "model",
+      "legend": ["request", "response", "error"],
+      "nodes": [
+        { "id": "ra", "label": "Retry A", "icon": "user", "shape": "actor", "x": 0, "y": 1, "tier": "edge" },
+        { "id": "rb", "label": "Retry B", "icon": "user", "shape": "actor", "x": 0, "y": 3, "tier": "edge" },
+        { "id": "svc", "label": "Payment service", "icon": "server", "shape": "stack", "x": 2, "y": 2, "tier": "app" },
+        { "id": "db", "label": "Payments DB", "icon": "db", "shape": "cylinder", "x": 4, "y": 2, "tier": "data" },
+        { "id": "redis", "label": "Redis only", "icon": "cache", "shape": "cylinder", "x": 4, "y": 4, "tier": "ext", "rejected": true }
+      ],
+      "edges": [
+        { "id": "ra-svc", "from": "ra", "to": "svc", "label": "Idempotency-Key" },
+        { "id": "rb-svc", "from": "rb", "to": "svc", "label": "same key" },
+        { "id": "svc-db", "from": "svc", "to": "db", "label": "INSERT key" },
+        { "id": "svc-redis", "from": "svc", "to": "redis", "label": "SET key", "style": "dashed", "rejected": true }
+      ],
+      "steps": [
+        {
+          "title": "✗ Check, then write",
+          "tag": "trap",
+          "text": "Checking for a duplicate and then writing in two separate steps, leaving a race between concurrent retries.",
+          "keyIdea": "Both retries read “no key yet”, both proceed, and the customer is charged twice.",
+          "show": ["ra", "rb", "svc", "db", "redis"],
+          "focus": ["ra", "rb", "svc", "db"],
+          "flow": [
+            { "edge": "ra-svc", "dir": "fwd", "kind": "request" },
+            { "edge": "rb-svc", "dir": "fwd", "kind": "request" },
+            { "edge": "svc-db", "dir": "fwd", "kind": "request", "label": "SELECT key ×2" },
+            { "edge": "svc-db", "dir": "back", "kind": "error", "label": "both: not found" }
+          ],
+          "source": "traps"
+        },
+        {
+          "title": "✓ Unique insert, one winner",
+          "tag": "solution",
+          "text": "The first request wins the unique insert and proceeds; a concurrent retry sees in-progress and either waits or returns a conflict, never starts a second execution.",
+          "keyIdea": "The unique constraint is the race-proof barrier: one insert wins, the other sees in-progress or completed.",
+          "focus": ["ra", "rb", "svc", "db"],
+          "flow": [
+            { "edge": "ra-svc", "dir": "fwd", "kind": "request" },
+            { "edge": "svc-db", "dir": "fwd", "kind": "request", "label": "INSERT key" },
+            { "edge": "rb-svc", "dir": "fwd", "kind": "request" },
+            { "edge": "svc-db", "dir": "back", "kind": "error", "label": "unique violation" },
+            { "edge": "rb-svc", "dir": "back", "kind": "response", "label": "in progress / 409" }
+          ],
+          "annotations": [ { "node": "db", "text": "unique (scope, key)" } ],
+          "source": "architecture"
+        },
+        {
+          "title": "✗ A new key per retry",
+          "tag": "trap",
+          "text": "Generating a new key on every retry, which defeats the entire mechanism.",
+          "keyIdea": "The key names one logical operation; the client must resend the same key on every attempt.",
+          "focus": ["rb", "svc"],
+          "flow": [ { "edge": "rb-svc", "dir": "fwd", "kind": "error", "label": "fresh key" } ],
+          "source": "traps"
+        },
+        {
+          "title": "✗ Redis as the only record",
+          "tag": "trap",
+          "text": "Eviction or a cache failure widens the duplicate window, so it cannot be the only record",
+          "keyIdea": "Use Redis as a fast pre-check, but keep the durable table as the authoritative record.",
+          "focus": ["svc", "redis", "db"],
+          "flow": [
+            { "edge": "svc-redis", "dir": "fwd", "kind": "error", "label": "key evicted" },
+            { "edge": "svc-db", "dir": "fwd", "kind": "request", "label": "durable record" }
+          ],
+          "source": "tradeoffs"
+        },
+        {
+          "title": "Records expire too early",
+          "tag": "tradeoff",
+          "text": "Retain idempotency and dedupe records longer than the maximum retry, redelivery, and replay horizon.",
+          "keyIdea": "24 hours hot (~22 GB), then partition-archive up to the 7-day replay horizon (~150 GB).",
+          "focus": ["db"],
+          "annotations": [ { "node": "db", "text": "24 h hot, 7-day archive" } ],
+          "source": "requirements"
+        }
+      ]
+    },
+    {
+      "id": "retry-policy",
+      "title": "Retry without a storm",
+      "kind": "flow",
+      "source": "tradeoffs",
+      "metrics": [
+        { "id": "timeout", "label": "Provider timeout" },
+        { "id": "attempts", "label": "Max attempts" },
+        { "id": "backoff", "label": "Backoff" },
+        { "id": "extra", "label": "Extra attempts" }
+      ],
+      "legend": ["request", "response", "async", "error"],
+      "nodes": [
+        { "id": "worker", "label": "Worker", "icon": "worker", "shape": "box", "x": 0, "y": 2, "tier": "app" },
+        { "id": "breaker", "label": "Circuit breaker", "icon": "shield", "shape": "hex", "x": 2, "y": 2, "tier": "app" },
+        { "id": "provider", "label": "Provider", "icon": "money", "shape": "box", "x": 4, "y": 2, "tier": "ext" },
+        { "id": "rq", "label": "Retry queue", "icon": "clock", "shape": "box", "x": 2, "y": 4, "tier": "async" },
+        { "id": "dlq", "label": "Dead letter", "icon": "queue", "shape": "box", "x": 4, "y": 4, "tier": "async" }
+      ],
+      "edges": [
+        { "id": "w-b", "from": "worker", "to": "breaker", "label": "charge" },
+        { "id": "b-p", "from": "breaker", "to": "provider", "label": "charge + key" },
+        { "id": "w-rq", "from": "worker", "to": "rq", "label": "schedule retry", "style": "dashed" },
+        { "id": "rq-w", "from": "rq", "to": "worker", "label": "after backoff", "style": "dashed" },
+        { "id": "rq-dlq", "from": "rq", "to": "dlq", "label": "max attempts", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "Retries can amplify an outage",
+          "tag": "problem",
+          "text": "Retry budgets, jitter, and circuit breakers must prevent a retry storm from amplifying an outage.",
+          "keyIdea": "A 2 s provider timeout, at most 3 attempts, backoff 100 ms, 500 ms, 2 s caps one request's retry time.",
+          "show": ["worker", "breaker", "provider", "rq", "dlq"],
+          "focus": ["worker", "breaker", "provider"],
+          "flow": [
+            { "edge": "w-b", "dir": "fwd", "kind": "request" },
+            { "edge": "b-p", "dir": "fwd", "kind": "request", "label": "charge + key" },
+            { "edge": "b-p", "dir": "back", "kind": "error", "label": "timeout 2 s" }
+          ],
+          "metrics": { "timeout": "2 s", "attempts": "3", "backoff": "100 ms → 500 ms → 2 s", "extra": "~5.25%" },
+          "source": "requirements"
+        },
+        {
+          "title": "Backoff on a delay queue",
+          "tag": "solution",
+          "text": "Apply exponential backoff with full jitter, a maximum attempt count, and a retry budget per dependency.",
+          "keyIdea": "Schedule the retry on a queue with a visible delay instead of sleeping a worker thread.",
+          "focus": ["worker", "rq"],
+          "flow": [
+            { "edge": "w-rq", "dir": "fwd", "kind": "async", "label": "schedule retry" },
+            { "edge": "rq-w", "dir": "fwd", "kind": "async", "label": "after backoff + jitter" }
+          ],
+          "annotations": [ { "node": "rq", "text": "visible delay, no sleep" } ],
+          "source": "tradeoffs"
+        },
+        {
+          "title": "Only failed attempts retry",
+          "tag": "tradeoff",
+          "text": "If only failed attempts retry, a 5% failure rate adds about 5.25% attempts rather than multiplying all traffic by three.",
+          "keyIdea": "500 writes/s with a 5% retry rate means about 25 extra attempts/s, not three times the traffic.",
+          "focus": ["worker", "rq", "breaker"],
+          "flow": [
+            { "edge": "w-b", "dir": "fwd", "kind": "request", "label": "500/s" },
+            { "edge": "w-rq", "dir": "fwd", "kind": "async", "label": "~25/s retries" }
+          ],
+          "source": "requirements"
+        },
+        {
+          "title": "✗ Retrying a 4xx",
+          "tag": "trap",
+          "text": "Retry only transient classes such as timeouts, connection resets, and 5xx; a 4xx business rejection will not succeed on attempt three.",
+          "keyIdea": "Timeouts, resets and 5xx are retried; a 4xx business rejection goes back to the caller.",
+          "focus": ["breaker", "provider", "worker"],
+          "flow": [
+            { "edge": "b-p", "dir": "fwd", "kind": "request" },
+            { "edge": "b-p", "dir": "back", "kind": "error", "label": "4xx rejection" },
+            { "edge": "w-b", "dir": "back", "kind": "error", "label": "do not retry" }
+          ],
+          "source": "architecture"
+        },
+        {
+          "title": "Breaker stops the storm",
+          "tag": "key",
+          "text": "Add a circuit breaker so a failing provider stops receiving traffic instead of accumulating a retry storm.",
+          "keyIdea": "When the provider keeps failing, the breaker opens and calls stop instead of piling up retries.",
+          "focus": ["worker", "breaker", "provider"],
+          "flow": [
+            { "edge": "w-b", "dir": "fwd", "kind": "request", "label": "charge" },
+            { "edge": "w-b", "dir": "back", "kind": "error", "label": "breaker open" }
+          ],
+          "annotations": [ { "node": "breaker", "text": "provider gets no traffic" } ],
+          "source": "tradeoffs"
+        },
+        {
+          "title": "Poison message, dead letter",
+          "tag": "trap",
+          "text": "What do you do with a poison message? Bound the attempts, move it with its payload and error context to a dead-letter queue so the partition continues, alert on the oldest age, and replay through the same idempotent handler.",
+          "keyIdea": "Bound attempts, park the message in the DLQ so the partition moves on, replay it through the same idempotent handler.",
+          "focus": ["rq", "dlq"],
+          "flow": [ { "edge": "rq-dlq", "dir": "fwd", "kind": "error", "label": "max attempts" } ],
+          "annotations": [ { "node": "dlq", "text": "audited replay, alert on age" } ],
+          "source": "followups"
+        }
+      ]
+    }
+  ]
+}

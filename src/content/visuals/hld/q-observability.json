@@ -1,0 +1,309 @@
+{
+  "topicId": "hld/q-observability",
+  "hook": "Instrument every service with structured logs, low-cardinality metrics, and sampled traces that share a trace ID, then page on SLO burn for user-visible symptoms while keeping logs and traces one click from the alert.",
+  "mentalModel": {
+    "analogy": "A hospital where the heart monitor beeps, the scan shows where the problem is, and the chart notes explain what happened, all filed under one patient wristband number.",
+    "chunks": [
+      "Metrics detect, traces locate, logs explain",
+      "One trace ID from the gateway",
+      "Agent buffers async, never blocks",
+      "Low-cardinality labels only",
+      "Tail-sample: keep errors and slow",
+      "Page on SLO burn, not causes"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "big-picture",
+      "title": "Big picture",
+      "kind": "flow",
+      "source": "architecture",
+      "metrics": [
+        { "id": "svcs", "label": "Services" },
+        { "id": "rps", "label": "Requests", "unit": "/s peak" },
+        { "id": "logs", "label": "Raw logs" },
+        { "id": "series", "label": "Active series" }
+      ],
+      "legend": ["request", "async", "error"],
+      "nodes": [
+        { "id": "client", "label": "Client", "icon": "phone", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "gw", "label": "API gateway", "icon": "gateway", "shape": "hex", "x": 1, "y": 2, "tier": "edge" },
+        { "id": "a", "label": "Service A", "icon": "server", "shape": "box", "x": 2, "y": 1, "tier": "app" },
+        { "id": "b", "label": "Service B", "icon": "server", "shape": "box", "x": 2, "y": 3, "tier": "app" },
+        { "id": "col", "label": "OTel collector", "icon": "worker", "shape": "hex", "x": 3, "y": 2, "tier": "async" },
+        { "id": "tsdb", "label": "Metrics TSDB", "icon": "chart", "shape": "cylinder", "x": 4, "y": 0, "tier": "data" },
+        { "id": "logs", "label": "Log store", "icon": "file", "shape": "cylinder", "x": 5, "y": 2, "tier": "data" },
+        { "id": "traces", "label": "Trace store", "icon": "map", "shape": "cylinder", "x": 4, "y": 4, "tier": "data" },
+        { "id": "alert", "label": "Alert engine", "icon": "bolt", "shape": "box", "x": 5, "y": 0, "tier": "app" },
+        { "id": "oncall", "label": "On-call", "icon": "pager", "shape": "actor", "x": 6, "y": 0, "tier": "ext" }
+      ],
+      "edges": [
+        { "id": "c-gw", "from": "client", "to": "gw" },
+        { "id": "gw-a", "from": "gw", "to": "a", "label": "traceparent" },
+        { "id": "gw-b", "from": "gw", "to": "b", "label": "traceparent" },
+        { "id": "a-col", "from": "a", "to": "col", "label": "OTLP batch", "style": "dashed" },
+        { "id": "b-col", "from": "b", "to": "col", "style": "dashed" },
+        { "id": "col-tsdb", "from": "col", "to": "tsdb", "label": "metrics", "style": "dashed" },
+        { "id": "col-logs", "from": "col", "to": "logs", "label": "logs", "style": "dashed" },
+        { "id": "col-traces", "from": "col", "to": "traces", "label": "spans", "style": "dashed" },
+        { "id": "tsdb-alert", "from": "tsdb", "to": "alert" },
+        { "id": "alert-oncall", "from": "alert", "to": "oncall", "label": "page" }
+      ],
+      "steps": [
+        {
+          "title": "Telemetry outgrows the system",
+          "tag": "problem",
+          "text": "Assume 50 services and 20k requests/s at peak, with one structured log line per request at about 1 KB: roughly 20 MB/s of raw logs before sampling, so success logs need sampling while errors are kept.",
+          "keyIdea": "20 MB/s of raw logs and ~10k series: sample successes, keep errors, keep labels small.",
+          "show": ["client", "gw", "a", "b", "col", "tsdb", "logs", "traces", "alert", "oncall"],
+          "focus": ["a", "b", "col"],
+          "metrics": { "svcs": "50", "rps": "20k", "logs": "20 MB/s", "series": "~10k" },
+          "source": "requirements"
+        },
+        {
+          "title": "Three signals, three jobs",
+          "tag": "key",
+          "text": "Metrics detect, traces locate the slow hop, and logs explain the event; do not use one signal to do all three jobs.",
+          "keyIdea": "The collector fans out to a TSDB, a log store, and a trace store.",
+          "focus": ["col", "tsdb", "logs", "traces"],
+          "flow": [
+            { "edge": "col-tsdb", "dir": "fwd", "kind": "async", "label": "metrics" },
+            { "edge": "col-logs", "dir": "fwd", "kind": "async", "label": "logs" },
+            { "edge": "col-traces", "dir": "fwd", "kind": "async", "label": "spans" }
+          ],
+          "annotations": [
+            { "node": "tsdb", "text": "detect" },
+            { "node": "traces", "text": "locate the slow hop" },
+            { "node": "logs", "text": "explain the event" }
+          ],
+          "source": "architecture"
+        },
+        {
+          "title": "One trace ID everywhere",
+          "tag": "solution",
+          "text": "Generate trace_id at the gateway, propagate it with W3C traceparent and event attributes, and attach it to every log line",
+          "keyIdea": "The trace ID rides HTTP headers, queue messages, and jobs, and is written on every log line.",
+          "focus": ["client", "gw", "a", "b", "col"],
+          "flow": [
+            { "edge": "c-gw", "dir": "fwd", "kind": "request" },
+            { "edge": "gw-a", "dir": "fwd", "kind": "request", "label": "traceparent" },
+            { "edge": "gw-b", "dir": "fwd", "kind": "request", "label": "traceparent" },
+            { "edge": "a-col", "dir": "fwd", "kind": "async", "label": "OTLP batch" },
+            { "edge": "b-col", "dir": "fwd", "kind": "async" }
+          ],
+          "annotations": [ { "node": "gw", "text": "trace_id created here" } ],
+          "source": "model"
+        },
+        {
+          "title": "Page on SLO burn",
+          "tag": "solution",
+          "text": "Page on symptoms such as error-budget burn or failed checkouts; keep cause metrics on dashboards and as leading indicators, not as twenty separate pages.",
+          "keyIdea": "Symptoms page the owner; causes stay on dashboards with logs and traces one click away.",
+          "focus": ["tsdb", "alert", "oncall"],
+          "flow": [
+            { "edge": "tsdb-alert", "dir": "fwd", "kind": "request", "label": "burn rate" },
+            { "edge": "alert-oncall", "dir": "fwd", "kind": "request", "label": "page" }
+          ],
+          "source": "architecture"
+        },
+        {
+          "title": "user_id as a metric label",
+          "tag": "trap",
+          "text": "Putting user_id, request_id, or raw URLs in metric labels and then wondering why the time-series store melts.",
+          "keyIdea": "Each extra label multiplies series; identifiers belong in logs and trace attributes.",
+          "focus": ["col", "tsdb"],
+          "flow": [ { "edge": "col-tsdb", "dir": "fwd", "kind": "error", "label": "user_id label" } ],
+          "annotations": [ { "node": "tsdb", "text": "small fixed label set" } ],
+          "source": "traps"
+        },
+        {
+          "title": "Silence is not health",
+          "tag": "trap",
+          "text": "Run the observability stack with its own SLO and a dead-man switch; missing telemetry is a failure, not a quiet healthy system.",
+          "keyIdea": "The stack needs its own blast radius and a heartbeat alert on missing telemetry.",
+          "focus": ["col", "alert", "oncall"],
+          "flow": [
+            { "edge": "a-col", "dir": "fwd", "kind": "error", "label": "telemetry missing" },
+            { "edge": "alert-oncall", "dir": "fwd", "kind": "request", "label": "dead-man switch" }
+          ],
+          "source": "architecture"
+        }
+      ]
+    },
+    {
+      "id": "sampling",
+      "title": "Sampling and cost",
+      "kind": "flow",
+      "source": "tradeoffs",
+      "metrics": [
+        { "id": "err", "label": "Error traces kept" },
+        { "id": "ok", "label": "Success sampled" },
+        { "id": "hot", "label": "Hot retention" },
+        { "id": "cold", "label": "Object storage" }
+      ],
+      "legend": ["request", "async", "error"],
+      "nodes": [
+        { "id": "svc", "label": "Service", "icon": "server", "shape": "box", "x": 0, "y": 2, "tier": "app" },
+        { "id": "agent", "label": "Agent buffer", "icon": "queue", "shape": "box", "x": 1, "y": 2, "tier": "async" },
+        { "id": "col", "label": "Tail sampler", "icon": "worker", "shape": "hex", "x": 3, "y": 2, "tier": "async" },
+        { "id": "traces", "label": "Trace store", "icon": "map", "shape": "cylinder", "x": 5, "y": 0, "tier": "data" },
+        { "id": "hot", "label": "Hot logs", "icon": "magnifier", "shape": "cylinder", "x": 5, "y": 2, "tier": "data" },
+        { "id": "cold", "label": "Object storage", "icon": "cloud", "shape": "cylinder", "x": 6, "y": 4, "tier": "data" },
+        { "id": "forever", "label": "Every log, hot", "icon": "money", "shape": "box", "x": 3, "y": 4, "tier": "ext", "rejected": true }
+      ],
+      "edges": [
+        { "id": "svc-agent", "from": "svc", "to": "agent" },
+        { "id": "agent-col", "from": "agent", "to": "col", "label": "compressed batch", "style": "dashed" },
+        { "id": "col-traces", "from": "col", "to": "traces", "label": "errors + slow", "style": "dashed" },
+        { "id": "col-hot", "from": "col", "to": "hot", "style": "dashed" },
+        { "id": "hot-cold", "from": "hot", "to": "cold", "label": "after 7-30 days", "style": "dashed" },
+        { "id": "forever-hot", "from": "forever", "to": "hot", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "Cost must stay bounded",
+          "tag": "problem",
+          "text": "Cost must stay bounded through sampling, low cardinality, compression, and tiered retention.",
+          "keyIdea": "Four levers: sample, keep labels small, compress, and tier retention.",
+          "show": ["svc", "agent", "col", "traces", "hot", "cold", "forever"],
+          "focus": ["svc", "col", "hot"],
+          "metrics": { "err": "100%", "ok": "1-5%", "hot": "7-30 days", "cold": "~90 days" },
+          "source": "requirements"
+        },
+        {
+          "title": "Agent buffers, never blocks",
+          "tag": "solution",
+          "text": "Buffer, compress, and batch on ingest, and drop DEBUG first under backpressure rather than blocking the application.",
+          "keyIdea": "The request path never waits on the backend; under pressure DEBUG is dropped first.",
+          "focus": ["svc", "agent", "col"],
+          "flow": [
+            { "edge": "svc-agent", "dir": "fwd", "kind": "async" },
+            { "edge": "agent-col", "dir": "fwd", "kind": "async", "label": "compressed batch" }
+          ],
+          "annotations": [ { "node": "agent", "text": "buffer lost on crash" } ],
+          "source": "tradeoffs"
+        },
+        {
+          "title": "Keep errors, sample successes",
+          "tag": "solution",
+          "text": "Tail-sample traces: keep every error and every request above the latency SLO, and sample routine successes aggressively.",
+          "keyIdea": "Every error and slow trace is kept; routine successes are sampled at 1-5 percent.",
+          "focus": ["col", "traces"],
+          "flow": [ { "edge": "col-traces", "dir": "fwd", "kind": "async", "label": "errors + slow" } ],
+          "source": "tradeoffs"
+        },
+        {
+          "title": "Tail sampling must buffer",
+          "tag": "tradeoff",
+          "text": "Head sampling is decided at the start and is cheap but can miss rare failures; tail sampling waits for the whole trace and keeps errors and slow requests at the cost of buffering.",
+          "keyIdea": "Head sampling is cheap but blind; tail sampling sees the outcome but holds spans in memory.",
+          "focus": ["col"],
+          "annotations": [ { "node": "col", "text": "buffers until trace completes" } ],
+          "source": "followups"
+        },
+        {
+          "title": "Tier the retention",
+          "tag": "solution",
+          "text": "Retention of 7-30 days hot and searchable, about 90 days in object storage, and 1 year for audit logs keeps the expensive tier small.",
+          "keyIdea": "Hot and searchable for days, cheap object storage after; audit logs for a year.",
+          "focus": ["col", "hot", "cold"],
+          "flow": [
+            { "edge": "col-hot", "dir": "fwd", "kind": "async" },
+            { "edge": "hot-cold", "dir": "fwd", "kind": "async", "label": "after 7-30 days" }
+          ],
+          "source": "requirements"
+        },
+        {
+          "title": "✗ Every log, forever, hot",
+          "tag": "trap",
+          "text": "Keeping every log forever in the expensive searchable tier and discovering the bill before discovering the outage.",
+          "keyIdea": "The hot search tier becomes the dominant bill when nothing ages out.",
+          "focus": ["forever", "hot"],
+          "flow": [ { "edge": "forever-hot", "dir": "fwd", "kind": "error", "label": "dominant bill" } ],
+          "source": "traps"
+        }
+      ]
+    },
+    {
+      "id": "alerting",
+      "title": "Alerts without fatigue",
+      "kind": "flow",
+      "source": "followups",
+      "metrics": [ { "id": "pages", "label": "Pages per shift" } ],
+      "legend": ["request", "async", "error"],
+      "nodes": [
+        { "id": "tsdb", "label": "Metrics TSDB", "icon": "chart", "shape": "cylinder", "x": 0, "y": 2, "tier": "data" },
+        { "id": "engine", "label": "Alert engine", "icon": "bolt", "shape": "box", "x": 2, "y": 2, "tier": "app" },
+        { "id": "kv", "label": "Dedupe KV", "icon": "key", "shape": "cylinder", "x": 2, "y": 0, "tier": "data" },
+        { "id": "page", "label": "On-call page", "icon": "pager", "shape": "actor", "x": 4, "y": 1, "tier": "ext" },
+        { "id": "ticket", "label": "Ticket", "icon": "file", "shape": "box", "x": 4, "y": 3, "tier": "ext" },
+        { "id": "cpu", "label": "CPU spike page", "icon": "warning", "shape": "box", "x": 0, "y": 4, "tier": "ext", "rejected": true },
+        { "id": "nowin", "label": "No for-window", "icon": "clock", "shape": "box", "x": 0, "y": 0, "tier": "ext", "rejected": true }
+      ],
+      "edges": [
+        { "id": "t-e", "from": "tsdb", "to": "engine", "label": "SLI query" },
+        { "id": "e-kv", "from": "engine", "to": "kv", "label": "fingerprint" },
+        { "id": "e-page", "from": "engine", "to": "page", "label": "fast burn" },
+        { "id": "e-ticket", "from": "engine", "to": "ticket", "label": "slow burn", "style": "dashed" },
+        { "id": "cpu-e", "from": "cpu", "to": "engine", "style": "dashed" },
+        { "id": "nowin-e", "from": "nowin", "to": "engine", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "Pages must mean something",
+          "tag": "problem",
+          "text": "Aim for fewer than two pages per on-call shift, each with an owner, a runbook, and a dashboard link.",
+          "keyIdea": "Few pages, each actionable, each owned.",
+          "show": ["tsdb", "engine", "kv", "page", "ticket", "cpu", "nowin"],
+          "focus": ["engine", "page"],
+          "metrics": { "pages": "< 2" },
+          "source": "requirements"
+        },
+        {
+          "title": "Burn rate: page or ticket",
+          "tag": "solution",
+          "text": "It measures how fast the error budget is being consumed; a fast burn over a short window pages now, while a slow burn over a long window opens a ticket.",
+          "keyIdea": "Fast burn over a short window pages now; slow burn over a long window becomes a ticket.",
+          "focus": ["tsdb", "engine", "page", "ticket"],
+          "flow": [
+            { "edge": "t-e", "dir": "fwd", "kind": "request", "label": "SLI query" },
+            { "edge": "e-page", "dir": "fwd", "kind": "request", "label": "fast burn" },
+            { "edge": "e-ticket", "dir": "fwd", "kind": "async", "label": "slow burn" }
+          ],
+          "source": "followups"
+        },
+        {
+          "title": "Dedupe into one incident",
+          "tag": "key",
+          "text": "The engine can scale horizontally while duplicate notifications and repeated pages for one incident are suppressed.",
+          "keyIdea": "Rule fingerprint plus for-window in a small KV store stops repeat pages.",
+          "focus": ["engine", "kv"],
+          "flow": [ { "edge": "e-kv", "dir": "fwd", "kind": "request", "label": "fingerprint" } ],
+          "annotations": [ { "node": "page", "text": "value, owner, runbook link" } ],
+          "source": "model"
+        },
+        {
+          "title": "✗ Paging on causes",
+          "tag": "trap",
+          "text": "Paging on every CPU spike, disk at seventy percent, or other causes, so one incident produces many pages and responders stop trusting the pager.",
+          "keyIdea": "Cause alerts multiply pages per incident until nobody trusts the pager.",
+          "focus": ["cpu", "engine", "page"],
+          "flow": [
+            { "edge": "cpu-e", "dir": "fwd", "kind": "error", "label": "CPU spike" },
+            { "edge": "e-page", "dir": "fwd", "kind": "error", "label": "many pages" }
+          ],
+          "source": "traps"
+        },
+        {
+          "title": "✗ No for-window",
+          "tag": "trap",
+          "text": "Writing alert thresholds with no for-window, so every brief spike becomes an incident.",
+          "keyIdea": "A short for-window detects fast but pages on blips; pair it with a longer confirmation window.",
+          "focus": ["nowin", "engine"],
+          "flow": [ { "edge": "nowin-e", "dir": "fwd", "kind": "error", "label": "brief spike" } ],
+          "source": "traps"
+        }
+      ]
+    }
+  ]
+}

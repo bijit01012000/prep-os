@@ -1,0 +1,675 @@
+{
+  "topicId": "tixolve/s08-ai-rag-ingestion",
+  "hook": "Walk me through the ingestion pipeline.",
+  "mentalModel": {
+    "analogy": "A print shop that takes your order at the counter, prints and files pages in the back, and only stamps the job ticket DONE once the last page is shelved.",
+    "chunks": [
+      "Upload → S3, 201 PENDING",
+      "Tika text → ~2000-char chunks, 200 overlap",
+      "Embed (768 dims) → pgvector",
+      "Final txn: COMPLETED + outbox event",
+      "Embed outside the transaction",
+      "Dispatch async only after commit"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "pipeline",
+      "title": "Ingestion pipeline",
+      "kind": "flow",
+      "source": "8-ai-rag-ingestion",
+      "metrics": [
+        {
+          "id": "chunk",
+          "label": "Chunk size",
+          "unit": "chars"
+        },
+        {
+          "id": "tokens",
+          "label": "Tokens per chunk"
+        },
+        {
+          "id": "overlap",
+          "label": "Overlap",
+          "unit": "chars"
+        },
+        {
+          "id": "dims",
+          "label": "Embedding dims"
+        }
+      ],
+      "legend": [
+        "request",
+        "response",
+        "async",
+        "error"
+      ],
+      "nodes": [
+        {
+          "id": "client",
+          "label": "Uploader",
+          "icon": "user",
+          "shape": "actor",
+          "x": 0,
+          "y": 2,
+          "tier": "edge"
+        },
+        {
+          "id": "api",
+          "label": "Upload API",
+          "icon": "server",
+          "shape": "box",
+          "x": 2,
+          "y": 2,
+          "tier": "app"
+        },
+        {
+          "id": "s3",
+          "label": "S3 (MinIO)",
+          "icon": "file",
+          "shape": "cylinder",
+          "x": 2,
+          "y": 0,
+          "tier": "data"
+        },
+        {
+          "id": "worker",
+          "label": "ingestionExecutor",
+          "icon": "worker",
+          "shape": "box",
+          "x": 2,
+          "y": 4,
+          "tier": "async"
+        },
+        {
+          "id": "tika",
+          "label": "Apache Tika",
+          "icon": "file",
+          "shape": "box",
+          "x": 3,
+          "y": 4,
+          "tier": "async"
+        },
+        {
+          "id": "chunker",
+          "label": "Chunker",
+          "icon": "code",
+          "shape": "box",
+          "x": 4,
+          "y": 4,
+          "tier": "async"
+        },
+        {
+          "id": "semantic",
+          "label": "Semantic chunking",
+          "icon": "lightbulb",
+          "shape": "box",
+          "x": 4,
+          "y": 3,
+          "tier": "ext",
+          "rejected": true
+        },
+        {
+          "id": "embed",
+          "label": "Ollama embed",
+          "icon": "cloud",
+          "shape": "box",
+          "x": 5,
+          "y": 4,
+          "tier": "ext"
+        },
+        {
+          "id": "pg",
+          "label": "pgvector",
+          "icon": "db",
+          "shape": "cylinder",
+          "x": 6,
+          "y": 2,
+          "tier": "data"
+        },
+        {
+          "id": "docs",
+          "label": "Docs + outbox",
+          "icon": "db",
+          "shape": "cylinder",
+          "x": 4,
+          "y": 1,
+          "tier": "data"
+        }
+      ],
+      "edges": [
+        {
+          "id": "c-api",
+          "from": "client",
+          "to": "api",
+          "label": "upload PDF"
+        },
+        {
+          "id": "api-s3",
+          "from": "api",
+          "to": "s3",
+          "label": "store file"
+        },
+        {
+          "id": "api-docs",
+          "from": "api",
+          "to": "docs",
+          "label": "PENDING"
+        },
+        {
+          "id": "api-w",
+          "from": "api",
+          "to": "worker",
+          "label": "async",
+          "style": "dashed"
+        },
+        {
+          "id": "w-tika",
+          "from": "worker",
+          "to": "tika"
+        },
+        {
+          "id": "tika-ch",
+          "from": "tika",
+          "to": "chunker",
+          "label": "plain text"
+        },
+        {
+          "id": "sem-ch",
+          "from": "semantic",
+          "to": "chunker",
+          "style": "dashed"
+        },
+        {
+          "id": "ch-emb",
+          "from": "chunker",
+          "to": "embed",
+          "label": "each chunk"
+        },
+        {
+          "id": "emb-pg",
+          "from": "embed",
+          "to": "pg",
+          "label": "?::vector"
+        },
+        {
+          "id": "pg-docs",
+          "from": "pg",
+          "to": "docs",
+          "label": "completeIngestion",
+          "style": "dashed"
+        }
+      ],
+      "steps": [
+        {
+          "title": "Upload returns immediately",
+          "tag": "problem",
+          "text": "Async on a dedicated `ingestionExecutor` pool. (1) Upload PDF → S3 (MinIO locally); return 201 with PENDING immediately.",
+          "keyIdea": "The file goes to S3 and the caller gets 201 PENDING at once; the heavy work runs on its own pool.",
+          "show": [
+            "client",
+            "api",
+            "s3",
+            "worker",
+            "tika",
+            "chunker",
+            "semantic",
+            "embed",
+            "pg",
+            "docs"
+          ],
+          "focus": [
+            "client",
+            "api",
+            "s3",
+            "docs"
+          ],
+          "flow": [
+            {
+              "edge": "c-api",
+              "dir": "fwd",
+              "kind": "request",
+              "label": "upload PDF"
+            },
+            {
+              "edge": "api-s3",
+              "dir": "fwd",
+              "kind": "request",
+              "label": "store file"
+            },
+            {
+              "edge": "api-docs",
+              "dir": "fwd",
+              "kind": "request",
+              "label": "PENDING"
+            },
+            {
+              "edge": "c-api",
+              "dir": "back",
+              "kind": "response",
+              "label": "201 PENDING"
+            },
+            {
+              "edge": "api-w",
+              "dir": "fwd",
+              "kind": "async",
+              "label": "ingest"
+            }
+          ],
+          "metrics": {
+            "chunk": "~2000",
+            "tokens": "~500",
+            "overlap": "200",
+            "dims": "768"
+          },
+          "source": "questions"
+        },
+        {
+          "title": "Extract text, cut chunks",
+          "tag": "solution",
+          "text": "(2) Apache Tika `AutoDetectParser` streams the file and extracts plain text. (3) Fixed-size chunking ~2000 chars (~500 tokens) with 200-char overlap, trying to break on a sentence boundary in the back half of the window.",
+          "keyIdea": "Tika streams out plain text; fixed ~2000-char chunks with 200-char overlap, cut on a sentence boundary when possible.",
+          "focus": [
+            "worker",
+            "tika",
+            "chunker"
+          ],
+          "flow": [
+            {
+              "edge": "w-tika",
+              "dir": "fwd",
+              "kind": "async",
+              "label": "stream file"
+            },
+            {
+              "edge": "tika-ch",
+              "dir": "fwd",
+              "kind": "async",
+              "label": "plain text"
+            }
+          ],
+          "annotations": [
+            {
+              "node": "chunker",
+              "text": "sentence-aligned cut"
+            }
+          ],
+          "source": "questions"
+        },
+        {
+          "title": "Embed each chunk",
+          "tag": "solution",
+          "text": "(4) Each chunk → Spring AI `EmbeddingModel` (Ollama `nomic-embed-text`, 768 dims) → written to pgvector via `JdbcTemplate` with `?::vector`.",
+          "keyIdea": "Each chunk is embedded by nomic-embed-text (768 dims) and written to pgvector with JdbcTemplate.",
+          "focus": [
+            "chunker",
+            "embed",
+            "pg"
+          ],
+          "flow": [
+            {
+              "edge": "ch-emb",
+              "dir": "fwd",
+              "kind": "request",
+              "label": "each chunk"
+            },
+            {
+              "edge": "emb-pg",
+              "dir": "fwd",
+              "kind": "request",
+              "label": "768-dim vector"
+            }
+          ],
+          "annotations": [
+            {
+              "node": "embed",
+              "text": "nomic-embed-text"
+            }
+          ],
+          "source": "questions"
+        },
+        {
+          "title": "One final commit marks done",
+          "tag": "key",
+          "text": "(5) In one final `@Transactional completeIngestion`: status → COMPLETED, chunk count recorded, `document.ingested` written to the outbox.",
+          "keyIdea": "One transaction flips status to COMPLETED, records the chunk count and writes document.ingested to the outbox.",
+          "focus": [
+            "pg",
+            "docs"
+          ],
+          "flow": [
+            {
+              "edge": "pg-docs",
+              "dir": "fwd",
+              "kind": "request",
+              "label": "completeIngestion"
+            }
+          ],
+          "annotations": [
+            {
+              "node": "docs",
+              "text": "COMPLETED + document.ingested"
+            }
+          ],
+          "source": "questions"
+        },
+        {
+          "title": "What overlap buys",
+          "tag": "key",
+          "text": "Continuity across boundaries. If an answer straddles a chunk cut, the 200-char overlap means the surrounding sentence appears in both neighbors, so retrieval still surfaces a chunk containing the full context instead of a sentence sliced in half.",
+          "keyIdea": "An answer cut at a boundary still appears whole in one neighbour, thanks to the 200-char overlap.",
+          "focus": [
+            "chunker"
+          ],
+          "source": "questions"
+        },
+        {
+          "title": "Why not semantic chunking?",
+          "tag": "tradeoff",
+          "text": "Semantic/recursive chunking gives better retrieval quality but adds complexity. Fixed-size with overlap is defensible for an MVP, and hybrid search + RRF compensates for some boundary-split damage.",
+          "keyIdea": "Semantic chunking retrieves better but adds complexity; fixed-size + overlap is fine for an MVP. Listed as a “with more time” item.",
+          "focus": [
+            "semantic",
+            "chunker"
+          ],
+          "flow": [
+            {
+              "edge": "sem-ch",
+              "dir": "fwd",
+              "kind": "error",
+              "label": "adds complexity"
+            }
+          ],
+          "source": "questions"
+        }
+      ]
+    },
+    {
+      "id": "transactions",
+      "title": "Transactions and the race",
+      "kind": "flow",
+      "source": "8-ai-rag-ingestion",
+      "legend": [
+        "request",
+        "async",
+        "error"
+      ],
+      "nodes": [
+        {
+          "id": "upload",
+          "label": "Upload txn",
+          "icon": "server",
+          "shape": "box",
+          "x": 0,
+          "y": 2,
+          "tier": "app"
+        },
+        {
+          "id": "hook",
+          "label": "afterCommit hook",
+          "icon": "clock",
+          "shape": "note",
+          "x": 1,
+          "y": 0,
+          "tier": "app"
+        },
+        {
+          "id": "worker",
+          "label": "Ingestion worker",
+          "icon": "worker",
+          "shape": "box",
+          "x": 2,
+          "y": 2,
+          "tier": "async"
+        },
+        {
+          "id": "held",
+          "label": "Txn across embed",
+          "icon": "lock",
+          "shape": "box",
+          "x": 0,
+          "y": 4,
+          "tier": "ext",
+          "rejected": true
+        },
+        {
+          "id": "ollama",
+          "label": "Ollama",
+          "icon": "cloud",
+          "shape": "box",
+          "x": 4,
+          "y": 0,
+          "tier": "ext"
+        },
+        {
+          "id": "pg",
+          "label": "pgvector chunks",
+          "icon": "db",
+          "shape": "cylinder",
+          "x": 4,
+          "y": 2,
+          "tier": "data"
+        },
+        {
+          "id": "docs",
+          "label": "Docs + outbox",
+          "icon": "db",
+          "shape": "cylinder",
+          "x": 4,
+          "y": 4,
+          "tier": "data"
+        }
+      ],
+      "edges": [
+        {
+          "id": "u-w",
+          "from": "upload",
+          "to": "worker",
+          "label": "@Async",
+          "style": "dashed"
+        },
+        {
+          "id": "u-hook",
+          "from": "upload",
+          "to": "hook",
+          "label": "commit"
+        },
+        {
+          "id": "hook-w",
+          "from": "hook",
+          "to": "worker",
+          "label": "dispatch"
+        },
+        {
+          "id": "held-w",
+          "from": "held",
+          "to": "worker",
+          "style": "dashed"
+        },
+        {
+          "id": "w-oll",
+          "from": "worker",
+          "to": "ollama",
+          "label": "embed chunk"
+        },
+        {
+          "id": "w-pg",
+          "from": "worker",
+          "to": "pg",
+          "label": "per-chunk txn"
+        },
+        {
+          "id": "w-docs",
+          "from": "worker",
+          "to": "docs",
+          "label": "completeIngestion"
+        }
+      ],
+      "steps": [
+        {
+          "title": "Embedding is slow",
+          "tag": "trap",
+          "text": "Each embed call hits Ollama and can be slow. If I held a DB transaction open across that inference, I'd pin a connection for seconds per chunk and exhaust the pool under load.",
+          "keyIdea": "A transaction held open across inference pins a connection for seconds per chunk and exhausts the pool.",
+          "show": [
+            "upload",
+            "hook",
+            "worker",
+            "held",
+            "ollama",
+            "pg",
+            "docs"
+          ],
+          "focus": [
+            "held",
+            "worker",
+            "ollama"
+          ],
+          "flow": [
+            {
+              "edge": "held-w",
+              "dir": "fwd",
+              "kind": "error",
+              "label": "pins a connection"
+            },
+            {
+              "edge": "w-oll",
+              "dir": "fwd",
+              "kind": "request",
+              "label": "slow inference"
+            }
+          ],
+          "source": "questions"
+        },
+        {
+          "title": "Embed outside, write short",
+          "tag": "solution",
+          "text": "So I embed outside any transaction, then write the chunk + embedding in a *short* per-chunk transaction.",
+          "keyIdea": "Call Ollama with no transaction open, then write chunk + embedding in a short transaction per chunk.",
+          "focus": [
+            "worker",
+            "ollama",
+            "pg"
+          ],
+          "flow": [
+            {
+              "edge": "w-oll",
+              "dir": "fwd",
+              "kind": "request",
+              "label": "embed chunk"
+            },
+            {
+              "edge": "w-oll",
+              "dir": "back",
+              "kind": "response",
+              "label": "vector"
+            },
+            {
+              "edge": "w-pg",
+              "dir": "fwd",
+              "kind": "request",
+              "label": "per-chunk txn"
+            }
+          ],
+          "source": "questions"
+        },
+        {
+          "title": "Not atomic — and that's fine",
+          "tag": "tradeoff",
+          "text": "The trade-off: those per-chunk writes aren't one atomic unit, but that's fine — if the job dies partway, the document stays non-COMPLETED and no `document.ingested` event fires, so nothing downstream sees a half-ingested doc.",
+          "keyIdea": "If the job dies partway, the document stays non-COMPLETED and no event fires — nobody sees a half-ingested doc.",
+          "focus": [
+            "worker",
+            "pg",
+            "docs"
+          ],
+          "flow": [
+            {
+              "edge": "w-docs",
+              "dir": "fwd",
+              "kind": "error",
+              "label": "dies → no event"
+            }
+          ],
+          "source": "questions"
+        },
+        {
+          "title": "The atomic done boundary",
+          "tag": "key",
+          "text": "Because the event is only written in the final `completeIngestion` transaction alongside the status flip to COMPLETED. Either the document is COMPLETED *and* the event is in the outbox, or neither.",
+          "keyIdea": "Status flip and outbox event commit together: COMPLETED and event, or neither. The outbox gives a clean done boundary.",
+          "focus": [
+            "worker",
+            "docs"
+          ],
+          "flow": [
+            {
+              "edge": "w-docs",
+              "dir": "fwd",
+              "kind": "request",
+              "label": "completeIngestion"
+            }
+          ],
+          "annotations": [
+            {
+              "node": "docs",
+              "text": "COMPLETED + event, or neither"
+            }
+          ],
+          "source": "questions"
+        },
+        {
+          "title": "Async starts before commit",
+          "tag": "trap",
+          "text": "If you call an `@Async` method from inside a `@Transactional` method, the async thread can start before the outer transaction commits — it opens a new connection, tries to load the row you \"just saved,\" and gets not-found because the row isn't visible yet.",
+          "keyIdea": "The async thread loads the row before the outer transaction commits → not-found. Passes unit tests; surfaces only under real concurrency.",
+          "focus": [
+            "upload",
+            "worker"
+          ],
+          "flow": [
+            {
+              "edge": "u-w",
+              "dir": "fwd",
+              "kind": "async",
+              "label": "@Async"
+            },
+            {
+              "edge": "u-w",
+              "dir": "back",
+              "kind": "error",
+              "label": "row not visible"
+            }
+          ],
+          "source": "questions"
+        },
+        {
+          "title": "Dispatch after commit",
+          "tag": "solution",
+          "text": "The fix is to dispatch the async work only *after commit*, via a `TransactionSynchronizationManager` afterCommit hook.",
+          "keyIdea": "Register a TransactionSynchronizationManager afterCommit hook; the worker starts only once the row is visible.",
+          "focus": [
+            "upload",
+            "hook",
+            "worker"
+          ],
+          "flow": [
+            {
+              "edge": "u-hook",
+              "dir": "fwd",
+              "kind": "request",
+              "label": "commit"
+            },
+            {
+              "edge": "hook-w",
+              "dir": "fwd",
+              "kind": "async",
+              "label": "dispatch"
+            }
+          ],
+          "source": "questions"
+        }
+      ]
+    }
+  ]
+}

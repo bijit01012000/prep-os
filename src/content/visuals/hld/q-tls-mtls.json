@@ -1,0 +1,219 @@
+{
+  "topicId": "hld/q-tls-mtls",
+  "hook": "Terminate TLS at the edge with automated certificates, re-encrypt inside the network, and use mTLS with attested, short-lived workload identities for service-to-service authentication.",
+  "mentalModel": {
+    "analogy": "A sealed envelope is useless if you hand it to a stranger, so every courier shows a badge signed by a known office, and inside the building staff swap short-lived badges at every door.",
+    "chunks": [
+      "Confidentiality, integrity, and authentication",
+      "Terminate at the edge, re-encrypt",
+      "mTLS: short-lived, attested workload certs",
+      "Chain: leaf + intermediates, client root",
+      "Automate renewal, alert on expiry",
+      "mTLS authenticates, policy authorizes"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "big-picture",
+      "title": "Big picture",
+      "kind": "flow",
+      "source": "architecture",
+      "metrics": [
+        { "id": "conns", "label": "Edge connections" },
+        { "id": "hs", "label": "New handshakes", "unit": "/s" },
+        { "id": "pub", "label": "Public cert life" },
+        { "id": "chain", "label": "Cert chain" }
+      ],
+      "legend": ["request", "response", "async", "handshake", "error"],
+      "nodes": [
+        { "id": "client", "label": "Client", "icon": "phone", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "edge", "label": "CDN + LB", "icon": "lb", "shape": "hex", "x": 2, "y": 2, "tier": "edge" },
+        { "id": "a", "label": "Service A", "icon": "server", "shape": "box", "x": 4, "y": 2, "tier": "app" },
+        { "id": "b", "label": "Service B", "icon": "server", "shape": "box", "x": 6, "y": 2, "tier": "app" },
+        { "id": "policy", "label": "Policy check", "icon": "shield", "shape": "box", "x": 4, "y": 4, "tier": "app" },
+        { "id": "acme", "label": "Public CA", "icon": "globe", "shape": "box", "x": 2, "y": 0, "tier": "ext" },
+        { "id": "mon", "label": "Expiry monitor", "icon": "clock", "shape": "box", "x": 3, "y": 0, "tier": "ext" },
+        { "id": "ica", "label": "Internal CA", "icon": "key", "shape": "hex", "x": 5, "y": 0, "tier": "app" },
+        { "id": "hsm", "label": "HSM / KMS", "icon": "lock", "shape": "cylinder", "x": 6, "y": 0, "tier": "data" }
+      ],
+      "edges": [
+        { "id": "c-edge", "from": "client", "to": "edge", "label": "TLS 1.3" },
+        { "id": "edge-a", "from": "edge", "to": "a", "label": "re-encrypt" },
+        { "id": "a-b", "from": "a", "to": "b", "label": "mTLS" },
+        { "id": "a-policy", "from": "a", "to": "policy", "label": "allowed?" },
+        { "id": "acme-edge", "from": "acme", "to": "edge", "label": "90-day cert", "style": "dashed" },
+        { "id": "ica-a", "from": "ica", "to": "a", "label": "short-lived cert", "style": "dashed" },
+        { "id": "ica-b", "from": "ica", "to": "b", "style": "dashed" },
+        { "id": "hsm-ica", "from": "hsm", "to": "ica", "style": "dashed" },
+        { "id": "mon-edge", "from": "mon", "to": "edge", "style": "dashed" },
+        { "id": "mon-ica", "from": "mon", "to": "ica", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "One expired cert, total outage",
+          "tag": "problem",
+          "text": "A single expired edge certificate can fail 100 percent of traffic for that hostname, so renewal is an availability control.",
+          "keyIdea": "Certificates are an availability risk, not just a security one; renewal must be automated.",
+          "show": ["client", "edge", "a", "b", "policy", "acme", "mon", "ica", "hsm"],
+          "focus": ["client", "edge", "acme"],
+          "metrics": { "conns": "50k", "hs": "10k", "pub": "90 days", "chain": "4 KB" },
+          "annotations": [ { "node": "edge", "text": "resumption saves CPU" } ],
+          "source": "requirements"
+        },
+        {
+          "title": "Terminate at edge, re-encrypt",
+          "tag": "solution",
+          "text": "Commonly at the edge for certificate centralization and L7 controls, followed by re-encryption to the backend, with passthrough when true end-to-end encryption is required.",
+          "keyIdea": "The edge decrypts for routing and WAF, then opens a second TLS connection to the service.",
+          "focus": ["client", "edge", "a"],
+          "flow": [
+            { "edge": "c-edge", "dir": "fwd", "kind": "handshake", "label": "TLS 1.3" },
+            { "edge": "edge-a", "dir": "fwd", "kind": "handshake", "label": "re-encrypt" }
+          ],
+          "annotations": [ { "node": "edge", "text": "L7 routing, WAF, caching" } ],
+          "source": "followups"
+        },
+        {
+          "title": "Plaintext hop is not E2E",
+          "tag": "trap",
+          "text": "Calling the design end-to-end encrypted while the backend hop is plaintext.",
+          "keyIdea": "Termination without re-encryption leaves the internal hop in plaintext.",
+          "focus": ["edge", "a"],
+          "flow": [ { "edge": "edge-a", "dir": "fwd", "kind": "error", "label": "plaintext hop" } ],
+          "source": "traps"
+        },
+        {
+          "title": "mTLS between services",
+          "tag": "solution",
+          "text": "Identity is tied to what the workload is rather than its IP, and a stolen certificate expires quickly instead of remaining valid for a year.",
+          "keyIdea": "The internal CA issues hours-to-a-day certs with a SPIFFE-style identity after attestation; keys stay in the HSM or KMS.",
+          "focus": ["a", "b", "ica", "hsm"],
+          "flow": [
+            { "edge": "hsm-ica", "dir": "fwd", "kind": "async" },
+            { "edge": "ica-a", "dir": "fwd", "kind": "async", "label": "short-lived cert" },
+            { "edge": "ica-b", "dir": "fwd", "kind": "async" },
+            { "edge": "a-b", "dir": "fwd", "kind": "handshake", "label": "mTLS" }
+          ],
+          "annotations": [ { "node": "ica", "text": "issue after attestation" } ],
+          "source": "model"
+        },
+        {
+          "title": "mTLS does not authorize",
+          "tag": "trap",
+          "text": "mTLS authenticates the connection but does not authorize the action; pair it with RBAC or a policy engine.",
+          "keyIdea": "A verified identity still needs a policy decision before the action runs.",
+          "focus": ["a", "policy", "b"],
+          "flow": [
+            { "edge": "a-b", "dir": "fwd", "kind": "handshake", "label": "identity verified" },
+            { "edge": "a-policy", "dir": "fwd", "kind": "request", "label": "allowed?" }
+          ],
+          "source": "architecture"
+        },
+        {
+          "title": "Automate renewal, watch expiry",
+          "tag": "tradeoff",
+          "text": "Automate ACME issuance and renewal, and alert on expiry independently of the application.",
+          "keyIdea": "Short-lived certs shrink the compromise window, but an automation failure becomes a site-wide outage.",
+          "focus": ["acme", "mon", "edge", "ica"],
+          "flow": [
+            { "edge": "acme-edge", "dir": "fwd", "kind": "async", "label": "90-day cert" },
+            { "edge": "mon-edge", "dir": "fwd", "kind": "async" },
+            { "edge": "mon-ica", "dir": "fwd", "kind": "async" }
+          ],
+          "annotations": [ { "node": "acme", "text": "renew at two-thirds life" } ],
+          "source": "tradeoffs"
+        }
+      ]
+    },
+    {
+      "id": "handshake",
+      "title": "Handshake and chain of trust",
+      "kind": "flow",
+      "source": "followups",
+      "legend": ["request", "response", "handshake", "error"],
+      "nodes": [
+        { "id": "client", "label": "Client", "icon": "browser", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "trust", "label": "Trust store", "icon": "lock", "shape": "cylinder", "x": 0, "y": 0, "tier": "data" },
+        { "id": "server", "label": "Server", "icon": "server", "shape": "box", "x": 4, "y": 2, "tier": "app" },
+        { "id": "chain", "label": "Leaf + intermediates", "icon": "file", "shape": "note", "x": 4, "y": 0, "tier": "app" },
+        { "id": "leaf", "label": "Leaf only", "icon": "file", "shape": "box", "x": 4, "y": 4, "tier": "ext", "rejected": true },
+        { "id": "early", "label": "0-RTT early data", "icon": "bolt", "shape": "box", "x": 0, "y": 4, "tier": "ext", "rejected": true }
+      ],
+      "edges": [
+        { "id": "c-s", "from": "client", "to": "server", "label": "ClientHello" },
+        { "id": "c-trust", "from": "client", "to": "trust", "label": "root CA" },
+        { "id": "chain-s", "from": "chain", "to": "server", "label": "presents", "style": "dashed" },
+        { "id": "leaf-s", "from": "leaf", "to": "server", "style": "dashed" },
+        { "id": "early-c", "from": "early", "to": "client", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "One round trip handshake",
+          "tag": "key",
+          "text": "The client sends a ClientHello, the server returns its parameters, key share, and certificate chain, the client validates the chain and hostname, both sides derive session keys, and Finished messages confirm the transcript before application data flows.",
+          "keyIdea": "TLS 1.3: one round trip, ephemeral key exchange, so forward secrecy always holds.",
+          "show": ["client", "trust", "server", "chain", "leaf", "early"],
+          "focus": ["client", "server"],
+          "flow": [
+            { "edge": "c-s", "dir": "fwd", "kind": "handshake", "label": "ClientHello" },
+            { "edge": "c-s", "dir": "back", "kind": "handshake", "label": "key share + chain" },
+            { "edge": "c-s", "dir": "fwd", "kind": "handshake", "label": "Finished" }
+          ],
+          "source": "followups"
+        },
+        {
+          "title": "Chain to a trusted root",
+          "tag": "solution",
+          "text": "The path from the server's leaf through intermediates to a root CA the client already trusts, with the server sending the leaf and intermediates.",
+          "keyIdea": "The server sends the leaf and intermediates; the client supplies the root from its trust store.",
+          "focus": ["chain", "server", "client", "trust"],
+          "flow": [
+            { "edge": "chain-s", "dir": "fwd", "kind": "response", "label": "presents" },
+            { "edge": "c-s", "dir": "back", "kind": "response", "label": "leaf + intermediates" },
+            { "edge": "c-trust", "dir": "fwd", "kind": "request", "label": "root CA" }
+          ],
+          "source": "followups"
+        },
+        {
+          "title": "Match the SAN, not CN",
+          "tag": "key",
+          "text": "Certificate identity is checked against the SAN and the requested hostname, not the legacy Common Name field.",
+          "keyIdea": "The hostname must be in the SAN list, and the date window must be valid.",
+          "focus": ["client", "chain"],
+          "annotations": [ { "node": "chain", "text": "SAN covers every hostname" } ],
+          "source": "architecture"
+        },
+        {
+          "title": "✗ Leaf without intermediates",
+          "tag": "trap",
+          "text": "The most likely cause is an incomplete certificate chain, because browsers fetch or cache the intermediate while the Java trust store does not, so check the presented chain with openssl s_client.",
+          "keyIdea": "Works in the browser, fails from Java: the intermediate is missing from the chain.",
+          "focus": ["leaf", "server", "client"],
+          "flow": [
+            { "edge": "leaf-s", "dir": "fwd", "kind": "error", "label": "no intermediate" },
+            { "edge": "c-s", "dir": "back", "kind": "error", "label": "chain broken" }
+          ],
+          "source": "followups"
+        },
+        {
+          "title": "✗ 0-RTT for everything",
+          "tag": "trap",
+          "text": "Limit 0-RTT early data to idempotent requests because it is replayable.",
+          "keyIdea": "Early data can be replayed, so only idempotent requests may use it.",
+          "focus": ["early", "client"],
+          "flow": [ { "edge": "early-c", "dir": "fwd", "kind": "error", "label": "replayable" } ],
+          "source": "tradeoffs"
+        },
+        {
+          "title": "TLS 1.3 only?",
+          "tag": "tradeoff",
+          "text": "Old clients may be locked out, and some passive inspection becomes harder.",
+          "keyIdea": "Prefer TLS 1.3, keep TLS 1.2 as the floor; drop TLS 1.0, 1.1 and CBC suites.",
+          "focus": ["client", "server"],
+          "flow": [ { "edge": "c-s", "dir": "fwd", "kind": "handshake", "label": "TLS 1.2 floor" } ],
+          "source": "tradeoffs"
+        }
+      ]
+    }
+  ]
+}

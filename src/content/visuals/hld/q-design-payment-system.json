@@ -1,0 +1,230 @@
+{
+  "topicId": "hld/q-design-payment-system",
+  "hook": "Model each payment as an explicit state machine, make every mutation idempotent with a client key, record value movements in an append-only double-entry ledger, and reconcile against the provider's settlement report.",
+  "mentalModel": {
+    "analogy": "A bank teller who writes the slip in ink before phoning the card company, never tears a page out of the ledger, and every evening ticks each line against the card company's statement.",
+    "chunks": [
+      "Idempotency key, persisted first",
+      "Timeout = unknown, not failure",
+      "Conditional state transitions",
+      "Double-entry, append-only ledger",
+      "Outbox out, reconcile daily"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "big-picture",
+      "title": "Big picture",
+      "kind": "flow",
+      "source": "architecture",
+      "metrics": [
+        { "id": "daily", "label": "Payments", "unit": "/day" },
+        { "id": "peak", "label": "Peak", "unit": "/s" },
+        { "id": "ledger", "label": "Ledger growth" }
+      ],
+      "legend": ["request", "response", "async", "error"],
+      "nodes": [
+        { "id": "client", "label": "Client", "icon": "phone", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "api", "label": "Payments API", "icon": "gateway", "shape": "hex", "x": 1, "y": 2, "tier": "edge" },
+        { "id": "adapter", "label": "PSP adapter", "icon": "server", "shape": "box", "x": 1, "y": 0, "tier": "app" },
+        { "id": "psp", "label": "Payment provider", "icon": "cloud", "shape": "box", "x": 3, "y": 0, "tier": "ext" },
+        { "id": "webhook", "label": "Webhook handler", "icon": "server", "shape": "box", "x": 5, "y": 0, "tier": "app" },
+        { "id": "db", "label": "Payments DB", "icon": "db", "shape": "cylinder", "x": 3, "y": 2, "tier": "data" },
+        { "id": "relay", "label": "Outbox relay", "icon": "gear", "shape": "box", "x": 5, "y": 2, "tier": "async" },
+        { "id": "queue", "label": "Event queue", "icon": "queue", "shape": "box", "x": 5, "y": 4, "tier": "async" },
+        { "id": "consumers", "label": "Consumers", "icon": "chart", "shape": "box", "x": 6, "y": 4, "tier": "async" },
+        { "id": "recon", "label": "Reconciliation job", "icon": "file", "shape": "box", "x": 3, "y": 4, "tier": "async" }
+      ],
+      "edges": [
+        { "id": "c-api", "from": "client", "to": "api", "label": "Idempotency-Key" },
+        { "id": "api-db", "from": "api", "to": "db", "label": "intent + key first" },
+        { "id": "api-ad", "from": "api", "to": "adapter", "label": "charge" },
+        { "id": "ad-psp", "from": "adapter", "to": "psp", "label": "same key" },
+        { "id": "psp-wh", "from": "psp", "to": "webhook", "label": "signed webhook", "style": "dashed" },
+        { "id": "wh-db", "from": "webhook", "to": "db", "label": "conditional update" },
+        { "id": "db-relay", "from": "db", "to": "relay", "label": "outbox row" },
+        { "id": "relay-q", "from": "relay", "to": "queue", "style": "dashed" },
+        { "id": "q-con", "from": "queue", "to": "consumers", "style": "dashed" },
+        { "id": "recon-db", "from": "recon", "to": "db", "label": "match charges" }
+      ],
+      "steps": [
+        {
+          "title": "Never lose, never duplicate",
+          "tag": "problem",
+          "text": "Never lose or duplicate a value movement; every state change is durable and auditable.",
+          "keyIdea": "5M payments/day (~500/s peak) through a provider that can time out with an unknown outcome.",
+          "show": ["client", "api", "adapter", "psp", "webhook", "db", "relay", "queue", "consumers", "recon"],
+          "focus": ["client", "api", "db", "psp"],
+          "metrics": { "daily": "5M", "peak": "~500", "ledger": "~10M entries / day" },
+          "annotations": [
+            { "node": "db", "text": "source of truth" },
+            { "node": "psp", "text": "unknown outcome on timeout" }
+          ],
+          "source": "requirements"
+        },
+        {
+          "title": "Persist before the provider call",
+          "tag": "solution",
+          "text": "Create the payment row and its idempotency record in one transaction before the provider call. If the process crashes after the call, the retry finds the in-progress record and resolves it instead of charging again.",
+          "keyIdea": "Intent + idempotency record commit first; the provider gets the same key on every attempt.",
+          "focus": ["client", "api", "db", "adapter", "psp"],
+          "flow": [
+            { "edge": "c-api", "dir": "fwd", "kind": "request", "label": "POST /v1/payments" },
+            { "edge": "api-db", "dir": "fwd", "kind": "request", "label": "intent + key first" },
+            { "edge": "api-ad", "dir": "fwd", "kind": "request", "label": "charge" },
+            { "edge": "ad-psp", "dir": "fwd", "kind": "request", "label": "same key" },
+            { "edge": "c-api", "dir": "back", "kind": "response", "label": "id + status" }
+          ],
+          "source": "architecture"
+        },
+        {
+          "title": "Timeout, retry with a new key",
+          "tag": "trap",
+          "text": "Treating a provider timeout as a failure and retrying with a fresh idempotency key, which is the classic path to a double charge.",
+          "keyIdea": "A timeout is unresolved: keep it processing, query the provider or wait for the webhook, never retry with a new key.",
+          "focus": ["adapter", "psp", "db"],
+          "flow": [
+            { "edge": "ad-psp", "dir": "fwd", "kind": "error", "label": "timeout" },
+            { "edge": "ad-psp", "dir": "fwd", "kind": "error", "label": "fresh key ✗" },
+            { "edge": "ad-psp", "dir": "fwd", "kind": "request", "label": "lookup by ref" }
+          ],
+          "source": "traps"
+        },
+        {
+          "title": "Webhook confirms, conditionally",
+          "tag": "key",
+          "text": "Confirm the charge with a conditional update from processing to captured, guarded by the provider reference. A duplicate or late webhook then becomes a no-op.",
+          "keyIdea": "processing → captured only once, guarded by the provider reference; duplicates and late events change nothing.",
+          "focus": ["psp", "webhook", "db"],
+          "flow": [
+            { "edge": "psp-wh", "dir": "fwd", "kind": "async", "label": "signed webhook" },
+            { "edge": "wh-db", "dir": "fwd", "kind": "request", "label": "conditional update" }
+          ],
+          "source": "architecture"
+        },
+        {
+          "title": "Outbox feeds downstream",
+          "tag": "key",
+          "text": "Write an outbox row in the same transaction as the payment or ledger change, and let a relay publish to downstream consumers.",
+          "keyIdea": "Publishing after commit without an outbox can leave orders permanently unaware of a real payment.",
+          "focus": ["db", "relay", "queue", "consumers"],
+          "flow": [
+            { "edge": "db-relay", "dir": "fwd", "kind": "async", "label": "outbox row" },
+            { "edge": "relay-q", "dir": "fwd", "kind": "async" },
+            { "edge": "q-con", "dir": "fwd", "kind": "async" }
+          ],
+          "annotations": [ { "node": "consumers", "text": "must be idempotent" } ],
+          "source": "model"
+        },
+        {
+          "title": "Reconcile every day",
+          "tag": "solution",
+          "text": "Reconcile daily: pull the provider settlement report, match every captured charge and refund, and put unmatched items in a break queue with an owner and an SLA.",
+          "keyIdea": "Match the settlement report against internal charges and refunds; breaks get an owner and an SLA.",
+          "focus": ["recon", "db"],
+          "flow": [ { "edge": "recon-db", "dir": "fwd", "kind": "request", "label": "match charges" } ],
+          "annotations": [ { "node": "recon", "text": "provider settlement report" } ],
+          "source": "architecture"
+        }
+      ]
+    },
+    {
+      "id": "ledger-state",
+      "title": "State machine and ledger",
+      "kind": "flow",
+      "source": "model",
+      "metrics": [
+        { "id": "per", "label": "Entries per capture" },
+        { "id": "growth", "label": "Ledger growth" }
+      ],
+      "legend": ["request", "response", "error"],
+      "nodes": [
+        { "id": "webhook", "label": "Webhook handler", "icon": "server", "shape": "box", "x": 0, "y": 2, "tier": "app" },
+        { "id": "inbox", "label": "Event inbox", "icon": "file", "shape": "cylinder", "x": 0, "y": 0, "tier": "data" },
+        { "id": "payment", "label": "Payment state", "icon": "gear", "shape": "box", "x": 2, "y": 2, "tier": "app" },
+        { "id": "ledger", "label": "Ledger", "icon": "book", "shape": "cylinder", "x": 4, "y": 2, "tier": "data" },
+        { "id": "debit", "label": "Debit entry", "icon": "file", "shape": "note", "x": 6, "y": 1, "tier": "data" },
+        { "id": "credit", "label": "Credit entry", "icon": "file", "shape": "note", "x": 6, "y": 3, "tier": "data" },
+        { "id": "floatn", "label": "Float amounts", "icon": "bolt", "shape": "box", "x": 2, "y": 4, "tier": "ext", "rejected": true },
+        { "id": "balance", "label": "Balance column", "icon": "counter", "shape": "box", "x": 4, "y": 4, "tier": "ext", "rejected": true },
+        { "id": "mutate", "label": "Edit or delete row", "icon": "code", "shape": "box", "x": 4, "y": 0, "tier": "ext", "rejected": true }
+      ],
+      "edges": [
+        { "id": "wh-inbox", "from": "webhook", "to": "inbox", "label": "dedupe event id" },
+        { "id": "wh-pay", "from": "webhook", "to": "payment", "label": "move forward only" },
+        { "id": "pay-led", "from": "payment", "to": "ledger", "label": "same transaction" },
+        { "id": "led-deb", "from": "ledger", "to": "debit" },
+        { "id": "led-cred", "from": "ledger", "to": "credit" },
+        { "id": "float-pay", "from": "floatn", "to": "payment", "label": "rounding drift", "style": "dashed" },
+        { "id": "bal-led", "from": "balance", "to": "ledger", "label": "lost history", "style": "dashed" },
+        { "id": "mut-led", "from": "mutate", "to": "ledger", "label": "audit trail gone", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "Status and ledger, one commit",
+          "tag": "solution",
+          "text": "Write ledger entries in the same local transaction as the status change they represent. Two entries, one debit and one credit, with the same transaction_id and equal amounts.",
+          "keyIdea": "Each movement: one debit + one credit, equal amounts, same transaction_id, committed with the status change.",
+          "show": ["webhook", "inbox", "payment", "ledger", "debit", "credit", "floatn", "balance", "mutate"],
+          "focus": ["webhook", "payment", "ledger", "debit", "credit"],
+          "flow": [
+            { "edge": "wh-pay", "dir": "fwd", "kind": "request", "label": "→ captured" },
+            { "edge": "pay-led", "dir": "fwd", "kind": "request", "label": "same transaction" },
+            { "edge": "led-deb", "dir": "fwd", "kind": "request", "label": "debit" },
+            { "edge": "led-cred", "dir": "fwd", "kind": "request", "label": "credit" }
+          ],
+          "metrics": { "per": "2", "growth": "~10M / day" },
+          "annotations": [ { "node": "ledger", "text": "partitioned by month" } ],
+          "source": "architecture"
+        },
+        {
+          "title": "Webhook trusted blindly",
+          "tag": "trap",
+          "text": "Trusting a webhook without verifying its signature, or updating status unconditionally, so a forged, late, or duplicate event can undo a refund or a cancellation.",
+          "keyIdea": "Verify the signature, dedupe by provider event id in the inbox, and only move the state forward.",
+          "focus": ["webhook", "inbox", "payment"],
+          "flow": [
+            { "edge": "wh-inbox", "dir": "fwd", "kind": "request", "label": "dedupe event id" },
+            { "edge": "wh-pay", "dir": "fwd", "kind": "error", "label": "undo refund ✗" }
+          ],
+          "source": "traps"
+        },
+        {
+          "title": "✗ Edit or delete entries",
+          "tag": "trap",
+          "text": "Never mutate or delete a ledger entry. Corrections are new reversing entries, so the history remains complete and an auditor can replay it.",
+          "keyIdea": "Corrections are new reversing entries; the history stays replayable.",
+          "focus": ["mutate", "ledger"],
+          "flow": [ { "edge": "mut-led", "dir": "fwd", "kind": "error", "label": "audit trail gone" } ],
+          "source": "architecture"
+        },
+        {
+          "title": "✗ A mutable balance column",
+          "tag": "trap",
+          "text": "A mutable balance loses the history of how it changed, cannot prove that debits equal credits, and is vulnerable to lost updates and silent corrections.",
+          "keyIdea": "Derive balances from ledger entries; cache periodic snapshots for statements.",
+          "focus": ["balance", "ledger"],
+          "flow": [ { "edge": "bal-led", "dir": "fwd", "kind": "error", "label": "lost history" } ],
+          "source": "followups"
+        },
+        {
+          "title": "✗ Amounts as floats",
+          "tag": "trap",
+          "text": "Binary floating point cannot represent most decimal amounts exactly, and a one-cent drift in a ledger is a correctness bug, not a display issue.",
+          "keyIdea": "Integer minor units plus an ISO currency code; rounding fixed at the boundary.",
+          "focus": ["floatn", "payment"],
+          "flow": [ { "edge": "float-pay", "dir": "fwd", "kind": "error", "label": "rounding drift" } ],
+          "source": "model"
+        },
+        {
+          "title": "Append-only has a price",
+          "tag": "tradeoff",
+          "text": "More rows and more complex queries; balances require aggregation or snapshots, and corrections require reversing entries.",
+          "keyIdea": "Full auditability and a debits = credits invariant, paid for with more rows and aggregation.",
+          "focus": ["ledger", "debit", "credit"],
+          "source": "tradeoffs"
+        }
+      ]
+    }
+  ]
+}

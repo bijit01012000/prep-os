@@ -1,0 +1,221 @@
+{
+  "topicId": "hld/q-consistent-hashing",
+  "hook": "Modulo hashing remaps most keys whenever the server count changes, while consistent hashing changes ownership only for the arcs affected by the membership change.",
+  "mentalModel": {
+    "analogy": "Seats around a round table: each guest serves the dishes placed just before their chair, so a new guest pulling up a chair only takes over the dishes between them and their left neighbour.",
+    "chunks": [
+      "Hash key, binary-search vnode positions",
+      "Owner = first vnode clockwise",
+      "Add a node: ~1/(N+1) keys move",
+      "Vnodes spread load and failures",
+      "One versioned membership view",
+      "Ownership changes; data moves separately"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "big-picture",
+      "title": "Big picture",
+      "kind": "flow",
+      "source": "architecture",
+      "metrics": [
+        { "id": "nodes", "label": "Cache nodes" },
+        { "id": "vnodes", "label": "Vnodes per node" },
+        { "id": "positions", "label": "Ring positions" },
+        { "id": "data", "label": "Per node" }
+      ],
+      "legend": ["request", "response", "async", "error"],
+      "nodes": [
+        { "id": "client", "label": "Client", "icon": "phone", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "router", "label": "Ring router", "icon": "map", "shape": "hex", "x": 1, "y": 2, "tier": "edge" },
+        { "id": "table", "label": "Vnode table", "icon": "counter", "shape": "box", "x": 1, "y": 0, "tier": "edge" },
+        { "id": "member", "label": "Membership", "icon": "book", "shape": "box", "x": 1, "y": 4, "tier": "app" },
+        { "id": "monitor", "label": "Balance monitor", "icon": "chart", "shape": "box", "x": 0, "y": 4, "tier": "ext" },
+        { "id": "nA", "label": "Node A", "icon": "server", "shape": "box", "x": 3, "y": 1, "tier": "app" },
+        { "id": "nB", "label": "Node B", "icon": "server", "shape": "box", "x": 3, "y": 2, "tier": "app" },
+        { "id": "nC", "label": "Node C", "icon": "server", "shape": "box", "x": 3, "y": 3, "tier": "app" },
+        { "id": "store", "label": "Shard store", "icon": "db", "shape": "cylinder", "x": 5, "y": 2, "tier": "data" }
+      ],
+      "edges": [
+        { "id": "c-r", "from": "client", "to": "router", "label": "get(key)" },
+        { "id": "r-t", "from": "router", "to": "table", "label": "hash + search" },
+        { "id": "m-r", "from": "member", "to": "router", "label": "versioned ring", "style": "dashed" },
+        { "id": "mon-m", "from": "monitor", "to": "member", "label": "key share", "style": "dashed" },
+        { "id": "r-A", "from": "router", "to": "nA" },
+        { "id": "r-B", "from": "router", "to": "nB" },
+        { "id": "r-C", "from": "router", "to": "nC" },
+        { "id": "A-B", "from": "nA", "to": "nB", "label": "replicate arc", "style": "dashed" },
+        { "id": "B-C", "from": "nB", "to": "nC", "label": "replicate arc", "style": "dashed" },
+        { "id": "A-s", "from": "nA", "to": "store" },
+        { "id": "B-s", "from": "nB", "to": "store" },
+        { "id": "C-s", "from": "nC", "to": "store" }
+      ],
+      "steps": [
+        {
+          "title": "Modulo remaps almost everything",
+          "tag": "problem",
+          "text": "What problem does consistent hashing solve? Modulo hashing remaps most keys whenever the server count changes, while consistent hashing changes ownership only for the arcs affected by the membership change.",
+          "keyIdea": "100 nodes × 150 vnodes = 15,000 ring positions — still a small sorted array in memory.",
+          "show": ["client", "router", "table", "member", "monitor", "nA", "nB", "nC", "store"],
+          "focus": ["router", "table", "nA", "nB", "nC"],
+          "metrics": { "nodes": "100", "vnodes": "150", "positions": "15,000", "data": "~500 MB" },
+          "source": "followups"
+        },
+        {
+          "title": "Lookup: hash, binary search",
+          "tag": "solution",
+          "text": "Walk me through a lookup on the ring. Hash the key into the fixed space, binary-search for the first vnode position at or after the hash, and wrap to the first position if the key falls past the end.",
+          "keyIdea": "O(log V) over sorted vnode positions with a stable non-cryptographic hash; the network hop dominates.",
+          "focus": ["client", "router", "table", "nB"],
+          "flow": [
+            { "edge": "c-r", "dir": "fwd", "kind": "request", "label": "get(key)" },
+            { "edge": "r-t", "dir": "fwd", "kind": "request", "label": "hash + search" },
+            { "edge": "r-t", "dir": "back", "kind": "response", "label": "vnode → Node B" },
+            { "edge": "r-B", "dir": "fwd", "kind": "request", "label": "owner" }
+          ],
+          "annotations": [ { "node": "table", "text": "O(log V) binary search" } ],
+          "source": "followups"
+        },
+        {
+          "title": "Replicas walk clockwise",
+          "tag": "key",
+          "text": "Take the primary vnode, then walk clockwise and choose the next vnodes on distinct physical servers until the replication factor is met, spreading them across failure domains.",
+          "keyIdea": "Skip vnodes on the same physical server; quorum, read repair and anti-entropy are separate mechanisms.",
+          "focus": ["nA", "nB", "nC"],
+          "flow": [
+            { "edge": "A-B", "dir": "fwd", "kind": "async", "label": "replicate arc" },
+            { "edge": "B-C", "dir": "fwd", "kind": "async", "label": "replicate arc" }
+          ],
+          "annotations": [ { "node": "nC", "text": "distinct physical server" } ],
+          "source": "followups"
+        },
+        {
+          "title": "One versioned ring view",
+          "tag": "solution",
+          "text": "Publish membership from one authority and include a version and checksum so a stale router can refresh or fail fast.",
+          "keyIdea": "Membership converges in seconds; version + checksum let a stale client detect its ring is old.",
+          "focus": ["monitor", "member", "router"],
+          "flow": [
+            { "edge": "mon-m", "dir": "fwd", "kind": "async", "label": "key share" },
+            { "edge": "m-r", "dir": "fwd", "kind": "async", "label": "version + checksum" }
+          ],
+          "source": "architecture"
+        },
+        {
+          "title": "✗ Clients with different rings",
+          "tag": "trap",
+          "text": "What breaks if two clients have different ring views? The same key can route to two different owners, causing misses and divergent data, so membership must be published from one authority and versioned.",
+          "keyIdea": "Same hash, same vnode scheme, same membership version — or one key has two owners.",
+          "focus": ["router", "nA", "nB"],
+          "flow": [
+            { "edge": "r-B", "dir": "fwd", "kind": "request", "label": "new ring: B" },
+            { "edge": "r-A", "dir": "fwd", "kind": "error", "label": "stale ring: A" }
+          ],
+          "source": "followups"
+        },
+        {
+          "title": "✗ “The ring moves the data”",
+          "tag": "trap",
+          "text": "Does consistent hashing move the data for you? No, it changes ownership only; a cache simply misses and reloads, while persistent storage needs a separate transfer and repair process.",
+          "keyIdea": "A cache just misses and reloads; persistent storage needs a throttled background transfer.",
+          "focus": ["nC", "store"],
+          "flow": [ { "edge": "C-s", "dir": "fwd", "kind": "request", "label": "miss → reload" } ],
+          "source": "followups"
+        }
+      ]
+    },
+    {
+      "id": "membership-change",
+      "title": "Adding and losing nodes",
+      "kind": "flow",
+      "source": "tradeoffs",
+      "metrics": [
+        { "id": "moved", "label": "Share moved (101st)" },
+        { "id": "count", "label": "Keys moved" },
+        { "id": "vn", "label": "Vnodes to start" }
+      ],
+      "legend": ["request", "response", "async", "error"],
+      "nodes": [
+        { "id": "A", "label": "Node A", "icon": "server", "shape": "box", "x": 3, "y": 0, "tier": "app" },
+        { "id": "B", "label": "Node B", "icon": "server", "shape": "box", "x": 5, "y": 2, "tier": "app" },
+        { "id": "C", "label": "Node C", "icon": "server", "shape": "box", "x": 3, "y": 4, "tier": "app" },
+        { "id": "D", "label": "New node D", "icon": "server", "shape": "box", "x": 1, "y": 2, "tier": "app" },
+        { "id": "key", "label": "key k", "icon": "key", "shape": "note", "x": 3, "y": 2, "tier": "data" }
+      ],
+      "edges": [
+        { "id": "A-B", "from": "A", "to": "B", "label": "clockwise" },
+        { "id": "B-C", "from": "B", "to": "C", "label": "clockwise" },
+        { "id": "C-D", "from": "C", "to": "D", "label": "clockwise" },
+        { "id": "D-A", "from": "D", "to": "A", "label": "clockwise" },
+        { "id": "k-D", "from": "key", "to": "D", "label": "new owner" },
+        { "id": "k-A", "from": "key", "to": "A", "label": "old owner", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "Add one node: ~1% moves",
+          "tag": "solution",
+          "text": "Adding the 101st node moves about 1% of keys, roughly 500k keys, which is a bounded refill rather than a full cache flush.",
+          "keyIdea": "The new node takes the arc between its predecessor and itself — about 1/(N+1) of a balanced ring.",
+          "show": ["A", "B", "C", "D", "key"],
+          "focus": ["D", "key", "A"],
+          "flow": [
+            { "edge": "k-A", "dir": "fwd", "kind": "error", "label": "was A" },
+            { "edge": "k-D", "dir": "fwd", "kind": "request", "label": "now D" }
+          ],
+          "metrics": { "moved": "~1%", "count": "~500k", "vn": "100–200" },
+          "source": "requirements"
+        },
+        {
+          "title": "Throttled move, old owner serves",
+          "tag": "solution",
+          "text": "Throttle rebalance transfers and keep serving from the old owner until the new owner confirms it has the keys.",
+          "keyIdea": "Decide whether reads during the move go to the old owner, the new owner, or both.",
+          "focus": ["A", "D"],
+          "flow": [ { "edge": "D-A", "dir": "back", "kind": "async", "label": "throttled transfer" } ],
+          "annotations": [ { "node": "A", "text": "serves until D confirms" } ],
+          "source": "tradeoffs"
+        },
+        {
+          "title": "✗ One vnode per server",
+          "tag": "trap",
+          "text": "What happens if a server fails without virtual nodes? Its entire arc moves to the next server clockwise, which can multiply that neighbor's load and cause a cascading failure.",
+          "keyIdea": "With one vnode, a single neighbour inherits the whole failed range and can cascade.",
+          "focus": ["A", "B"],
+          "flow": [ { "edge": "A-B", "dir": "fwd", "kind": "error", "label": "whole arc → B" } ],
+          "annotations": [ { "node": "B", "text": "load multiplied" } ],
+          "source": "followups"
+        },
+        {
+          "title": "Vnodes spread the failure",
+          "tag": "solution",
+          "text": "Use 100 to 200 vnodes per node as a starting point, then measure the actual key distribution instead of trusting theory.",
+          "keyIdea": "Many small arcs average out gaps; a failed node's load spreads over several successors; weight vnodes by capacity.",
+          "focus": ["A", "B", "C", "D"],
+          "flow": [
+            { "edge": "A-B", "dir": "fwd", "kind": "request", "label": "small arc" },
+            { "edge": "C-D", "dir": "fwd", "kind": "request", "label": "small arc" }
+          ],
+          "source": "tradeoffs"
+        },
+        {
+          "title": "✗ Vnodes guarantee even load",
+          "tag": "trap",
+          "text": "Assuming virtual nodes guarantee perfectly even load rather than reducing variance.",
+          "keyIdea": "Hot keys, skewed keys and uneven request costs still overload one server; alert on per-node share.",
+          "focus": ["C"],
+          "annotations": [ { "node": "C", "text": "hot key still lands here" } ],
+          "source": "traps"
+        },
+        {
+          "title": "✗ Hashing ephemeral IPs",
+          "tag": "trap",
+          "text": "Hashing ephemeral IPs so every restart reshuffles the ring and invalidates caches.",
+          "keyIdea": "Hash a stable server ID so a restart keeps the same ring positions.",
+          "focus": ["B", "C"],
+          "flow": [ { "edge": "B-C", "dir": "fwd", "kind": "error", "label": "restart → new position" } ],
+          "source": "traps"
+        }
+      ]
+    }
+  ]
+}

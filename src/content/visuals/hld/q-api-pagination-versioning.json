@@ -1,0 +1,733 @@
+{
+  "topicId": "hld/q-api-pagination-versioning",
+  "hook": "Use signed keyset cursors over a stable sort key, keep responses additive within a major version, and deprecate old versions with telemetry and a published timeline.",
+  "mentalModel": {
+    "analogy": "A bookmark that remembers the exact last line you read, sealed so nobody can swap it, while old editions of the book stay on the shelf until a dated recall.",
+    "chunks": [
+      "Keyset cursor, not deep offset",
+      "Sort key + unique id tiebreaker",
+      "Cursor: opaque, signed, tenant-bound",
+      "Limit plus one, no COUNT",
+      "Major version in path, additive changes",
+      "Announce, measure, migrate, then remove"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "big-picture",
+      "title": "Big picture",
+      "kind": "flow",
+      "source": "architecture",
+      "metrics": [
+        {
+          "id": "orders",
+          "label": "Orders"
+        },
+        {
+          "id": "peak",
+          "label": "List requests",
+          "unit": "/s peak"
+        },
+        {
+          "id": "p95",
+          "label": "p95 budget"
+        },
+        {
+          "id": "limit",
+          "label": "Max page size"
+        }
+      ],
+      "legend": [
+        "request",
+        "response",
+        "async",
+        "error"
+      ],
+      "nodes": [
+        {
+          "id": "client",
+          "label": "Client",
+          "icon": "phone",
+          "shape": "actor",
+          "x": 0,
+          "y": 2,
+          "tier": "edge"
+        },
+        {
+          "id": "gw",
+          "label": "API gateway",
+          "icon": "gateway",
+          "shape": "hex",
+          "x": 1,
+          "y": 2,
+          "tier": "edge"
+        },
+        {
+          "id": "router",
+          "label": "Version router",
+          "icon": "lb",
+          "shape": "hex",
+          "x": 2,
+          "y": 2,
+          "tier": "edge"
+        },
+        {
+          "id": "v1",
+          "label": "Orders v1",
+          "icon": "server",
+          "shape": "box",
+          "x": 3,
+          "y": 1,
+          "tier": "app"
+        },
+        {
+          "id": "v2",
+          "label": "Orders v2",
+          "icon": "server",
+          "shape": "box",
+          "x": 3,
+          "y": 3,
+          "tier": "app"
+        },
+        {
+          "id": "codec",
+          "label": "Cursor codec",
+          "icon": "key",
+          "shape": "hex",
+          "x": 4,
+          "y": 2,
+          "tier": "app"
+        },
+        {
+          "id": "db",
+          "label": "Indexed DB",
+          "icon": "db",
+          "shape": "cylinder",
+          "x": 6,
+          "y": 2,
+          "tier": "data"
+        },
+        {
+          "id": "deprec",
+          "label": "Deprecations",
+          "icon": "megaphone",
+          "shape": "box",
+          "x": 2,
+          "y": 0,
+          "tier": "ext"
+        },
+        {
+          "id": "tele",
+          "label": "Telemetry",
+          "icon": "chart",
+          "shape": "box",
+          "x": 4,
+          "y": 0,
+          "tier": "ext"
+        },
+        {
+          "id": "owner",
+          "label": "Migration owner",
+          "icon": "user",
+          "shape": "actor",
+          "x": 6,
+          "y": 0,
+          "tier": "ext"
+        }
+      ],
+      "edges": [
+        {
+          "id": "c-gw",
+          "from": "client",
+          "to": "gw",
+          "label": "GET /orders"
+        },
+        {
+          "id": "gw-router",
+          "from": "gw",
+          "to": "router"
+        },
+        {
+          "id": "router-v1",
+          "from": "router",
+          "to": "v1",
+          "label": "/v1"
+        },
+        {
+          "id": "router-v2",
+          "from": "router",
+          "to": "v2",
+          "label": "/v2"
+        },
+        {
+          "id": "v1-codec",
+          "from": "v1",
+          "to": "codec",
+          "label": "cursor"
+        },
+        {
+          "id": "v2-codec",
+          "from": "v2",
+          "to": "codec",
+          "label": "cursor"
+        },
+        {
+          "id": "codec-db",
+          "from": "codec",
+          "to": "db",
+          "label": "range scan"
+        },
+        {
+          "id": "v1-tele",
+          "from": "v1",
+          "to": "tele",
+          "label": "per-version usage",
+          "style": "dashed"
+        },
+        {
+          "id": "router-deprec",
+          "from": "router",
+          "to": "deprec",
+          "label": "Sunset header",
+          "style": "dashed"
+        },
+        {
+          "id": "deprec-tele",
+          "from": "deprec",
+          "to": "tele",
+          "style": "dashed"
+        },
+        {
+          "id": "tele-owner",
+          "from": "tele",
+          "to": "owner",
+          "label": "who still calls",
+          "style": "dashed"
+        }
+      ],
+      "steps": [
+        {
+          "title": "Deep offsets get slower",
+          "tag": "problem",
+          "text": "An offset of 500,000 makes the database scan and discard 500,000 rows before returning 50, so deep offset cost grows with depth.",
+          "keyIdea": "50M orders at 50 per page is a million pages; a deep offset scans every skipped row first.",
+          "show": [
+            "client",
+            "gw",
+            "router",
+            "v1",
+            "v2",
+            "codec",
+            "db",
+            "deprec",
+            "tele",
+            "owner"
+          ],
+          "focus": [
+            "client",
+            "db"
+          ],
+          "metrics": {
+            "orders": "50M",
+            "peak": "2k",
+            "p95": "50 ms",
+            "limit": "100"
+          },
+          "annotations": [
+            {
+              "node": "db",
+              "text": "OFFSET 500,000 = scan 500,000"
+            },
+            {
+              "node": "client",
+              "text": "default 25 to 50"
+            }
+          ],
+          "source": "requirements"
+        },
+        {
+          "title": "Keyset cursor stays flat",
+          "tag": "solution",
+          "text": "Keyset pagination seeks directly into the index, so cost stays flat as the cursor deepens and inserts do not shift the page boundary.",
+          "keyIdea": "The cursor seeks into a composite index; page cost does not grow with depth.",
+          "focus": [
+            "client",
+            "gw",
+            "router",
+            "v1",
+            "codec",
+            "db"
+          ],
+          "flow": [
+            {
+              "edge": "c-gw",
+              "dir": "fwd",
+              "kind": "request",
+              "label": "limit=50&cursor"
+            },
+            {
+              "edge": "gw-router",
+              "dir": "fwd",
+              "kind": "request"
+            },
+            {
+              "edge": "router-v1",
+              "dir": "fwd",
+              "kind": "request",
+              "label": "/v1"
+            },
+            {
+              "edge": "v1-codec",
+              "dir": "fwd",
+              "kind": "request",
+              "label": "verify cursor"
+            },
+            {
+              "edge": "codec-db",
+              "dir": "fwd",
+              "kind": "request",
+              "label": "range scan"
+            },
+            {
+              "edge": "c-gw",
+              "dir": "back",
+              "kind": "response",
+              "label": "page + next cursor"
+            }
+          ],
+          "annotations": [
+            {
+              "node": "db",
+              "text": "tenant, created_at, id index"
+            }
+          ],
+          "source": "model"
+        },
+        {
+          "title": "Two majors side by side",
+          "tag": "key",
+          "text": "A path version is explicit, cache-friendly, and easy to route, while additive changes avoid forcing clients to migrate for every release.",
+          "keyIdea": "Major version in the path, additive changes within it; at most two majors live at once.",
+          "focus": [
+            "router",
+            "v1",
+            "v2"
+          ],
+          "flow": [
+            {
+              "edge": "router-v1",
+              "dir": "fwd",
+              "kind": "request",
+              "label": "/v1"
+            },
+            {
+              "edge": "router-v2",
+              "dir": "fwd",
+              "kind": "request",
+              "label": "/v2"
+            }
+          ],
+          "annotations": [
+            {
+              "node": "v2",
+              "text": "renamed fields, richer status"
+            }
+          ],
+          "source": "model"
+        },
+        {
+          "title": "A rename is breaking",
+          "tag": "trap",
+          "text": "Removing or renaming a field, changing a type, tightening validation, or changing status-code semantics breaks existing clients.",
+          "keyIdea": "Calling a field rename a minor change breaks clients; it needs a new major version.",
+          "focus": [
+            "client",
+            "v1",
+            "v2"
+          ],
+          "flow": [
+            {
+              "edge": "router-v1",
+              "dir": "fwd",
+              "kind": "error",
+              "label": "rename in v1"
+            }
+          ],
+          "source": "followups"
+        },
+        {
+          "title": "Deprecate with data, not hope",
+          "tag": "solution",
+          "text": "Deprecation is an operational process: announce, measure, migrate, then remove, with a named owner and a date.",
+          "keyIdea": "Sunset and Deprecation headers plus per-version telemetry show who still calls the old version.",
+          "focus": [
+            "router",
+            "v1",
+            "deprec",
+            "tele",
+            "owner"
+          ],
+          "flow": [
+            {
+              "edge": "router-deprec",
+              "dir": "fwd",
+              "kind": "async",
+              "label": "Sunset header"
+            },
+            {
+              "edge": "v1-tele",
+              "dir": "fwd",
+              "kind": "async",
+              "label": "per-version usage"
+            },
+            {
+              "edge": "deprec-tele",
+              "dir": "fwd",
+              "kind": "async"
+            },
+            {
+              "edge": "tele-owner",
+              "dir": "fwd",
+              "kind": "async",
+              "label": "who still calls"
+            }
+          ],
+          "annotations": [
+            {
+              "node": "deprec",
+              "text": "six-to-twelve-month window"
+            }
+          ],
+          "source": "architecture"
+        },
+        {
+          "title": "COUNT star on every page",
+          "tag": "trap",
+          "text": "A COUNT star over a large filtered set is often more expensive than the page itself and changes on every request.",
+          "keyIdea": "Omit the total by default; return an approximate or cached count only when the product needs it.",
+          "focus": [
+            "codec",
+            "db"
+          ],
+          "flow": [
+            {
+              "edge": "codec-db",
+              "dir": "fwd",
+              "kind": "error",
+              "label": "COUNT star"
+            }
+          ],
+          "annotations": [
+            {
+              "node": "db",
+              "text": "no total by default"
+            }
+          ],
+          "source": "model"
+        }
+      ]
+    },
+    {
+      "id": "walk-pages",
+      "title": "Walk the pages",
+      "kind": "flow",
+      "source": "model",
+      "legend": [
+        "request",
+        "response",
+        "async",
+        "error"
+      ],
+      "nodes": [
+        {
+          "id": "client",
+          "label": "Client",
+          "icon": "phone",
+          "shape": "actor",
+          "x": 0,
+          "y": 2,
+          "tier": "edge"
+        },
+        {
+          "id": "svc",
+          "label": "Orders v1",
+          "icon": "server",
+          "shape": "stack",
+          "x": 2,
+          "y": 2,
+          "tier": "app"
+        },
+        {
+          "id": "codec",
+          "label": "Cursor codec",
+          "icon": "lock",
+          "shape": "hex",
+          "x": 2,
+          "y": 0,
+          "tier": "app"
+        },
+        {
+          "id": "db",
+          "label": "Indexed DB",
+          "icon": "db",
+          "shape": "cylinder",
+          "x": 5,
+          "y": 2,
+          "tier": "data"
+        },
+        {
+          "id": "export",
+          "label": "Export job",
+          "icon": "worker",
+          "shape": "box",
+          "x": 5,
+          "y": 0,
+          "tier": "async"
+        },
+        {
+          "id": "notie",
+          "label": "No tiebreaker",
+          "icon": "warning",
+          "shape": "box",
+          "x": 1,
+          "y": 4,
+          "tier": "ext",
+          "rejected": true
+        },
+        {
+          "id": "offset",
+          "label": "Large OFFSET",
+          "icon": "counter",
+          "shape": "box",
+          "x": 4,
+          "y": 4,
+          "tier": "ext",
+          "rejected": true
+        }
+      ],
+      "edges": [
+        {
+          "id": "c-svc",
+          "from": "client",
+          "to": "svc",
+          "label": "cursor"
+        },
+        {
+          "id": "svc-codec",
+          "from": "svc",
+          "to": "codec",
+          "label": "verify HMAC"
+        },
+        {
+          "id": "svc-db",
+          "from": "svc",
+          "to": "db",
+          "label": "limit + 1"
+        },
+        {
+          "id": "svc-export",
+          "from": "svc",
+          "to": "export",
+          "label": "POST export",
+          "style": "dashed"
+        },
+        {
+          "id": "export-db",
+          "from": "export",
+          "to": "db",
+          "label": "snapshot",
+          "style": "dashed"
+        },
+        {
+          "id": "notie-svc",
+          "from": "notie",
+          "to": "svc",
+          "style": "dashed"
+        },
+        {
+          "id": "offset-db",
+          "from": "offset",
+          "to": "db",
+          "style": "dashed"
+        }
+      ],
+      "steps": [
+        {
+          "title": "✗ Offset shifts under writes",
+          "tag": "trap",
+          "text": "A deep offset scans and discards every skipped row, and concurrent inserts or deletes shift rows across page boundaries.",
+          "keyIdea": "Offset is slow when deep and unstable when rows are inserted or deleted between requests.",
+          "show": [
+            "client",
+            "svc",
+            "codec",
+            "db",
+            "export",
+            "notie",
+            "offset"
+          ],
+          "focus": [
+            "offset",
+            "db"
+          ],
+          "flow": [
+            {
+              "edge": "offset-db",
+              "dir": "fwd",
+              "kind": "error",
+              "label": "scan and discard"
+            }
+          ],
+          "source": "followups"
+        },
+        {
+          "title": "✓ Seek after exact position",
+          "tag": "solution",
+          "text": "Seek on a stable sort key plus a unique tiebreaker, so each page starts after an exact position rather than a row count.",
+          "keyIdea": "created_at descending plus a unique id: each page starts right after the last row seen.",
+          "focus": [
+            "client",
+            "svc",
+            "codec",
+            "db"
+          ],
+          "flow": [
+            {
+              "edge": "c-svc",
+              "dir": "fwd",
+              "kind": "request",
+              "label": "cursor"
+            },
+            {
+              "edge": "svc-codec",
+              "dir": "fwd",
+              "kind": "request",
+              "label": "verify HMAC"
+            },
+            {
+              "edge": "svc-db",
+              "dir": "fwd",
+              "kind": "request",
+              "label": "after (ts, id)"
+            },
+            {
+              "edge": "c-svc",
+              "dir": "back",
+              "kind": "response",
+              "label": "next cursor"
+            }
+          ],
+          "source": "followups"
+        },
+        {
+          "title": "Fetch limit plus one",
+          "tag": "key",
+          "text": "Paginate in the database, not in the application: fetch limit plus one row to learn whether a next page exists.",
+          "keyIdea": "One extra row tells you a next page exists, with no separate count query.",
+          "focus": [
+            "svc",
+            "db"
+          ],
+          "flow": [
+            {
+              "edge": "svc-db",
+              "dir": "fwd",
+              "kind": "request",
+              "label": "limit + 1"
+            },
+            {
+              "edge": "svc-db",
+              "dir": "back",
+              "kind": "response",
+              "label": "drop extra row"
+            }
+          ],
+          "source": "architecture"
+        },
+        {
+          "title": "Cursor is sealed and expires",
+          "tag": "trap",
+          "text": "Never expose raw primary keys or SQL offsets as the cursor; sign the payload and bind it to the tenant.",
+          "keyIdea": "HMAC-signed, tenant-bound, short TTL; a forged or cross-tenant cursor is rejected, an expired one returns 400.",
+          "focus": [
+            "client",
+            "svc",
+            "codec"
+          ],
+          "flow": [
+            {
+              "edge": "c-svc",
+              "dir": "fwd",
+              "kind": "request",
+              "label": "forged cursor"
+            },
+            {
+              "edge": "svc-codec",
+              "dir": "fwd",
+              "kind": "request",
+              "label": "verify HMAC"
+            },
+            {
+              "edge": "c-svc",
+              "dir": "back",
+              "kind": "error",
+              "label": "400 restart hint"
+            }
+          ],
+          "annotations": [
+            {
+              "node": "codec",
+              "text": "filters + sort encoded"
+            }
+          ],
+          "source": "architecture"
+        },
+        {
+          "title": "✗ No unique tiebreaker",
+          "tag": "trap",
+          "text": "Building the next cursor from the last row without a unique tiebreaker, so rows duplicate or vanish.",
+          "keyIdea": "Equal timestamps without an id tiebreaker make rows repeat or disappear between pages.",
+          "focus": [
+            "notie",
+            "svc"
+          ],
+          "flow": [
+            {
+              "edge": "notie-svc",
+              "dir": "fwd",
+              "kind": "error",
+              "label": "duplicate or vanish"
+            }
+          ],
+          "source": "traps"
+        },
+        {
+          "title": "Full scans: export job",
+          "tag": "tradeoff",
+          "text": "Use an asynchronous export job for full scans instead of walking millions of pages synchronously.",
+          "keyIdea": "A snapshot export gives a consistent copy, at the cost of storage, jobs, and stale data.",
+          "focus": [
+            "svc",
+            "export",
+            "db"
+          ],
+          "flow": [
+            {
+              "edge": "svc-export",
+              "dir": "fwd",
+              "kind": "async",
+              "label": "POST export"
+            },
+            {
+              "edge": "export-db",
+              "dir": "fwd",
+              "kind": "async",
+              "label": "snapshot"
+            }
+          ],
+          "source": "tradeoffs"
+        }
+      ]
+    }
+  ]
+}

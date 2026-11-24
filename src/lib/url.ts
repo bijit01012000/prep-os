@@ -10,5 +10,6 @@ export function href(path: string): string {
 
 export const learnUrl = (subject: string, slug: string) => href(`/learn/${subject}/${slug}/`);
 export const reviseUrl = (subject: string, slug: string) => href(`/revise/${subject}/${slug}/`);
+export const visualizeUrl = (subject: string, slug: string) => href(`/visualize/${subject}/${slug}/`);
 export const reviseSubjectUrl = (subject: string) => href(`/revise/${subject}/`);
 export const subjectUrl = (subject: string) => href(`/subjects/${subject}/`);

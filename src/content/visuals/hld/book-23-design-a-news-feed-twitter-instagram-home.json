@@ -1,0 +1,231 @@
+{
+  "topicId": "hld/book-23-design-a-news-feed-twitter-instagram-home",
+  "hook": "What it really tests: fan-out strategy (push vs pull vs hybrid), timeline storage and caching, media delivery, and counters at scale.",
+  "mentalModel": {
+    "analogy": "A newspaper drops copies into the mailbox of every subscriber of a local writer, but for a superstar columnist you just pick up the one shared copy at the kiosk on your way in.",
+    "chunks": [
+      "Post once → Kafka",
+      "Push IDs to followers, skip celebrities",
+      "Read = cached IDs + pulled celebrities",
+      "Hydrate in batch, page by post_id",
+      "Media via S3 + CDN"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "big-picture",
+      "title": "Big picture",
+      "kind": "flow",
+      "source": "5-architecture",
+      "metrics": [
+        { "id": "posts", "label": "Posts", "unit": "/s" },
+        { "id": "reads", "label": "Feed reads", "unit": "/s" },
+        { "id": "fanout", "label": "Fan-out writes", "unit": "/s" },
+        { "id": "p99", "label": "Feed p99" }
+      ],
+      "legend": ["request", "response", "async"],
+      "nodes": [
+        { "id": "client", "label": "Mobile / web", "icon": "phone", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "cdn", "label": "CDN (media)", "icon": "cdn", "shape": "hex", "x": 0, "y": 0, "tier": "edge" },
+        { "id": "gw", "label": "API gateway", "icon": "gateway", "shape": "hex", "x": 1, "y": 2, "tier": "edge" },
+        { "id": "post", "label": "Post service", "icon": "server", "shape": "box", "x": 2, "y": 1, "tier": "app" },
+        { "id": "feed", "label": "Feed service", "icon": "server", "shape": "box", "x": 2, "y": 3, "tier": "app" },
+        { "id": "kafka", "label": "Kafka", "icon": "queue", "shape": "box", "x": 3, "y": 0, "tier": "async" },
+        { "id": "store", "label": "Posts store", "icon": "db", "shape": "cylinder", "x": 4, "y": 2, "tier": "data" },
+        { "id": "fanout", "label": "Fan-out workers", "icon": "worker", "shape": "stack", "x": 5, "y": 0, "tier": "async" },
+        { "id": "graph", "label": "Follow graph", "icon": "people", "shape": "cylinder", "x": 6, "y": 0, "tier": "data" },
+        { "id": "timeline", "label": "Timeline cache", "icon": "cache", "shape": "cylinder", "x": 5, "y": 3, "tier": "data" }
+      ],
+      "edges": [
+        { "id": "c-gw", "from": "client", "to": "gw" },
+        { "id": "c-cdn", "from": "client", "to": "cdn", "label": "images / video" },
+        { "id": "gw-post", "from": "gw", "to": "post", "label": "POST /posts" },
+        { "id": "gw-feed", "from": "gw", "to": "feed", "label": "GET /feed" },
+        { "id": "post-store", "from": "post", "to": "store", "label": "insert" },
+        { "id": "post-kafka", "from": "post", "to": "kafka", "label": "post.created", "style": "dashed" },
+        { "id": "kafka-fanout", "from": "kafka", "to": "fanout", "style": "dashed" },
+        { "id": "fanout-graph", "from": "fanout", "to": "graph", "label": "followers" },
+        { "id": "fanout-timeline", "from": "fanout", "to": "timeline", "label": "ZADD post id" },
+        { "id": "feed-timeline", "from": "feed", "to": "timeline", "label": "ids" },
+        { "id": "feed-store", "from": "feed", "to": "store", "label": "hydrate" }
+      ],
+      "steps": [
+        {
+          "title": "Read-heavy: precompute timelines",
+          "tag": "problem",
+          "text": "**Implications:** read-heavy → precompute timelines; push fan-out is ~350K writes/s average — fine for normal users, impossible for a 100M-follower account (one post = 100M writes).",
+          "keyIdea": "~70K feed reads/s vs ~1.7K posts/s → precompute; but one 100M-follower post would be 100M writes.",
+          "show": ["client", "cdn", "gw", "post", "feed", "kafka", "store", "fanout", "graph", "timeline"],
+          "focus": ["client", "feed", "timeline"],
+          "metrics": { "posts": "~1.7K", "reads": "~70K", "fanout": "~350K", "p99": "< 200 ms" },
+          "annotations": [ { "node": "timeline", "text": "~600 GB, active users" } ],
+          "source": "2-capacity-estimates"
+        },
+        {
+          "title": "Write once, fan out async",
+          "tag": "solution",
+          "text": "*Post creation: the write completes after one DB write; fan-out is asynchronous.*",
+          "keyIdea": "Insert the post (Snowflake id), return 201, then workers ZADD the id into each follower's timeline.",
+          "focus": ["gw", "post", "store", "kafka", "fanout", "graph", "timeline"],
+          "flow": [
+            { "edge": "gw-post", "dir": "fwd", "kind": "request", "label": "POST /posts" },
+            { "edge": "post-store", "dir": "fwd", "kind": "request", "label": "insert" },
+            { "edge": "gw-post", "dir": "back", "kind": "response", "label": "201" },
+            { "edge": "post-kafka", "dir": "fwd", "kind": "async", "label": "post.created" },
+            { "edge": "kafka-fanout", "dir": "fwd", "kind": "async" },
+            { "edge": "fanout-graph", "dir": "fwd", "kind": "request", "label": "followers" },
+            { "edge": "fanout-timeline", "dir": "fwd", "kind": "async", "label": "ZADD post id" }
+          ],
+          "source": "6-request-flows"
+        },
+        {
+          "title": "Read: ids, merge, hydrate",
+          "tag": "solution",
+          "text": "*Feed read: cached ids + celebrity pull, merged, then hydrated in batch.*",
+          "keyIdea": "ZREVRANGE my timeline, add followed celebrities' recent posts, merge, take 20, MGET posts and authors.",
+          "focus": ["gw", "feed", "timeline", "store"],
+          "flow": [
+            { "edge": "gw-feed", "dir": "fwd", "kind": "request", "label": "GET /feed" },
+            { "edge": "feed-timeline", "dir": "fwd", "kind": "request", "label": "ZREVRANGE" },
+            { "edge": "feed-store", "dir": "fwd", "kind": "request", "label": "celebrity posts" },
+            { "edge": "feed-store", "dir": "fwd", "kind": "request", "label": "MGET hydrate" },
+            { "edge": "gw-feed", "dir": "back", "kind": "response", "label": "items + nextCursor" }
+          ],
+          "source": "6-request-flows"
+        },
+        {
+          "title": "Timelines hold IDs only",
+          "tag": "key",
+          "text": "Store **IDs only**: a post is stored once; edits/deletes apply once; 8 bytes per entry.",
+          "keyIdea": "A Redis sorted set per user, score = post_id, trimmed to ~800; cursor = last post_id seen.",
+          "focus": ["timeline", "store"],
+          "annotations": [
+            { "node": "timeline", "text": "~800 ids, 8 B each" },
+            { "node": "store", "text": "deletes filtered at hydration" }
+          ],
+          "source": "7-2-timeline-storage-and-pagination"
+        },
+        {
+          "title": "Spike → fan-out backlog",
+          "tag": "trap",
+          "text": "Kafka buffers; scale fan-out workers by partition; delivery delay of seconds is acceptable",
+          "keyIdea": "Kafka absorbs the burst; add fan-out workers per partition; followers see the post seconds later.",
+          "focus": ["kafka", "fanout"],
+          "flow": [ { "edge": "kafka-fanout", "dir": "fwd", "kind": "async", "label": "backlog" } ],
+          "annotations": [
+            { "node": "fanout", "text": "watch fan-out lag" },
+            { "node": "timeline", "text": "lost node: rebuild on miss" }
+          ],
+          "source": "8-scaling-and-failures"
+        },
+        {
+          "title": "Media never touches services",
+          "tag": "key",
+          "text": "Pre-signed upload to S3 → event → resize/transcode workers → variants stored → post references media keys → clients load from CDN.",
+          "keyIdea": "Clients upload straight to S3 with a pre-signed URL and read variants from the CDN.",
+          "focus": ["client", "cdn"],
+          "flow": [ { "edge": "c-cdn", "dir": "fwd", "kind": "request", "label": "images / video" } ],
+          "annotations": [ { "node": "cdn", "text": "~65 TB/day of media" } ],
+          "source": "7-4-media"
+        }
+      ]
+    },
+    {
+      "id": "fan-out",
+      "title": "Push, pull or hybrid",
+      "kind": "flow",
+      "source": "7-1-fan-out-strategy",
+      "legend": ["request", "response", "async", "error"],
+      "nodes": [
+        { "id": "normal", "label": "Normal author", "icon": "user", "shape": "actor", "x": 0, "y": 1, "tier": "edge" },
+        { "id": "celeb", "label": "Celebrity", "icon": "megaphone", "shape": "actor", "x": 0, "y": 3, "tier": "edge" },
+        { "id": "fanout", "label": "Fan-out", "icon": "worker", "shape": "stack", "x": 2, "y": 1, "tier": "async" },
+        { "id": "timelines", "label": "Timelines", "icon": "cache", "shape": "cylinder", "x": 4, "y": 1, "tier": "data" },
+        { "id": "uposts", "label": "user_posts", "icon": "db", "shape": "cylinder", "x": 4, "y": 3, "tier": "data" },
+        { "id": "feed", "label": "Feed service", "icon": "server", "shape": "box", "x": 6, "y": 2, "tier": "app" },
+        { "id": "reader", "label": "Reader", "icon": "phone", "shape": "actor", "x": 6, "y": 4, "tier": "edge" }
+      ],
+      "edges": [
+        { "id": "n-fanout", "from": "normal", "to": "fanout", "label": "post" },
+        { "id": "fanout-tl", "from": "fanout", "to": "timelines", "label": "push IDs" },
+        { "id": "celeb-fanout", "from": "celeb", "to": "fanout", "rejected": true },
+        { "id": "celeb-up", "from": "celeb", "to": "uposts", "label": "write once" },
+        { "id": "reader-feed", "from": "reader", "to": "feed", "label": "GET /feed" },
+        { "id": "feed-tl", "from": "feed", "to": "timelines", "label": "cached IDs" },
+        { "id": "feed-up", "from": "feed", "to": "uposts", "label": "pull recent" }
+      ],
+      "steps": [
+        {
+          "title": "Push or pull?",
+          "tag": "tradeoff",
+          "text": "O(followees) queries + merge",
+          "keyIdea": "Push: O(followers) writes per post, O(1) cache read. Pull: O(1) post, but O(followees) queries + merge per read.",
+          "show": ["normal", "celeb", "fanout", "timelines", "uposts", "feed", "reader"],
+          "focus": ["fanout", "timelines", "feed"],
+          "flow": [
+            { "edge": "fanout-tl", "dir": "fwd", "kind": "async", "label": "push IDs" },
+            { "edge": "feed-tl", "dir": "fwd", "kind": "request", "label": "cached IDs" }
+          ],
+          "source": "7-1-fan-out-strategy"
+        },
+        {
+          "title": "✗ Push a celebrity post",
+          "tag": "trap",
+          "text": "100M writes per post — infeasible, slow delivery",
+          "keyIdea": "Fan-out on write for a 100M-follower account means 100M timeline writes for one post.",
+          "focus": ["celeb", "fanout"],
+          "flow": [ { "edge": "celeb-fanout", "dir": "fwd", "kind": "error", "label": "100M writes" } ],
+          "source": "7-1-fan-out-strategy"
+        },
+        {
+          "title": "✓ Hybrid by threshold",
+          "tag": "solution",
+          "text": "**Choice: hybrid.** Accounts above a threshold (e.g. 100K followers) are not fanned out; their posts are fetched at read time from `user_posts` (which is heavily cached because many readers share it) and merged.",
+          "keyIdea": "Normal accounts push; accounts above ~100K followers are pulled from cached user_posts and merged at read.",
+          "focus": ["normal", "fanout", "timelines", "celeb", "uposts", "feed", "reader"],
+          "flow": [
+            { "edge": "n-fanout", "dir": "fwd", "kind": "request", "label": "post" },
+            { "edge": "fanout-tl", "dir": "fwd", "kind": "async", "label": "push IDs" },
+            { "edge": "celeb-up", "dir": "fwd", "kind": "request", "label": "write once" },
+            { "edge": "reader-feed", "dir": "fwd", "kind": "request", "label": "GET /feed" },
+            { "edge": "feed-tl", "dir": "fwd", "kind": "request", "label": "cached IDs" },
+            { "edge": "feed-up", "dir": "fwd", "kind": "request", "label": "pull recent" }
+          ],
+          "annotations": [ { "node": "uposts", "text": "hot: cached in-process" } ],
+          "source": "7-1-fan-out-strategy"
+        },
+        {
+          "title": "Following 2,000 celebrities",
+          "tag": "trap",
+          "text": "For a user following many celebrities, pulling all of them at read time would be slow, so I’d cap the pull to the most-engaged or most recently active celebrities, cache each celebrity’s recent posts aggressively since millions share them, and precompute a merged celebrity segment for heavy users periodically.",
+          "keyIdea": "Cap the pull to the most-engaged celebrities and precompute a merged celebrity segment for heavy users.",
+          "focus": ["feed", "uposts"],
+          "flow": [ { "edge": "feed-up", "dir": "fwd", "kind": "error", "label": "too many pulls" } ],
+          "annotations": [ { "node": "feed", "text": "threshold ~10K–100K followers" } ],
+          "source": "interviewer-follow-ups"
+        },
+        {
+          "title": "Author sees own post now",
+          "tag": "key",
+          "text": "The author gets read-your-writes: their own recent posts are merged into their feed directly from `user_posts` , so they see it instantly regardless of fan-out lag.",
+          "keyIdea": "Followers wait seconds for fan-out; the author's own posts are merged straight from user_posts.",
+          "focus": ["feed", "uposts", "reader"],
+          "flow": [
+            { "edge": "feed-up", "dir": "fwd", "kind": "request", "label": "my recent posts" },
+            { "edge": "reader-feed", "dir": "back", "kind": "response", "label": "includes my post" }
+          ],
+          "source": "interviewer-follow-ups"
+        },
+        {
+          "title": "Inactive users waste writes",
+          "tag": "trap",
+          "text": "Inactive users’ timelines are built on demand when they return.",
+          "keyIdea": "Skip fan-out to users inactive > 30 days; rebuild their timeline lazily from the follow graph.",
+          "focus": ["fanout", "timelines"],
+          "annotations": [ { "node": "timelines", "text": "skip inactive > 30 days" } ],
+          "source": "7-1-fan-out-strategy"
+        }
+      ]
+    }
+  ]
+}

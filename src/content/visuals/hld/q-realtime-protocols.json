@@ -1,0 +1,226 @@
+{
+  "topicId": "hld/q-realtime-protocols",
+  "hook": "Name both halves before choosing anything: the client transport, and the backend routing that finds the server holding the recipient's socket.",
+  "mentalModel": {
+    "analogy": "A switchboard: callers hold open lines into one operator desk, a directory says which desk holds each line, and every message is written in a numbered logbook first so anyone who missed it can ask for “everything after my last page”.",
+    "chunks": [
+      "Transport: poll, SSE or WebSockets",
+      "Routing: find the recipient's server",
+      "Save first with seq, then publish",
+      "Catch up after last seq",
+      "Size by connections, not requests",
+      "Reconnect with backoff and jitter"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "big-picture",
+      "title": "Big picture",
+      "kind": "flow",
+      "source": "architecture",
+      "metrics": [
+        { "id": "conns", "label": "Concurrent connections" },
+        { "id": "per", "label": "Per server" },
+        { "id": "servers", "label": "Connection servers" },
+        { "id": "hb", "label": "Heartbeats", "unit": "/s" }
+      ],
+      "legend": ["request", "response", "async", "error"],
+      "nodes": [
+        { "id": "client", "label": "Client", "icon": "phone", "shape": "actor", "x": 0, "y": 3, "tier": "edge" },
+        { "id": "gw", "label": "Gateway", "icon": "lb", "shape": "hex", "x": 1, "y": 2, "tier": "edge" },
+        { "id": "cs", "label": "Connection servers", "icon": "server", "shape": "stack", "x": 2, "y": 2, "tier": "app" },
+        { "id": "registry", "label": "Registry", "icon": "key", "shape": "cylinder", "x": 2, "y": 0, "tier": "data" },
+        { "id": "push", "label": "APNs / FCM", "icon": "cloud", "shape": "box", "x": 1, "y": 0, "tier": "ext" },
+        { "id": "pubsub", "label": "Pub/sub", "icon": "queue", "shape": "box", "x": 4, "y": 2, "tier": "async" },
+        { "id": "msg", "label": "Message service", "icon": "server", "shape": "box", "x": 4, "y": 4, "tier": "app" },
+        { "id": "sender", "label": "Sender", "icon": "user", "shape": "actor", "x": 6, "y": 2, "tier": "edge" },
+        { "id": "store", "label": "Messages DB", "icon": "db", "shape": "cylinder", "x": 6, "y": 4, "tier": "data" }
+      ],
+      "edges": [
+        { "id": "c-gw", "from": "client", "to": "gw", "label": "SSE or WS upgrade" },
+        { "id": "gw-cs", "from": "gw", "to": "cs" },
+        { "id": "cs-reg", "from": "cs", "to": "registry", "label": "user → server" },
+        { "id": "cs-push", "from": "cs", "to": "push", "label": "offline", "style": "dashed" },
+        { "id": "ps-cs", "from": "pubsub", "to": "cs", "label": "channel", "style": "dashed" },
+        { "id": "s-msg", "from": "sender", "to": "msg", "label": "send" },
+        { "id": "msg-store", "from": "msg", "to": "store", "label": "persist + seq" },
+        { "id": "msg-ps", "from": "msg", "to": "pubsub", "label": "publish", "style": "dashed" },
+        { "id": "c-msg", "from": "client", "to": "msg", "label": "catch up after seq" }
+      ],
+      "steps": [
+        {
+          "title": "Transport plus routing",
+          "tag": "problem",
+          "text": "Name both halves before choosing anything: the client transport, and the backend routing that finds the server holding the recipient's socket.",
+          "keyIdea": "10M connections at about 50k per server means roughly 200 connection servers before headroom.",
+          "show": ["client", "gw", "cs", "registry", "push", "pubsub", "msg", "sender", "store"],
+          "focus": ["client", "gw", "cs", "pubsub"],
+          "metrics": { "conns": "10M", "per": "~50k", "servers": "~200", "hb": "~333k" },
+          "source": "architecture"
+        },
+        {
+          "title": "Save first, then publish",
+          "tag": "solution",
+          "text": "Save first, then publish. Pub/sub is fire-and-forget, so an offline or slow client silently loses anything not persisted.",
+          "keyIdea": "Persist with a sequence number, publish best effort, push down the open connection.",
+          "focus": ["sender", "msg", "store", "pubsub", "cs", "gw", "client"],
+          "flow": [
+            { "edge": "s-msg", "dir": "fwd", "kind": "request", "label": "send" },
+            { "edge": "msg-store", "dir": "fwd", "kind": "request", "label": "persist + seq" },
+            { "edge": "msg-ps", "dir": "fwd", "kind": "async", "label": "publish" },
+            { "edge": "ps-cs", "dir": "fwd", "kind": "async", "label": "channel" },
+            { "edge": "gw-cs", "dir": "back", "kind": "response" },
+            { "edge": "c-gw", "dir": "back", "kind": "response", "label": "push" }
+          ],
+          "annotations": [ { "node": "pubsub", "text": "fire-and-forget" } ],
+          "source": "architecture"
+        },
+        {
+          "title": "Find the recipient's server",
+          "tag": "key",
+          "text": "How does an update reach a user connected to another server? Look up the user's server in a connection registry and send directly, or publish to a channel that the user's connection server subscribes to.",
+          "keyIdea": "Registry for precise per-user targeting; pub/sub rooms for group fan-out — a 100k-member room is 100k deliveries.",
+          "focus": ["cs", "registry", "pubsub", "push"],
+          "flow": [
+            { "edge": "cs-reg", "dir": "fwd", "kind": "request", "label": "user → server" },
+            { "edge": "ps-cs", "dir": "fwd", "kind": "async", "label": "room channel" },
+            { "edge": "cs-push", "dir": "fwd", "kind": "async", "label": "offline: APNs / FCM" }
+          ],
+          "source": "followups"
+        },
+        {
+          "title": "Catch up by sequence",
+          "tag": "solution",
+          "text": "Sequence numbers give ordering, deduplication, and a resumable cursor with one mechanism.",
+          "keyIdea": "After a reconnect the client asks for everything after its last seq: one indexed range scan.",
+          "focus": ["client", "msg", "store"],
+          "flow": [
+            { "edge": "c-msg", "dir": "fwd", "kind": "request", "label": "after last seq" },
+            { "edge": "msg-store", "dir": "fwd", "kind": "request", "label": "range scan" },
+            { "edge": "msg-store", "dir": "back", "kind": "response" },
+            { "edge": "c-msg", "dir": "back", "kind": "response", "label": "missed updates" }
+          ],
+          "annotations": [ { "node": "store", "text": "index (channel_id, seq)" } ],
+          "source": "architecture"
+        },
+        {
+          "title": "Reconnection storm",
+          "tag": "trap",
+          "text": "What is a reconnection storm? When a server dies, all its clients reconnect at once and overload the survivors and the database, so clients need backoff with jitter and deploys need draining.",
+          "keyIdea": "Clients reconnect with capped exponential backoff and jitter; deploys drain one server at a time.",
+          "focus": ["client", "gw", "cs"],
+          "flow": [
+            { "edge": "c-gw", "dir": "fwd", "kind": "error", "label": "all reconnect at once" },
+            { "edge": "gw-cs", "dir": "fwd", "kind": "error", "label": "survivors overloaded" }
+          ],
+          "annotations": [ { "node": "cs", "text": "drain one at a time" } ],
+          "source": "followups"
+        },
+        {
+          "title": "✗ Sizing by requests/s",
+          "tag": "trap",
+          "text": "Sizing connection servers by requests per second instead of concurrent connections and file descriptors.",
+          "keyIdea": "A connection server runs out of memory and file descriptors, not CPU: capacity is measured in connections.",
+          "focus": ["cs"],
+          "annotations": [ { "node": "cs", "text": "~50k connections per server" } ],
+          "source": "traps"
+        }
+      ]
+    },
+    {
+      "id": "transport",
+      "title": "Pick the cheapest transport",
+      "kind": "flow",
+      "source": "tradeoffs",
+      "metrics": [
+        { "id": "poll", "label": "Polling load", "unit": "req/s" },
+        { "id": "sse", "label": "SSE per domain" },
+        { "id": "p99", "label": "Delivery p99" }
+      ],
+      "legend": ["request", "response", "error"],
+      "nodes": [
+        { "id": "client", "label": "Client", "icon": "browser", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "poll", "label": "Short polling", "icon": "clock", "shape": "box", "x": 2, "y": 0, "tier": "app" },
+        { "id": "long", "label": "Long polling", "icon": "clock", "shape": "box", "x": 2, "y": 4, "tier": "app" },
+        { "id": "sse", "label": "SSE", "icon": "server", "shape": "box", "x": 4, "y": 1, "tier": "app" },
+        { "id": "ws", "label": "WebSockets", "icon": "bolt", "shape": "box", "x": 4, "y": 3, "tier": "app" }
+      ],
+      "edges": [
+        { "id": "c-poll", "from": "client", "to": "poll", "label": "every 2 s" },
+        { "id": "c-long", "from": "client", "to": "long", "label": "held request" },
+        { "id": "c-sse", "from": "client", "to": "sse", "label": "EventSource" },
+        { "id": "c-ws", "from": "client", "to": "ws", "label": "upgrade" }
+      ],
+      "steps": [
+        {
+          "title": "HTTP alone can't push",
+          "tag": "problem",
+          "text": "Why can't the server just push over plain HTTP? HTTP is request-response, so once the response is sent there is no open channel; every technique either reopens requests or keeps a connection open.",
+          "keyIdea": "Every technique either reopens requests (polling) or keeps a connection open (SSE, WebSockets).",
+          "show": ["client", "poll", "long", "sse", "ws"],
+          "focus": ["client"],
+          "metrics": { "poll": "500k", "sse": "~6 on HTTP/1.1", "p99": "< 1 s" },
+          "source": "followups"
+        },
+        {
+          "title": "Short polling wastes requests",
+          "tag": "trap",
+          "text": "Short polling at 1M users every two seconds is 500k requests per second, and almost all of them return nothing.",
+          "keyIdea": "Stateless and trivial, but wasted requests and battery; fine when updates are rare.",
+          "focus": ["client", "poll"],
+          "flow": [
+            { "edge": "c-poll", "dir": "fwd", "kind": "request", "label": "anything new?" },
+            { "edge": "c-poll", "dir": "back", "kind": "error", "label": "nothing" }
+          ],
+          "source": "requirements"
+        },
+        {
+          "title": "Long polling holds a connection",
+          "tag": "tradeoff",
+          "text": "One held connection per client and full HTTP overhead per update",
+          "keyIdea": "Near-instant updates over plain HTTP that passes restrictive proxies, at the cost of a held connection.",
+          "focus": ["client", "long"],
+          "flow": [
+            { "edge": "c-long", "dir": "fwd", "kind": "request", "label": "held request" },
+            { "edge": "c-long", "dir": "back", "kind": "response", "label": "update arrives" }
+          ],
+          "source": "tradeoffs"
+        },
+        {
+          "title": "SSE for one-way streams",
+          "tag": "solution",
+          "text": "SSE when data flows only server to client and you want automatic reconnection over ordinary HTTP; WebSockets when the client also sends frequently.",
+          "keyIdea": "Browser-managed reconnect sends Last-Event-ID; one-way, text only, about six connections per domain on HTTP/1.1.",
+          "focus": ["client", "sse"],
+          "flow": [
+            { "edge": "c-sse", "dir": "fwd", "kind": "request", "label": "Last-Event-ID" },
+            { "edge": "c-sse", "dir": "back", "kind": "response", "label": "event stream" }
+          ],
+          "annotations": [ { "node": "sse", "text": "replays after Last-Event-ID" } ],
+          "source": "followups"
+        },
+        {
+          "title": "WebSockets are stateful",
+          "tag": "tradeoff",
+          "text": "Stateful connections that complicate deploys, load balancing, and reconnect logic",
+          "keyIdea": "Low-overhead two-way messaging for chat, games and collaboration, but each user is pinned to one server.",
+          "focus": ["client", "ws"],
+          "flow": [
+            { "edge": "c-ws", "dir": "fwd", "kind": "request", "label": "upgrade" },
+            { "edge": "c-ws", "dir": "back", "kind": "response", "label": "two-way frames" }
+          ],
+          "source": "tradeoffs"
+        },
+        {
+          "title": "✗ WebSockets for everything",
+          "tag": "trap",
+          "text": "Saying WebSockets are required for real-time when updates are one-way and SSE is simpler.",
+          "keyIdea": "Choose the cheapest transport that meets the freshness target.",
+          "focus": ["client", "ws", "sse"],
+          "flow": [ { "edge": "c-ws", "dir": "fwd", "kind": "error", "label": "one-way updates" } ],
+          "source": "traps"
+        }
+      ]
+    }
+  ]
+}

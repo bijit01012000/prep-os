@@ -1,0 +1,299 @@
+{
+  "topicId": "hld/q-circuit-breaker",
+  "hook": "Wrap each remote dependency in a per-dependency state machine that trips on failure or slow-call rate, rejects fast with a safe fallback, probes recovery in half-open, and caps concurrency with a bulkhead and retry budget.",
+  "mentalModel": {
+    "analogy": "A fuse box with one fuse per room: a shorting kettle trips only the kitchen, the lights elsewhere stay on, and after a pause you flick the switch once to test it.",
+    "chunks": [
+      "Timeout, bulkhead, breaker, retries, fallback",
+      "Closed → open on failure rate",
+      "Slow calls count as failures",
+      "Half-open: a few jittered probes",
+      "One breaker per dependency",
+      "Payment fallback: never fake success"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "big-picture",
+      "title": "Big picture",
+      "kind": "flow",
+      "source": "architecture",
+      "metrics": [
+        { "id": "peak", "label": "Checkout peak", "unit": "/s" },
+        { "id": "timeout", "label": "Call timeout" },
+        { "id": "pool", "label": "Thread pool" },
+        { "id": "bulk", "label": "Bulkhead cap" }
+      ],
+      "legend": ["request", "response", "async", "error"],
+      "nodes": [
+        { "id": "client", "label": "Client", "icon": "phone", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "svc", "label": "Order service", "icon": "server", "shape": "box", "x": 1, "y": 2, "tier": "app" },
+        { "id": "bh", "label": "Bulkhead", "icon": "shield", "shape": "hex", "x": 2, "y": 2, "tier": "app" },
+        { "id": "cb", "label": "Breaker", "icon": "bolt", "shape": "hex", "x": 3, "y": 2, "tier": "app" },
+        { "id": "probe", "label": "Half-open", "icon": "magnifier", "shape": "box", "x": 4, "y": 0, "tier": "app" },
+        { "id": "pay", "label": "Payment service", "icon": "money", "shape": "box", "x": 5, "y": 2, "tier": "ext" },
+        { "id": "win", "label": "Call window", "icon": "chart", "shape": "box", "x": 5, "y": 4, "tier": "data" },
+        { "id": "fb", "label": "Fallback / 503", "icon": "warning", "shape": "box", "x": 3, "y": 4, "tier": "app" }
+      ],
+      "edges": [
+        { "id": "c-svc", "from": "client", "to": "svc", "label": "POST /checkout" },
+        { "id": "svc-bh", "from": "svc", "to": "bh" },
+        { "id": "bh-cb", "from": "bh", "to": "cb" },
+        { "id": "cb-pay", "from": "cb", "to": "pay", "label": "closed" },
+        { "id": "cb-probe", "from": "cb", "to": "probe", "label": "cool-down elapsed", "style": "dashed" },
+        { "id": "probe-pay", "from": "probe", "to": "pay", "label": "probe", "style": "dashed" },
+        { "id": "cb-fb", "from": "cb", "to": "fb", "label": "open" },
+        { "id": "pay-win", "from": "pay", "to": "win", "label": "outcome", "style": "dashed" },
+        { "id": "win-cb", "from": "win", "to": "cb", "label": "failure rate", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "Hung calls eat the pool",
+          "tag": "problem",
+          "text": "Assume checkout peaks at 2k requests/s and each request makes one payment call; with a 500 ms timeout, a 200-thread pool is consumed by about 400 hung calls per second, so the breaker must trip in seconds rather than minutes.",
+          "keyIdea": "A timeout bounds one call, but at 2k/s doomed calls still fill a 200-thread pool; trip in seconds.",
+          "show": ["client", "svc", "bh", "cb", "probe", "pay", "win", "fb"],
+          "focus": ["svc", "pay"],
+          "metrics": { "peak": "2k", "timeout": "500 ms", "pool": "200", "bulk": "~50" },
+          "source": "requirements"
+        },
+        {
+          "title": "The full chain, in order",
+          "tag": "solution",
+          "text": "Use the full chain in order: a timeout shorter than the caller deadline, a per-dependency bulkhead, the breaker, bounded retries, and a deliberate fallback.",
+          "keyIdea": "Timeout → bulkhead → breaker → bounded retries → fallback; the decision is a local, in-memory read.",
+          "focus": ["client", "svc", "bh", "cb", "pay"],
+          "flow": [
+            { "edge": "c-svc", "dir": "fwd", "kind": "request", "label": "POST /checkout" },
+            { "edge": "svc-bh", "dir": "fwd", "kind": "request" },
+            { "edge": "bh-cb", "dir": "fwd", "kind": "request" },
+            { "edge": "cb-pay", "dir": "fwd", "kind": "request", "label": "closed" },
+            { "edge": "cb-pay", "dir": "back", "kind": "response" }
+          ],
+          "annotations": [ { "node": "cb", "text": "one per dependency" } ],
+          "source": "architecture"
+        },
+        {
+          "title": "Outcomes feed the window",
+          "tag": "key",
+          "text": "Closed passes calls and records outcomes, open rejects immediately for a cool-down, and half-open admits a few probes that either close the breaker or reopen it.",
+          "keyIdea": "Success, failure, and slow-call counts land in a ring of one-second buckets.",
+          "focus": ["pay", "win", "cb"],
+          "flow": [
+            { "edge": "pay-win", "dir": "fwd", "kind": "async", "label": "outcome" },
+            { "edge": "win-cb", "dir": "fwd", "kind": "async", "label": "failure rate" }
+          ],
+          "source": "followups"
+        },
+        {
+          "title": "Open: reject fast",
+          "tag": "solution",
+          "text": "While open, reject immediately or return the configured fallback without calling the dependency.",
+          "keyIdea": "Open returns 503 with Retry-After or a degraded answer; the caller keeps its threads.",
+          "focus": ["client", "svc", "cb", "fb", "probe", "pay"],
+          "flow": [
+            { "edge": "cb-fb", "dir": "fwd", "kind": "error", "label": "open" },
+            { "edge": "c-svc", "dir": "back", "kind": "error", "label": "503 Retry-After" },
+            { "edge": "cb-probe", "dir": "fwd", "kind": "request", "label": "cool-down elapsed" },
+            { "edge": "probe-pay", "dir": "fwd", "kind": "request", "label": "probe" }
+          ],
+          "source": "requirements"
+        },
+        {
+          "title": "Fake success for payment",
+          "tag": "trap",
+          "text": "Recommendations can serve a cached list or disappear from the page, while payment must return an explicit failure or queue the attempt, never a fake success.",
+          "keyIdea": "Fail open only for non-critical features; payments and authorization fail closed.",
+          "focus": ["fb", "client", "svc"],
+          "flow": [ { "edge": "c-svc", "dir": "back", "kind": "error", "label": "fake success" } ],
+          "annotations": [ { "node": "fb", "text": "short TTL, degraded flag" } ],
+          "source": "followups"
+        }
+      ]
+    },
+    {
+      "id": "state-machine",
+      "title": "Trip, cool down, probe",
+      "kind": "flow",
+      "source": "requirements",
+      "metrics": [
+        { "id": "window", "label": "Sliding window" },
+        { "id": "min", "label": "Minimum calls" },
+        { "id": "fail", "label": "Failure threshold" },
+        { "id": "open", "label": "Open duration" }
+      ],
+      "legend": ["request", "response", "error"],
+      "nodes": [
+        { "id": "closed", "label": "Closed", "icon": "check", "shape": "hex", "x": 1, "y": 3, "tier": "app" },
+        { "id": "win", "label": "Sliding window", "icon": "chart", "shape": "box", "x": 1, "y": 1, "tier": "data" },
+        { "id": "open", "label": "Open", "icon": "lock", "shape": "hex", "x": 3, "y": 1, "tier": "app" },
+        { "id": "half", "label": "Half-open", "icon": "magnifier", "shape": "hex", "x": 5, "y": 3, "tier": "app" },
+        { "id": "nomin", "label": "One-failure trip", "icon": "warning", "shape": "box", "x": 3, "y": 4, "tier": "ext", "rejected": true },
+        { "id": "herd", "label": "Synced probes", "icon": "people", "shape": "box", "x": 6, "y": 1, "tier": "ext", "rejected": true }
+      ],
+      "edges": [
+        { "id": "closed-win", "from": "closed", "to": "win", "label": "record outcome" },
+        { "id": "closed-open", "from": "closed", "to": "open", "label": "≥ 50 percent fail" },
+        { "id": "open-half", "from": "open", "to": "half", "label": "after 30s" },
+        { "id": "half-closed", "from": "half", "to": "closed", "label": "probes succeed" },
+        { "id": "nomin-open", "from": "nomin", "to": "open", "style": "dashed" },
+        { "id": "herd-half", "from": "herd", "to": "half", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "Trip on a rate, with volume",
+          "tag": "problem",
+          "text": "Trip from closed to open when failure rate or slow-call rate crosses a threshold over a sliding window with enough volume.",
+          "keyIdea": "10s window, at least 20 calls, 50 percent failures → open for 30s.",
+          "show": ["closed", "win", "open", "half", "nomin", "herd"],
+          "focus": ["closed", "win", "open"],
+          "flow": [
+            { "edge": "closed-win", "dir": "fwd", "kind": "request", "label": "record outcome" },
+            { "edge": "closed-open", "dir": "fwd", "kind": "error", "label": "≥ 50 percent fail" }
+          ],
+          "metrics": { "window": "10s", "min": "20", "fail": "50%", "open": "30s" },
+          "source": "requirements"
+        },
+        {
+          "title": "Slow calls are failures",
+          "tag": "key",
+          "text": "A dependency can return success too slowly to be usable, and those slow calls still hold threads, so counting them lets the breaker trip before the caller is exhausted.",
+          "keyIdea": "Calls over the 1s slow-call threshold count against the dependency, even when they succeed.",
+          "focus": ["closed", "win"],
+          "flow": [ { "edge": "closed-win", "dir": "fwd", "kind": "error", "label": "slow = failure" } ],
+          "annotations": [ { "node": "win", "text": "1s slow-call threshold" } ],
+          "source": "followups"
+        },
+        {
+          "title": "Cool-down, then probes",
+          "tag": "solution",
+          "text": "After a cool-down, admit a small number of half-open probes; close on success and reopen on any probe failure.",
+          "keyIdea": "3 probe calls: all succeed → closed; any fails → open again.",
+          "focus": ["open", "half", "closed"],
+          "flow": [
+            { "edge": "open-half", "dir": "fwd", "kind": "request", "label": "after 30s" },
+            { "edge": "half-closed", "dir": "fwd", "kind": "response", "label": "probes succeed" },
+            { "edge": "open-half", "dir": "back", "kind": "error", "label": "probe fails" }
+          ],
+          "source": "requirements"
+        },
+        {
+          "title": "✗ No minimum volume",
+          "tag": "trap",
+          "text": "Without it, two failures out of two calls trip a low-traffic dependency, causing constant flapping instead of protection.",
+          "keyIdea": "Two failures of two calls is not a signal; require a minimum volume.",
+          "focus": ["nomin", "open"],
+          "flow": [ { "edge": "nomin-open", "dir": "fwd", "kind": "error", "label": "constant flapping" } ],
+          "source": "followups"
+        },
+        {
+          "title": "✗ Fleet probes together",
+          "tag": "trap",
+          "text": "Jitter the open timer and admit only a few probe calls, so the fleet does not all test the dependency at the same instant.",
+          "keyIdea": "Jitter the open timer by 0 to 10s so probes do not arrive as one wave.",
+          "focus": ["herd", "half"],
+          "flow": [ { "edge": "herd-half", "dir": "fwd", "kind": "error", "label": "thundering herd" } ],
+          "annotations": [ { "node": "half", "text": "per-instance state" } ],
+          "source": "followups"
+        },
+        {
+          "title": "Short open window flaps",
+          "tag": "tradeoff",
+          "text": "Hammers a dependency that is still down and causes repeated flapping",
+          "keyIdea": "Short open windows recover fast but keep hitting a dependency that is still down.",
+          "focus": ["open", "half"],
+          "flow": [ { "edge": "open-half", "dir": "fwd", "kind": "request", "label": "too soon" } ],
+          "source": "tradeoffs"
+        }
+      ]
+    },
+    {
+      "id": "isolation",
+      "title": "Bulkheads and retries",
+      "kind": "flow",
+      "source": "architecture",
+      "metrics": [
+        { "id": "bulk", "label": "Bulkhead cap", "unit": "/instance" },
+        { "id": "budget", "label": "Retry budget" }
+      ],
+      "legend": ["request", "response", "error"],
+      "nodes": [
+        { "id": "client", "label": "Client", "icon": "phone", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "gw", "label": "Gateway", "icon": "gateway", "shape": "hex", "x": 1, "y": 2, "tier": "edge" },
+        { "id": "sidecar", "label": "Sidecar", "icon": "gear", "shape": "hex", "x": 2, "y": 2, "tier": "edge" },
+        { "id": "app", "label": "Checkout app", "icon": "server", "shape": "box", "x": 3, "y": 2, "tier": "app" },
+        { "id": "bpay", "label": "Pay bulkhead", "icon": "shield", "shape": "hex", "x": 4, "y": 1, "tier": "app" },
+        { "id": "brec", "label": "Rec bulkhead", "icon": "shield", "shape": "hex", "x": 4, "y": 3, "tier": "app" },
+        { "id": "pay", "label": "Payment service", "icon": "money", "shape": "box", "x": 6, "y": 1, "tier": "ext" },
+        { "id": "recs", "label": "Recommendations", "icon": "star", "shape": "box", "x": 6, "y": 3, "tier": "ext" }
+      ],
+      "edges": [
+        { "id": "c-gw", "from": "client", "to": "gw" },
+        { "id": "gw-sc", "from": "gw", "to": "sidecar" },
+        { "id": "sc-app", "from": "sidecar", "to": "app" },
+        { "id": "app-bpay", "from": "app", "to": "bpay" },
+        { "id": "app-brec", "from": "app", "to": "brec" },
+        { "id": "bpay-pay", "from": "bpay", "to": "pay", "label": "≤ 50 in flight" },
+        { "id": "brec-recs", "from": "brec", "to": "recs", "label": "≤ 50 in flight" }
+      ],
+      "steps": [
+        {
+          "title": "One dependency takes every thread",
+          "tag": "problem",
+          "text": "The breaker stops calls after detecting failure, while the bulkhead prevents one dependency from taking every thread in the first place.",
+          "keyIdea": "A semaphore per dependency, about 50 per instance, well below the thread pool.",
+          "show": ["client", "gw", "sidecar", "app", "bpay", "brec", "pay", "recs"],
+          "focus": ["app", "bpay", "brec"],
+          "metrics": { "bulk": "~50", "budget": "~10%" },
+          "source": "model"
+        },
+        {
+          "title": "A breaker per dependency",
+          "tag": "solution",
+          "text": "Scope the breaker to one dependency and usually one endpoint or cluster; a global breaker lets a failing recommendation service block checkout.",
+          "keyIdea": "Recommendations fail and get isolated; payment calls keep flowing.",
+          "focus": ["app", "bpay", "brec", "pay", "recs"],
+          "flow": [
+            { "edge": "app-brec", "dir": "fwd", "kind": "request" },
+            { "edge": "brec-recs", "dir": "fwd", "kind": "error", "label": "recs failing" },
+            { "edge": "app-bpay", "dir": "fwd", "kind": "request" },
+            { "edge": "bpay-pay", "dir": "fwd", "kind": "request", "label": "still served" },
+            { "edge": "bpay-pay", "dir": "back", "kind": "response" }
+          ],
+          "source": "architecture"
+        },
+        {
+          "title": "✗ Retry at every layer",
+          "tag": "trap",
+          "text": "Retrying at the gateway, the sidecar, and the application at once, multiplying attempts during an outage.",
+          "keyIdea": "Three layers retrying multiply attempts exactly when the dependency is weakest.",
+          "focus": ["gw", "sidecar", "app"],
+          "flow": [
+            { "edge": "gw-sc", "dir": "fwd", "kind": "error", "label": "retry" },
+            { "edge": "sc-app", "dir": "fwd", "kind": "error", "label": "retry" },
+            { "edge": "app-bpay", "dir": "fwd", "kind": "error", "label": "retry" }
+          ],
+          "source": "traps"
+        },
+        {
+          "title": "One layer, with a budget",
+          "tag": "solution",
+          "text": "Retry only transient, retryable, idempotent operations, at exactly one layer, with exponential backoff and jitter.",
+          "keyIdea": "Retries capped at roughly 10 percent of successful traffic, with backoff and jitter.",
+          "focus": ["app", "bpay", "pay"],
+          "flow": [ { "edge": "bpay-pay", "dir": "fwd", "kind": "request", "label": "one retry, jittered" } ],
+          "source": "tradeoffs"
+        },
+        {
+          "title": "✗ Retrying an open breaker",
+          "tag": "trap",
+          "text": "Do not retry when the breaker is open; an open breaker plus retries turns fast rejection into a delayed retry loop.",
+          "keyIdea": "Suppress retries while open, or fast rejection becomes a slow retry loop.",
+          "focus": ["app", "bpay"],
+          "flow": [ { "edge": "app-bpay", "dir": "fwd", "kind": "error", "label": "retry loop" } ],
+          "source": "architecture"
+        }
+      ]
+    }
+  ]
+}

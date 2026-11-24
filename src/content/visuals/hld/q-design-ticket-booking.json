@@ -1,0 +1,306 @@
+{
+  "topicId": "hld/q-design-ticket-booking",
+  "hook": "Model every seat as a row, claim it with one conditional update inside a short transaction, hold it with a database-enforced expiry, and confirm the booking only after an idempotent payment.",
+  "mentalModel": {
+    "analogy": "A theatre usher who lets a few people through the rope at a time, ties a dated tag on each chosen seat, and only swaps it for a ticket once the till rings — expired tags get snipped off by a patrol.",
+    "chunks": [
+      "Invariant: one seat, one owner",
+      "Waiting room bounds claim rate",
+      "Conditional update + row count",
+      "Hold with expires_at, sweeper releases",
+      "Pay outside txn, conditional confirm"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "big-picture",
+      "title": "Big picture",
+      "kind": "flow",
+      "source": "architecture",
+      "metrics": [
+        { "id": "seats", "label": "Seats" },
+        { "id": "waiting", "label": "Waiting users" },
+        { "id": "burst", "label": "Claim attempts", "unit": "/s" },
+        { "id": "hold", "label": "Hold window" }
+      ],
+      "legend": ["request", "response", "async", "error"],
+      "nodes": [
+        { "id": "user", "label": "User", "icon": "phone", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "edge", "label": "Waiting room", "icon": "shield", "shape": "hex", "x": 1, "y": 2, "tier": "edge" },
+        { "id": "seatmap", "label": "Seat map cache", "icon": "cache", "shape": "cylinder", "x": 1, "y": 0, "tier": "data" },
+        { "id": "booking", "label": "Booking service", "icon": "server", "shape": "stack", "x": 3, "y": 2, "tier": "app" },
+        { "id": "db", "label": "Booking DB", "icon": "db", "shape": "cylinder", "x": 5, "y": 2, "tier": "data" },
+        { "id": "pay", "label": "Payment service", "icon": "server", "shape": "box", "x": 3, "y": 0, "tier": "app" },
+        { "id": "psp", "label": "Payment provider", "icon": "cloud", "shape": "box", "x": 5, "y": 0, "tier": "ext" },
+        { "id": "sweeper", "label": "Expiry sweeper", "icon": "clock", "shape": "box", "x": 5, "y": 4, "tier": "async" },
+        { "id": "queue", "label": "Confirm queue", "icon": "queue", "shape": "box", "x": 3, "y": 4, "tier": "async" },
+        { "id": "notifier", "label": "Ticket notifier", "icon": "worker", "shape": "box", "x": 1, "y": 4, "tier": "async" }
+      ],
+      "edges": [
+        { "id": "u-edge", "from": "user", "to": "edge", "label": "signed token" },
+        { "id": "edge-map", "from": "edge", "to": "seatmap", "label": "browse" },
+        { "id": "edge-book", "from": "edge", "to": "booking", "label": "claim" },
+        { "id": "book-db", "from": "booking", "to": "db", "label": "conditional update" },
+        { "id": "book-pay", "from": "booking", "to": "pay", "label": "pending booking" },
+        { "id": "pay-psp", "from": "pay", "to": "psp", "label": "charge" },
+        { "id": "psp-book", "from": "psp", "to": "booking", "label": "signed webhook", "style": "dashed" },
+        { "id": "sw-db", "from": "sweeper", "to": "db", "label": "release expired", "style": "dashed" },
+        { "id": "book-q", "from": "booking", "to": "queue", "label": "confirmed", "style": "dashed" },
+        { "id": "q-n", "from": "queue", "to": "notifier", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "One seat, one owner",
+          "tag": "problem",
+          "text": "State the invariant first: one seat has at most one active owner. Everything else in the design exists to enforce or recover that invariant.",
+          "keyIdea": "50k seats, 200k waiting, 20k claims/s: contention on the same rows is the bottleneck, not storage.",
+          "show": ["user", "edge", "seatmap", "booking", "db", "pay", "psp", "sweeper", "queue", "notifier"],
+          "focus": ["user", "edge", "booking", "db"],
+          "metrics": { "seats": "50k", "waiting": "200k", "burst": "20k", "hold": "5-10 minutes" },
+          "annotations": [ { "node": "db", "text": "sharded by event_id" } ],
+          "source": "architecture"
+        },
+        {
+          "title": "Waiting room bounds the rush",
+          "tag": "solution",
+          "text": "Admission control is part of correctness at scale: a waiting-room token bounds how many users can attempt a claim, so the primary sees a rate it can actually serialize.",
+          "keyIdea": "Signed, time-limited tokens admit users at a rate the shard can serialize; browsing stays on the cache.",
+          "focus": ["user", "edge", "seatmap", "booking"],
+          "flow": [
+            { "edge": "u-edge", "dir": "fwd", "kind": "request", "label": "signed token" },
+            { "edge": "edge-map", "dir": "fwd", "kind": "request", "label": "browse" },
+            { "edge": "edge-book", "dir": "fwd", "kind": "request", "label": "admitted claim" }
+          ],
+          "annotations": [ { "node": "edge", "text": "per-user limits, bot check" } ],
+          "source": "architecture"
+        },
+        {
+          "title": "Pay outside the transaction",
+          "tag": "solution",
+          "text": "Create a pending booking, call the payment provider outside the database transaction, then confirm the booking with a conditional state update.",
+          "keyIdea": "Claim and commit, start payment, and let the signed webhook drive a conditional confirm; tickets go out asynchronously.",
+          "focus": ["booking", "db", "pay", "psp", "queue", "notifier"],
+          "flow": [
+            { "edge": "book-db", "dir": "fwd", "kind": "request", "label": "hold seats" },
+            { "edge": "book-pay", "dir": "fwd", "kind": "request", "label": "pending booking" },
+            { "edge": "pay-psp", "dir": "fwd", "kind": "request", "label": "charge" },
+            { "edge": "psp-book", "dir": "fwd", "kind": "async", "label": "signed webhook" },
+            { "edge": "book-db", "dir": "fwd", "kind": "request", "label": "confirm if held" },
+            { "edge": "book-q", "dir": "fwd", "kind": "async", "label": "confirmed" },
+            { "edge": "q-n", "dir": "fwd", "kind": "async" }
+          ],
+          "source": "model"
+        },
+        {
+          "title": "Sweeper returns stranded seats",
+          "tag": "key",
+          "text": "Run a sweeper on an indexed expires_at column, using SKIP LOCKED or small batches so it does not contend with live claims. It must release seats only when the hold is still active.",
+          "keyIdea": "Abandoned holds strand seats for 5 minutes unless the sweeper releases them — in small batches, only if still active.",
+          "focus": ["sweeper", "db"],
+          "flow": [ { "edge": "sw-db", "dir": "fwd", "kind": "async", "label": "release expired" } ],
+          "annotations": [ { "node": "sweeper", "text": "SKIP LOCKED, small batches" } ],
+          "source": "architecture"
+        },
+        {
+          "title": "Cached map decides the claim",
+          "tag": "trap",
+          "text": "Trusting a read replica or a cached seat map for the final claim, which turns a stale read into a double booking.",
+          "keyIdea": "The seat map is indicative; the claim always reads and writes the primary.",
+          "focus": ["edge", "seatmap", "booking", "db"],
+          "flow": [
+            { "edge": "edge-map", "dir": "fwd", "kind": "error", "label": "stale \"free\" seat" },
+            { "edge": "book-db", "dir": "fwd", "kind": "request", "label": "primary decides" }
+          ],
+          "source": "traps"
+        }
+      ]
+    },
+    {
+      "id": "claim-seat",
+      "title": "Claim a seat",
+      "kind": "flow",
+      "source": "model",
+      "metrics": [
+        { "id": "hold", "label": "Hold window" },
+        { "id": "burst", "label": "Claim attempts", "unit": "/s" }
+      ],
+      "legend": ["request", "response", "error"],
+      "nodes": [
+        { "id": "userA", "label": "User A", "icon": "user", "shape": "actor", "x": 0, "y": 1, "tier": "edge" },
+        { "id": "userB", "label": "User B", "icon": "user", "shape": "actor", "x": 0, "y": 3, "tier": "edge" },
+        { "id": "booking", "label": "Booking service", "icon": "server", "shape": "stack", "x": 2, "y": 2, "tier": "app" },
+        { "id": "seats", "label": "Seat rows", "icon": "db", "shape": "cylinder", "x": 4, "y": 2, "tier": "data" },
+        { "id": "holds", "label": "Holds", "icon": "clock", "shape": "cylinder", "x": 4, "y": 0, "tier": "data" },
+        { "id": "checkupd", "label": "Check then update", "icon": "magnifier", "shape": "box", "x": 6, "y": 0, "tier": "ext", "rejected": true },
+        { "id": "counter", "label": "Remaining counter", "icon": "counter", "shape": "box", "x": 6, "y": 4, "tier": "ext", "rejected": true },
+        { "id": "redislock", "label": "Redis lock only", "icon": "lock", "shape": "box", "x": 4, "y": 4, "tier": "ext", "rejected": true }
+      ],
+      "edges": [
+        { "id": "a-book", "from": "userA", "to": "booking", "label": "POST /v1/holds" },
+        { "id": "b-book", "from": "userB", "to": "booking", "label": "same seat" },
+        { "id": "book-seats", "from": "booking", "to": "seats", "label": "available → held" },
+        { "id": "book-holds", "from": "booking", "to": "holds", "label": "insert hold" },
+        { "id": "chk-seats", "from": "checkupd", "to": "seats", "label": "SELECT → UPDATE", "style": "dashed" },
+        { "id": "cnt-seats", "from": "counter", "to": "seats", "label": "no owner", "style": "dashed" },
+        { "id": "lock-seats", "from": "redislock", "to": "seats", "label": "lease expires", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "✓ Conditional update wins once",
+          "tag": "solution",
+          "text": "The claim must be a conditional write such as status = 'available' to 'held' with a row-count check, because two users can read 'available' at the same time.",
+          "keyIdea": "Both users race; the conditional update lets exactly one change the row. 0 rows affected → seat taken.",
+          "show": ["userA", "userB", "booking", "seats", "holds", "checkupd", "counter", "redislock"],
+          "focus": ["userA", "userB", "booking", "seats", "holds"],
+          "flow": [
+            { "edge": "a-book", "dir": "fwd", "kind": "request", "label": "POST /v1/holds" },
+            { "edge": "b-book", "dir": "fwd", "kind": "request", "label": "same seat" },
+            { "edge": "book-seats", "dir": "fwd", "kind": "request", "label": "available → held" },
+            { "edge": "book-holds", "dir": "fwd", "kind": "request", "label": "insert hold" },
+            { "edge": "a-book", "dir": "back", "kind": "response", "label": "hold id + expiry" },
+            { "edge": "b-book", "dir": "back", "kind": "error", "label": "seat taken" }
+          ],
+          "metrics": { "hold": "5-10 minutes", "burst": "20k" },
+          "annotations": [ { "node": "holds", "text": "expires_at in DB" } ],
+          "source": "architecture"
+        },
+        {
+          "title": "✗ SELECT, then UPDATE",
+          "tag": "trap",
+          "text": "Checking availability with a SELECT and then updating in a separate statement, which leaves a race where both users believe they won.",
+          "keyIdea": "A pre-check read is advisory; two users can both read available and both think they won.",
+          "focus": ["checkupd", "seats"],
+          "flow": [ { "edge": "chk-seats", "dir": "fwd", "kind": "error", "label": "both won" } ],
+          "source": "traps"
+        },
+        {
+          "title": "✗ A remaining-seat counter",
+          "tag": "trap",
+          "text": "Using a single remaining-seat counter for assigned seating, which cannot enforce that a specific seat has one owner.",
+          "keyIdea": "A counter can't identify an owner; assigned seating needs one row per seat.",
+          "focus": ["counter", "seats"],
+          "flow": [ { "edge": "cnt-seats", "dir": "fwd", "kind": "error", "label": "no owner" } ],
+          "source": "traps"
+        },
+        {
+          "title": "All seats or none",
+          "tag": "key",
+          "text": "Claim all requested seats in one transaction. If any seat update affects zero rows, roll back the whole claim and tell the user which seat was taken; a partial hold is worse than a clean rejection.",
+          "keyIdea": "Four adjacent seats: four updates, one hold_id, commit only if all four succeed. Sort seat ids to avoid deadlocks.",
+          "focus": ["userA", "booking", "seats"],
+          "flow": [
+            { "edge": "book-seats", "dir": "fwd", "kind": "request", "label": "4 rows, sorted" },
+            { "edge": "book-seats", "dir": "back", "kind": "error", "label": "0 rows → rollback" }
+          ],
+          "annotations": [ { "node": "seats", "text": "sort ids → no deadlocks" } ],
+          "source": "architecture"
+        },
+        {
+          "title": "Redis lock instead?",
+          "tag": "tradeoff",
+          "text": "A lease can expire while the holder is still working, so a Redis lock alone cannot guarantee one owner; the database row and its conditional update remain the authority.",
+          "keyIdea": "Redis locks absorb a flash crowd fast, but the database row stays the authority.",
+          "focus": ["redislock", "seats"],
+          "flow": [ { "edge": "lock-seats", "dir": "fwd", "kind": "error", "label": "lease expires" } ],
+          "source": "followups"
+        }
+      ]
+    },
+    {
+      "id": "pay-confirm",
+      "title": "Pay and confirm",
+      "kind": "flow",
+      "source": "architecture",
+      "legend": ["request", "response", "async", "error"],
+      "nodes": [
+        { "id": "user", "label": "User", "icon": "phone", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "booking", "label": "Booking service", "icon": "server", "shape": "stack", "x": 2, "y": 2, "tier": "app" },
+        { "id": "db", "label": "Booking DB", "icon": "db", "shape": "cylinder", "x": 4, "y": 2, "tier": "data" },
+        { "id": "psp", "label": "Payment provider", "icon": "cloud", "shape": "box", "x": 4, "y": 0, "tier": "ext" },
+        { "id": "recon", "label": "Reconciliation", "icon": "gear", "shape": "box", "x": 6, "y": 0, "tier": "async" },
+        { "id": "lock", "label": "Lock while paying", "icon": "lock", "shape": "box", "x": 2, "y": 4, "tier": "ext", "rejected": true }
+      ],
+      "edges": [
+        { "id": "u-book", "from": "user", "to": "booking", "label": "POST /v1/bookings" },
+        { "id": "book-db", "from": "booking", "to": "db", "label": "conditional update" },
+        { "id": "book-psp", "from": "booking", "to": "psp", "label": "charge + idem key" },
+        { "id": "recon-psp", "from": "recon", "to": "psp", "label": "provider payments" },
+        { "id": "recon-db", "from": "recon", "to": "db", "label": "pending bookings" },
+        { "id": "lock-db", "from": "lock", "to": "db", "label": "row lock held", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "Confirm only a live hold",
+          "tag": "solution",
+          "text": "Confirm with a conditional update that checks hold ownership, hold status, and expires_at in the same statement. If the hold expired while payment was in flight, do not confirm; refund or void the payment instead.",
+          "keyIdea": "pending_payment → confirmed only if the hold is still owned, active and unexpired; otherwise refund or void.",
+          "show": ["user", "booking", "db", "psp", "recon", "lock"],
+          "focus": ["user", "booking", "db", "psp"],
+          "flow": [
+            { "edge": "u-book", "dir": "fwd", "kind": "request", "label": "POST /v1/bookings" },
+            { "edge": "book-db", "dir": "fwd", "kind": "request", "label": "pending_payment" },
+            { "edge": "book-psp", "dir": "fwd", "kind": "request", "label": "charge + idem key" },
+            { "edge": "book-psp", "dir": "back", "kind": "async", "label": "signed webhook" },
+            { "edge": "book-db", "dir": "fwd", "kind": "request", "label": "confirm if live" },
+            { "edge": "u-book", "dir": "back", "kind": "response", "label": "poll status" }
+          ],
+          "source": "architecture"
+        },
+        {
+          "title": "Lock held during payment",
+          "tag": "trap",
+          "text": "Holding a database transaction or row lock open while the user completes payment, which blocks other buyers and exhausts the connection pool.",
+          "keyIdea": "Commit the claim first; never keep a transaction or row lock open across the provider call.",
+          "focus": ["lock", "db"],
+          "flow": [ { "edge": "lock-db", "dir": "fwd", "kind": "error", "label": "pool exhausted" } ],
+          "source": "traps"
+        },
+        {
+          "title": "Timeout, charge again",
+          "tag": "trap",
+          "text": "Treating a payment timeout as a failure and retrying the charge without an idempotency key, which produces a duplicate charge.",
+          "keyIdea": "An ambiguous timeout is not a failure; retry with the same idempotency key or poll the status.",
+          "focus": ["booking", "psp"],
+          "flow": [
+            { "edge": "book-psp", "dir": "fwd", "kind": "error", "label": "timeout" },
+            { "edge": "book-psp", "dir": "fwd", "kind": "error", "label": "charge again ✗" }
+          ],
+          "source": "traps"
+        },
+        {
+          "title": "Webhook arrives twice",
+          "tag": "key",
+          "text": "Deduplicate by provider event id and make the booking transition conditional on the current state, so the second delivery is a no-op.",
+          "keyIdea": "Dedupe by provider event id; every state transition is conditional, so a duplicate can't move cancelled → confirmed.",
+          "focus": ["psp", "booking", "db"],
+          "flow": [
+            { "edge": "book-psp", "dir": "back", "kind": "async", "label": "same event id" },
+            { "edge": "book-db", "dir": "fwd", "kind": "request", "label": "no-op" }
+          ],
+          "source": "followups"
+        },
+        {
+          "title": "Crash after charging",
+          "tag": "key",
+          "text": "The booking stays pending, a reconciliation job compares provider payments with bookings, and the confirm step is retried idempotently.",
+          "keyIdea": "Reconciliation matches provider payments against pending bookings and retries the confirm idempotently.",
+          "focus": ["recon", "psp", "db"],
+          "flow": [
+            { "edge": "recon-psp", "dir": "fwd", "kind": "request", "label": "provider payments" },
+            { "edge": "recon-db", "dir": "fwd", "kind": "request", "label": "pending bookings" }
+          ],
+          "source": "followups"
+        },
+        {
+          "title": "Asynchronous confirmation",
+          "tag": "tradeoff",
+          "text": "The user sees a pending state, and the system must handle payment success after hold expiry and webhook duplication.",
+          "keyIdea": "No transaction or HTTP request held across a slow provider — at the cost of a visible pending state.",
+          "focus": ["user", "booking"],
+          "flow": [ { "edge": "u-book", "dir": "back", "kind": "response", "label": "pending" } ],
+          "source": "tradeoffs"
+        }
+      ]
+    }
+  ]
+}

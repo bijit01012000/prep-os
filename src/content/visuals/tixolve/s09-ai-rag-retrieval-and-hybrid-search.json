@@ -1,0 +1,206 @@
+{
+  "topicId": "tixolve/s09-ai-rag-retrieval-and-hybrid-search",
+  "hook": "How does hybrid search work?",
+  "mentalModel": {
+    "analogy": "Two librarians search side by side — one by meaning, one by exact words — and you trust the books that rank high on either list, and most of all on both.",
+    "chunks": [
+      "Vector <=> top-20 + keyword top-20",
+      "Merge ranks with RRF, k=60",
+      "Ranks compare; raw scores don't",
+      "HNSW: hop the graph, O(log n)",
+      "Tenant filter inside the SQL",
+      "pgvector now; vector DB at scale"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "hybrid",
+      "title": "Hybrid search",
+      "kind": "flow",
+      "source": "9-ai-rag-retrieval-hybrid-search",
+      "metrics": [
+        { "id": "vtop", "label": "Vector top" },
+        { "id": "ktop", "label": "Keyword top" },
+        { "id": "k", "label": "RRF k" },
+        { "id": "topk", "label": "Top-K default" }
+      ],
+      "legend": ["request", "response", "error"],
+      "nodes": [
+        { "id": "query", "label": "User query", "icon": "user", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "gw", "label": "Gateway JWT", "icon": "shield", "shape": "hex", "x": 0, "y": 4, "tier": "edge" },
+        { "id": "ret", "label": "Retriever", "icon": "server", "shape": "box", "x": 1, "y": 2, "tier": "app" },
+        { "id": "embed", "label": "Embed query", "icon": "cloud", "shape": "box", "x": 2, "y": 0, "tier": "ext" },
+        { "id": "vec", "label": "pgvector", "icon": "db", "shape": "cylinder", "x": 4, "y": 0, "tier": "data" },
+        { "id": "fts", "label": "Postgres full-text", "icon": "magnifier", "shape": "cylinder", "x": 4, "y": 4, "tier": "data" },
+        { "id": "rrf", "label": "RRF merge", "icon": "gear", "shape": "hex", "x": 5, "y": 2, "tier": "app" },
+        { "id": "raw", "label": "Add raw scores", "icon": "counter", "shape": "box", "x": 6, "y": 0, "tier": "ext", "rejected": true },
+        { "id": "topk", "label": "Top-K chunks", "icon": "file", "shape": "note", "x": 6, "y": 3, "tier": "app" }
+      ],
+      "edges": [
+        { "id": "q-ret", "from": "query", "to": "ret", "label": "question" },
+        { "id": "gw-ret", "from": "gw", "to": "ret", "label": "tenant header", "style": "dashed" },
+        { "id": "ret-emb", "from": "ret", "to": "embed", "label": "same model" },
+        { "id": "emb-vec", "from": "embed", "to": "vec", "label": "<=> cosine" },
+        { "id": "ret-fts", "from": "ret", "to": "fts", "label": "plainto_tsquery" },
+        { "id": "vec-rrf", "from": "vec", "to": "rrf", "label": "top-20" },
+        { "id": "fts-rrf", "from": "fts", "to": "rrf", "label": "top-20" },
+        { "id": "raw-rrf", "from": "raw", "to": "rrf", "style": "dashed" },
+        { "id": "rrf-top", "from": "rrf", "to": "topk", "label": "top-K" }
+      ],
+      "steps": [
+        {
+          "title": "Vector leg: meaning",
+          "tag": "solution",
+          "text": "Two parallel queries. **Vector**: embed the query with the *same* model used at ingestion, then `ORDER BY embedding <=> ?::vector` — pgvector's cosine-distance operator (lower = closer), returning top-20.",
+          "keyIdea": "Embed the query with the same model as ingestion, order by cosine distance (<=>, lower = closer), take top-20.",
+          "show": ["query", "gw", "ret", "embed", "vec", "fts", "rrf", "raw", "topk"],
+          "focus": ["query", "ret", "embed", "vec"],
+          "flow": [
+            { "edge": "q-ret", "dir": "fwd", "kind": "request", "label": "question" },
+            { "edge": "ret-emb", "dir": "fwd", "kind": "request", "label": "same model" },
+            { "edge": "emb-vec", "dir": "fwd", "kind": "request", "label": "<=> ?::vector" },
+            { "edge": "vec-rrf", "dir": "fwd", "kind": "response", "label": "top-20" }
+          ],
+          "metrics": { "vtop": "20", "ktop": "20", "k": "60", "topk": "5" },
+          "source": "questions"
+        },
+        {
+          "title": "Keyword leg, then merge",
+          "tag": "solution",
+          "text": "**Keyword**: Postgres full-text with `to_tsvector` / `plainto_tsquery` and `ts_rank`, top-20. Then I merge the two ranked lists with Reciprocal Rank Fusion and return top- K (default 5).",
+          "keyIdea": "Full-text with to_tsvector / plainto_tsquery / ts_rank gives a second top-20; RRF merges both into top-K (default 5).",
+          "focus": ["ret", "fts", "rrf", "topk"],
+          "flow": [
+            { "edge": "ret-fts", "dir": "fwd", "kind": "request", "label": "plainto_tsquery" },
+            { "edge": "fts-rrf", "dir": "fwd", "kind": "response", "label": "top-20" },
+            { "edge": "rrf-top", "dir": "fwd", "kind": "response", "label": "top-K (5)" }
+          ],
+          "source": "questions"
+        },
+        {
+          "title": "Why not vector only?",
+          "tag": "problem",
+          "text": "Pure vector nails semantic paraphrase but misses exact literals — product names, ticket IDs, version numbers, error codes — because those aren't semantically \"close\" to anything. Pure keyword nails literals but misses paraphrase.",
+          "keyIdea": "Vector misses literals (product names, ticket IDs, versions, error codes); keyword misses paraphrase. Hybrid gets both.",
+          "focus": ["vec", "fts"],
+          "annotations": [
+            { "node": "vec", "text": "misses exact literals" },
+            { "node": "fts", "text": "misses paraphrase" }
+          ],
+          "source": "questions"
+        },
+        {
+          "title": "RRF: fuse by rank",
+          "tag": "key",
+          "text": "Reciprocal Rank Fusion: `score(chunk) = Σ 1/(rank + k)` across both lists, `k=60` (Cormack et al. 2009).",
+          "keyIdea": "Score = Σ 1/(rank + k), k=60. High in either list scores well; high in both scores best; k=60 stops one #1 hit dominating.",
+          "focus": ["vec", "fts", "rrf"],
+          "flow": [
+            { "edge": "vec-rrf", "dir": "fwd", "kind": "response", "label": "ranks" },
+            { "edge": "fts-rrf", "dir": "fwd", "kind": "response", "label": "ranks" }
+          ],
+          "annotations": [ { "node": "rrf", "text": "Σ 1/(rank + k), k=60" } ],
+          "source": "questions"
+        },
+        {
+          "title": "Just add the scores?",
+          "tag": "trap",
+          "text": "You can't add raw scores because cosine similarity and `ts_rank` are on totally different, non-comparable scales — you'd need normalization, which is fragile. Ranks *are* comparable.",
+          "keyIdea": "Cosine similarity and ts_rank are on non-comparable scales; normalising is fragile. Ranks are comparable.",
+          "focus": ["raw", "rrf"],
+          "flow": [ { "edge": "raw-rrf", "dir": "fwd", "kind": "error", "label": "different scales" } ],
+          "source": "questions"
+        },
+        {
+          "title": "Tenant filter in SQL",
+          "tag": "key",
+          "text": "In the SQL itself: both the vector and keyword queries have `WHERE d.tenant_id = ? AND d.status = 'COMPLETED'`. Tenant isolation is enforced at the query layer, and the tenant comes from the gateway header (validated JWT), never from the request body.",
+          "keyIdea": "Both queries filter tenant_id and status COMPLETED; the tenant comes from the validated gateway header, never the request body.",
+          "focus": ["gw", "ret", "vec", "fts"],
+          "flow": [
+            { "edge": "gw-ret", "dir": "fwd", "kind": "request", "label": "tenant header" },
+            { "edge": "ret-fts", "dir": "fwd", "kind": "request", "label": "WHERE tenant_id" }
+          ],
+          "annotations": [ { "node": "gw", "text": "never the request body" } ],
+          "source": "questions"
+        }
+      ]
+    },
+    {
+      "id": "vector-store",
+      "title": "pgvector and HNSW",
+      "kind": "flow",
+      "source": "9-ai-rag-retrieval-hybrid-search",
+      "legend": ["request", "response", "error"],
+      "nodes": [
+        { "id": "ret", "label": "Retriever", "icon": "server", "shape": "box", "x": 0, "y": 2, "tier": "app" },
+        { "id": "hnsw", "label": "HNSW index", "icon": "map", "shape": "hex", "x": 2, "y": 2, "tier": "data" },
+        { "id": "linear", "label": "Linear scan", "icon": "clock", "shape": "box", "x": 2, "y": 4, "tier": "ext", "rejected": true },
+        { "id": "emb", "label": "chunk_embeddings", "icon": "db", "shape": "cylinder", "x": 4, "y": 2, "tier": "data" },
+        { "id": "meta", "label": "Chunk metadata", "icon": "db", "shape": "cylinder", "x": 4, "y": 0, "tier": "data" },
+        { "id": "rrf", "label": "RRF merge", "icon": "gear", "shape": "hex", "x": 6, "y": 0, "tier": "app" },
+        { "id": "vdb", "label": "Pinecone / Qdrant", "icon": "cloud", "shape": "cylinder", "x": 6, "y": 4, "tier": "ext", "rejected": true }
+      ],
+      "edges": [
+        { "id": "ret-hnsw", "from": "ret", "to": "hnsw", "label": "<=> query" },
+        { "id": "ret-lin", "from": "ret", "to": "linear", "label": "every row", "style": "dashed" },
+        { "id": "hnsw-emb", "from": "hnsw", "to": "emb", "label": "hop the graph" },
+        { "id": "emb-meta", "from": "emb", "to": "meta", "label": "same Postgres" },
+        { "id": "meta-rrf", "from": "meta", "to": "rrf", "label": "no cross-DB lookup" },
+        { "id": "emb-vdb", "from": "emb", "to": "vdb", "label": "migrate later", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "Don't scan every row",
+          "tag": "problem",
+          "text": "It's pgvector's cosine-distance operator. The HNSW index on `chunk_embeddings` turns the nearest-neighbor search from O(n) linear scan into roughly O(log n) approximate search.",
+          "keyIdea": "<=> is cosine distance; the HNSW index turns an O(n) linear scan into roughly O(log n) approximate search.",
+          "show": ["ret", "hnsw", "linear", "emb", "meta", "rrf", "vdb"],
+          "focus": ["ret", "linear", "hnsw", "emb"],
+          "flow": [
+            { "edge": "ret-lin", "dir": "fwd", "kind": "error", "label": "O(n)" },
+            { "edge": "ret-hnsw", "dir": "fwd", "kind": "request", "label": "O(log n)" }
+          ],
+          "source": "questions"
+        },
+        {
+          "title": "Hop toward the vector",
+          "tag": "solution",
+          "text": "HNSW is a navigable small-world graph — you hop through the graph toward the query vector instead of comparing against every row.",
+          "keyIdea": "HNSW is a navigable small-world graph: hop toward the query vector instead of comparing every row.",
+          "focus": ["hnsw", "emb"],
+          "flow": [
+            { "edge": "ret-hnsw", "dir": "fwd", "kind": "request", "label": "<=> query" },
+            { "edge": "hnsw-emb", "dir": "fwd", "kind": "request", "label": "hop the graph" },
+            { "edge": "ret-hnsw", "dir": "back", "kind": "response", "label": "nearest chunks" }
+          ],
+          "annotations": [ { "node": "hnsw", "text": "navigable small-world graph" } ],
+          "source": "questions"
+        },
+        {
+          "title": "Why pgvector?",
+          "tag": "solution",
+          "text": "At this scale — thousands of chunks, not millions — pgvector is plenty and it's one less piece of infrastructure. Chunk metadata already lives in Postgres, so co-locating vectors means no cross-DB lookup in the RRF merge.",
+          "keyIdea": "Thousands of chunks, not millions: pgvector is plenty, one less piece of infra, and vectors sit next to chunk metadata.",
+          "focus": ["emb", "meta", "rrf"],
+          "flow": [
+            { "edge": "emb-meta", "dir": "fwd", "kind": "request", "label": "same Postgres" },
+            { "edge": "meta-rrf", "dir": "fwd", "kind": "response", "label": "no cross-DB lookup" }
+          ],
+          "annotations": [ { "node": "emb", "text": "thousands of chunks" } ],
+          "source": "questions"
+        },
+        {
+          "title": "When to switch?",
+          "tag": "tradeoff",
+          "text": "The honest trade-off: at tens of millions of vectors, a purpose-built vector DB has better-tuned ANN indexes and query performance. I'd migrate when scale justifies the operational cost, not before.",
+          "keyIdea": "At tens of millions of vectors a purpose-built DB wins on ANN tuning; migrate when scale justifies the cost, not before.",
+          "focus": ["emb", "vdb"],
+          "flow": [ { "edge": "emb-vdb", "dir": "fwd", "kind": "error", "label": "not before scale" } ],
+          "annotations": [ { "node": "vdb", "text": "tens of millions" } ],
+          "source": "questions"
+        }
+      ]
+    }
+  ]
+}

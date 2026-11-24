@@ -1,0 +1,231 @@
+{
+  "topicId": "hld/q-absorb-traffic-spikes",
+  "hook": "Order the defenses: capacity you already have, then admission at the door, then bounded buffering, then shedding and degradation. Capacity alone is not a strategy.",
+  "mentalModel": {
+    "analogy": "A stadium on match day: extra gates already open, a bouncer at the door with a wristband count, a fenced queue with a time limit, and the gift shop closed so the turnstiles keep moving.",
+    "chunks": [
+      "Headroom and pre-warming take the step",
+      "Admission at the edge, 429 fast",
+      "Bounded queues with depth and age",
+      "Shed optional, protect checkout",
+      "Scale the real bottleneck tier",
+      "Measure the recovery tail"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "big-picture",
+      "title": "Big picture",
+      "kind": "flow",
+      "source": "architecture",
+      "metrics": [
+        { "id": "base", "label": "Baseline", "unit": "req/s" },
+        { "id": "peak", "label": "Flash-sale peak", "unit": "req/s" },
+        { "id": "step", "label": "Step change" },
+        { "id": "boot", "label": "New instance ready" }
+      ],
+      "legend": ["request", "response", "async", "error"],
+      "nodes": [
+        { "id": "clients", "label": "Clients", "icon": "phone", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "edge", "label": "Edge + rate limit", "icon": "shield", "shape": "hex", "x": 1, "y": 2, "tier": "edge" },
+        { "id": "reject", "label": "429 + Retry-After", "icon": "clock", "shape": "note", "x": 1, "y": 4, "tier": "ext" },
+        { "id": "adm", "label": "Admission", "icon": "gateway", "shape": "hex", "x": 2, "y": 2, "tier": "edge" },
+        { "id": "api", "label": "API tier", "icon": "server", "shape": "stack", "x": 3, "y": 2, "tier": "app" },
+        { "id": "scaler", "label": "Autoscaler", "icon": "chart", "shape": "box", "x": 3, "y": 0, "tier": "ext" },
+        { "id": "q1", "label": "Critical queue", "icon": "queue", "shape": "box", "x": 4, "y": 1, "tier": "async" },
+        { "id": "q2", "label": "Bulk queue", "icon": "queue", "shape": "box", "x": 4, "y": 3, "tier": "async" },
+        { "id": "workers", "label": "Workers", "icon": "worker", "shape": "box", "x": 5, "y": 2, "tier": "async" },
+        { "id": "db", "label": "Database", "icon": "db", "shape": "cylinder", "x": 6, "y": 2, "tier": "data" }
+      ],
+      "edges": [
+        { "id": "c-edge", "from": "clients", "to": "edge" },
+        { "id": "edge-reject", "from": "edge", "to": "reject", "label": "over limit" },
+        { "id": "edge-adm", "from": "edge", "to": "adm", "label": "admit" },
+        { "id": "adm-api", "from": "adm", "to": "api" },
+        { "id": "api-scaler", "from": "api", "to": "scaler", "label": "metrics", "style": "dashed" },
+        { "id": "scaler-api", "from": "scaler", "to": "api", "label": "scale out", "style": "dashed" },
+        { "id": "api-q1", "from": "api", "to": "q1", "style": "dashed" },
+        { "id": "api-q2", "from": "api", "to": "q2", "style": "dashed" },
+        { "id": "q1-w", "from": "q1", "to": "workers", "style": "dashed" },
+        { "id": "q2-w", "from": "q2", "to": "workers", "style": "dashed" },
+        { "id": "w-db", "from": "workers", "to": "db" }
+      ],
+      "steps": [
+        {
+          "title": "A 20x step in seconds",
+          "tag": "problem",
+          "text": "Assume 5k requests per second at baseline and 100k per second for ten minutes during a flash sale, a 20x step change.",
+          "keyIdea": "At about 500 req/s per instance, a 100k peak needs about 200 instances before headroom.",
+          "show": ["clients", "edge", "reject", "adm", "api", "scaler", "q1", "q2", "workers", "db"],
+          "focus": ["clients", "edge", "api"],
+          "flow": [ { "edge": "c-edge", "dir": "fwd", "kind": "request", "label": "100k/s" } ],
+          "metrics": { "base": "5k", "peak": "100k", "step": "20x", "boot": "60–120 s" },
+          "annotations": [ { "node": "api", "text": "~200 instances at 500/s" } ],
+          "source": "requirements"
+        },
+        {
+          "title": "✗ “Autoscaling will handle it”",
+          "tag": "trap",
+          "text": "Autoscaling is a follower, not a shield. It helps sustained growth and hurts nothing, but a step change is absorbed by headroom and pre-warming.",
+          "keyIdea": "Boot, health checks and cache warm-up take 60 to 120 seconds; a 10-second ramp cannot be met reactively.",
+          "focus": ["api", "scaler"],
+          "flow": [
+            { "edge": "api-scaler", "dir": "fwd", "kind": "async", "label": "metrics" },
+            { "edge": "scaler-api", "dir": "fwd", "kind": "error", "label": "minutes later" }
+          ],
+          "annotations": [ { "node": "scaler", "text": "60–120 s to be ready" } ],
+          "source": "architecture"
+        },
+        {
+          "title": "Admit at the door",
+          "tag": "solution",
+          "text": "Apply admission control at the edge with per-route concurrency caps, not just per-IP rate limits.",
+          "keyIdea": "Excess traffic gets a fast 429 with Retry-After instead of a slow timeout; admitted requests keep their p99.",
+          "focus": ["clients", "edge", "reject", "adm", "api"],
+          "flow": [
+            { "edge": "c-edge", "dir": "fwd", "kind": "request" },
+            { "edge": "edge-reject", "dir": "fwd", "kind": "error", "label": "429 Retry-After" },
+            { "edge": "edge-adm", "dir": "fwd", "kind": "request", "label": "admit" },
+            { "edge": "adm-api", "dir": "fwd", "kind": "request", "label": "per-route cap" }
+          ],
+          "source": "tradeoffs"
+        },
+        {
+          "title": "Bounded queues drain later",
+          "tag": "key",
+          "text": "Queueing converts a latency failure into a backlog. It works only when consumers can eventually outpace producers.",
+          "keyIdea": "Every buffer has a max depth and age; 1M messages draining at 20k/s takes about 50 seconds.",
+          "focus": ["api", "q1", "q2", "workers", "db"],
+          "flow": [
+            { "edge": "api-q1", "dir": "fwd", "kind": "async", "label": "critical" },
+            { "edge": "api-q2", "dir": "fwd", "kind": "async", "label": "bulk" },
+            { "edge": "q1-w", "dir": "fwd", "kind": "async" },
+            { "edge": "q2-w", "dir": "fwd", "kind": "async" },
+            { "edge": "w-db", "dir": "fwd", "kind": "request", "label": "20k msgs/s" }
+          ],
+          "annotations": [
+            { "node": "q2", "text": "max depth, max age" },
+            { "node": "workers", "text": "drain 1M in ~50 s" }
+          ],
+          "source": "architecture"
+        },
+        {
+          "title": "Scaling the wrong tier",
+          "tag": "trap",
+          "text": "Scale the bottleneck tier. Adding API instances while the database or a third-party API stays fixed just moves the queue.",
+          "keyIdea": "More API instances in front of a fixed database only move the queue to the database.",
+          "focus": ["api", "workers", "db"],
+          "flow": [ { "edge": "w-db", "dir": "fwd", "kind": "error", "label": "still the bottleneck" } ],
+          "source": "architecture"
+        },
+        {
+          "title": "Cold instances hit the DB",
+          "tag": "trap",
+          "text": "New instances start cold: empty caches and empty pools push extra load onto the database exactly when it is weakest.",
+          "keyIdea": "Pre-warm before known events: scale the bottleneck, warm caches, open pools, raise provider quotas.",
+          "focus": ["scaler", "api", "db"],
+          "flow": [
+            { "edge": "scaler-api", "dir": "fwd", "kind": "async", "label": "cold instance" },
+            { "edge": "w-db", "dir": "fwd", "kind": "error", "label": "cache misses" }
+          ],
+          "annotations": [ { "node": "db", "text": "weakest exactly now" } ],
+          "source": "architecture"
+        }
+      ]
+    },
+    {
+      "id": "shed-degrade",
+      "title": "Protect checkout, shed the rest",
+      "kind": "flow",
+      "source": "tradeoffs",
+      "metrics": [
+        { "id": "headroom", "label": "Headroom" },
+        { "id": "idle", "label": "Idle cost" },
+        { "id": "queue", "label": "1M-message queue" }
+      ],
+      "legend": ["request", "response", "error"],
+      "nodes": [
+        { "id": "checkout", "label": "Checkout", "icon": "user", "shape": "actor", "x": 0, "y": 1, "tier": "edge" },
+        { "id": "browse", "label": "Browsing", "icon": "browser", "shape": "actor", "x": 0, "y": 3, "tier": "edge" },
+        { "id": "lim", "label": "Per-route limits", "icon": "shield", "shape": "hex", "x": 2, "y": 2, "tier": "edge" },
+        { "id": "cdn", "label": "CDN", "icon": "cdn", "shape": "box", "x": 2, "y": 4, "tier": "edge" },
+        { "id": "api", "label": "API tier", "icon": "server", "shape": "stack", "x": 4, "y": 2, "tier": "app" },
+        { "id": "flags", "label": "Flags", "icon": "gear", "shape": "hex", "x": 4, "y": 0, "tier": "app" },
+        { "id": "optional", "label": "Recs + counters", "icon": "chart", "shape": "box", "x": 6, "y": 0, "tier": "ext" },
+        { "id": "pay", "label": "Purchase path", "icon": "money", "shape": "box", "x": 6, "y": 2, "tier": "app" }
+      ],
+      "edges": [
+        { "id": "co-lim", "from": "checkout", "to": "lim", "label": "own limit" },
+        { "id": "br-lim", "from": "browse", "to": "lim" },
+        { "id": "br-cdn", "from": "browse", "to": "cdn", "label": "public reads" },
+        { "id": "lim-api", "from": "lim", "to": "api" },
+        { "id": "api-pay", "from": "api", "to": "pay", "label": "checkout, payment" },
+        { "id": "flags-api", "from": "flags", "to": "api", "label": "flag change" },
+        { "id": "flags-opt", "from": "flags", "to": "optional", "label": "disable first" }
+      ],
+      "steps": [
+        {
+          "title": "Headroom on the bottleneck",
+          "tag": "key",
+          "text": "Run 30 to 50 percent headroom on the bottleneck tier so one lost node or one surge does not saturate it.",
+          "keyIdea": "Capacity first, then admission, bounded buffering, shedding and degradation; 40% headroom costs about 1.4x baseline while idle.",
+          "show": ["checkout", "browse", "lim", "cdn", "api", "flags", "optional", "pay"],
+          "focus": ["lim", "api", "flags"],
+          "metrics": { "headroom": "30–50%", "idle": "~1.4x", "queue": "~1 GB" },
+          "source": "tradeoffs"
+        },
+        {
+          "title": "Shed optional, keep checkout",
+          "tag": "solution",
+          "text": "What would you shed first? Bots, background jobs, analytics, and expensive non-critical features, while protecting login, checkout, and payment with their own limits.",
+          "keyIdea": "Load shedding keeps most requests fast and the critical flow alive, at the cost of failing some requests.",
+          "focus": ["checkout", "browse", "lim", "api", "pay"],
+          "flow": [
+            { "edge": "co-lim", "dir": "fwd", "kind": "request", "label": "own limit" },
+            { "edge": "lim-api", "dir": "fwd", "kind": "request" },
+            { "edge": "api-pay", "dir": "fwd", "kind": "request", "label": "checkout, payment" },
+            { "edge": "br-lim", "dir": "back", "kind": "error", "label": "shed: bots, bulk" }
+          ],
+          "source": "followups"
+        },
+        {
+          "title": "✗ One limit for everyone",
+          "tag": "trap",
+          "text": "Applying the same rate limit to payment and login traffic as to browsing.",
+          "keyIdea": "A shared limit lets browsing surges throttle payment and login; give critical routes their own limits.",
+          "focus": ["checkout", "browse", "lim"],
+          "flow": [
+            { "edge": "br-lim", "dir": "fwd", "kind": "request", "label": "browse surge" },
+            { "edge": "co-lim", "dir": "back", "kind": "error", "label": "checkout throttled" }
+          ],
+          "source": "traps"
+        },
+        {
+          "title": "Degrade with a flag",
+          "tag": "solution",
+          "text": "Use flags to disable recommendations, live counters, and personalisation first, keeping the purchase path intact.",
+          "keyIdea": "Degradation is a flag change, not a deploy; users get a reduced experience and should be told.",
+          "focus": ["flags", "optional", "api", "pay"],
+          "flow": [
+            { "edge": "flags-opt", "dir": "fwd", "kind": "error", "label": "disable first" },
+            { "edge": "flags-api", "dir": "fwd", "kind": "request", "label": "flag change" },
+            { "edge": "api-pay", "dir": "fwd", "kind": "request", "label": "intact" }
+          ],
+          "source": "tradeoffs"
+        },
+        {
+          "title": "CDN serves stale reads",
+          "tag": "tradeoff",
+          "text": "Serve public reads from the CDN with stale-while-revalidate so a surge never forces synchronous revalidation.",
+          "keyIdea": "Public reads stay at the edge during the surge, at the cost of briefly stale pages.",
+          "focus": ["browse", "cdn"],
+          "flow": [
+            { "edge": "br-cdn", "dir": "fwd", "kind": "request", "label": "public reads" },
+            { "edge": "br-cdn", "dir": "back", "kind": "response", "label": "stale-while-revalidate" }
+          ],
+          "source": "tradeoffs"
+        }
+      ]
+    }
+  ]
+}

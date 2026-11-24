@@ -1,0 +1,128 @@
+{
+  "topicId": "tixolve/s03-api-gateway",
+  "hook": "What does the gateway actually do?",
+  "mentalModel": {
+    "analogy": "A building's only reception desk: it checks your badge against the issuer's list, prints a visitor sticker with your name and floor, tears off any sticker you brought yourself, and counts your visits on a shared clicker.",
+    "chunks": [
+      "Validate JWT against cached JWKS",
+      "Claims → X-User-Id / Tenant / Role",
+      "Overwrite forged headers; sole ingress",
+      "Order: after security, before routing",
+      "Token bucket in Redis, per user",
+      "WebFlux edge, MVC services"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "filter-chain",
+      "title": "Through the gateway",
+      "kind": "flow",
+      "source": "3-api-gateway",
+      "legend": ["request", "response", "error"],
+      "nodes": [
+        { "id": "client", "label": "Client", "icon": "browser", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "kc", "label": "Keycloak JWKS", "icon": "key", "shape": "hex", "x": 1, "y": 0, "tier": "ext" },
+        { "id": "sec", "label": "Spring Security", "icon": "shield", "shape": "hex", "x": 1, "y": 2, "tier": "edge" },
+        { "id": "claims", "label": "JwtClaims", "icon": "gear", "shape": "hex", "x": 3, "y": 2, "tier": "edge" },
+        { "id": "forger", "label": "Fake header", "icon": "warning", "shape": "box", "x": 3, "y": 4, "tier": "ext", "rejected": true },
+        { "id": "limiter", "label": "Rate limiter", "icon": "counter", "shape": "hex", "x": 5, "y": 2, "tier": "edge" },
+        { "id": "redis", "label": "Redis", "icon": "cache", "shape": "cylinder", "x": 5, "y": 4, "tier": "data" },
+        { "id": "svc", "label": "Service (MVC)", "icon": "server", "shape": "stack", "x": 6, "y": 1, "tier": "app" },
+        { "id": "bypass", "label": "Bypass gateway", "icon": "bolt", "shape": "box", "x": 6, "y": 4, "tier": "ext", "rejected": true }
+      ],
+      "edges": [
+        { "id": "c-sec", "from": "client", "to": "sec", "label": "Bearer JWT" },
+        { "id": "sec-kc", "from": "sec", "to": "kc", "label": "cached JWKS", "style": "dashed" },
+        { "id": "sec-claims", "from": "sec", "to": "claims", "label": "validated" },
+        { "id": "forger-claims", "from": "forger", "to": "claims", "label": "X-User-Id", "style": "dashed", "rejected": true },
+        { "id": "claims-limiter", "from": "claims", "to": "limiter", "label": "X-User-* headers" },
+        { "id": "limiter-redis", "from": "limiter", "to": "redis", "label": "token bucket" },
+        { "id": "limiter-svc", "from": "limiter", "to": "svc", "label": "StripPrefix, route" },
+        { "id": "bypass-svc", "from": "bypass", "to": "svc", "style": "dashed", "rejected": true }
+      ],
+      "steps": [
+        {
+          "title": "Single entry, sole trust boundary",
+          "tag": "key",
+          "text": "Single entry point. It validates the JWT signature against Keycloak's JWKS, extracts business claims, strips path prefixes, routes to the right service, rate-limits, and handles CORS. It's the sole trust boundary — everything behind it trusts its headers.",
+          "keyIdea": "Validate JWT, extract claims, strip prefix, route, rate-limit, CORS. Everything behind it trusts its headers.",
+          "show": ["client", "kc", "sec", "claims", "forger", "limiter", "redis", "svc", "bypass"],
+          "focus": ["client", "sec", "claims", "limiter", "svc"],
+          "flow": [
+            { "edge": "c-sec", "dir": "fwd", "kind": "request", "label": "Bearer JWT" },
+            { "edge": "sec-kc", "dir": "fwd", "kind": "request", "label": "JWKS" },
+            { "edge": "sec-claims", "dir": "fwd", "kind": "request" },
+            { "edge": "claims-limiter", "dir": "fwd", "kind": "request" },
+            { "edge": "limiter-svc", "dir": "fwd", "kind": "request", "label": "routed" }
+          ],
+          "source": "questions"
+        },
+        {
+          "title": "JWT claims become headers",
+          "tag": "solution",
+          "text": "After Spring Security validates the JWT earlier in the reactive filter chain, this filter pulls `sub` (user ID), the custom `tenant_id` claim, and the highest-privilege role from `realm_access.roles`, and injects them as trusted internal headers: `X-User-Id`, `X-Tenant-Id`, `X-User-Role`.",
+          "keyIdea": "sub, tenant_id and the highest role become X-User-Id, X-Tenant-Id, X-User-Role — services never re-parse the JWT.",
+          "focus": ["sec", "claims", "svc"],
+          "flow": [
+            { "edge": "sec-claims", "dir": "fwd", "kind": "request", "label": "validated JWT" },
+            { "edge": "claims-limiter", "dir": "fwd", "kind": "request", "label": "X-User-* headers" },
+            { "edge": "limiter-svc", "dir": "fwd", "kind": "request", "label": "trusted headers" }
+          ],
+          "annotations": [ { "node": "svc", "text": "reads headers, not JWT" } ],
+          "source": "questions"
+        },
+        {
+          "title": "Can a client forge X-User-Id?",
+          "tag": "trap",
+          "text": "Those headers are only trustworthy because the gateway is the *sole* ingress and it overwrites any incoming `X-User-Id` with the value from the validated JWT. If a client sent a forged header directly, the gateway replaces it. In real prod you'd also lock this down at the network layer (services not publicly reachable, mTLS between gateway and services) so nobody can bypass the gateway.",
+          "keyIdea": "The filter overwrites any incoming X-User-Id. Bypassing the gateway must be blocked at the network layer (private services, mTLS).",
+          "focus": ["forger", "claims", "bypass", "svc"],
+          "flow": [
+            { "edge": "forger-claims", "dir": "fwd", "kind": "error", "label": "overwritten" },
+            { "edge": "bypass-svc", "dir": "fwd", "kind": "error", "label": "network lockdown" }
+          ],
+          "annotations": [ { "node": "bypass", "text": "mTLS, not public" } ],
+          "source": "questions"
+        },
+        {
+          "title": "Filter order matters",
+          "tag": "trap",
+          "text": "It has to run *after* Spring Security populates the reactive SecurityContext (so the JWT is already validated and available) but *before* the routing/StripPrefix filters forward the request.",
+          "keyIdea": "LOWEST_PRECEDENCE - 100: too early → empty security context; too late → the request already left without headers.",
+          "focus": ["sec", "claims", "limiter"],
+          "flow": [
+            { "edge": "sec-claims", "dir": "fwd", "kind": "request", "label": "context set" },
+            { "edge": "claims-limiter", "dir": "fwd", "kind": "request", "label": "before routing" }
+          ],
+          "annotations": [ { "node": "claims", "text": "LOWEST_PRECEDENCE - 100" } ],
+          "source": "questions"
+        },
+        {
+          "title": "Rate limit in Redis, why?",
+          "tag": "solution",
+          "text": "It's backed by Redis because the gateway runs as multiple stateless instances — an in-memory counter would let a user hit 10× the limit by spreading requests across 10 instances.",
+          "keyIdea": "Token bucket keyed per JWT subject (IP if anonymous). Redis = one shared atomic counter; a Lua script avoids the race.",
+          "focus": ["limiter", "redis"],
+          "flow": [
+            { "edge": "limiter-redis", "dir": "fwd", "kind": "request", "label": "check-and-decrement" },
+            { "edge": "limiter-redis", "dir": "back", "kind": "response", "label": "allowed" }
+          ],
+          "annotations": [ { "node": "redis", "text": "shared atomic counter" } ],
+          "source": "questions"
+        },
+        {
+          "title": "WebFlux edge, MVC services",
+          "tag": "tradeoff",
+          "text": "The gateway is I/O-bound proxying — mostly waiting on network — which is exactly WebFlux's sweet spot: a few event-loop threads handle thousands of concurrent connections. The business services do blocking DB/JPA work where the servlet model with a thread pool is simpler to reason about and debug.",
+          "keyIdea": "Proxying is I/O-bound → WebFlux event loop. Services do blocking JPA work → servlet thread pool. Right tool per workload.",
+          "focus": ["sec", "claims", "limiter", "svc"],
+          "annotations": [
+            { "node": "limiter", "text": "few event-loop threads" },
+            { "node": "svc", "text": "blocking JPA, thread pool" }
+          ],
+          "source": "questions"
+        }
+      ]
+    }
+  ]
+}

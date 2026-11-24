@@ -1,0 +1,236 @@
+{
+  "topicId": "hld/q-distributed-transactions",
+  "hook": "First question: can the data live in one service? A single local transaction is always simpler than any distributed protocol, so check before designing one.",
+  "mentalModel": {
+    "analogy": "Booking a trip with separate shops: each shop books for real, a travel agent keeps the checklist, and if the hotel falls through the agent cancels the flight — and the non-refundable ticket is bought last.",
+    "chunks": [
+      "One local transaction if possible",
+      "2PC: locks across the network",
+      "Saga: local commits plus compensations",
+      "Outbox makes each step reliable",
+      "Irreversible step last, idempotent steps",
+      "Timeouts, deadlines, DLQ, reconciliation"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "big-picture",
+      "title": "Big picture",
+      "kind": "flow",
+      "source": "architecture",
+      "metrics": [
+        { "id": "orders", "label": "Orders at peak", "unit": "/s" },
+        { "id": "local", "label": "Local transactions", "unit": "/s" },
+        { "id": "p99", "label": "Saga p99" },
+        { "id": "comp", "label": "Compensations", "unit": "/s" }
+      ],
+      "legend": ["request", "response", "async", "error"],
+      "nodes": [
+        { "id": "client", "label": "Client", "icon": "phone", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "api", "label": "Order API", "icon": "server", "shape": "box", "x": 1, "y": 2, "tier": "app" },
+        { "id": "odb", "label": "Order DB + outbox", "icon": "db", "shape": "cylinder", "x": 2, "y": 4, "tier": "data" },
+        { "id": "relay", "label": "Outbox relay", "icon": "queue", "shape": "box", "x": 3, "y": 4, "tier": "async" },
+        { "id": "orch", "label": "Saga orchestrator", "icon": "gear", "shape": "hex", "x": 4, "y": 2, "tier": "app" },
+        { "id": "recon", "label": "Recon + DLQ", "icon": "magnifier", "shape": "box", "x": 4, "y": 4, "tier": "ext" },
+        { "id": "inv", "label": "Inventory", "icon": "server", "shape": "box", "x": 6, "y": 1, "tier": "app" },
+        { "id": "pay", "label": "Payment", "icon": "money", "shape": "box", "x": 6, "y": 2, "tier": "app" },
+        { "id": "ship", "label": "Shipping", "icon": "server", "shape": "box", "x": 6, "y": 3, "tier": "app" }
+      ],
+      "edges": [
+        { "id": "c-api", "from": "client", "to": "api", "label": "place order" },
+        { "id": "api-odb", "from": "api", "to": "odb", "label": "order + event" },
+        { "id": "odb-relay", "from": "odb", "to": "relay", "style": "dashed" },
+        { "id": "relay-orch", "from": "relay", "to": "orch", "label": "OrderCreated", "style": "dashed" },
+        { "id": "orch-inv", "from": "orch", "to": "inv", "label": "reserve stock" },
+        { "id": "orch-pay", "from": "orch", "to": "pay", "label": "charge" },
+        { "id": "orch-ship", "from": "orch", "to": "ship", "label": "book shipment" },
+        { "id": "orch-recon", "from": "orch", "to": "recon", "label": "stuck / failed", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "No transaction spans services",
+          "tag": "problem",
+          "text": "Why can't you use one database transaction across services? Atomicity and isolation are enforced by one database's transaction manager, and separate services have separate databases, connections, and failure domains, while external providers cannot participate at all.",
+          "keyIdea": "5k orders/s across four services is about 20k local transactions/s — and no shared transaction manager.",
+          "show": ["client", "api", "odb", "relay", "orch", "recon", "inv", "pay", "ship"],
+          "focus": ["orch", "inv", "pay", "ship"],
+          "metrics": { "orders": "5k", "local": "~20k", "p99": "1–2 s", "comp": "~5" },
+          "source": "followups"
+        },
+        {
+          "title": "Order and event, one commit",
+          "tag": "solution",
+          "text": "The outbox is what makes the saga reliable; without it, a crash between commit and publish loses the event that drives the next step.",
+          "keyIdea": "The order row and its outbox event commit together; a relay publishes the event that starts the saga.",
+          "focus": ["client", "api", "odb", "relay", "orch"],
+          "flow": [
+            { "edge": "c-api", "dir": "fwd", "kind": "request", "label": "place order" },
+            { "edge": "api-odb", "dir": "fwd", "kind": "request", "label": "order + outbox row" },
+            { "edge": "c-api", "dir": "back", "kind": "response", "label": "pending" },
+            { "edge": "odb-relay", "dir": "fwd", "kind": "async" },
+            { "edge": "relay-orch", "dir": "fwd", "kind": "async", "label": "OrderCreated" }
+          ],
+          "annotations": [ { "node": "odb", "text": "keep under a million rows" } ],
+          "source": "architecture"
+        },
+        {
+          "title": "Irreversible step goes last",
+          "tag": "solution",
+          "text": "Ordering matters: put irreversible actions such as shipping or sending last, after all fallible checks have passed.",
+          "keyIdea": "Reserve stock, then charge, then book shipment — each a real local commit, 100 to 300 ms per step.",
+          "focus": ["orch", "inv", "pay", "ship"],
+          "flow": [
+            { "edge": "orch-inv", "dir": "fwd", "kind": "request", "label": "reserve stock" },
+            { "edge": "orch-inv", "dir": "back", "kind": "response", "label": "reserved" },
+            { "edge": "orch-pay", "dir": "fwd", "kind": "request", "label": "charge" },
+            { "edge": "orch-pay", "dir": "back", "kind": "response", "label": "charged" },
+            { "edge": "orch-ship", "dir": "fwd", "kind": "request", "label": "book shipment" }
+          ],
+          "annotations": [ { "node": "orch", "text": "saga state persisted" } ],
+          "source": "architecture"
+        },
+        {
+          "title": "Failure: undo in reverse",
+          "tag": "key",
+          "text": "What is a saga? A sequence of local transactions where each completed step has a compensating action, so a later failure triggers business-level undo in reverse order and the system settles into eventual consistency.",
+          "keyIdea": "Payment fails → release the reserved stock. A compensation is a separate business operation, not a rollback.",
+          "focus": ["orch", "pay", "inv"],
+          "flow": [
+            { "edge": "orch-pay", "dir": "fwd", "kind": "request", "label": "charge" },
+            { "edge": "orch-pay", "dir": "back", "kind": "error", "label": "declined" },
+            { "edge": "orch-inv", "dir": "fwd", "kind": "request", "label": "release stock" }
+          ],
+          "source": "followups"
+        },
+        {
+          "title": "The saga that never finishes",
+          "tag": "trap",
+          "text": "The most common real failure is not an error but a workflow that never finishes, so every step needs a timeout, a deadline, and a dead-letter or manual path.",
+          "keyIdea": "A job alerts on sagas past their deadline; reconciliation watches the gap between created, charged and fulfilled.",
+          "focus": ["orch", "ship", "recon"],
+          "flow": [
+            { "edge": "orch-ship", "dir": "fwd", "kind": "request", "label": "book shipment" },
+            { "edge": "orch-ship", "dir": "back", "kind": "error", "label": "no reply" },
+            { "edge": "orch-recon", "dir": "fwd", "kind": "async", "label": "past deadline" }
+          ],
+          "annotations": [ { "node": "recon", "text": "alert on the gap" } ],
+          "source": "architecture"
+        },
+        {
+          "title": "✗ A retry charges twice",
+          "tag": "trap",
+          "text": "Making a step non-idempotent so a retry charges the card twice, or leaving the irreversible step early in the sequence.",
+          "keyIdea": "Every step and compensation carries a stable idempotency key stored with its effect.",
+          "focus": ["orch", "pay"],
+          "flow": [
+            { "edge": "orch-pay", "dir": "fwd", "kind": "request", "label": "retry charge" },
+            { "edge": "orch-pay", "dir": "fwd", "kind": "error", "label": "second charge" }
+          ],
+          "annotations": [ { "node": "pay", "text": "idempotency key per step" } ],
+          "source": "traps"
+        }
+      ]
+    },
+    {
+      "id": "2pc-vs-saga",
+      "title": "2PC or saga",
+      "kind": "flow",
+      "source": "tradeoffs",
+      "legend": ["request", "response", "async", "error"],
+      "nodes": [
+        { "id": "api", "label": "Order API", "icon": "server", "shape": "box", "x": 0, "y": 2, "tier": "app" },
+        { "id": "orch", "label": "Orchestrator", "icon": "gear", "shape": "hex", "x": 2, "y": 2, "tier": "app" },
+        { "id": "dlq", "label": "Manual review", "icon": "wrench", "shape": "box", "x": 2, "y": 0, "tier": "ext" },
+        { "id": "inv", "label": "Inventory", "icon": "server", "shape": "box", "x": 4, "y": 1, "tier": "app" },
+        { "id": "pay", "label": "Payment", "icon": "money", "shape": "box", "x": 4, "y": 3, "tier": "app" },
+        { "id": "coord", "label": "2PC coordinator", "icon": "lock", "shape": "hex", "x": 6, "y": 2, "tier": "ext", "rejected": true },
+        { "id": "reader", "label": "Other reader", "icon": "user", "shape": "actor", "x": 6, "y": 0, "tier": "edge" }
+      ],
+      "edges": [
+        { "id": "api-orch", "from": "api", "to": "orch", "label": "start saga" },
+        { "id": "orch-inv", "from": "orch", "to": "inv", "label": "try: reserve" },
+        { "id": "orch-pay", "from": "orch", "to": "pay", "label": "charge" },
+        { "id": "orch-dlq", "from": "orch", "to": "dlq", "label": "park saga", "style": "dashed" },
+        { "id": "coord-inv", "from": "coord", "to": "inv", "label": "prepare + lock", "style": "dashed", "rejected": true },
+        { "id": "coord-pay", "from": "coord", "to": "pay", "label": "prepare + lock", "style": "dashed", "rejected": true },
+        { "id": "reader-inv", "from": "reader", "to": "inv", "label": "read stock" }
+      ],
+      "steps": [
+        {
+          "title": "✗ 2PC across services",
+          "tag": "trap",
+          "text": "2PC gives atomicity but holds locks across the network and blocks when the coordinator dies, so it fits only short, internal, few-participant writes.",
+          "keyIdea": "At 5k orders/s, locks held for tens of ms to seconds mean thousands of concurrent locks; providers can't join.",
+          "show": ["api", "orch", "dlq", "inv", "pay", "coord", "reader"],
+          "focus": ["coord", "inv", "pay"],
+          "flow": [
+            { "edge": "coord-inv", "dir": "fwd", "kind": "request", "label": "prepare + lock" },
+            { "edge": "coord-pay", "dir": "fwd", "kind": "request", "label": "prepare + lock" },
+            { "edge": "coord-pay", "dir": "back", "kind": "error", "label": "coordinator dies → blocked" }
+          ],
+          "annotations": [ { "node": "coord", "text": "hard throughput ceiling" } ],
+          "source": "architecture"
+        },
+        {
+          "title": "Saga steps are real commits",
+          "tag": "tradeoff",
+          "text": "A saga trades atomicity for availability; the steps are real commits, so other readers can see intermediate state and compensations must exist for every reversible step.",
+          "keyIdea": "Availability and progress across long workflows, paid for with eventual consistency and visible intermediate state.",
+          "focus": ["api", "orch", "inv", "pay"],
+          "flow": [
+            { "edge": "api-orch", "dir": "fwd", "kind": "request", "label": "start saga" },
+            { "edge": "orch-inv", "dir": "fwd", "kind": "request", "label": "local commit" },
+            { "edge": "orch-pay", "dir": "fwd", "kind": "request", "label": "local commit" }
+          ],
+          "source": "architecture"
+        },
+        {
+          "title": "Pending status hides in-flight state",
+          "tag": "solution",
+          "text": "Add a semantic lock or pending status so other transactions skip in-flight records.",
+          "keyIdea": "Counters dirty reads, lost updates and fuzzy reads, at the cost of lower concurrency.",
+          "focus": ["reader", "inv"],
+          "flow": [
+            { "edge": "reader-inv", "dir": "fwd", "kind": "request", "label": "read stock" },
+            { "edge": "reader-inv", "dir": "back", "kind": "response", "label": "pending: skip" }
+          ],
+          "source": "tradeoffs"
+        },
+        {
+          "title": "Try-confirm-cancel for stock",
+          "tag": "solution",
+          "text": "Use try-confirm-cancel reservations for scarce inventory so a late failure does not oversell.",
+          "keyIdea": "Holds protect scarce stock from a late failure, but reduce availability and need expiry handling.",
+          "focus": ["orch", "inv"],
+          "flow": [
+            { "edge": "orch-inv", "dir": "fwd", "kind": "request", "label": "try: reserve" },
+            { "edge": "orch-inv", "dir": "fwd", "kind": "request", "label": "confirm or cancel" }
+          ],
+          "annotations": [ { "node": "inv", "text": "hold with expiry" } ],
+          "source": "tradeoffs"
+        },
+        {
+          "title": "Orchestration or choreography?",
+          "tag": "tradeoff",
+          "text": "Orchestration or choreography? Orchestration for complex flows with timeouts and many compensations because the logic is in one testable place; choreography for simple, loosely coupled reactions where teams want independence.",
+          "keyIdea": "Orchestration shows the flow in one place but can accumulate logic; choreography decouples teams but hides the flow.",
+          "focus": ["orch"],
+          "source": "followups"
+        },
+        {
+          "title": "The compensation fails too",
+          "tag": "trap",
+          "text": "What if a compensation also fails? Retry it, then park the saga in a dead-letter or manual review queue with full context and alert, rather than leaving silent inconsistency.",
+          "keyIdea": "Never assume compensations succeed: retry, then park with full context and alert.",
+          "focus": ["orch", "pay", "dlq"],
+          "flow": [
+            { "edge": "orch-pay", "dir": "fwd", "kind": "request", "label": "refund" },
+            { "edge": "orch-pay", "dir": "back", "kind": "error", "label": "refund failed" },
+            { "edge": "orch-dlq", "dir": "fwd", "kind": "async", "label": "park saga" }
+          ],
+          "source": "followups"
+        }
+      ]
+    }
+  ]
+}

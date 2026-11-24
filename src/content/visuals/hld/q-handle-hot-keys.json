@@ -1,0 +1,311 @@
+{
+  "topicId": "hld/q-handle-hot-keys",
+  "hook": "Split the remedy by direction. Reads get a local cache, then key copies; writes get split counters, then batching or aggregation.",
+  "mentalModel": {
+    "analogy": "One famous painting draws the whole museum crowd, so you hang prints in every room for viewers and hand out several tally clickers to count them — then remember to swap every print when the original changes.",
+    "chunks": [
+      "Detect per key, not averages",
+      "Reads: local cache, then N copies",
+      "Writes: split counters, then aggregate",
+      "Every copy must be invalidated",
+      "Protect origin: single-flight, jitter, ceilings"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "big-picture",
+      "title": "Big picture",
+      "kind": "flow",
+      "source": "architecture",
+      "legend": ["request", "response", "async", "error"],
+      "nodes": [
+        { "id": "client", "label": "Client", "icon": "phone", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "gw", "label": "API gateway", "icon": "gateway", "shape": "hex", "x": 1, "y": 2, "tier": "edge" },
+        { "id": "app", "label": "App + L1", "icon": "server", "shape": "stack", "x": 2, "y": 2, "tier": "app" },
+        { "id": "writer", "label": "Writer", "icon": "code", "shape": "box", "x": 1, "y": 0, "tier": "app" },
+        { "id": "bus", "label": "Invalidation bus", "icon": "queue", "shape": "box", "x": 2, "y": 0, "tier": "async" },
+        { "id": "shared", "label": "N key copies", "icon": "cache", "shape": "stack", "x": 3, "y": 1, "tier": "data" },
+        { "id": "counter", "label": "Counter svc", "icon": "counter", "shape": "box", "x": 3, "y": 3, "tier": "app" },
+        { "id": "subs", "label": "Sub-counters", "icon": "counter", "shape": "stack", "x": 4, "y": 3, "tier": "data" },
+        { "id": "origin", "label": "Origin shard", "icon": "db", "shape": "cylinder", "x": 5, "y": 2, "tier": "data" },
+        { "id": "metrics", "label": "Per-key metrics", "icon": "chart", "shape": "box", "x": 2, "y": 4, "tier": "ext" }
+      ],
+      "edges": [
+        { "id": "c-gw", "from": "client", "to": "gw" },
+        { "id": "gw-app", "from": "gw", "to": "app" },
+        { "id": "app-shared", "from": "app", "to": "shared", "label": "read copy" },
+        { "id": "shared-origin", "from": "shared", "to": "origin", "label": "on miss", "style": "dashed" },
+        { "id": "app-counter", "from": "app", "to": "counter", "label": "increment" },
+        { "id": "counter-subs", "from": "counter", "to": "subs" },
+        { "id": "subs-origin", "from": "subs", "to": "origin", "style": "dashed" },
+        { "id": "writer-bus", "from": "writer", "to": "bus", "style": "dashed" },
+        { "id": "bus-shared", "from": "bus", "to": "shared", "label": "N copies", "style": "dashed" },
+        { "id": "bus-app", "from": "bus", "to": "app", "label": "purge L1", "style": "dashed" },
+        { "id": "app-metrics", "from": "app", "to": "metrics", "label": "per-key rates", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "One node melts, peers idle",
+          "tag": "problem",
+          "text": "Start with detection: the signature is one node or shard saturated while its peers are nearly idle, plus a hot-to-median request ratio that jumps.",
+          "keyIdea": "Use per-key and per-node metrics, not service-wide averages: one node saturated while peers idle.",
+          "show": ["client", "gw", "app", "writer", "bus", "shared", "counter", "subs", "origin", "metrics"],
+          "focus": ["app", "shared", "metrics"],
+          "flow": [
+            { "edge": "app-shared", "dir": "fwd", "kind": "request", "label": "hot key" },
+            { "edge": "app-metrics", "dir": "fwd", "kind": "async", "label": "hot-to-median ratio" }
+          ],
+          "annotations": [ { "node": "shared", "text": "one node saturated, peers idle" } ],
+          "source": "architecture"
+        },
+        {
+          "title": "✗ Just add cache nodes",
+          "tag": "trap",
+          "text": "Why does adding cache nodes not fix a hot key? A distributed cache maps each key to exactly one node, so extra nodes spread the other keys and leave the hot one where it was.",
+          "keyIdea": "More servers or shards spread the other keys; the hot key still lives on one node. Split or replicate it.",
+          "focus": ["app", "shared"],
+          "flow": [ { "edge": "app-shared", "dir": "fwd", "kind": "error", "label": "same one node" } ],
+          "source": "followups"
+        },
+        {
+          "title": "Split the fix by direction",
+          "tag": "solution",
+          "text": "Split the remedy by direction. Reads get a local cache, then key copies; writes get split counters, then batching or aggregation.",
+          "keyIdea": "Read-hot: L1 cache, then N copies. Write-hot: sub-counters, then batching or aggregation.",
+          "focus": ["client", "gw", "app", "shared", "counter", "subs"],
+          "flow": [
+            { "edge": "c-gw", "dir": "fwd", "kind": "request" },
+            { "edge": "gw-app", "dir": "fwd", "kind": "request" },
+            { "edge": "app-shared", "dir": "fwd", "kind": "request", "label": "random copy" },
+            { "edge": "app-counter", "dir": "fwd", "kind": "request", "label": "+1" },
+            { "edge": "counter-subs", "dir": "fwd", "kind": "request", "label": "one sub-counter" }
+          ],
+          "source": "architecture"
+        },
+        {
+          "title": "Invalidation is the real cost",
+          "tag": "key",
+          "text": "The invalidation path is the real cost of replication: every copy must be updated or deleted, and a missed copy serves stale data until its TTL fires.",
+          "keyIdea": "With N = 10 copies every write becomes 10 invalidations: 2k writes/s → 20k invalidations/s.",
+          "focus": ["writer", "bus", "shared", "app"],
+          "flow": [
+            { "edge": "writer-bus", "dir": "fwd", "kind": "async", "label": "new version" },
+            { "edge": "bus-shared", "dir": "fwd", "kind": "async", "label": "N invalidations" },
+            { "edge": "bus-app", "dir": "fwd", "kind": "async", "label": "purge L1" }
+          ],
+          "annotations": [ { "node": "bus", "text": "20k invalidations/s at peak" } ],
+          "source": "architecture"
+        },
+        {
+          "title": "Hot key or hot shard?",
+          "tag": "tradeoff",
+          "text": "Distinguish a hot key from a hot shard. A hot key is one record; a hot shard is usually a bad partition key such as a timestamp or a tenant id.",
+          "keyIdea": "A hot key is one record; a hot shard usually means a bad partition key — fix the key instead of masking it.",
+          "focus": ["origin", "subs"],
+          "flow": [ { "edge": "subs-origin", "dir": "fwd", "kind": "error", "label": "timestamp key" } ],
+          "annotations": [ { "node": "origin", "text": "timestamp key → hot partition" } ],
+          "source": "architecture"
+        }
+      ]
+    },
+    {
+      "id": "read-hot",
+      "title": "Read-hot key",
+      "kind": "flow",
+      "source": "tradeoffs",
+      "metrics": [
+        { "id": "reads", "label": "Viral reads", "unit": "/s" },
+        { "id": "node", "label": "One cache node", "unit": "ops/s" },
+        { "id": "copies", "label": "Copies needed" },
+        { "id": "l1", "label": "L1 per instance" }
+      ],
+      "legend": ["request", "response", "error"],
+      "nodes": [
+        { "id": "readers", "label": "Readers", "icon": "user", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "app", "label": "App instance", "icon": "server", "shape": "stack", "x": 2, "y": 2, "tier": "app" },
+        { "id": "l1", "label": "In-process LRU", "icon": "cache", "shape": "hex", "x": 2, "y": 0, "tier": "app" },
+        { "id": "more", "label": "More cache nodes", "icon": "server", "shape": "box", "x": 2, "y": 4, "tier": "ext", "rejected": true },
+        { "id": "c1", "label": "Copy #1", "icon": "cache", "shape": "cylinder", "x": 4, "y": 1, "tier": "data" },
+        { "id": "c2", "label": "Copy #2", "icon": "cache", "shape": "cylinder", "x": 4, "y": 2, "tier": "data" },
+        { "id": "cn", "label": "Copy #N", "icon": "cache", "shape": "cylinder", "x": 4, "y": 3, "tier": "data" },
+        { "id": "origin", "label": "Origin shard", "icon": "db", "shape": "cylinder", "x": 6, "y": 2, "tier": "data" }
+      ],
+      "edges": [
+        { "id": "r-app", "from": "readers", "to": "app", "label": "GET item" },
+        { "id": "app-l1", "from": "app", "to": "l1", "label": "top keys" },
+        { "id": "app-c1", "from": "app", "to": "c1" },
+        { "id": "app-c2", "from": "app", "to": "c2" },
+        { "id": "app-cn", "from": "app", "to": "cn" },
+        { "id": "c2-origin", "from": "c2", "to": "origin", "label": "on miss", "style": "dashed" },
+        { "id": "app-more", "from": "app", "to": "more", "style": "dashed", "rejected": true }
+      ],
+      "steps": [
+        {
+          "title": "1M reads on one key",
+          "tag": "problem",
+          "text": "Assume a viral item gets 1M reads per second while one cache node safely serves about 100k ops per second, so the key needs roughly 10 copies or a per-instance local cache.",
+          "keyIdea": "Divide per-key load by what one node safely serves: 1M ÷ 100k ≈ 10 copies, or a local cache.",
+          "show": ["readers", "app", "l1", "more", "c1", "c2", "cn", "origin"],
+          "focus": ["readers", "app", "c2"],
+          "flow": [
+            { "edge": "r-app", "dir": "fwd", "kind": "request", "label": "1M/s" },
+            { "edge": "app-c2", "dir": "fwd", "kind": "request", "label": "one owner node" }
+          ],
+          "metrics": { "reads": "1M", "node": "~100k", "copies": "~10", "l1": "~2 MB" },
+          "source": "requirements"
+        },
+        {
+          "title": "Local LRU takes most reads",
+          "tag": "solution",
+          "text": "Add a small in-process LRU cache for the top keys so most reads never leave the application process.",
+          "keyIdea": "The top 1,000 keys at about 2 KB each is roughly 2 MB per instance — cheap next to the traffic removed.",
+          "focus": ["readers", "app", "l1"],
+          "flow": [
+            { "edge": "r-app", "dir": "fwd", "kind": "request", "label": "GET item" },
+            { "edge": "app-l1", "dir": "fwd", "kind": "request", "label": "top keys" },
+            { "edge": "app-l1", "dir": "back", "kind": "response", "label": "hit" },
+            { "edge": "r-app", "dir": "back", "kind": "response" }
+          ],
+          "annotations": [ { "node": "l1", "text": "1,000 keys ≈ 2 MB" } ],
+          "source": "tradeoffs"
+        },
+        {
+          "title": "N copies, random pick",
+          "tag": "solution",
+          "text": "Replicate a read-hot key into N suffixed copies and choose one per request with a cheap local random pick.",
+          "keyIdea": "Suffixed copies spread reads over N cache nodes without changing the read API; storage multiplies by N.",
+          "focus": ["app", "c1", "c2", "cn"],
+          "flow": [
+            { "edge": "app-c1", "dir": "fwd", "kind": "request", "label": "key#1" },
+            { "edge": "app-c2", "dir": "fwd", "kind": "request", "label": "key#2" },
+            { "edge": "app-cn", "dir": "fwd", "kind": "request", "label": "key#N" }
+          ],
+          "source": "tradeoffs"
+        },
+        {
+          "title": "✗ More cache servers",
+          "tag": "trap",
+          "text": "Answering a viral post with more cache servers or shards instead of splitting or replicating the key.",
+          "keyIdea": "Extra nodes never receive the hot key; split or replicate the key itself.",
+          "focus": ["app", "more"],
+          "flow": [ { "edge": "app-more", "dir": "fwd", "kind": "error", "label": "hot key not moved" } ],
+          "source": "traps"
+        },
+        {
+          "title": "Expiry stampede on the origin",
+          "tag": "trap",
+          "text": "Coalesce misses per key with a single-flight lock, so an expiry triggers one rebuild instead of thousands.",
+          "keyIdea": "Single-flight on a miss, TTL jitter, negative caching and a per-key QPS ceiling protect the origin.",
+          "focus": ["c2", "origin"],
+          "flow": [
+            { "edge": "c2-origin", "dir": "fwd", "kind": "request", "label": "single-flight" },
+            { "edge": "c2-origin", "dir": "back", "kind": "response", "label": "one rebuild" }
+          ],
+          "annotations": [ { "node": "origin", "text": "TTL jitter, negative cache" } ],
+          "source": "tradeoffs"
+        },
+        {
+          "title": "Long local TTL",
+          "tag": "tradeoff",
+          "text": "Using a local cache with a long TTL and serving visibly stale data to everyone on one instance.",
+          "keyIdea": "Local copies can't be purged precisely; keep the TTL to one to five seconds for values that must feel fresh.",
+          "focus": ["app", "l1"],
+          "flow": [ { "edge": "app-l1", "dir": "back", "kind": "error", "label": "stale value" } ],
+          "source": "traps"
+        }
+      ]
+    },
+    {
+      "id": "write-hot",
+      "title": "Write-hot counter",
+      "kind": "flow",
+      "source": "tradeoffs",
+      "metrics": [
+        { "id": "writes", "label": "Like writes", "unit": "/s" },
+        { "id": "row", "label": "One row absorbs", "unit": "/s" },
+        { "id": "subs", "label": "Sub-counters" }
+      ],
+      "legend": ["request", "response", "error"],
+      "nodes": [
+        { "id": "likers", "label": "Likers", "icon": "user", "shape": "actor", "x": 0, "y": 1, "tier": "edge" },
+        { "id": "readers", "label": "Readers", "icon": "user", "shape": "actor", "x": 0, "y": 3, "tier": "edge" },
+        { "id": "counter", "label": "Counter service", "icon": "counter", "shape": "box", "x": 2, "y": 2, "tier": "app" },
+        { "id": "total", "label": "Cached total", "icon": "cache", "shape": "cylinder", "x": 2, "y": 0, "tier": "data" },
+        { "id": "single", "label": "One hot row", "icon": "db", "shape": "box", "x": 2, "y": 4, "tier": "ext", "rejected": true },
+        { "id": "s1", "label": "Sub #1", "icon": "counter", "shape": "cylinder", "x": 4, "y": 1, "tier": "data" },
+        { "id": "s2", "label": "Sub #2", "icon": "counter", "shape": "cylinder", "x": 4, "y": 2, "tier": "data" },
+        { "id": "sn", "label": "Sub #N", "icon": "counter", "shape": "cylinder", "x": 4, "y": 3, "tier": "data" }
+      ],
+      "edges": [
+        { "id": "l-c", "from": "likers", "to": "counter", "label": "+1 like" },
+        { "id": "r-c", "from": "readers", "to": "counter", "label": "GET likes" },
+        { "id": "c-total", "from": "counter", "to": "total", "label": "sum, short TTL" },
+        { "id": "c-single", "from": "counter", "to": "single", "style": "dashed", "rejected": true },
+        { "id": "c-s1", "from": "counter", "to": "s1" },
+        { "id": "c-s2", "from": "counter", "to": "s2" },
+        { "id": "c-sn", "from": "counter", "to": "sn" }
+      ],
+      "steps": [
+        {
+          "title": "200k writes on one row",
+          "tag": "problem",
+          "text": "Assume a top item's like counter takes 200k writes per second; one row absorbs about 2k writes per second, so split it into roughly 100 sub-counters.",
+          "keyIdea": "200k writes/s ÷ 2k per row ≈ 100 sub-counters; one row serialises every write.",
+          "show": ["likers", "readers", "counter", "total", "single", "s1", "s2", "sn"],
+          "focus": ["likers", "counter", "single"],
+          "flow": [
+            { "edge": "l-c", "dir": "fwd", "kind": "request", "label": "200k/s" },
+            { "edge": "c-single", "dir": "fwd", "kind": "error", "label": "2k/s max" }
+          ],
+          "metrics": { "writes": "200k", "row": "~2k", "subs": "~100" },
+          "source": "requirements"
+        },
+        {
+          "title": "Split into N sub-counters",
+          "tag": "solution",
+          "text": "Split a write-hot counter into N sub-counters and cache the summed total for a short window.",
+          "keyIdea": "Each increment hits one sub-counter, restoring write parallelism; reads use a cached sum.",
+          "focus": ["likers", "counter", "s1", "s2", "sn", "total"],
+          "flow": [
+            { "edge": "l-c", "dir": "fwd", "kind": "request", "label": "+1 like" },
+            { "edge": "c-s1", "dir": "fwd", "kind": "request", "label": "+1" },
+            { "edge": "c-s2", "dir": "fwd", "kind": "request", "label": "+1" },
+            { "edge": "c-sn", "dir": "fwd", "kind": "request", "label": "+1" },
+            { "edge": "c-total", "dir": "fwd", "kind": "request", "label": "sum, short TTL" }
+          ],
+          "source": "tradeoffs"
+        },
+        {
+          "title": "✗ Read only one sub-counter",
+          "tag": "trap",
+          "text": "Splitting a counter into sub-counters and then reading only one of them.",
+          "keyIdea": "Reads become a sum of N values — read all of them or the cached total.",
+          "focus": ["readers", "counter", "s1"],
+          "flow": [
+            { "edge": "r-c", "dir": "fwd", "kind": "request", "label": "GET likes" },
+            { "edge": "c-s1", "dir": "fwd", "kind": "error", "label": "only sub #1" }
+          ],
+          "source": "traps"
+        },
+        {
+          "title": "Batch deltas per interval",
+          "tag": "tradeoff",
+          "text": "Buffer increments in a stream processor and write one aggregated delta per interval when per-event detail is not needed.",
+          "keyIdea": "Big cut in write volume, but delayed visibility and possible loss of the last few seconds.",
+          "focus": ["likers", "counter"],
+          "flow": [ { "edge": "l-c", "dir": "fwd", "kind": "request", "label": "buffered increments" } ],
+          "source": "tradeoffs"
+        },
+        {
+          "title": "Changing N later hurts",
+          "tag": "trap",
+          "text": "Keep the copy and sub-counter counts stable. Changing them later requires reconciling totals or draining old copies.",
+          "keyIdea": "Pick N from per-key load ÷ per-row capacity, then keep it stable to avoid reconciling totals.",
+          "focus": ["counter", "s1", "s2", "sn"],
+          "annotations": [ { "node": "s2", "text": "keep N stable" } ],
+          "source": "architecture"
+        }
+      ]
+    }
+  ]
+}

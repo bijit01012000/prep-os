@@ -1,0 +1,312 @@
+{
+  "topicId": "ai/prod-s6-math-case-studies-design",
+  "hook": "5 open-ended case studies that mirror real production incidents, and 10 full system-design case studies.",
+  "mentalModel": {
+    "analogy": "Every case study is a detective story read off the traces: split the request into stages, find the stage that changed, fix it, and add the case to the regression set.",
+    "chunks": [
+      "RAG: ingest, hybrid retrieve, rerank, gateway",
+      "Stale answers: check the index first",
+      "Wrong refund: wrong arguments, not tool",
+      "Money moves behind validation and approval",
+      "One versioned artifact, layered rollout",
+      "Production failures feed the eval set"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "rag-at-scale",
+      "title": "RAG for 10 million documents",
+      "kind": "flow",
+      "source": "questions",
+      "metrics": [
+        { "id": "docs", "label": "Documents" }
+      ],
+      "legend": ["request", "response", "async", "error"],
+      "nodes": [
+        { "id": "docs", "label": "Enterprise docs", "icon": "file", "shape": "stack", "x": 0, "y": 1, "tier": "ext" },
+        { "id": "ingest", "label": "Chunk + embed", "icon": "worker", "shape": "box", "x": 2, "y": 1, "tier": "async" },
+        { "id": "vdb", "label": "Sharded vector DB", "icon": "db", "shape": "cylinder", "x": 4, "y": 1, "tier": "data" },
+        { "id": "scache", "label": "Semantic cache", "icon": "cache", "shape": "cylinder", "x": 6, "y": 1, "tier": "data" },
+        { "id": "user", "label": "User query", "icon": "user", "shape": "actor", "x": 0, "y": 3, "tier": "edge" },
+        { "id": "retrieve", "label": "Hybrid + RRF", "icon": "magnifier", "shape": "hex", "x": 2, "y": 3, "tier": "app" },
+        { "id": "rerank", "label": "Cross-encoder", "icon": "chart", "shape": "box", "x": 4, "y": 3, "tier": "app" },
+        { "id": "llm", "label": "vLLM via gateway", "icon": "cloud", "shape": "stack", "x": 6, "y": 3, "tier": "ext" }
+      ],
+      "edges": [
+        { "id": "d-i", "from": "docs", "to": "ingest", "label": "on change" },
+        { "id": "i-v", "from": "ingest", "to": "vdb", "label": "vectors + ACLs" },
+        { "id": "u-r", "from": "user", "to": "retrieve", "label": "question" },
+        { "id": "r-v", "from": "retrieve", "to": "vdb", "label": "ACL-filtered" },
+        { "id": "r-k", "from": "retrieve", "to": "rerank", "label": "candidates" },
+        { "id": "k-l", "from": "rerank", "to": "llm", "label": "cited chunks" },
+        { "id": "l-c", "from": "llm", "to": "scache", "label": "repeat queries", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "Ingestion at scale",
+          "tag": "problem",
+          "text": "Ingestion: pipeline that chunks documents with overlap, embeds them in batch, and writes to a sharded vector DB with per-document access-control metadata and incremental re-indexing on change.",
+          "keyIdea": "Batch-embed chunks into a sharded vector DB with per-document ACL metadata, re-indexing incrementally on change.",
+          "show": ["docs", "ingest", "vdb", "scache", "user", "retrieve", "rerank", "llm"],
+          "focus": ["docs", "ingest", "vdb"],
+          "flow": [
+            { "edge": "d-i", "dir": "fwd", "kind": "async", "label": "on change" },
+            { "edge": "i-v", "dir": "fwd", "kind": "async", "label": "vectors + ACLs" }
+          ],
+          "metrics": { "docs": "10 million" },
+          "source": "questions"
+        },
+        {
+          "title": "Hybrid, rerank, filter",
+          "tag": "solution",
+          "text": "Retrieval: hybrid search (dense plus BM25) with reciprocal-rank fusion, then a cross-encoder reranker on the top candidates, filtered by the caller's ACLs.",
+          "keyIdea": "Dense + BM25 fused by RRF, a cross-encoder on the top candidates, then citation-enforced prompting behind a model gateway.",
+          "focus": ["user", "retrieve", "vdb", "rerank", "llm"],
+          "flow": [
+            { "edge": "u-r", "dir": "fwd", "kind": "request", "label": "question" },
+            { "edge": "r-v", "dir": "fwd", "kind": "request", "label": "ACL-filtered" },
+            { "edge": "r-k", "dir": "fwd", "kind": "request", "label": "candidates" },
+            { "edge": "k-l", "dir": "fwd", "kind": "request", "label": "cited chunks" }
+          ],
+          "source": "questions"
+        },
+        {
+          "title": "Model sees only allowed content",
+          "tag": "key",
+          "text": "Every retrieval must be permission-aware: store per-document ACLs as vector-DB metadata and filter candidates by the requesting user's permissions before reranking and generation, so the model never sees content the user cannot access.",
+          "keyIdea": "Filter by the user’s permissions before reranking and generation, never after.",
+          "focus": ["retrieve", "vdb", "rerank"],
+          "annotations": [
+            { "node": "vdb", "text": "ACLs as metadata" }
+          ],
+          "source": "questions"
+        },
+        {
+          "title": "Thousands of queries per second",
+          "tag": "solution",
+          "text": "Serving: vLLM with continuous batching and autoscaling, semantic cache for repeated queries, replicas of the vector index for QPS, and regional co-location.",
+          "keyIdea": "Continuous batching, a semantic cache, index replicas for QPS and regional co-location; rate limits, fallbacks, circuit breakers.",
+          "focus": ["llm", "scache", "vdb"],
+          "flow": [
+            { "edge": "l-c", "dir": "fwd", "kind": "async", "label": "repeat queries" }
+          ],
+          "annotations": [
+            { "node": "vdb", "text": "replicas for QPS" }
+          ],
+          "source": "questions"
+        },
+        {
+          "title": "Outdated answers, nothing shipped",
+          "tag": "trap",
+          "text": "Since no code shipped, the likely causes are a stale or partially failed re-index, deleted or moved source pages that the index still holds, or a silent embedding-model change on the provider side.",
+          "keyIdea": "Use traces to separate retrieval from generation: do the retrieved chunk IDs point to stale documents?",
+          "focus": ["docs", "ingest", "vdb", "retrieve"],
+          "flow": [
+            { "edge": "i-v", "dir": "fwd", "kind": "error", "label": "failed re-index" },
+            { "edge": "r-v", "dir": "back", "kind": "error", "label": "stale chunk" }
+          ],
+          "source": "questions"
+        },
+        {
+          "title": "Repair the ingestion",
+          "tag": "solution",
+          "text": "Fix by repairing the ingestion pipeline (incremental re-index on document change, tombstones for deletions), pinning the embedding model version and re-embedding if it changed, adding a freshness field to rank recent content, and adding a monitor that alerts when index age exceeds source age.",
+          "keyIdea": "Incremental re-index, tombstones, a pinned embedding model, a freshness field, and an index-age alert; failing queries join the eval set.",
+          "focus": ["docs", "ingest", "vdb"],
+          "flow": [
+            { "edge": "d-i", "dir": "fwd", "kind": "async", "label": "tombstones" },
+            { "edge": "i-v", "dir": "fwd", "kind": "async", "label": "re-embed" }
+          ],
+          "annotations": [
+            { "node": "vdb", "text": "alert: index age > source" }
+          ],
+          "source": "questions"
+        }
+      ]
+    },
+    {
+      "id": "refund-agent",
+      "title": "Support agent that refunds",
+      "kind": "flow",
+      "source": "questions",
+      "legend": ["request", "response", "error"],
+      "nodes": [
+        { "id": "ticket", "label": "Support ticket", "icon": "user", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "runtime", "label": "Agent runtime", "icon": "server", "shape": "stack", "x": 2, "y": 2, "tier": "app" },
+        { "id": "session", "label": "Session store", "icon": "db", "shape": "cylinder", "x": 2, "y": 4, "tier": "data" },
+        { "id": "approval", "label": "Human approval", "icon": "shield", "shape": "hex", "x": 4, "y": 0, "tier": "edge" },
+        { "id": "mcp", "label": "MCP tool server", "icon": "gateway", "shape": "hex", "x": 4, "y": 2, "tier": "app" },
+        { "id": "refunds", "label": "Orders / refunds", "icon": "db", "shape": "cylinder", "x": 6, "y": 2, "tier": "data" }
+      ],
+      "edges": [
+        { "id": "t-r", "from": "ticket", "to": "runtime", "label": "ticket text" },
+        { "id": "r-s", "from": "runtime", "to": "session", "label": "per-session state" },
+        { "id": "r-m", "from": "runtime", "to": "mcp", "label": "tools/call" },
+        { "id": "m-a", "from": "mcp", "to": "approval", "label": "refund request" },
+        { "id": "a-f", "from": "approval", "to": "refunds", "label": "idempotency key" },
+        { "id": "m-f", "from": "mcp", "to": "refunds", "label": "read orders" }
+      ],
+      "steps": [
+        {
+          "title": "Read, refund, escalate",
+          "tag": "solution",
+          "text": "Stateless agent runtime with external session and memory stores. Tools exposed via an internal MCP server over Streamable HTTP with OAuth 2.1, audience-bound tokens, and per-tool least-privilege scopes tied to the acting user.",
+          "keyIdea": "Stateless runtime, external session store, tools behind an internal MCP server scoped to the acting user.",
+          "show": ["ticket", "runtime", "session", "approval", "mcp", "refunds"],
+          "focus": ["ticket", "runtime", "session", "mcp", "refunds"],
+          "flow": [
+            { "edge": "t-r", "dir": "fwd", "kind": "request", "label": "ticket text" },
+            { "edge": "r-s", "dir": "fwd", "kind": "request", "label": "load session" },
+            { "edge": "r-m", "dir": "fwd", "kind": "request", "label": "tools/call" },
+            { "edge": "m-f", "dir": "fwd", "kind": "request", "label": "read orders" }
+          ],
+          "source": "questions"
+        },
+        {
+          "title": "Refund went to wrong customer",
+          "tag": "trap",
+          "text": "Pull the traces for the bad runs and inspect the tool-call spans: the failure is almost always wrong arguments (a hallucinated or swapped customer or order id) rather than the wrong tool.",
+          "keyIdea": "Check argument correctness against the resolved entity in the tool-call spans — usually the arguments, not the tool.",
+          "focus": ["runtime", "mcp", "refunds"],
+          "flow": [
+            { "edge": "r-m", "dir": "fwd", "kind": "error", "label": "swapped order id" }
+          ],
+          "source": "questions"
+        },
+        {
+          "title": "Where the wrong id came from",
+          "tag": "trap",
+          "text": "Root causes to rule out: ambiguous entity resolution in the prompt, context bleed between concurrent sessions, and indirect injection from ticket text.",
+          "keyIdea": "Isolate state per session and treat ticket and tool content as untrusted.",
+          "focus": ["ticket", "runtime", "session"],
+          "flow": [
+            { "edge": "t-r", "dir": "fwd", "kind": "error", "label": "injected ticket text" },
+            { "edge": "r-s", "dir": "back", "kind": "error", "label": "context bleed" }
+          ],
+          "source": "questions"
+        },
+        {
+          "title": "Money moves behind a gate",
+          "tag": "solution",
+          "text": "Money-moving tools require argument validation, idempotency keys, and a human-approval gate; read tools are lower risk.",
+          "keyIdea": "Validate arguments, attach an idempotency key and require human approval before any refund executes.",
+          "focus": ["mcp", "approval", "refunds"],
+          "flow": [
+            { "edge": "m-a", "dir": "fwd", "kind": "request", "label": "refund request" },
+            { "edge": "a-f", "dir": "fwd", "kind": "request", "label": "idempotency key" }
+          ],
+          "source": "questions"
+        },
+        {
+          "title": "Budgets and escalation",
+          "tag": "key",
+          "text": "Budgets: step, tool, token, and time caps with circuit breakers. Escalation path to a human queue when confidence is low or a gate triggers.",
+          "keyIdea": "Capped runs, a human escalation queue, trajectory tracing, argument-correctness evals and audit logs for every action.",
+          "focus": ["runtime", "approval"],
+          "annotations": [
+            { "node": "runtime", "text": "step, tool, token caps" }
+          ],
+          "source": "questions"
+        }
+      ]
+    },
+    {
+      "id": "safe-rollout",
+      "title": "Shipping prompt and model changes",
+      "kind": "flow",
+      "source": "questions",
+      "metrics": [
+        { "id": "cost", "label": "Cost / conversation" }
+      ],
+      "legend": ["request", "response", "async", "error"],
+      "nodes": [
+        { "id": "bundle", "label": "Versioned artifact", "icon": "code", "shape": "box", "x": 0, "y": 2, "tier": "app" },
+        { "id": "ci", "label": "CI eval gate", "icon": "shield", "shape": "hex", "x": 2, "y": 2, "tier": "app" },
+        { "id": "shadow", "label": "Shadow", "icon": "globe", "shape": "box", "x": 3, "y": 2, "tier": "edge" },
+        { "id": "canary", "label": "Canary", "icon": "bolt", "shape": "box", "x": 4, "y": 2, "tier": "edge" },
+        { "id": "prod", "label": "Full rollout", "icon": "server", "shape": "stack", "x": 6, "y": 2, "tier": "app" },
+        { "id": "golden", "label": "Golden set", "icon": "db", "shape": "cylinder", "x": 2, "y": 4, "tier": "data" },
+        { "id": "online", "label": "Online evals", "icon": "chart", "shape": "box", "x": 4, "y": 4, "tier": "async" },
+        { "id": "traces", "label": "Stamped traces", "icon": "file", "shape": "cylinder", "x": 6, "y": 4, "tier": "data" }
+      ],
+      "edges": [
+        { "id": "b-c", "from": "bundle", "to": "ci", "label": "one version" },
+        { "id": "c-s", "from": "ci", "to": "shadow", "label": "passed" },
+        { "id": "s-k", "from": "shadow", "to": "canary", "label": "mirror ok" },
+        { "id": "k-p", "from": "canary", "to": "prod", "label": "metric ramp" },
+        { "id": "p-t", "from": "prod", "to": "traces", "label": "artifact version", "style": "dashed" },
+        { "id": "t-o", "from": "traces", "to": "online", "label": "sampled", "style": "dashed" },
+        { "id": "o-g", "from": "online", "to": "golden", "label": "failing cases", "style": "dashed" },
+        { "id": "g-c", "from": "golden", "to": "ci", "label": "regression suite" }
+      ],
+      "steps": [
+        {
+          "title": "One artifact, one gate",
+          "tag": "solution",
+          "text": "Treat prompts, tool schemas, model choice, and parameters as one versioned artifact under source control with review. CI runs the eval regression suite plus safety and red-team checks and latency and cost budget gates; nothing ships without passing.",
+          "keyIdea": "Prompts, tool schemas, model and parameters ship as one reviewed version through eval, safety, latency and cost gates.",
+          "show": ["bundle", "ci", "shadow", "canary", "prod", "golden", "online", "traces"],
+          "focus": ["bundle", "ci", "golden"],
+          "flow": [
+            { "edge": "b-c", "dir": "fwd", "kind": "request", "label": "one version" },
+            { "edge": "g-c", "dir": "fwd", "kind": "request", "label": "regression suite" }
+          ],
+          "source": "questions"
+        },
+        {
+          "title": "Layered rollout",
+          "tag": "key",
+          "text": "Rollout is layered: offline gate, shadow (mirror traffic, compare quality, latency, and cost with no user impact), canary with online eval gates and metric-based ramp, then progressive rollout by region or tenant.",
+          "keyIdea": "Offline gate → shadow (no user impact) → canary with online evals → progressive rollout by region or tenant.",
+          "focus": ["ci", "shadow", "canary", "prod"],
+          "flow": [
+            { "edge": "c-s", "dir": "fwd", "kind": "request", "label": "passed" },
+            { "edge": "s-k", "dir": "fwd", "kind": "request", "label": "mirror ok" },
+            { "edge": "k-p", "dir": "fwd", "kind": "request", "label": "metric ramp" }
+          ],
+          "source": "questions"
+        },
+        {
+          "title": "Upgrade costs 40% more",
+          "tag": "trap",
+          "text": "Common causes: the new model emits longer or more verbose answers, uses more reasoning tokens, is more retry-happy on tool calls, or lost cache hits because the prompt format changed and broke prefix caching.",
+          "keyIdea": "Break cost into input, output, cached and reasoning tokens per conversation; gate upgrades on a cost budget in CI.",
+          "focus": ["canary", "prod", "traces"],
+          "flow": [
+            { "edge": "k-p", "dir": "fwd", "kind": "error", "label": "cost budget burn" }
+          ],
+          "metrics": { "cost": "+40%" },
+          "annotations": [
+            { "node": "traces", "text": "split tokens by type" }
+          ],
+          "source": "questions"
+        },
+        {
+          "title": "Great evals, unhappy users",
+          "tag": "trap",
+          "text": "Likely causes: the golden eval set is stale or unrepresentative of real traffic, data contamination inflated scores, the judge is miscalibrated or biased toward verbosity, or the metrics you optimized (for example faithfulness) do not capture what users actually value (task completion, latency, tone).",
+          "keyIdea": "Offline-online divergence: measure online signals, trust the user signal, rebuild the eval set from recent production traces.",
+          "focus": ["golden", "online", "ci"],
+          "flow": [
+            { "edge": "g-c", "dir": "fwd", "kind": "error", "label": "stale golden set" }
+          ],
+          "source": "questions"
+        },
+        {
+          "title": "Close the loop",
+          "tag": "solution",
+          "text": "Every request trace is stamped with the artifact version so regressions are attributable. Automated rollback triggers on SLO, quality, or cost burn, and blue-green keeps an instant revert path.",
+          "keyIdea": "Version-stamped traces, sampled online evals, failing cases promoted into the golden set that gates the next deploy.",
+          "focus": ["prod", "traces", "online", "golden", "ci"],
+          "flow": [
+            { "edge": "p-t", "dir": "fwd", "kind": "async", "label": "artifact version" },
+            { "edge": "t-o", "dir": "fwd", "kind": "async", "label": "sampled" },
+            { "edge": "o-g", "dir": "fwd", "kind": "async", "label": "failing cases" },
+            { "edge": "g-c", "dir": "fwd", "kind": "request", "label": "regression suite" }
+          ],
+          "source": "questions"
+        }
+      ]
+    }
+  ]
+}

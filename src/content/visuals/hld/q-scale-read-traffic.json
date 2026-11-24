@@ -1,0 +1,220 @@
+{
+  "topicId": "hld/q-scale-read-traffic",
+  "hook": "Serve most reads from the edge, memory, or a replica, keep only a small fraction reaching the database, and state the staleness budget for every layer you add.",
+  "mentalModel": {
+    "analogy": "A funnel of sieves — CDN, local memory, Redis, replicas — each catching most of what falls, so only a trickle reaches the database, and every sieve carries a label saying how old its catch may be.",
+    "chunks": [
+      "Fix indexes and N+1 first",
+      "CDN → local → Redis → replicas",
+      "Size the DB for misses",
+      "Staleness budget per layer",
+      "Own writes: pin to primary"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "big-picture",
+      "title": "The read funnel",
+      "kind": "flow",
+      "source": "architecture",
+      "metrics": [
+        { "id": "reads", "label": "Peak reads", "unit": "/s" },
+        { "id": "writes", "label": "Peak writes", "unit": "/s" },
+        { "id": "hit", "label": "Cache hit ratio" },
+        { "id": "db", "label": "Reads reaching DB", "unit": "/s" }
+      ],
+      "legend": ["request", "response", "async", "error"],
+      "nodes": [
+        { "id": "client", "label": "Client", "icon": "browser", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "cdn", "label": "CDN edge", "icon": "cdn", "shape": "hex", "x": 1, "y": 2, "tier": "edge" },
+        { "id": "app", "label": "Read service", "icon": "server", "shape": "stack", "x": 2, "y": 2, "tier": "app" },
+        { "id": "local", "label": "Local cache", "icon": "cache", "shape": "box", "x": 2, "y": 0, "tier": "app" },
+        { "id": "redis", "label": "Redis cluster", "icon": "cache", "shape": "cylinder", "x": 4, "y": 0, "tier": "data" },
+        { "id": "router", "label": "Read router", "icon": "lb", "shape": "hex", "x": 4, "y": 2, "tier": "data" },
+        { "id": "r1", "label": "Replica 1", "icon": "db", "shape": "cylinder", "x": 6, "y": 1, "tier": "data" },
+        { "id": "r2", "label": "Replica 2", "icon": "db", "shape": "cylinder", "x": 6, "y": 3, "tier": "data" },
+        { "id": "primary", "label": "Primary", "icon": "db", "shape": "cylinder", "x": 4, "y": 4, "tier": "data" }
+      ],
+      "edges": [
+        { "id": "c-cdn", "from": "client", "to": "cdn" },
+        { "id": "cdn-app", "from": "cdn", "to": "app", "label": "miss" },
+        { "id": "app-local", "from": "app", "to": "local", "label": "1st lookup" },
+        { "id": "local-redis", "from": "local", "to": "redis", "label": "miss" },
+        { "id": "redis-router", "from": "redis", "to": "router", "label": "miss" },
+        { "id": "router-r1", "from": "router", "to": "r1" },
+        { "id": "router-r2", "from": "router", "to": "r2" },
+        { "id": "app-primary", "from": "app", "to": "primary", "label": "fresh read", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "Only misses reach the DB",
+          "tag": "problem",
+          "text": "Because the absolute miss rate is what reaches the database: at 50k reads/s, 5% is 2,500 queries/s, so size the database for misses, not total traffic.",
+          "keyIdea": "50k reads/s at 100:1. A 95% hit ratio still sends 2,500 reads/s to the database; at 90%, 5,000.",
+          "show": ["client", "cdn", "app", "local", "redis", "router", "r1", "r2", "primary"],
+          "focus": ["client", "router", "r1", "r2"],
+          "metrics": { "reads": "50k", "writes": "500", "hit": "95%", "db": "2,500" },
+          "annotations": [ { "node": "router", "text": "4 replicas ≈ 40k reads/s" } ],
+          "source": "followups"
+        },
+        {
+          "title": "Each layer absorbs a share",
+          "tag": "solution",
+          "text": "If the CDN serves 60% of public traffic, origin sees about 20k reads/s before local and Redis caches.",
+          "keyIdea": "CDN takes 60% of public traffic, then local memory, then Redis; replicas serve only the misses.",
+          "focus": ["client", "cdn", "app", "local", "redis", "router", "r1"],
+          "flow": [
+            { "edge": "c-cdn", "dir": "fwd", "kind": "request" },
+            { "edge": "c-cdn", "dir": "back", "kind": "response", "label": "60% hit" },
+            { "edge": "cdn-app", "dir": "fwd", "kind": "request", "label": "~20k reads/s" },
+            { "edge": "app-local", "dir": "fwd", "kind": "request", "label": "hot 1%" },
+            { "edge": "local-redis", "dir": "fwd", "kind": "request", "label": "miss" },
+            { "edge": "redis-router", "dir": "fwd", "kind": "request", "label": "miss" },
+            { "edge": "router-r1", "dir": "fwd", "kind": "request" }
+          ],
+          "annotations": [ { "node": "redis", "text": "hot 5% ≈ 1 GB" } ],
+          "source": "requirements"
+        },
+        {
+          "title": "Every layer has a budget",
+          "tag": "key",
+          "text": "Every layer has a stated staleness budget and an update mechanism; a layer with no invalidation plan is a bug waiting to surface.",
+          "keyIdea": "Public catalog 60 s, stock 5 s, the user's own write 0 s — and an invalidation plan for each layer.",
+          "focus": ["cdn", "local", "redis"],
+          "annotations": [
+            { "node": "cdn", "text": "catalog 60 s" },
+            { "node": "local", "text": "1–2 s TTL" },
+            { "node": "redis", "text": "60 s TTL, 10% jitter" }
+          ],
+          "source": "architecture"
+        },
+        {
+          "title": "Cache down: full load",
+          "tag": "trap",
+          "text": "The database sees the full read load, so use timeouts, a circuit breaker, load shedding, and possibly stale data, and size the database for a survivable miss rate.",
+          "keyIdea": "Design the full-miss path: timeouts, circuit breaker, request coalescing, load shedding.",
+          "focus": ["app", "redis", "router", "r1", "r2"],
+          "flow": [
+            { "edge": "local-redis", "dir": "fwd", "kind": "error", "label": "Redis down" },
+            { "edge": "redis-router", "dir": "fwd", "kind": "request", "label": "full read load" }
+          ],
+          "annotations": [ { "node": "redis", "text": "single-flight on miss" } ],
+          "source": "followups"
+        },
+        {
+          "title": "Replicas don't scale linearly",
+          "tag": "tradeoff",
+          "text": "Every replica must apply every write and costs storage and operations, so read capacity grows with replica count but efficiency does not.",
+          "keyIdea": "Replicas add read capacity and failover targets, but each applies every write — fix indexes and N+1 first.",
+          "focus": ["router", "r1", "r2"],
+          "flow": [
+            { "edge": "router-r1", "dir": "fwd", "kind": "request" },
+            { "edge": "router-r2", "dir": "fwd", "kind": "request" }
+          ],
+          "source": "followups"
+        },
+        {
+          "title": "Personal page cached at CDN",
+          "tag": "trap",
+          "text": "Caching a personalised response at the CDN because the page looked public.",
+          "keyIdea": "Public pages: s-maxage + stale-while-revalidate. Anything user-specific: private or no-store.",
+          "focus": ["client", "cdn"],
+          "flow": [ { "edge": "c-cdn", "dir": "back", "kind": "error", "label": "wrong user's page" } ],
+          "source": "traps"
+        }
+      ]
+    },
+    {
+      "id": "fresh-reads",
+      "title": "Writes, invalidation, own reads",
+      "kind": "flow",
+      "source": "model",
+      "legend": ["request", "response", "async", "error"],
+      "nodes": [
+        { "id": "user", "label": "User", "icon": "user", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "app", "label": "Read service", "icon": "server", "shape": "stack", "x": 2, "y": 2, "tier": "app" },
+        { "id": "bus", "label": "Invalidation bus", "icon": "queue", "shape": "box", "x": 2, "y": 0, "tier": "async" },
+        { "id": "local", "label": "Local caches", "icon": "cache", "shape": "box", "x": 0, "y": 0, "tier": "app" },
+        { "id": "primary", "label": "Primary", "icon": "db", "shape": "cylinder", "x": 4, "y": 0, "tier": "data" },
+        { "id": "replica", "label": "Lagging replica", "icon": "db", "shape": "cylinder", "x": 4, "y": 2, "tier": "data" },
+        { "id": "redis", "label": "Redis", "icon": "cache", "shape": "cylinder", "x": 4, "y": 4, "tier": "data" }
+      ],
+      "edges": [
+        { "id": "u-app", "from": "user", "to": "app", "label": "PUT, then GET" },
+        { "id": "app-primary", "from": "app", "to": "primary", "label": "commit" },
+        { "id": "app-redis", "from": "app", "to": "redis", "label": "delete key" },
+        { "id": "app-bus", "from": "app", "to": "bus", "label": "invalidate", "style": "dashed" },
+        { "id": "bus-local", "from": "bus", "to": "local", "style": "dashed" },
+        { "id": "app-replica", "from": "app", "to": "replica", "label": "normal reads" },
+        { "id": "rep-primary", "from": "primary", "to": "replica", "label": "async replication", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "Commit, then delete the key",
+          "tag": "solution",
+          "text": "Use both: delete after the database commit so the next read reloads fresh data, and keep a TTL so a missed delete expires eventually.",
+          "keyIdea": "Cache-aside: commit, delete the Redis key, broadcast invalidation to local caches; the TTL is the backstop.",
+          "show": ["user", "app", "bus", "local", "primary", "replica", "redis"],
+          "focus": ["user", "app", "primary", "redis", "bus", "local"],
+          "flow": [
+            { "edge": "u-app", "dir": "fwd", "kind": "request", "label": "PUT product" },
+            { "edge": "app-primary", "dir": "fwd", "kind": "request", "label": "commit" },
+            { "edge": "app-redis", "dir": "fwd", "kind": "request", "label": "delete key" },
+            { "edge": "app-bus", "dir": "fwd", "kind": "async", "label": "invalidate" },
+            { "edge": "bus-local", "dir": "fwd", "kind": "async" }
+          ],
+          "source": "followups"
+        },
+        {
+          "title": "Version in the cache key",
+          "tag": "key",
+          "text": "A version in the key prevents an old value from overwriting a newer one during a race.",
+          "keyIdea": "Key product:{id}:v{version}: a slow reader can't put an old value back over a newer one.",
+          "focus": ["app", "redis"],
+          "flow": [ { "edge": "app-redis", "dir": "fwd", "kind": "request", "label": "set …:v{version}" } ],
+          "annotations": [ { "node": "redis", "text": "product:{id}:v{version}" } ],
+          "source": "model"
+        },
+        {
+          "title": "Own write from a lagging replica",
+          "tag": "trap",
+          "text": "Routing every read to a replica and assuming the result is strongly consistent.",
+          "keyIdea": "Replicas are asynchronous; right after a write, the user can read their old value.",
+          "focus": ["user", "app", "replica", "primary"],
+          "flow": [
+            { "edge": "rep-primary", "dir": "fwd", "kind": "async", "label": "async replication" },
+            { "edge": "app-replica", "dir": "fwd", "kind": "request", "label": "GET own product" },
+            { "edge": "app-replica", "dir": "back", "kind": "error", "label": "old version" }
+          ],
+          "source": "traps"
+        },
+        {
+          "title": "Pin own reads to primary",
+          "tag": "solution",
+          "text": "Reads go to replicas; own-write reads pin to the primary for 2 s or until the version is seen",
+          "keyIdea": "After a write, that user's reads go to the primary for 2 s or until a replica has the version.",
+          "focus": ["user", "app", "primary"],
+          "flow": [
+            { "edge": "u-app", "dir": "fwd", "kind": "request", "label": "GET after PUT" },
+            { "edge": "app-primary", "dir": "fwd", "kind": "request", "label": "pinned 2 s" },
+            { "edge": "u-app", "dir": "back", "kind": "response", "label": "new version" }
+          ],
+          "annotations": [ { "node": "primary", "text": "own write: 0 s staleness" } ],
+          "source": "model"
+        },
+        {
+          "title": "Pinning costs read scale",
+          "tag": "tradeoff",
+          "text": "Puts a slice of read traffic back on the primary and reduces read scaling",
+          "keyIdea": "Correct read-your-writes with no client logic, paid for by some primary read load.",
+          "focus": ["app", "primary", "replica"],
+          "flow": [
+            { "edge": "app-primary", "dir": "fwd", "kind": "request", "label": "own-write reads" },
+            { "edge": "app-replica", "dir": "fwd", "kind": "request", "label": "everything else" }
+          ],
+          "source": "tradeoffs"
+        }
+      ]
+    }
+  ]
+}

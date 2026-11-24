@@ -1,0 +1,228 @@
+{
+  "topicId": "hld/q-multi-region",
+  "hook": "Why would you run a system in multiple regions? To cut latency for distant users, survive a full regional outage, meet a short RTO, or satisfy data residency; name the requirement before choosing the topology.",
+  "mentalModel": {
+    "analogy": "Two bank branches in different cities: you bank locally, your account lives at your home branch, the other branch keeps a copy that is a little behind, and only head office can hand the master key over.",
+    "chunks": [
+      "Name the requirement; multi-AZ first",
+      "Route to the nearest healthy region",
+      "Reads local, writes to home region",
+      "Async replication: RPO is never zero",
+      "Quorum, lease, fencing against split brain",
+      "Warm standby sized for N+1"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "big-picture",
+      "title": "Big picture",
+      "kind": "flow",
+      "source": "architecture",
+      "metrics": [
+        { "id": "rps", "label": "Peak RPS" },
+        { "id": "writes", "label": "Peak writes", "unit": "/s" },
+        { "id": "rpo", "label": "RPO target" },
+        { "id": "rto", "label": "RTO target" }
+      ],
+      "legend": ["request", "response", "async", "error"],
+      "nodes": [
+        { "id": "users", "label": "Users", "icon": "people", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "dns", "label": "GeoDNS / LB", "icon": "dns", "shape": "hex", "x": 1, "y": 2, "tier": "edge" },
+        { "id": "cache", "label": "Regional cache", "icon": "cache", "shape": "cylinder", "x": 3, "y": 0, "tier": "data" },
+        { "id": "appA", "label": "Region A app", "icon": "server", "shape": "stack", "x": 3, "y": 1, "tier": "app" },
+        { "id": "appB", "label": "Region B (warm)", "icon": "server", "shape": "stack", "x": 3, "y": 3, "tier": "app" },
+        { "id": "dbA", "label": "Primary DB", "icon": "db", "shape": "cylinder", "x": 5, "y": 1, "tier": "data" },
+        { "id": "dbB", "label": "Replica DB", "icon": "db", "shape": "cylinder", "x": 5, "y": 3, "tier": "data" },
+        { "id": "ctrl", "label": "Failover control", "icon": "gear", "shape": "hex", "x": 6, "y": 2, "tier": "ext" },
+        { "id": "mon", "label": "Lag monitor", "icon": "chart", "shape": "box", "x": 6, "y": 4, "tier": "ext" }
+      ],
+      "edges": [
+        { "id": "u-dns", "from": "users", "to": "dns" },
+        { "id": "dns-A", "from": "dns", "to": "appA", "label": "nearest healthy" },
+        { "id": "dns-B", "from": "dns", "to": "appB", "label": "failover", "style": "dashed" },
+        { "id": "A-cache", "from": "appA", "to": "cache" },
+        { "id": "A-db", "from": "appA", "to": "dbA", "label": "writes" },
+        { "id": "dbA-dbB", "from": "dbA", "to": "dbB", "label": "async WAL", "style": "dashed" },
+        { "id": "B-db", "from": "appB", "to": "dbB", "label": "local reads" },
+        { "id": "ctrl-dbA", "from": "ctrl", "to": "dbA", "label": "lease + epoch" },
+        { "id": "ctrl-dbB", "from": "ctrl", "to": "dbB", "label": "promote" },
+        { "id": "mon-ctrl", "from": "mon", "to": "ctrl", "label": "lag, health", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "Name the requirement first",
+          "tag": "problem",
+          "text": "Why would you run a system in multiple regions? To cut latency for distant users, survive a full regional outage, meet a short RTO, or satisfy data residency; name the requirement before choosing the topology.",
+          "keyIdea": "Multi-AZ comes first. ~7k peak RPS with only 5% writes: mostly a read-locality problem.",
+          "show": ["users", "dns", "cache", "appA", "appB", "dbA", "dbB", "ctrl", "mon"],
+          "focus": ["users", "dns", "appA", "appB"],
+          "metrics": { "rps": "~7k", "writes": "~350", "rpo": "< one minute", "rto": "< fifteen minutes" },
+          "source": "followups"
+        },
+        {
+          "title": "Reads local, writes home",
+          "tag": "solution",
+          "text": "Serve reads from a local replica and use a per-user version token only when read-your-writes is required.",
+          "keyIdea": "Route to the nearest healthy region; writes go to the home region's primary; caches stay regional.",
+          "focus": ["users", "dns", "appA", "cache", "dbA", "appB", "dbB"],
+          "flow": [
+            { "edge": "u-dns", "dir": "fwd", "kind": "request" },
+            { "edge": "dns-A", "dir": "fwd", "kind": "request", "label": "nearest healthy" },
+            { "edge": "A-cache", "dir": "fwd", "kind": "request", "label": "regional cache" },
+            { "edge": "A-db", "dir": "fwd", "kind": "request", "label": "write" },
+            { "edge": "B-db", "dir": "fwd", "kind": "request", "label": "local read" }
+          ],
+          "source": "tradeoffs"
+        },
+        {
+          "title": "Async replication has an RPO",
+          "tag": "tradeoff",
+          "text": "A non-zero RPO and stale reads from regions that have not caught up.",
+          "keyIdea": "Fast local writes that don't depend on the far region, but lagging replicas mean stale reads and data at risk.",
+          "focus": ["dbA", "dbB", "mon"],
+          "flow": [
+            { "edge": "dbA-dbB", "dir": "fwd", "kind": "async", "label": "async WAL" },
+            { "edge": "mon-ctrl", "dir": "fwd", "kind": "async", "label": "replication lag" }
+          ],
+          "annotations": [ { "node": "dbB", "text": "lag = data at risk" } ],
+          "source": "tradeoffs"
+        },
+        {
+          "title": "Fail over without split brain",
+          "tag": "key",
+          "text": "How do you prevent split brain during failover? Require quorum to promote, fence the old primary with a lease epoch, and reject writes from a leader that cannot prove it still holds the lease.",
+          "keyIdea": "Promote with quorum, bump the epoch, fence the old primary, then shift traffic to region B.",
+          "focus": ["mon", "ctrl", "dbA", "dbB", "dns", "appB"],
+          "flow": [
+            { "edge": "mon-ctrl", "dir": "fwd", "kind": "async", "label": "region A down" },
+            { "edge": "ctrl-dbB", "dir": "fwd", "kind": "request", "label": "promote" },
+            { "edge": "ctrl-dbA", "dir": "fwd", "kind": "error", "label": "fenced: old epoch" },
+            { "edge": "dns-B", "dir": "fwd", "kind": "request", "label": "shift traffic" }
+          ],
+          "source": "followups"
+        },
+        {
+          "title": "✗ Standby sized for normal load",
+          "tag": "trap",
+          "text": "Sizing the standby for normal load instead of the load it must carry after a failure.",
+          "keyIdea": "Keep the standby warm — capacity, pools, caches — because autoscaling cannot absorb a full region instantly.",
+          "focus": ["appB", "dbB"],
+          "annotations": [ { "node": "appB", "text": "N+1 capacity, pre-warmed" } ],
+          "source": "traps"
+        },
+        {
+          "title": "DNS failover is not instant",
+          "tag": "trap",
+          "text": "More DNS query volume, and clients that ignore TTL still stall regardless.",
+          "keyIdea": "Short TTLs speed failover, but clients that cache DNS keep hitting the dead region.",
+          "focus": ["users", "dns", "appA"],
+          "flow": [
+            { "edge": "u-dns", "dir": "fwd", "kind": "request" },
+            { "edge": "dns-A", "dir": "fwd", "kind": "error", "label": "cached dead region" }
+          ],
+          "source": "tradeoffs"
+        }
+      ]
+    },
+    {
+      "id": "writes",
+      "title": "Writes across regions",
+      "kind": "flow",
+      "source": "tradeoffs",
+      "legend": ["request", "response", "async", "error"],
+      "nodes": [
+        { "id": "euU", "label": "EU user", "icon": "user", "shape": "actor", "x": 0, "y": 1, "tier": "edge" },
+        { "id": "usU", "label": "US user", "icon": "user", "shape": "actor", "x": 0, "y": 3, "tier": "edge" },
+        { "id": "euR", "label": "EU region", "icon": "server", "shape": "stack", "x": 2, "y": 1, "tier": "app" },
+        { "id": "usR", "label": "US region", "icon": "server", "shape": "stack", "x": 2, "y": 3, "tier": "app" },
+        { "id": "euD", "label": "EU home data", "icon": "db", "shape": "cylinder", "x": 4, "y": 1, "tier": "data" },
+        { "id": "usD", "label": "US home data", "icon": "db", "shape": "cylinder", "x": 4, "y": 3, "tier": "data" },
+        { "id": "lww", "label": "Last-write-wins", "icon": "clock", "shape": "box", "x": 6, "y": 2, "tier": "ext", "rejected": true }
+      ],
+      "edges": [
+        { "id": "eu-r", "from": "euU", "to": "euR" },
+        { "id": "us-r", "from": "usU", "to": "usR" },
+        { "id": "euR-euD", "from": "euR", "to": "euD", "label": "home writes" },
+        { "id": "usR-usD", "from": "usR", "to": "usD", "label": "home writes" },
+        { "id": "usR-euD", "from": "usR", "to": "euD", "label": "cross-region write" },
+        { "id": "euD-usD", "from": "euD", "to": "usD", "label": "async replicate", "style": "dashed" },
+        { "id": "euD-lww", "from": "euD", "to": "lww", "style": "dashed", "rejected": true },
+        { "id": "usD-lww", "from": "usD", "to": "lww", "style": "dashed", "rejected": true }
+      ],
+      "steps": [
+        {
+          "title": "Each user has a home",
+          "tag": "solution",
+          "text": "How do you resolve write conflicts? Avoid them with home-region ownership, otherwise detect concurrency with version vectors and merge by business rule instead of blind last-write-wins.",
+          "keyIdea": "Home-region ownership gives conflict-free writes and simple per-user ordering.",
+          "show": ["euU", "usU", "euR", "usR", "euD", "usD", "lww"],
+          "focus": ["euU", "euR", "euD", "usU", "usR", "usD"],
+          "flow": [
+            { "edge": "eu-r", "dir": "fwd", "kind": "request" },
+            { "edge": "euR-euD", "dir": "fwd", "kind": "request", "label": "home writes" },
+            { "edge": "us-r", "dir": "fwd", "kind": "request" },
+            { "edge": "usR-usD", "dir": "fwd", "kind": "request", "label": "home writes" },
+            { "edge": "euD-usD", "dir": "fwd", "kind": "async", "label": "async replicate" }
+          ],
+          "source": "followups"
+        },
+        {
+          "title": "Remote writes pay the WAN",
+          "tag": "tradeoff",
+          "text": "Regional read p95 stays inside the product latency budget; a cross-region write pays the WAN round trip, so keep it off the common path.",
+          "keyIdea": "A write from outside the home region costs tens to low hundreds of ms; budget the RTT explicitly.",
+          "focus": ["usR", "euD"],
+          "flow": [ { "edge": "usR-euD", "dir": "fwd", "kind": "request", "label": "EU user's write" } ],
+          "annotations": [ { "node": "euD", "text": "budget the RTT" } ],
+          "source": "requirements"
+        },
+        {
+          "title": "✗ Last-write-wins on money",
+          "tag": "trap",
+          "text": "Using last-write-wins on valuable data and calling the lost update resolved.",
+          "keyIdea": "Detect concurrency with version vectors and merge by business rule; blind LWW silently drops an update.",
+          "focus": ["euD", "usD", "lww"],
+          "flow": [
+            { "edge": "euD-lww", "dir": "fwd", "kind": "request", "label": "update A" },
+            { "edge": "usD-lww", "dir": "fwd", "kind": "request", "label": "update B" },
+            { "edge": "euD-lww", "dir": "back", "kind": "error", "label": "A silently lost" }
+          ],
+          "source": "traps"
+        },
+        {
+          "title": "Consistency per data type",
+          "tag": "key",
+          "text": "Use per-data consistency: strong for money and inventory, read-your-writes for profiles, eventual for feeds and counters.",
+          "keyIdea": "Global strong consistency puts cross-region coordination on the hot path and fails during a partition.",
+          "focus": ["euD", "usD"],
+          "annotations": [
+            { "node": "euD", "text": "money: strong" },
+            { "node": "usD", "text": "feeds: eventual" }
+          ],
+          "source": "requirements"
+        },
+        {
+          "title": "✗ Fake active-active",
+          "tag": "trap",
+          "text": "Calling the design active-active while every write still goes to one region.",
+          "keyIdea": "Active-active means writes everywhere and conflict handling for every writable dataset.",
+          "focus": ["euU", "usU", "euD"],
+          "flow": [
+            { "edge": "us-r", "dir": "fwd", "kind": "request" },
+            { "edge": "usR-euD", "dir": "fwd", "kind": "error", "label": "every write → EU" }
+          ],
+          "source": "traps"
+        },
+        {
+          "title": "Failback is harder than failover",
+          "tag": "tradeoff",
+          "text": "Why is failback harder than failover? Both regions may have accepted writes, so data must be reconciled, caches and indexes rebuilt, replication reversed, and traffic shifted gradually.",
+          "keyIdea": "Reconcile, rebuild caches and indexes, reverse replication, then shift traffic back gradually.",
+          "focus": ["euD", "usD"],
+          "flow": [ { "edge": "euD-usD", "dir": "back", "kind": "async", "label": "replication reversed" } ],
+          "source": "followups"
+        }
+      ]
+    }
+  ]
+}

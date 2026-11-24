@@ -1,0 +1,130 @@
+{
+  "topicId": "tixolve/s02-architecture-and-microservices",
+  "hook": "Why microservices for a solo portfolio project? Isn't that over-engineering?",
+  "mentalModel": {
+    "analogy": "Separate kitchens with their own pantries: you phone another kitchen when you need its dish now, and pin a note on the board when you just want them to know.",
+    "chunks": [
+      "Different scaling profiles: ingest vs chat",
+      "No reading another service's tables",
+      "Need the answer → REST",
+      "Side effect → Kafka, fire and forget",
+      "Outbox survives broker downtime",
+      "Circuit breaker: next step, not wired"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "boundaries",
+      "title": "Service boundaries and calls",
+      "kind": "flow",
+      "source": "2-architecture-microservices",
+      "legend": ["request", "response", "async", "error"],
+      "nodes": [
+        { "id": "gw", "label": "api-gateway", "icon": "gateway", "shape": "hex", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "chat", "label": "chat-service", "icon": "chat", "shape": "box", "x": 2, "y": 1, "tier": "app" },
+        { "id": "chatdb", "label": "chat_db", "icon": "db", "shape": "cylinder", "x": 2, "y": 0, "tier": "data" },
+        { "id": "know", "label": "knowledge-service", "icon": "book", "shape": "box", "x": 4, "y": 1, "tier": "app" },
+        { "id": "knowdb", "label": "knowledge_db", "icon": "db", "shape": "cylinder", "x": 4, "y": 0, "tier": "data" },
+        { "id": "mono", "label": "Monolith", "icon": "server", "shape": "box", "x": 6, "y": 1, "tier": "ext", "rejected": true },
+        { "id": "ticket", "label": "ticket-service", "icon": "server", "shape": "box", "x": 2, "y": 3, "tier": "app" },
+        { "id": "ticketdb", "label": "ticket_db", "icon": "db", "shape": "cylinder", "x": 2, "y": 4, "tier": "data" },
+        { "id": "kafka", "label": "Kafka", "icon": "queue", "shape": "stack", "x": 4, "y": 3, "tier": "async" },
+        { "id": "notif", "label": "notification svc", "icon": "bolt", "shape": "box", "x": 6, "y": 3, "tier": "app" }
+      ],
+      "edges": [
+        { "id": "gw-chat", "from": "gw", "to": "chat" },
+        { "id": "gw-ticket", "from": "gw", "to": "ticket" },
+        { "id": "chat-db", "from": "chat", "to": "chatdb", "label": "own schema" },
+        { "id": "chat-know", "from": "chat", "to": "know", "label": "REST /search" },
+        { "id": "know-db", "from": "know", "to": "knowdb", "label": "own schema" },
+        { "id": "chat-knowdb", "from": "chat", "to": "knowdb", "label": "read its tables", "style": "dashed", "rejected": true },
+        { "id": "know-mono", "from": "know", "to": "mono", "label": "merge?", "style": "dashed", "rejected": true },
+        { "id": "ticket-db", "from": "ticket", "to": "ticketdb", "label": "row + outbox" },
+        { "id": "ticket-kafka", "from": "ticket", "to": "kafka", "label": "ticket.created", "style": "dashed" },
+        { "id": "kafka-notif", "from": "kafka", "to": "notif", "style": "dashed" },
+        { "id": "kafka-chat", "from": "kafka", "to": "chat", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "Why split at all?",
+          "tag": "tradeoff",
+          "text": "First, genuinely different scaling profiles: knowledge ingestion is async, CPU-heavy batch work; chat is synchronous and latency-sensitive with long-lived SSE connections. You can't scale those independently in a monolith.",
+          "keyIdea": "Ingestion is async CPU-heavy batch; chat is latency-sensitive SSE. A modular monolith would ship faster — micro was chosen to demonstrate patterns.",
+          "show": ["gw", "chat", "chatdb", "know", "knowdb", "mono", "ticket", "ticketdb", "kafka", "notif"],
+          "focus": ["chat", "know", "mono"],
+          "flow": [ { "edge": "know-mono", "dir": "fwd", "kind": "error", "label": "coupled scaling" } ],
+          "annotations": [
+            { "node": "know", "text": "bursty, CPU-bound embedding" },
+            { "node": "chat", "text": "long-lived SSE" },
+            { "node": "mono", "text": "ships the MVP faster" }
+          ],
+          "source": "questions"
+        },
+        {
+          "title": "Not a distributed monolith",
+          "tag": "trap",
+          "text": "(1) no service reads another service's tables — cross-service reads go through REST; (2) cross-service side effects go through Kafka, so producers don't know consumers exist; (3) services are split by domain (chat / tickets / knowledge), not by technical layer.",
+          "keyIdea": "Three rules: never read another service's tables, side effects via Kafka, split by domain not by layer.",
+          "focus": ["chat", "know", "knowdb"],
+          "flow": [
+            { "edge": "chat-knowdb", "dir": "fwd", "kind": "error", "label": "read its tables" },
+            { "edge": "chat-know", "dir": "fwd", "kind": "request", "label": "REST instead" }
+          ],
+          "source": "questions"
+        },
+        {
+          "title": "REST vs Kafka in practice",
+          "tag": "key",
+          "text": "chat-service calls knowledge-service's `/search` synchronously over REST because it needs the chunks to build the prompt. ticket-service publishes `ticket.created` over Kafka and doesn't wait — notification-service and chat-service react whenever they want.",
+          "keyIdea": "Need the response to proceed → REST (chunks for the prompt). Firing a side effect → Kafka (ticket.created), no waiting.",
+          "focus": ["chat", "know", "ticket", "kafka", "notif"],
+          "flow": [
+            { "edge": "chat-know", "dir": "fwd", "kind": "request", "label": "/search" },
+            { "edge": "chat-know", "dir": "back", "kind": "response", "label": "chunks" },
+            { "edge": "ticket-kafka", "dir": "fwd", "kind": "async", "label": "ticket.created" },
+            { "edge": "kafka-notif", "dir": "fwd", "kind": "async" },
+            { "edge": "kafka-chat", "dir": "fwd", "kind": "async" }
+          ],
+          "source": "questions"
+        },
+        {
+          "title": "Kafka is down",
+          "tag": "solution",
+          "text": "For Kafka: the outbox pattern means events survive broker downtime — they sit in the DB and publish when Kafka recovers.",
+          "keyIdea": "The event is a row next to the ticket; it waits in the DB and publishes when Kafka is back.",
+          "focus": ["ticket", "ticketdb", "kafka"],
+          "flow": [
+            { "edge": "ticket-db", "dir": "fwd", "kind": "request", "label": "row + outbox" },
+            { "edge": "ticket-kafka", "dir": "fwd", "kind": "error", "label": "broker down" },
+            { "edge": "ticket-kafka", "dir": "fwd", "kind": "async", "label": "publish on recovery" }
+          ],
+          "source": "questions"
+        },
+        {
+          "title": "knowledge-service degrades",
+          "tag": "trap",
+          "text": "I'll be honest that the circuit breaker is a documented next step, not yet wired.",
+          "keyIdea": "Production answer: Resilience4j circuit breaker, fail fast with a \"knowledge base temporarily unavailable\" fallback — but it isn't wired yet.",
+          "focus": ["chat", "know"],
+          "flow": [ { "edge": "chat-know", "dir": "fwd", "kind": "error", "label": "threads pile up" } ],
+          "annotations": [ { "node": "chat", "text": "Resilience4j — next step" } ],
+          "source": "questions"
+        },
+        {
+          "title": "Who owns which data",
+          "tag": "key",
+          "text": "In dev they share one Postgres instance to save cost, but with separate schemas and zero cross-schema joins — in real prod they'd be separate instances. The gateway owns no data (stateless).",
+          "keyIdea": "Database-per-service: one Postgres in dev, separate schemas, zero cross-schema joins. The gateway is stateless.",
+          "focus": ["gw", "chatdb", "knowdb", "ticketdb"],
+          "flow": [
+            { "edge": "chat-db", "dir": "fwd", "kind": "request", "label": "own schema" },
+            { "edge": "know-db", "dir": "fwd", "kind": "request", "label": "own schema" },
+            { "edge": "ticket-db", "dir": "fwd", "kind": "request", "label": "own schema" }
+          ],
+          "annotations": [ { "node": "gw", "text": "owns no data" } ],
+          "source": "questions"
+        }
+      ]
+    }
+  ]
+}

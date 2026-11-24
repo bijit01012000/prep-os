@@ -1,0 +1,871 @@
+{
+  "topicId": "hld/q-jwt-vs-sessions",
+  "hook": "Default to server-side sessions for a first-party app, use short-lived JWTs when many services must verify identity locally, and keep refresh tokens opaque, rotated, and revocable.",
+  "mentalModel": {
+    "analogy": "A session is a coat-check number the desk can cancel at once; a JWT is a stamped day pass any guard can read, so you print it for minutes and keep the renewal card at the front desk.",
+    "chunks": [
+      "First-party app: server-side session",
+      "Many services: short-lived JWT",
+      "Verify locally with cached JWKS",
+      "Refresh: opaque, rotated, reuse-detected",
+      "Revoke: token_version or jti deny list",
+      "Allowlist alg, check iss/aud/exp"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "big-picture",
+      "title": "Big picture",
+      "kind": "flow",
+      "source": "architecture",
+      "metrics": [
+        {
+          "id": "users",
+          "label": "Monthly users"
+        },
+        {
+          "id": "reqs",
+          "label": "API requests",
+          "unit": "/day"
+        },
+        {
+          "id": "rps",
+          "label": "Average RPS"
+        },
+        {
+          "id": "refresh",
+          "label": "Refreshes",
+          "unit": "/user/day"
+        }
+      ],
+      "legend": [
+        "request",
+        "response",
+        "async",
+        "error"
+      ],
+      "nodes": [
+        {
+          "id": "client",
+          "label": "Client",
+          "icon": "phone",
+          "shape": "actor",
+          "x": 0,
+          "y": 2,
+          "tier": "edge"
+        },
+        {
+          "id": "auth",
+          "label": "Auth service",
+          "icon": "key",
+          "shape": "box",
+          "x": 1,
+          "y": 0,
+          "tier": "app"
+        },
+        {
+          "id": "userdb",
+          "label": "User store",
+          "icon": "db",
+          "shape": "cylinder",
+          "x": 3,
+          "y": 0,
+          "tier": "data"
+        },
+        {
+          "id": "rstore",
+          "label": "Session store",
+          "icon": "cache",
+          "shape": "cylinder",
+          "x": 1,
+          "y": 4,
+          "tier": "data"
+        },
+        {
+          "id": "gw",
+          "label": "API gateway",
+          "icon": "gateway",
+          "shape": "hex",
+          "x": 2,
+          "y": 2,
+          "tier": "edge"
+        },
+        {
+          "id": "verifier",
+          "label": "Token verifier",
+          "icon": "shield",
+          "shape": "hex",
+          "x": 4,
+          "y": 2,
+          "tier": "edge"
+        },
+        {
+          "id": "jwks",
+          "label": "JWKS cache",
+          "icon": "lock",
+          "shape": "cylinder",
+          "x": 5,
+          "y": 0,
+          "tier": "data"
+        },
+        {
+          "id": "svc",
+          "label": "Resource service",
+          "icon": "server",
+          "shape": "stack",
+          "x": 6,
+          "y": 2,
+          "tier": "app"
+        }
+      ],
+      "edges": [
+        {
+          "id": "c-auth",
+          "from": "client",
+          "to": "auth",
+          "label": "login"
+        },
+        {
+          "id": "auth-userdb",
+          "from": "auth",
+          "to": "userdb",
+          "label": "credentials"
+        },
+        {
+          "id": "auth-rstore",
+          "from": "auth",
+          "to": "rstore",
+          "label": "refresh / session"
+        },
+        {
+          "id": "c-gw",
+          "from": "client",
+          "to": "gw",
+          "label": "Bearer JWT"
+        },
+        {
+          "id": "gw-verifier",
+          "from": "gw",
+          "to": "verifier"
+        },
+        {
+          "id": "verifier-jwks",
+          "from": "verifier",
+          "to": "jwks",
+          "label": "key by kid"
+        },
+        {
+          "id": "verifier-svc",
+          "from": "verifier",
+          "to": "svc"
+        },
+        {
+          "id": "gw-rstore",
+          "from": "gw",
+          "to": "rstore",
+          "label": "opaque session",
+          "style": "dashed"
+        }
+      ],
+      "steps": [
+        {
+          "title": "Auth stays off the hot path",
+          "tag": "problem",
+          "text": "The auth service stays off the hot path for normal API calls.",
+          "keyIdea": "20M requests a day, ~230 RPS on average; refreshes are tiny next to request volume.",
+          "show": [
+            "client",
+            "auth",
+            "userdb",
+            "rstore",
+            "gw",
+            "verifier",
+            "jwks",
+            "svc"
+          ],
+          "focus": [
+            "client",
+            "gw",
+            "auth"
+          ],
+          "metrics": {
+            "users": "5M",
+            "reqs": "20M",
+            "rps": "~230",
+            "refresh": "≤ 96"
+          },
+          "annotations": [
+            {
+              "node": "client",
+              "text": "1 KB JWT per request"
+            }
+          ],
+          "source": "requirements"
+        },
+        {
+          "title": "Login issues the pair",
+          "tag": "solution",
+          "text": "Verify credentials and create a session or an access and refresh token pair.",
+          "keyIdea": "Short-lived access JWT to the client; the refresh token is tracked server-side per device.",
+          "focus": [
+            "client",
+            "auth",
+            "userdb",
+            "rstore"
+          ],
+          "flow": [
+            {
+              "edge": "c-auth",
+              "dir": "fwd",
+              "kind": "request",
+              "label": "POST login"
+            },
+            {
+              "edge": "auth-userdb",
+              "dir": "fwd",
+              "kind": "request",
+              "label": "credentials"
+            },
+            {
+              "edge": "auth-rstore",
+              "dir": "fwd",
+              "kind": "request",
+              "label": "store refresh hash"
+            },
+            {
+              "edge": "c-auth",
+              "dir": "back",
+              "kind": "response",
+              "label": "short-lived JWT"
+            }
+          ],
+          "annotations": [
+            {
+              "node": "auth",
+              "text": "fifteen-minute access tokens"
+            }
+          ],
+          "source": "api"
+        },
+        {
+          "title": "Verify locally at the edge",
+          "tag": "solution",
+          "text": "Verify JWTs locally at the edge and cache the JWKS to avoid an auth-service call per request.",
+          "keyIdea": "The verifier checks the signature with a cached public key; no call to the auth service.",
+          "focus": [
+            "client",
+            "gw",
+            "verifier",
+            "jwks",
+            "svc"
+          ],
+          "flow": [
+            {
+              "edge": "c-gw",
+              "dir": "fwd",
+              "kind": "request",
+              "label": "Bearer JWT"
+            },
+            {
+              "edge": "gw-verifier",
+              "dir": "fwd",
+              "kind": "request"
+            },
+            {
+              "edge": "verifier-jwks",
+              "dir": "fwd",
+              "kind": "request",
+              "label": "key by kid"
+            },
+            {
+              "edge": "verifier-svc",
+              "dir": "fwd",
+              "kind": "request",
+              "label": "verified principal"
+            }
+          ],
+          "source": "tradeoffs"
+        },
+        {
+          "title": "Sessions: instant revoke, extra hop",
+          "tag": "tradeoff",
+          "text": "An opaque session lookup in Redis adds a sub-millisecond store hop but makes that store a shared dependency on every authenticated request.",
+          "keyIdea": "Sessions revoke instantly and are simpler for one app, but every request reads a shared store.",
+          "focus": [
+            "client",
+            "gw",
+            "rstore"
+          ],
+          "flow": [
+            {
+              "edge": "c-gw",
+              "dir": "fwd",
+              "kind": "request",
+              "label": "session cookie"
+            },
+            {
+              "edge": "gw-rstore",
+              "dir": "fwd",
+              "kind": "request",
+              "label": "opaque session"
+            },
+            {
+              "edge": "gw-rstore",
+              "dir": "back",
+              "kind": "response",
+              "label": "principal"
+            }
+          ],
+          "annotations": [
+            {
+              "node": "rstore",
+              "text": "must stay highly available"
+            }
+          ],
+          "source": "requirements"
+        },
+        {
+          "title": "Signature alone is not enough",
+          "tag": "trap",
+          "text": "Verify the signature and then iss, aud, exp, and nbf with a small clock skew; a valid signature alone is not authentication.",
+          "keyIdea": "Check signature, then exp/nbf, iss, aud and scopes; 401 for auth, 403 for authorization.",
+          "focus": [
+            "gw",
+            "verifier"
+          ],
+          "flow": [
+            {
+              "edge": "gw-verifier",
+              "dir": "fwd",
+              "kind": "request",
+              "label": "wrong aud"
+            },
+            {
+              "edge": "c-gw",
+              "dir": "back",
+              "kind": "error",
+              "label": "401"
+            }
+          ],
+          "source": "architecture"
+        },
+        {
+          "title": "Claims are a snapshot",
+          "tag": "trap",
+          "text": "Treat claims as a snapshot: role changes need a token version bump or a server-side check for privileged actions.",
+          "keyIdea": "Roles in the token stay stale until expiry; privileged actions check current state.",
+          "focus": [
+            "verifier",
+            "svc",
+            "userdb"
+          ],
+          "flow": [
+            {
+              "edge": "verifier-svc",
+              "dir": "fwd",
+              "kind": "error",
+              "label": "stale role"
+            }
+          ],
+          "source": "architecture"
+        }
+      ]
+    },
+    {
+      "id": "refresh-revoke",
+      "title": "Refresh and revoke",
+      "kind": "flow",
+      "source": "model",
+      "legend": [
+        "request",
+        "response",
+        "error"
+      ],
+      "nodes": [
+        {
+          "id": "client",
+          "label": "Client",
+          "icon": "phone",
+          "shape": "actor",
+          "x": 0,
+          "y": 2,
+          "tier": "edge"
+        },
+        {
+          "id": "thief",
+          "label": "Attacker",
+          "icon": "warning",
+          "shape": "actor",
+          "x": 0,
+          "y": 4,
+          "tier": "ext"
+        },
+        {
+          "id": "auth",
+          "label": "Auth service",
+          "icon": "key",
+          "shape": "box",
+          "x": 2,
+          "y": 2,
+          "tier": "app"
+        },
+        {
+          "id": "rt",
+          "label": "Token store",
+          "icon": "db",
+          "shape": "cylinder",
+          "x": 4,
+          "y": 2,
+          "tier": "data"
+        },
+        {
+          "id": "deny",
+          "label": "Deny list",
+          "icon": "shield",
+          "shape": "cylinder",
+          "x": 4,
+          "y": 0,
+          "tier": "data"
+        },
+        {
+          "id": "users",
+          "label": "User store",
+          "icon": "db",
+          "shape": "cylinder",
+          "x": 4,
+          "y": 4,
+          "tier": "data"
+        },
+        {
+          "id": "long",
+          "label": "Long-lived JWT",
+          "icon": "clock",
+          "shape": "box",
+          "x": 2,
+          "y": 0,
+          "tier": "ext",
+          "rejected": true
+        }
+      ],
+      "edges": [
+        {
+          "id": "c-auth",
+          "from": "client",
+          "to": "auth",
+          "label": "/v1/auth/refresh"
+        },
+        {
+          "id": "t-auth",
+          "from": "thief",
+          "to": "auth",
+          "label": "replay old token"
+        },
+        {
+          "id": "auth-rt",
+          "from": "auth",
+          "to": "rt",
+          "label": "rotate"
+        },
+        {
+          "id": "auth-deny",
+          "from": "auth",
+          "to": "deny",
+          "label": "add jti",
+          "style": "dashed"
+        },
+        {
+          "id": "auth-users",
+          "from": "auth",
+          "to": "users",
+          "label": "token_version++"
+        },
+        {
+          "id": "long-auth",
+          "from": "long",
+          "to": "auth",
+          "style": "dashed"
+        }
+      ],
+      "steps": [
+        {
+          "title": "Stateless means hard to revoke",
+          "tag": "problem",
+          "text": "Revocation is hard and claims go stale until the token expires.",
+          "keyIdea": "A JWT stays valid until exp, so keep it short and put control in the refresh token.",
+          "show": [
+            "client",
+            "thief",
+            "auth",
+            "rt",
+            "deny",
+            "users",
+            "long"
+          ],
+          "focus": [
+            "client",
+            "auth"
+          ],
+          "source": "tradeoffs"
+        },
+        {
+          "title": "Rotate refresh on every use",
+          "tag": "solution",
+          "text": "The auth server can revoke it, bind it to a device, and detect a stolen token when an old value is replayed.",
+          "keyIdea": "Opaque, hashed at rest, per device, rotated each use; the response is a new short access token.",
+          "focus": [
+            "client",
+            "auth",
+            "rt"
+          ],
+          "flow": [
+            {
+              "edge": "c-auth",
+              "dir": "fwd",
+              "kind": "request",
+              "label": "/v1/auth/refresh"
+            },
+            {
+              "edge": "auth-rt",
+              "dir": "fwd",
+              "kind": "request",
+              "label": "rotate"
+            },
+            {
+              "edge": "c-auth",
+              "dir": "back",
+              "kind": "response",
+              "label": "new access + refresh"
+            }
+          ],
+          "source": "model"
+        },
+        {
+          "title": "Old refresh token replayed",
+          "tag": "trap",
+          "text": "Enable refresh-token reuse detection to revoke an entire token family on theft.",
+          "keyIdea": "Reuse of a rotated value means theft: revoke the whole family, both sides log in again.",
+          "focus": [
+            "thief",
+            "auth",
+            "rt"
+          ],
+          "flow": [
+            {
+              "edge": "t-auth",
+              "dir": "fwd",
+              "kind": "error",
+              "label": "replay old token"
+            },
+            {
+              "edge": "auth-rt",
+              "dir": "fwd",
+              "kind": "request",
+              "label": "revoke family"
+            }
+          ],
+          "annotations": [
+            {
+              "node": "rt",
+              "text": "reuse_detected"
+            }
+          ],
+          "source": "tradeoffs"
+        },
+        {
+          "title": "Logout-all and role change",
+          "tag": "key",
+          "text": "Per-user token_version for global invalidation plus a jti deny list only for high-risk or immediate cases",
+          "keyIdea": "Bump token_version to kill every token for a user; deny-list a jti only when it is urgent.",
+          "focus": [
+            "auth",
+            "users",
+            "deny"
+          ],
+          "flow": [
+            {
+              "edge": "auth-users",
+              "dir": "fwd",
+              "kind": "request",
+              "label": "token_version++"
+            },
+            {
+              "edge": "auth-deny",
+              "dir": "fwd",
+              "kind": "request",
+              "label": "add jti"
+            }
+          ],
+          "source": "model"
+        },
+        {
+          "title": "Deny list brings state back",
+          "tag": "tradeoff",
+          "text": "A deny-list check at 1k RPS needs a highly available store; reserve it for high-risk actions rather than every read.",
+          "keyIdea": "Immediate revocation reintroduces the per-request lookup JWTs were meant to remove.",
+          "focus": [
+            "deny",
+            "auth"
+          ],
+          "annotations": [
+            {
+              "node": "deny",
+              "text": "high-risk actions only"
+            }
+          ],
+          "source": "requirements"
+        },
+        {
+          "title": "✗ Long-lived access tokens",
+          "tag": "trap",
+          "text": "Issuing long-lived access tokens so a stolen token stays usable for days.",
+          "keyIdea": "Access tokens live minutes; refresh tokens live days to weeks and stay revocable.",
+          "focus": [
+            "long",
+            "auth"
+          ],
+          "flow": [
+            {
+              "edge": "long-auth",
+              "dir": "fwd",
+              "kind": "error",
+              "label": "usable for days"
+            }
+          ],
+          "source": "traps"
+        }
+      ]
+    },
+    {
+      "id": "keys",
+      "title": "Signing keys and attacks",
+      "kind": "flow",
+      "source": "architecture",
+      "legend": [
+        "request",
+        "response",
+        "error"
+      ],
+      "nodes": [
+        {
+          "id": "auth",
+          "label": "Auth service",
+          "icon": "key",
+          "shape": "box",
+          "x": 0,
+          "y": 2,
+          "tier": "app"
+        },
+        {
+          "id": "jwks",
+          "label": "JWKS by kid",
+          "icon": "lock",
+          "shape": "cylinder",
+          "x": 2,
+          "y": 2,
+          "tier": "data"
+        },
+        {
+          "id": "verifier",
+          "label": "Verifier",
+          "icon": "shield",
+          "shape": "hex",
+          "x": 4,
+          "y": 2,
+          "tier": "edge"
+        },
+        {
+          "id": "svc",
+          "label": "API service",
+          "icon": "server",
+          "shape": "stack",
+          "x": 6,
+          "y": 2,
+          "tier": "app"
+        },
+        {
+          "id": "forged",
+          "label": "Forged token",
+          "icon": "warning",
+          "shape": "box",
+          "x": 2,
+          "y": 4,
+          "tier": "ext",
+          "rejected": true
+        },
+        {
+          "id": "shared",
+          "label": "Shared secret",
+          "icon": "key",
+          "shape": "box",
+          "x": 4,
+          "y": 0,
+          "tier": "ext",
+          "rejected": true
+        }
+      ],
+      "edges": [
+        {
+          "id": "auth-jwks",
+          "from": "auth",
+          "to": "jwks",
+          "label": "publish public key"
+        },
+        {
+          "id": "jwks-verifier",
+          "from": "jwks",
+          "to": "verifier",
+          "label": "key by kid"
+        },
+        {
+          "id": "verifier-svc",
+          "from": "verifier",
+          "to": "svc"
+        },
+        {
+          "id": "forged-verifier",
+          "from": "forged",
+          "to": "verifier",
+          "style": "dashed"
+        },
+        {
+          "id": "shared-verifier",
+          "from": "shared",
+          "to": "verifier",
+          "style": "dashed"
+        }
+      ],
+      "steps": [
+        {
+          "title": "Sign private, verify public",
+          "tag": "key",
+          "text": "HS256 shares one secret between issuer and verifier, while RS256 or ES256 lets many services verify with a public key without the ability to mint tokens.",
+          "keyIdea": "RS256 or ES256: verifiers hold only public keys, so they can check tokens but never mint them.",
+          "show": [
+            "auth",
+            "jwks",
+            "verifier",
+            "svc",
+            "forged",
+            "shared"
+          ],
+          "focus": [
+            "auth",
+            "jwks",
+            "verifier",
+            "svc"
+          ],
+          "flow": [
+            {
+              "edge": "auth-jwks",
+              "dir": "fwd",
+              "kind": "request",
+              "label": "publish public key"
+            },
+            {
+              "edge": "jwks-verifier",
+              "dir": "fwd",
+              "kind": "response",
+              "label": "key by kid"
+            },
+            {
+              "edge": "verifier-svc",
+              "dir": "fwd",
+              "kind": "request",
+              "label": "verified"
+            }
+          ],
+          "source": "followups"
+        },
+        {
+          "title": "Rotate keys with overlap",
+          "tag": "solution",
+          "text": "Publish the new public key, start signing with the new private key, keep the old key until all tokens it signed have expired, then remove it.",
+          "keyIdea": "Old and new keys overlap in the JWKS; an unknown kid triggers a rate-limited refresh.",
+          "focus": [
+            "auth",
+            "jwks",
+            "verifier"
+          ],
+          "flow": [
+            {
+              "edge": "auth-jwks",
+              "dir": "fwd",
+              "kind": "request",
+              "label": "new kid"
+            },
+            {
+              "edge": "jwks-verifier",
+              "dir": "fwd",
+              "kind": "response",
+              "label": "old + new keys"
+            }
+          ],
+          "annotations": [
+            {
+              "node": "jwks",
+              "text": "old key until expiry"
+            }
+          ],
+          "source": "followups"
+        },
+        {
+          "title": "✗ Algorithm confusion",
+          "tag": "trap",
+          "text": "An attacker sets alg to HS256 and signs a forged token using the issuer's public key as the HMAC secret, so verifiers must allowlist algorithms and never use a public key as an HMAC key.",
+          "keyIdea": "Never let the alg header pick the method; allowlist algorithms server-side and reject alg none.",
+          "focus": [
+            "forged",
+            "verifier"
+          ],
+          "flow": [
+            {
+              "edge": "forged-verifier",
+              "dir": "fwd",
+              "kind": "error",
+              "label": "alg: HS256"
+            }
+          ],
+          "source": "followups"
+        },
+        {
+          "title": "✗ One secret everywhere",
+          "tag": "tradeoff",
+          "text": "Every verifier holds the signing secret, so one compromised service can forge tokens for all.",
+          "keyIdea": "Symmetric signing is simple and fast, but any verifier can mint tokens.",
+          "focus": [
+            "shared",
+            "verifier"
+          ],
+          "flow": [
+            {
+              "edge": "shared-verifier",
+              "dir": "fwd",
+              "kind": "error",
+              "label": "can forge"
+            }
+          ],
+          "source": "tradeoffs"
+        },
+        {
+          "title": "A JWT is not encrypted",
+          "tag": "trap",
+          "text": "Normally no, it is only signed and encoded, so anyone holding it can read the claims and no secret or sensitive personal data belongs in the payload.",
+          "keyIdea": "Base64URL is encoding, not secrecy; keep claims minimal and tokens out of logs and URLs.",
+          "focus": [
+            "verifier",
+            "svc"
+          ],
+          "flow": [
+            {
+              "edge": "verifier-svc",
+              "dir": "fwd",
+              "kind": "error",
+              "label": "readable claims"
+            }
+          ],
+          "source": "followups"
+        }
+      ]
+    }
+  ]
+}

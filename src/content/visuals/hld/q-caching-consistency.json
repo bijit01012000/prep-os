@@ -1,0 +1,228 @@
+{
+  "topicId": "hld/q-caching-consistency",
+  "hook": "Use cache-aside for reads, delete after commit plus a TTL for writes, and propagate invalidation as an event so every copy converges without treating the cache as the source of truth.",
+  "mentalModel": {
+    "analogy": "Photocopies of a master ledger on every desk: when the ledger changes you shred the copies rather than edit them, a runner tells every desk to shred, and every copy has a use-by date in case the runner gets lost.",
+    "chunks": [
+      "Database = truth, cache = derived",
+      "Read: cache-aside, DB fallback",
+      "Write: commit, then delete",
+      "Outbox → bus → every instance",
+      "TTL backstop on every key"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "big-picture",
+      "title": "Read and write paths",
+      "kind": "flow",
+      "source": "architecture",
+      "metrics": [
+        { "id": "reads", "label": "Peak reads", "unit": "/s" },
+        { "id": "writes", "label": "Writes", "unit": "/s" },
+        { "id": "hit", "label": "Hit ratio" },
+        { "id": "db", "label": "Reads to DB", "unit": "/s" }
+      ],
+      "legend": ["request", "response", "async", "error"],
+      "nodes": [
+        { "id": "client", "label": "Client", "icon": "browser", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "app", "label": "Product service", "icon": "server", "shape": "stack", "x": 1, "y": 2, "tier": "app" },
+        { "id": "local", "label": "Local cache", "icon": "cache", "shape": "box", "x": 1, "y": 0, "tier": "app" },
+        { "id": "redis", "label": "Redis cluster", "icon": "cache", "shape": "cylinder", "x": 3, "y": 0, "tier": "data" },
+        { "id": "db", "label": "Primary DB", "icon": "db", "shape": "cylinder", "x": 3, "y": 2, "tier": "data" },
+        { "id": "relay", "label": "Outbox relay", "icon": "gear", "shape": "box", "x": 5, "y": 2, "tier": "async" },
+        { "id": "bus", "label": "Invalidation bus", "icon": "queue", "shape": "box", "x": 3, "y": 4, "tier": "async" },
+        { "id": "lock", "label": "Refresh lock", "icon": "lock", "shape": "box", "x": 1, "y": 4, "tier": "app" }
+      ],
+      "edges": [
+        { "id": "c-app", "from": "client", "to": "app" },
+        { "id": "app-local", "from": "app", "to": "local", "label": "1st lookup" },
+        { "id": "local-redis", "from": "local", "to": "redis", "label": "miss" },
+        { "id": "redis-db", "from": "redis", "to": "db", "label": "miss" },
+        { "id": "app-db", "from": "app", "to": "db", "label": "write" },
+        { "id": "db-relay", "from": "db", "to": "relay", "label": "outbox row" },
+        { "id": "relay-bus", "from": "relay", "to": "bus", "style": "dashed" },
+        { "id": "bus-app", "from": "bus", "to": "app", "label": "delete key", "style": "dashed" },
+        { "id": "app-lock", "from": "app", "to": "lock", "label": "one rebuilder" }
+      ],
+      "steps": [
+        {
+          "title": "The cache is derived data",
+          "tag": "problem",
+          "text": "The database is the source of truth and the cache is derived data; losing the cache must cost latency, never correctness.",
+          "keyIdea": "100k reads/s vs 1k writes/s; at 95% hits 5,000 reads/s still reach the database — size it for misses.",
+          "show": ["client", "app", "local", "redis", "db", "relay", "bus", "lock"],
+          "focus": ["app", "redis", "db"],
+          "metrics": { "reads": "100k", "writes": "1k", "hit": "95%", "db": "5,000" },
+          "annotations": [ { "node": "redis", "text": "~20 GB of values" } ],
+          "source": "architecture"
+        },
+        {
+          "title": "Read: cache-aside",
+          "tag": "solution",
+          "text": "Cache-aside read; returns the cached value or loads, stores, and returns the database value.",
+          "keyIdea": "Local cache, then Redis, then the database on a miss — store the value with a TTL on the way back.",
+          "focus": ["client", "app", "local", "redis", "db"],
+          "flow": [
+            { "edge": "c-app", "dir": "fwd", "kind": "request", "label": "GET product" },
+            { "edge": "app-local", "dir": "fwd", "kind": "request", "label": "1st lookup" },
+            { "edge": "local-redis", "dir": "fwd", "kind": "request", "label": "miss" },
+            { "edge": "redis-db", "dir": "fwd", "kind": "request", "label": "miss" },
+            { "edge": "redis-db", "dir": "back", "kind": "response", "label": "store + TTL" },
+            { "edge": "c-app", "dir": "back", "kind": "response", "label": "value" }
+          ],
+          "annotations": [
+            { "node": "local", "text": "hit p99 < 20 ms" },
+            { "node": "redis", "text": "TTL + 10% jitter" }
+          ],
+          "source": "api"
+        },
+        {
+          "title": "Write: commit, outbox, delete",
+          "tag": "solution",
+          "text": "The write path is one database transaction that also writes an outbox row, so the state change and the intent to invalidate commit atomically.",
+          "keyIdea": "State change + outbox row commit together; the relay broadcasts a delete to every instance within ~1 s.",
+          "focus": ["app", "db", "relay", "bus"],
+          "flow": [
+            { "edge": "app-db", "dir": "fwd", "kind": "request", "label": "commit + outbox" },
+            { "edge": "db-relay", "dir": "fwd", "kind": "async", "label": "outbox row" },
+            { "edge": "relay-bus", "dir": "fwd", "kind": "async" },
+            { "edge": "bus-app", "dir": "fwd", "kind": "async", "label": "delete key" }
+          ],
+          "annotations": [ { "node": "bus", "text": "propagation p99 < 1 s" } ],
+          "source": "architecture"
+        },
+        {
+          "title": "Only Redis invalidated",
+          "tag": "trap",
+          "text": "Invalidating only Redis and forgetting the local caches on each application instance.",
+          "keyIdea": "Broadcast to every instance: 20 instances × 1k writes/s ≈ 20k small messages/s.",
+          "focus": ["bus", "app", "local", "redis"],
+          "flow": [
+            { "edge": "bus-app", "dir": "fwd", "kind": "async", "label": "delete key" },
+            { "edge": "app-local", "dir": "fwd", "kind": "error", "label": "local copy stale" }
+          ],
+          "annotations": [ { "node": "bus", "text": "~20k messages/s" } ],
+          "source": "traps"
+        },
+        {
+          "title": "Invalidation without a TTL",
+          "tag": "trap",
+          "text": "Relying on invalidation alone with no TTL, so one lost event leaves data stale forever.",
+          "keyIdea": "Every key keeps a TTL, so a lost event means bounded staleness — a 60 s TTL is ~30 s stale on average.",
+          "focus": ["bus", "redis"],
+          "flow": [ { "edge": "relay-bus", "dir": "fwd", "kind": "error", "label": "event lost" } ],
+          "annotations": [ { "node": "redis", "text": "60 s TTL backstop" } ],
+          "source": "traps"
+        },
+        {
+          "title": "Hot key expires: stampede",
+          "tag": "key",
+          "text": "A popular key expires and every concurrent request misses at once; a per-key lock or single-flight lets one request rebuild while the others wait or receive stale data.",
+          "keyIdea": "One request takes the refresh lock and rebuilds; the rest wait briefly or get the stale value.",
+          "focus": ["app", "lock", "redis", "db"],
+          "flow": [
+            { "edge": "app-lock", "dir": "fwd", "kind": "request", "label": "one rebuilder" },
+            { "edge": "redis-db", "dir": "fwd", "kind": "request", "label": "single rebuild" }
+          ],
+          "source": "followups"
+        }
+      ]
+    },
+    {
+      "id": "write-races",
+      "title": "Write-order races",
+      "kind": "flow",
+      "source": "followups",
+      "legend": ["request", "response", "error"],
+      "nodes": [
+        { "id": "wA", "label": "Writer A", "icon": "user", "shape": "actor", "x": 0, "y": 1, "tier": "edge" },
+        { "id": "wB", "label": "Writer B", "icon": "user", "shape": "actor", "x": 0, "y": 3, "tier": "edge" },
+        { "id": "app", "label": "Product service", "icon": "server", "shape": "stack", "x": 2, "y": 2, "tier": "app" },
+        { "id": "redis", "label": "Redis", "icon": "cache", "shape": "cylinder", "x": 4, "y": 0, "tier": "data" },
+        { "id": "db", "label": "Primary DB", "icon": "db", "shape": "cylinder", "x": 4, "y": 4, "tier": "data" },
+        { "id": "reader", "label": "Concurrent reader", "icon": "browser", "shape": "actor", "x": 6, "y": 0, "tier": "edge" },
+        { "id": "upd", "label": "Update cache value", "icon": "code", "shape": "box", "x": 2, "y": 0, "tier": "ext", "rejected": true },
+        { "id": "delb", "label": "Delete then commit", "icon": "bolt", "shape": "box", "x": 2, "y": 4, "tier": "ext", "rejected": true },
+        { "id": "wb", "label": "Write-behind", "icon": "clock", "shape": "box", "x": 6, "y": 4, "tier": "ext", "rejected": true }
+      ],
+      "edges": [
+        { "id": "a-app", "from": "wA", "to": "app", "label": "PUT v1" },
+        { "id": "b-app", "from": "wB", "to": "app", "label": "PUT v2" },
+        { "id": "app-redis", "from": "app", "to": "redis", "label": "delete key" },
+        { "id": "app-db", "from": "app", "to": "db", "label": "commit" },
+        { "id": "reader-redis", "from": "reader", "to": "redis", "label": "read" },
+        { "id": "upd-redis", "from": "upd", "to": "redis", "label": "set new value", "style": "dashed" },
+        { "id": "delb-db", "from": "delb", "to": "db", "label": "commit late", "style": "dashed" },
+        { "id": "wb-db", "from": "wb", "to": "db", "label": "buffered write", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "✗ Update the cache on write",
+          "tag": "trap",
+          "text": "Two concurrent writers can reach the database and cache in opposite orders, leaving the older value cached; deleting forces the next read to load the authoritative value.",
+          "keyIdea": "A and B finish in reverse order and the older value stays cached; delete instead.",
+          "show": ["wA", "wB", "app", "redis", "db", "reader", "upd", "delb", "wb"],
+          "focus": ["wA", "wB", "app", "upd", "redis"],
+          "flow": [
+            { "edge": "a-app", "dir": "fwd", "kind": "request", "label": "PUT v1" },
+            { "edge": "b-app", "dir": "fwd", "kind": "request", "label": "PUT v2" },
+            { "edge": "upd-redis", "dir": "fwd", "kind": "error", "label": "v1 lands last" }
+          ],
+          "source": "followups"
+        },
+        {
+          "title": "✗ Delete before commit",
+          "tag": "trap",
+          "text": "After the commit, because deleting before opens a window in which a concurrent read can repopulate the cache with the old value.",
+          "keyIdea": "Delete first and a reader can refill the cache with the old value before the commit lands.",
+          "focus": ["delb", "db", "reader", "redis"],
+          "flow": [
+            { "edge": "delb-db", "dir": "fwd", "kind": "request", "label": "commit late" },
+            { "edge": "reader-redis", "dir": "fwd", "kind": "error", "label": "refills old value" }
+          ],
+          "source": "followups"
+        },
+        {
+          "title": "✓ Commit, then delete",
+          "tag": "solution",
+          "text": "Commit the database first, then delete the cache entry",
+          "keyIdea": "Commit first, delete after; the next read loads the authoritative value. A failed delete is retried from the outbox.",
+          "focus": ["app", "db", "redis"],
+          "flow": [
+            { "edge": "app-db", "dir": "fwd", "kind": "request", "label": "commit" },
+            { "edge": "app-redis", "dir": "fwd", "kind": "request", "label": "delete key" }
+          ],
+          "source": "model"
+        },
+        {
+          "title": "Late writer, old version",
+          "tag": "key",
+          "text": "A late writer holding an old version writes to an old key and cannot clobber the current value.",
+          "keyIdea": "Key product:{id}:v{version} — a late write lands on an old key, never the current one.",
+          "focus": ["app", "redis"],
+          "flow": [ { "edge": "app-redis", "dir": "fwd", "kind": "request", "label": "set …:v{version}" } ],
+          "annotations": [ { "node": "redis", "text": "product:{id}:v{version}" } ],
+          "source": "model"
+        },
+        {
+          "title": "✗ Write-behind for orders",
+          "tag": "trap",
+          "text": "Using write-behind for payments or orders where an acknowledged write must never be lost.",
+          "keyIdea": "Write-behind is fast, but an acknowledged write can vanish before reaching durable storage.",
+          "focus": ["wb", "db"],
+          "flow": [ { "edge": "wb-db", "dir": "fwd", "kind": "error", "label": "lost before flush" } ],
+          "source": "traps"
+        },
+        {
+          "title": "Write-through or cache-aside?",
+          "tag": "tradeoff",
+          "text": "Cache-aside is the default for read-heavy data; write-through is worth it only when recently written values are read again immediately and every writer goes through the cache.",
+          "keyIdea": "Write-through keeps the next read fresh but fills the cache with rarely read values; cache-aside is the default.",
+          "focus": ["app", "redis", "db"],
+          "source": "followups"
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,229 @@
+{
+  "topicId": "hld/q-counting-at-scale",
+  "hook": "Split hot counters into shards or aggregate a durable event stream, keep the display path cached and approximate, and reserve exact counts for money.",
+  "mentalModel": {
+    "analogy": "Instead of one cashier ringing up every sale, 64 tills count in parallel, a durable receipt roll records every sale, and the scoreboard on the wall is refreshed every few seconds.",
+    "chunks": [
+      "Append to log + increment a shard",
+      "Redis is a buffer, log is truth",
+      "Read a cached snapshot, never COUNT",
+      "Exact for money, approximate for views",
+      "One HyperLogLog per window, merge sketches",
+      "Raw events let you recompute"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "big-picture",
+      "title": "Big picture",
+      "kind": "flow",
+      "source": "architecture",
+      "metrics": [
+        { "id": "avg", "label": "Average", "unit": "/s" },
+        { "id": "peak", "label": "Peak", "unit": "/s" },
+        { "id": "read", "label": "Read p99" },
+        { "id": "counters", "label": "Active counters" }
+      ],
+      "legend": ["request", "response", "async", "error"],
+      "nodes": [
+        { "id": "client", "label": "Client", "icon": "phone", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "api", "label": "API", "icon": "gateway", "shape": "hex", "x": 1, "y": 2, "tier": "edge" },
+        { "id": "svc", "label": "Counter service", "icon": "server", "shape": "box", "x": 2, "y": 2, "tier": "app" },
+        { "id": "shards", "label": "64 shards", "icon": "cache", "shape": "stack", "x": 3, "y": 0, "tier": "data" },
+        { "id": "flusher", "label": "Flusher", "icon": "worker", "shape": "box", "x": 5, "y": 0, "tier": "async" },
+        { "id": "table", "label": "Counter table", "icon": "db", "shape": "cylinder", "x": 6, "y": 0, "tier": "data" },
+        { "id": "log", "label": "Event log", "icon": "queue", "shape": "box", "x": 3, "y": 4, "tier": "async" },
+        { "id": "agg", "label": "Aggregator", "icon": "worker", "shape": "box", "x": 5, "y": 4, "tier": "async" },
+        { "id": "hll", "label": "HyperLogLog", "icon": "chart", "shape": "note", "x": 5, "y": 2, "tier": "data" },
+        { "id": "serving", "label": "Serving store", "icon": "db", "shape": "cylinder", "x": 6, "y": 4, "tier": "data" }
+      ],
+      "edges": [
+        { "id": "c-api", "from": "client", "to": "api", "label": "increment" },
+        { "id": "api-svc", "from": "api", "to": "svc" },
+        { "id": "svc-shards", "from": "svc", "to": "shards", "label": "INCR one shard" },
+        { "id": "svc-log", "from": "svc", "to": "log", "label": "append event", "style": "dashed" },
+        { "id": "shards-flusher", "from": "shards", "to": "flusher", "label": "deltas", "style": "dashed" },
+        { "id": "flusher-table", "from": "flusher", "to": "table", "label": "batched write" },
+        { "id": "log-agg", "from": "log", "to": "agg", "style": "dashed" },
+        { "id": "agg-hll", "from": "agg", "to": "hll", "label": "uniques" },
+        { "id": "agg-serving", "from": "agg", "to": "serving", "label": "windows" }
+      ],
+      "steps": [
+        {
+          "title": "500k increments/s, no hot row",
+          "tag": "problem",
+          "text": "Absorb 500k increments/s at peak without a single hot row.",
+          "keyIdea": "200k events/s average, 500k/s peak, 1M active counters — and the top 100 get most of the traffic.",
+          "show": ["client", "api", "svc", "shards", "flusher", "table", "log", "agg", "hll", "serving"],
+          "focus": ["client", "api", "svc"],
+          "flow": [
+            { "edge": "c-api", "dir": "fwd", "kind": "request", "label": "increment" },
+            { "edge": "api-svc", "dir": "fwd", "kind": "request" }
+          ],
+          "metrics": { "avg": "200k", "peak": "500k", "read": "< 50 ms", "counters": "1M" },
+          "annotations": [ { "node": "log", "text": "~1.7 TB/day raw" } ],
+          "source": "requirements"
+        },
+        {
+          "title": "Append plus increment",
+          "tag": "solution",
+          "text": "The write path is append plus increment; the read path is a cached snapshot, never a live COUNT over events.",
+          "keyIdea": "Each event increments one shard and is appended to a partitioned log that can rebuild everything.",
+          "focus": ["svc", "shards", "log"],
+          "flow": [
+            { "edge": "svc-shards", "dir": "fwd", "kind": "request", "label": "INCR one shard" },
+            { "edge": "svc-log", "dir": "fwd", "kind": "async", "label": "append event" }
+          ],
+          "annotations": [ { "node": "log", "text": "partitioned by entity_id" } ],
+          "source": "architecture"
+        },
+        {
+          "title": "Treating Redis as durable",
+          "tag": "trap",
+          "text": "Treating Redis as durable when persistence can lose recent increments.",
+          "keyIdea": "Redis is a buffer: deltas flush every few seconds; a crash loses the last window unless the log is replayed.",
+          "focus": ["shards", "flusher", "table", "log"],
+          "flow": [
+            { "edge": "shards-flusher", "dir": "fwd", "kind": "async", "label": "deltas" },
+            { "edge": "flusher-table", "dir": "fwd", "kind": "request", "label": "batched write" },
+            { "edge": "shards-flusher", "dir": "fwd", "kind": "error", "label": "crash: lost flush" }
+          ],
+          "annotations": [ { "node": "flusher", "text": "flush every few seconds" } ],
+          "source": "traps"
+        },
+        {
+          "title": "Exact vs approximate reads",
+          "tag": "tradeoff",
+          "text": "Billing, votes, and quotas read from the exact event-derived store; view counts read the approximate serving store.",
+          "keyIdea": "Money and votes need exact, auditable counts; display counts may lag seconds and be approximate.",
+          "focus": ["table", "serving", "agg"],
+          "flow": [ { "edge": "agg-serving", "dir": "fwd", "kind": "async", "label": "windows" } ],
+          "annotations": [ { "node": "serving", "text": "display may lag seconds" } ],
+          "source": "architecture"
+        },
+        {
+          "title": "Adding daily uniques",
+          "tag": "trap",
+          "text": "Adding daily unique counts to compute a weekly unique count.",
+          "keyIdea": "Users seen on several days get counted twice; keep one HyperLogLog per window and merge sketches.",
+          "focus": ["agg", "hll"],
+          "flow": [ { "edge": "agg-hll", "dir": "fwd", "kind": "request", "label": "merge sketches" } ],
+          "annotations": [ { "node": "hll", "text": "~12 KB, few percent error" } ],
+          "source": "traps"
+        },
+        {
+          "title": "Keep the raw events",
+          "tag": "key",
+          "text": "A batch job recomputes from the raw log to repair drift, duplicates, and logic bugs.",
+          "keyIdea": "Without raw events a wrong number can only be guessed at; with them, recompute and overwrite.",
+          "focus": ["log", "agg", "serving"],
+          "flow": [
+            { "edge": "log-agg", "dir": "fwd", "kind": "async", "label": "replay" },
+            { "edge": "agg-serving", "dir": "fwd", "kind": "request", "label": "overwrite" }
+          ],
+          "annotations": [ { "node": "log", "text": "30-day hot retention" } ],
+          "source": "architecture"
+        }
+      ]
+    },
+    {
+      "id": "hot-counter",
+      "title": "One hot counter",
+      "kind": "flow",
+      "source": "model",
+      "legend": ["request", "response", "error"],
+      "nodes": [
+        { "id": "writers", "label": "Writers", "icon": "user", "shape": "actor", "x": 0, "y": 1, "tier": "edge" },
+        { "id": "svc", "label": "Counter service", "icon": "server", "shape": "box", "x": 2, "y": 1, "tier": "app" },
+        { "id": "dedupe", "label": "Dedupe table", "icon": "key", "shape": "cylinder", "x": 4, "y": 0, "tier": "data" },
+        { "id": "shards", "label": "64 shards", "icon": "cache", "shape": "stack", "x": 4, "y": 1, "tier": "data" },
+        { "id": "cache", "label": "Cached total", "icon": "cache", "shape": "box", "x": 6, "y": 1, "tier": "data" },
+        { "id": "row", "label": "One hot row", "icon": "db", "shape": "cylinder", "x": 2, "y": 3, "tier": "ext", "rejected": true },
+        { "id": "livecount", "label": "Live COUNT", "icon": "magnifier", "shape": "box", "x": 4, "y": 3, "tier": "ext", "rejected": true },
+        { "id": "reader", "label": "Reader", "icon": "browser", "shape": "actor", "x": 6, "y": 3, "tier": "edge" }
+      ],
+      "edges": [
+        { "id": "w-svc", "from": "writers", "to": "svc", "label": "+1 with event ID" },
+        { "id": "svc-dedupe", "from": "svc", "to": "dedupe", "label": "seen?" },
+        { "id": "svc-shards", "from": "svc", "to": "shards", "label": "random shard" },
+        { "id": "svc-row", "from": "svc", "to": "row", "rejected": true },
+        { "id": "shards-cache", "from": "shards", "to": "cache", "label": "base + deltas" },
+        { "id": "reader-cache", "from": "reader", "to": "cache", "label": "GET total" },
+        { "id": "reader-live", "from": "reader", "to": "livecount", "rejected": true }
+      ],
+      "steps": [
+        {
+          "title": "✗ Everyone hits one row",
+          "tag": "problem",
+          "text": "All writers target the same row, so row locks serialize updates; the arithmetic is cheap but the coordination is not.",
+          "keyIdea": "A single counter row is exact and trivial to read, but it serializes every write.",
+          "show": ["writers", "svc", "dedupe", "shards", "cache", "row", "livecount", "reader"],
+          "focus": ["writers", "svc", "row"],
+          "flow": [
+            { "edge": "w-svc", "dir": "fwd", "kind": "request", "label": "+1" },
+            { "edge": "svc-row", "dir": "fwd", "kind": "error", "label": "row lock wait" }
+          ],
+          "source": "followups"
+        },
+        {
+          "title": "✓ Split into shards",
+          "tag": "solution",
+          "text": "The logical counter is split into physical shards, each write increments one shard, and a read sums the shards or a base snapshot plus deltas.",
+          "keyIdea": "64 shards turn one hot row into 64 rows; writes pick a random or hash-of-user shard.",
+          "focus": ["svc", "shards"],
+          "flow": [
+            { "edge": "w-svc", "dir": "fwd", "kind": "request", "label": "+1" },
+            { "edge": "svc-shards", "dir": "fwd", "kind": "request", "label": "random shard" }
+          ],
+          "annotations": [ { "node": "shards", "text": "64 top, 8–16 long tail" } ],
+          "source": "followups"
+        },
+        {
+          "title": "Retries double count",
+          "tag": "trap",
+          "text": "Attach a stable event ID, enforce it with a unique constraint or dedupe table at the sink, and size the dedupe window to cover retries and reprocessing.",
+          "keyIdea": "Don't assume exactly-once delivery — make the sink idempotent on the event ID.",
+          "focus": ["writers", "svc", "dedupe"],
+          "flow": [
+            { "edge": "w-svc", "dir": "fwd", "kind": "request", "label": "retry, same ID" },
+            { "edge": "svc-dedupe", "dir": "fwd", "kind": "request", "label": "seen?" },
+            { "edge": "svc-dedupe", "dir": "back", "kind": "response", "label": "duplicate → no-op" }
+          ],
+          "annotations": [ { "node": "dedupe", "text": "TTL 24 to 72 h" } ],
+          "source": "followups"
+        },
+        {
+          "title": "Read a cached total",
+          "tag": "solution",
+          "text": "Cache the total for 5 to 10 s, with a base snapshot plus live deltas",
+          "keyIdea": "Reads never sum 64 shards per request: a base snapshot plus deltas, cached briefly, served stale on failure.",
+          "focus": ["shards", "cache", "reader"],
+          "flow": [
+            { "edge": "shards-cache", "dir": "fwd", "kind": "request", "label": "base + deltas" },
+            { "edge": "reader-cache", "dir": "fwd", "kind": "request", "label": "GET total" },
+            { "edge": "reader-cache", "dir": "back", "kind": "response", "label": "total + freshness" }
+          ],
+          "annotations": [ { "node": "cache", "text": "TTL 5 to 10 s" } ],
+          "source": "model"
+        },
+        {
+          "title": "✗ COUNT on every view",
+          "tag": "trap",
+          "text": "Running a live COUNT over a large event table on every page view.",
+          "keyIdea": "Never COUNT events in the request path — and never read one query per shard on the hot path.",
+          "focus": ["reader", "livecount"],
+          "flow": [ { "edge": "reader-live", "dir": "fwd", "kind": "error", "label": "COUNT(*) per view" } ],
+          "source": "traps"
+        },
+        {
+          "title": "How many shards?",
+          "tag": "tradeoff",
+          "text": "Size from peak write rate with headroom, because more shards improve writes but increase read amplification and make resizing harder.",
+          "keyIdea": "More shards = more write throughput, but more read amplification and awkward resizing.",
+          "focus": ["shards", "cache"],
+          "source": "followups"
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,219 @@
+{
+  "topicId": "hld/q-fanout-updates",
+  "hook": "Hybrid sets a follower threshold, pushes below it, pulls above it, and deduplicates the merged candidates by post id.",
+  "mentalModel": {
+    "analogy": "A newsletter office mails each ordinary letter to every subscriber's box, but for a celebrity's column it posts one copy on the lobby board that every reader checks on the way in.",
+    "chunks": [
+      "Publish returns; fan-out runs async",
+      "Push ordinary authors into feeds",
+      "Pull celebrities at read time",
+      "Merge, dedupe by post id, rank",
+      "Feeds hold ids; hydrate bodies",
+      "Idempotent insert, cursor pagination"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "big-picture",
+      "title": "Big picture",
+      "kind": "flow",
+      "source": "architecture",
+      "metrics": [
+        { "id": "posts", "label": "Posts at peak", "unit": "/s" },
+        { "id": "writes", "label": "Feed writes", "unit": "/s" },
+        { "id": "reads", "label": "Feed reads peak", "unit": "/s" },
+        { "id": "storage", "label": "Feed storage" }
+      ],
+      "legend": ["request", "response", "async", "error"],
+      "nodes": [
+        { "id": "author", "label": "Author", "icon": "user", "shape": "actor", "x": 0, "y": 1, "tier": "edge" },
+        { "id": "post", "label": "Post service", "icon": "server", "shape": "box", "x": 1, "y": 1, "tier": "app" },
+        { "id": "queue", "label": "Fan-out queue", "icon": "queue", "shape": "box", "x": 2, "y": 1, "tier": "async" },
+        { "id": "workers", "label": "Workers", "icon": "worker", "shape": "stack", "x": 3, "y": 1, "tier": "async" },
+        { "id": "graph", "label": "Follow graph", "icon": "people", "shape": "cylinder", "x": 3, "y": 0, "tier": "data" },
+        { "id": "feed", "label": "Feed store", "icon": "cache", "shape": "cylinder", "x": 5, "y": 1, "tier": "data" },
+        { "id": "store", "label": "Post store", "icon": "db", "shape": "cylinder", "x": 2, "y": 3, "tier": "data" },
+        { "id": "feedsvc", "label": "Feed service", "icon": "server", "shape": "stack", "x": 4, "y": 3, "tier": "app" },
+        { "id": "reader", "label": "Reader", "icon": "phone", "shape": "actor", "x": 6, "y": 3, "tier": "edge" }
+      ],
+      "edges": [
+        { "id": "a-post", "from": "author", "to": "post", "label": "publish" },
+        { "id": "post-store", "from": "post", "to": "store", "label": "persist body" },
+        { "id": "post-queue", "from": "post", "to": "queue", "style": "dashed" },
+        { "id": "queue-w", "from": "queue", "to": "workers", "style": "dashed" },
+        { "id": "graph-w", "from": "graph", "to": "workers", "label": "followers" },
+        { "id": "w-feed", "from": "workers", "to": "feed", "label": "push ids", "style": "dashed" },
+        { "id": "r-fs", "from": "reader", "to": "feedsvc", "label": "GET feed" },
+        { "id": "fs-feed", "from": "feedsvc", "to": "feed", "label": "post ids" },
+        { "id": "fs-store", "from": "feedsvc", "to": "store", "label": "multi-get" }
+      ],
+      "steps": [
+        {
+          "title": "Two halves: publish and read",
+          "tag": "problem",
+          "text": "State both halves up front: the publish pipeline that does distribution, and the read path that assembles a page.",
+          "keyIdea": "500 posts/s at peak × 200 followers ≈ 24k feed writes/s on average; reads are 10k/s at peak.",
+          "show": ["author", "post", "queue", "workers", "graph", "feed", "store", "feedsvc", "reader"],
+          "focus": ["post", "workers", "feedsvc"],
+          "metrics": { "posts": "500", "writes": "~24k", "reads": "10k", "storage": "~320 GB" },
+          "annotations": [ { "node": "feed", "text": "800 ids ≈ 6.4 KB/user" } ],
+          "source": "architecture"
+        },
+        {
+          "title": "Publish returns, fan-out async",
+          "tag": "solution",
+          "text": "Fan-out must be asynchronous and resumable: durable event, partitioned workers, a checkpoint per job, and an idempotent insert.",
+          "keyIdea": "Persist the post, enqueue a job; workers page the follower list, checkpoint, and push ids into feeds.",
+          "focus": ["author", "post", "store", "queue", "workers", "graph", "feed"],
+          "flow": [
+            { "edge": "a-post", "dir": "fwd", "kind": "request", "label": "publish" },
+            { "edge": "post-store", "dir": "fwd", "kind": "request", "label": "persist body" },
+            { "edge": "post-queue", "dir": "fwd", "kind": "async", "label": "durable event" },
+            { "edge": "a-post", "dir": "back", "kind": "response", "label": "done" },
+            { "edge": "queue-w", "dir": "fwd", "kind": "async" },
+            { "edge": "graph-w", "dir": "fwd", "kind": "response", "label": "follower page" },
+            { "edge": "w-feed", "dir": "fwd", "kind": "async", "label": "push ids" }
+          ],
+          "annotations": [ { "node": "workers", "text": "checkpoint per job" } ],
+          "source": "architecture"
+        },
+        {
+          "title": "✗ Fan-out inside publish",
+          "tag": "trap",
+          "text": "Running fan-out inside the publish request so posting latency grows with follower count.",
+          "keyIdea": "Publish latency must not depend on audience size; distribution belongs behind the queue.",
+          "focus": ["author", "post"],
+          "flow": [
+            { "edge": "a-post", "dir": "fwd", "kind": "request", "label": "publish" },
+            { "edge": "a-post", "dir": "back", "kind": "error", "label": "waits for followers" }
+          ],
+          "source": "traps"
+        },
+        {
+          "title": "Read: ids, then hydrate",
+          "tag": "solution",
+          "text": "Store ids in the feed and hydrate bodies with one batched multi-get, so bodies are cached once and shared by all readers.",
+          "keyIdea": "Feed read p99 ≈ one cache lookup plus one batched hydration call.",
+          "focus": ["reader", "feedsvc", "feed", "store"],
+          "flow": [
+            { "edge": "r-fs", "dir": "fwd", "kind": "request", "label": "GET feed + cursor" },
+            { "edge": "fs-feed", "dir": "fwd", "kind": "request", "label": "post ids" },
+            { "edge": "fs-store", "dir": "fwd", "kind": "request", "label": "multi-get" },
+            { "edge": "r-fs", "dir": "back", "kind": "response", "label": "hydrated page" }
+          ],
+          "source": "tradeoffs"
+        },
+        {
+          "title": "✗ Offset pagination",
+          "tag": "trap",
+          "text": "Why cursor pagination instead of offsets? New items arrive at the top constantly, so offsets shift and users see duplicates or miss items; a cursor anchored to the last item is stable.",
+          "keyIdea": "Offsets shift as new items arrive; a cursor anchored to the last item stays stable.",
+          "focus": ["reader", "feedsvc"],
+          "flow": [
+            { "edge": "r-fs", "dir": "fwd", "kind": "request", "label": "page by offset" },
+            { "edge": "r-fs", "dir": "back", "kind": "error", "label": "duplicates, skips" }
+          ],
+          "source": "followups"
+        },
+        {
+          "title": "✗ Non-idempotent feed insert",
+          "tag": "trap",
+          "text": "How do you make fan-out idempotent? Key every feed insertion by (user_id, post_id) and write it as an upsert, so retries and duplicate deliveries cannot create a second entry.",
+          "keyIdea": "Upsert by (user_id, post_id); otherwise one retry duplicates the post in thousands of timelines.",
+          "focus": ["workers", "feed"],
+          "flow": [
+            { "edge": "w-feed", "dir": "fwd", "kind": "async", "label": "retry" },
+            { "edge": "w-feed", "dir": "fwd", "kind": "error", "label": "duplicate entry" }
+          ],
+          "annotations": [ { "node": "feed", "text": "upsert (user_id, post_id)" } ],
+          "source": "followups"
+        }
+      ]
+    },
+    {
+      "id": "celebrity",
+      "title": "Celebrities: push vs pull",
+      "kind": "flow",
+      "source": "architecture",
+      "legend": ["request", "response", "async", "error"],
+      "nodes": [
+        { "id": "ord", "label": "Ordinary author", "icon": "user", "shape": "actor", "x": 0, "y": 1, "tier": "edge" },
+        { "id": "celeb", "label": "Celebrity", "icon": "user", "shape": "actor", "x": 0, "y": 3, "tier": "edge" },
+        { "id": "pushall", "label": "Push to all", "icon": "bolt", "shape": "box", "x": 1, "y": 4, "tier": "ext", "rejected": true },
+        { "id": "workers", "label": "Fan-out workers", "icon": "worker", "shape": "stack", "x": 2, "y": 1, "tier": "async" },
+        { "id": "recent", "label": "Celebrity posts", "icon": "cache", "shape": "cylinder", "x": 3, "y": 3, "tier": "data" },
+        { "id": "feed", "label": "Feed store", "icon": "cache", "shape": "cylinder", "x": 4, "y": 1, "tier": "data" },
+        { "id": "feedsvc", "label": "Feed service", "icon": "server", "shape": "stack", "x": 5, "y": 2, "tier": "app" },
+        { "id": "reader", "label": "Reader", "icon": "phone", "shape": "actor", "x": 6, "y": 2, "tier": "edge" }
+      ],
+      "edges": [
+        { "id": "ord-w", "from": "ord", "to": "workers", "label": "below threshold", "style": "dashed" },
+        { "id": "w-feed", "from": "workers", "to": "feed", "label": "push ids", "style": "dashed" },
+        { "id": "celeb-recent", "from": "celeb", "to": "recent", "label": "store once" },
+        { "id": "celeb-push", "from": "celeb", "to": "pushall", "style": "dashed", "rejected": true },
+        { "id": "r-fs", "from": "reader", "to": "feedsvc", "label": "GET feed" },
+        { "id": "fs-feed", "from": "feedsvc", "to": "feed", "label": "pushed ids" },
+        { "id": "fs-recent", "from": "feedsvc", "to": "recent", "label": "pull" }
+      ],
+      "steps": [
+        {
+          "title": "One post, 50M writes",
+          "tag": "problem",
+          "text": "Pure push makes reads a single lookup but turns one celebrity post into millions of writes; pure pull handles celebrities but makes a feed load depend on how many accounts a user follows.",
+          "keyIdea": "One account with 50M followers would create 50M feed writes from a single post and monopolise the workers.",
+          "show": ["ord", "celeb", "pushall", "workers", "recent", "feed", "feedsvc", "reader"],
+          "focus": ["celeb", "pushall"],
+          "flow": [ { "edge": "celeb-push", "dir": "fwd", "kind": "error", "label": "50M feed writes" } ],
+          "annotations": [ { "node": "pushall", "text": "50M writes per post" } ],
+          "source": "architecture"
+        },
+        {
+          "title": "Push below the threshold",
+          "tag": "solution",
+          "text": "Hybrid sets a follower threshold, pushes below it, pulls above it, and deduplicates the merged candidates by post id.",
+          "keyIdea": "Ordinary authors are pushed into feeds; above the threshold the post is stored once and pulled.",
+          "focus": ["ord", "workers", "feed", "celeb", "recent"],
+          "flow": [
+            { "edge": "ord-w", "dir": "fwd", "kind": "async", "label": "below threshold" },
+            { "edge": "w-feed", "dir": "fwd", "kind": "async", "label": "push ids" },
+            { "edge": "celeb-recent", "dir": "fwd", "kind": "request", "label": "store once" }
+          ],
+          "source": "architecture"
+        },
+        {
+          "title": "Merge celebrities at read",
+          "tag": "solution",
+          "text": "Cache each high-follower author's recent posts once and reuse them across all their readers.",
+          "keyIdea": "The feed service merges pushed ids with pulled celebrity posts, dedupes by post id, then ranks.",
+          "focus": ["reader", "feedsvc", "feed", "recent"],
+          "flow": [
+            { "edge": "r-fs", "dir": "fwd", "kind": "request", "label": "GET feed" },
+            { "edge": "fs-feed", "dir": "fwd", "kind": "request", "label": "pushed ids" },
+            { "edge": "fs-recent", "dir": "fwd", "kind": "request", "label": "pull" },
+            { "edge": "r-fs", "dir": "back", "kind": "response", "label": "merged, ranked" }
+          ],
+          "annotations": [ { "node": "feedsvc", "text": "merge, dedupe, rank" } ],
+          "source": "tradeoffs"
+        },
+        {
+          "title": "Where is the threshold?",
+          "tag": "tradeoff",
+          "text": "How do you choose the celebrity threshold? It is the follower count where pushing to everyone costs more than merging that author at read time, so it follows worker capacity, read volume, and the follower distribution.",
+          "keyIdea": "Hybrid bounds the worst case both ways, but every read must merge, dedupe and rank two sources.",
+          "focus": ["workers", "feedsvc", "recent"],
+          "source": "followups"
+        },
+        {
+          "title": "Deletes in millions of feeds",
+          "tag": "trap",
+          "text": "Deletes and edits are filtered at hydration time rather than rewritten into millions of feeds, so dead ids linger until the feed is trimmed.",
+          "keyIdea": "Keep one body per post; filter deleted items at hydration instead of rewriting every precomputed feed.",
+          "focus": ["feedsvc", "feed"],
+          "flow": [ { "edge": "fs-feed", "dir": "back", "kind": "response", "label": "ids incl. dead" } ],
+          "annotations": [ { "node": "feed", "text": "dead ids until trimmed" } ],
+          "source": "architecture"
+        }
+      ]
+    }
+  ]
+}

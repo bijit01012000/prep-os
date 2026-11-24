@@ -1,0 +1,183 @@
+{
+  "topicId": "tixolve/s12-ticket-service-and-state-machine",
+  "hook": "What are the states and transitions?",
+  "mentalModel": {
+    "analogy": "A board game where one rulebook says which square may follow which, every move is written in a permanent logbook, and the finish square has no way back.",
+    "chunks": [
+      "OPEN → IN_PROGRESS → RESOLVED → CLOSED",
+      "ESCALATED → IN_PROGRESS or CLOSED",
+      "CLOSED is terminal: recurrence = new ticket",
+      "Rules map lives in TicketService",
+      "TicketEvent + outbox, same transaction",
+      "Escalation: idempotent on conversationId"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "states",
+      "title": "Status state machine",
+      "kind": "flow",
+      "source": "12-ticket-service-state-machine",
+      "legend": ["request", "error"],
+      "nodes": [
+        { "id": "open", "label": "OPEN", "icon": "flag", "shape": "box", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "prog", "label": "IN_PROGRESS", "icon": "gear", "shape": "box", "x": 2, "y": 0, "tier": "app" },
+        { "id": "res", "label": "RESOLVED", "icon": "check", "shape": "box", "x": 4, "y": 0, "tier": "app" },
+        { "id": "esc", "label": "ESCALATED", "icon": "warning", "shape": "box", "x": 3, "y": 4, "tier": "async" },
+        { "id": "closed", "label": "CLOSED", "icon": "lock", "shape": "box", "x": 6, "y": 2, "tier": "data" },
+        { "id": "newt", "label": "New ticket", "icon": "file", "shape": "note", "x": 6, "y": 0, "tier": "edge" },
+        { "id": "reopen", "label": "Reopen CLOSED", "icon": "clock", "shape": "box", "x": 6, "y": 4, "tier": "ext", "rejected": true }
+      ],
+      "edges": [
+        { "id": "o-p", "from": "open", "to": "prog" },
+        { "id": "p-o", "from": "prog", "to": "open" },
+        { "id": "p-r", "from": "prog", "to": "res" },
+        { "id": "r-c", "from": "res", "to": "closed" },
+        { "id": "r-o", "from": "res", "to": "open", "label": "reopen", "style": "dashed" },
+        { "id": "o-e", "from": "open", "to": "esc" },
+        { "id": "p-e", "from": "prog", "to": "esc" },
+        { "id": "e-p", "from": "esc", "to": "prog" },
+        { "id": "e-c", "from": "esc", "to": "closed" },
+        { "id": "o-c", "from": "open", "to": "closed" },
+        { "id": "c-n", "from": "closed", "to": "newt", "label": "reference old ID", "style": "dashed" },
+        { "id": "c-x", "from": "closed", "to": "reopen", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "Main path and reopen",
+          "tag": "key",
+          "text": "OPEN → {IN_PROGRESS, ESCALATED, CLOSED}; IN_PROGRESS → {RESOLVED, ESCALATED, OPEN}; RESOLVED → {CLOSED, OPEN}",
+          "keyIdea": "OPEN → IN_PROGRESS → RESOLVED → CLOSED; IN_PROGRESS can fall back to OPEN; RESOLVED can reopen to OPEN.",
+          "show": ["open", "prog", "res", "esc", "closed", "newt", "reopen"],
+          "focus": ["open", "prog", "res", "closed"],
+          "flow": [
+            { "edge": "o-p", "dir": "fwd", "kind": "request" },
+            { "edge": "p-r", "dir": "fwd", "kind": "request" },
+            { "edge": "r-c", "dir": "fwd", "kind": "request" },
+            { "edge": "r-o", "dir": "fwd", "kind": "request", "label": "reopen" }
+          ],
+          "source": "questions"
+        },
+        {
+          "title": "Escalated and terminal states",
+          "tag": "key",
+          "text": "ESCALATED → {IN_PROGRESS, CLOSED}; CLOSED → {} (terminal). An invalid transition throws `InvalidStatusTransitionException`.",
+          "keyIdea": "ESCALATED goes to IN_PROGRESS or CLOSED; CLOSED goes nowhere. Anything else throws InvalidStatusTransitionException.",
+          "focus": ["open", "prog", "esc", "closed"],
+          "flow": [
+            { "edge": "o-e", "dir": "fwd", "kind": "request" },
+            { "edge": "e-p", "dir": "fwd", "kind": "request" },
+            { "edge": "e-c", "dir": "fwd", "kind": "request" }
+          ],
+          "annotations": [ { "node": "closed", "text": "terminal" } ],
+          "source": "questions"
+        },
+        {
+          "title": "Why not reopen CLOSED?",
+          "tag": "trap",
+          "text": "Clean SLA tracking. Reopening a resolved ticket makes its time-to-resolution meaningless — it keeps growing across new touches.",
+          "keyIdea": "Reopening would make time-to-resolution meaningless — it keeps growing across new touches.",
+          "focus": ["closed", "reopen"],
+          "flow": [ { "edge": "c-x", "dir": "fwd", "kind": "error", "label": "invalid transition" } ],
+          "source": "questions"
+        },
+        {
+          "title": "Recurrence is a new ticket",
+          "tag": "solution",
+          "text": "Instead, a recurrence becomes a new ticket that can reference the old ID: fresh SLA window, immutable history preserved, honest analytics. The code makes it explicit: `CLOSED → EnumSet.noneOf(...)`.",
+          "keyIdea": "A new ticket references the old ID: fresh SLA window, history preserved, honest analytics. CLOSED → EnumSet.noneOf(...).",
+          "focus": ["closed", "newt"],
+          "flow": [ { "edge": "c-n", "dir": "fwd", "kind": "request", "label": "reference old ID" } ],
+          "annotations": [ { "node": "newt", "text": "fresh SLA window" } ],
+          "source": "questions"
+        }
+      ]
+    },
+    {
+      "id": "service",
+      "title": "Rules, audit, escalation",
+      "kind": "flow",
+      "source": "12-ticket-service-state-machine",
+      "legend": ["request", "async", "error"],
+      "nodes": [
+        { "id": "kin", "label": "chat.escalated", "icon": "queue", "shape": "box", "x": 0, "y": 0, "tier": "async" },
+        { "id": "cons", "label": "EscalationConsumer", "icon": "worker", "shape": "box", "x": 2, "y": 0, "tier": "async" },
+        { "id": "ctrl", "label": "Controller", "icon": "globe", "shape": "box", "x": 0, "y": 4, "tier": "ext", "rejected": true },
+        { "id": "svc", "label": "TicketService", "icon": "server", "shape": "hex", "x": 2, "y": 2, "tier": "app" },
+        { "id": "entity", "label": "Entity", "icon": "file", "shape": "box", "x": 2, "y": 4, "tier": "ext", "rejected": true },
+        { "id": "tickets", "label": "tickets", "icon": "db", "shape": "cylinder", "x": 4, "y": 2, "tier": "data" },
+        { "id": "check", "label": "DB check", "icon": "lock", "shape": "box", "x": 4, "y": 4, "tier": "ext", "rejected": true },
+        { "id": "events", "label": "ticket_events", "icon": "book", "shape": "cylinder", "x": 6, "y": 1, "tier": "data" },
+        { "id": "outbox", "label": "outbox_events", "icon": "queue", "shape": "cylinder", "x": 6, "y": 3, "tier": "async" }
+      ],
+      "edges": [
+        { "id": "k-c", "from": "kin", "to": "cons" },
+        { "id": "c-s", "from": "cons", "to": "svc", "label": "create ticket" },
+        { "id": "s-t", "from": "svc", "to": "tickets", "label": "update" },
+        { "id": "t-e", "from": "tickets", "to": "events", "label": "TicketEvent row" },
+        { "id": "t-o", "from": "tickets", "to": "outbox", "label": "status-changed" },
+        { "id": "ctrl-s", "from": "ctrl", "to": "svc", "style": "dashed" },
+        { "id": "ent-s", "from": "entity", "to": "svc", "style": "dashed" },
+        { "id": "chk-t", "from": "check", "to": "tickets", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "Rules live in the service",
+          "tag": "solution",
+          "text": "In the service layer — `TicketService` holds a `Map<TicketStatus, EnumSet<TicketStatus>> VALID_TRANSITIONS`.",
+          "keyIdea": "One VALID_TRANSITIONS map in TicketService: business rules in one place, unit-testable, a one-map edit to change.",
+          "show": ["kin", "cons", "ctrl", "svc", "entity", "tickets", "check", "events", "outbox"],
+          "focus": ["svc", "tickets"],
+          "flow": [ { "edge": "s-t", "dir": "fwd", "kind": "request", "label": "valid transition" } ],
+          "annotations": [ { "node": "svc", "text": "VALID_TRANSITIONS map" } ],
+          "source": "questions"
+        },
+        {
+          "title": "Not entity, DB or controller",
+          "tag": "trap",
+          "text": "Not the entity (data container, no business rules), not a DB check constraint (can validate membership but not *which state follows which*), not the controller (HTTP concerns).",
+          "keyIdea": "Entity = data container; DB check = membership only, not order; controller = HTTP concerns.",
+          "focus": ["ctrl", "entity", "check", "svc"],
+          "flow": [
+            { "edge": "ent-s", "dir": "fwd", "kind": "error", "label": "no business rules" },
+            { "edge": "chk-t", "dir": "fwd", "kind": "error", "label": "membership only" },
+            { "edge": "ctrl-s", "dir": "fwd", "kind": "error", "label": "HTTP concerns" }
+          ],
+          "source": "questions"
+        },
+        {
+          "title": "Audit log, same transaction",
+          "tag": "key",
+          "text": "Every status change writes a `TicketEvent` row ( `STATUS_CHANGED`, who, old→new) in the same transaction as the update — plus the outbox `ticket.status-changed` event. So `ticket_events` is the human-readable, permanently-retained audit log, distinct from the `outbox_events` delivery mechanism.",
+          "keyIdea": "Update + TicketEvent (who, old→new) + outbox event commit together. ticket_events = permanent audit; outbox_events = delivery.",
+          "focus": ["svc", "tickets", "events", "outbox"],
+          "flow": [
+            { "edge": "s-t", "dir": "fwd", "kind": "request", "label": "update" },
+            { "edge": "t-e", "dir": "fwd", "kind": "request", "label": "TicketEvent row" },
+            { "edge": "t-o", "dir": "fwd", "kind": "async", "label": "status-changed" }
+          ],
+          "annotations": [
+            { "node": "events", "text": "permanent audit log" },
+            { "node": "outbox", "text": "delivery mechanism" }
+          ],
+          "source": "questions"
+        },
+        {
+          "title": "Escalation becomes a ticket",
+          "tag": "solution",
+          "text": "chat-service publishes `chat.escalated`; ticket-service's `EscalationEventConsumer` calls `createFromEscalation`, which is idempotent on `conversationId` (skip if a ticket already exists), builds a MEDIUM-priority ticket linked to the conversation, and emits its own `ticket.created` outbox event so notification-service tells the user.",
+          "keyIdea": "Idempotent on conversationId; creates a MEDIUM-priority ticket linked to the conversation and emits ticket.created via the outbox.",
+          "focus": ["kin", "cons", "svc", "tickets", "outbox"],
+          "flow": [
+            { "edge": "k-c", "dir": "fwd", "kind": "async", "label": "chat.escalated" },
+            { "edge": "c-s", "dir": "fwd", "kind": "request", "label": "create ticket" },
+            { "edge": "s-t", "dir": "fwd", "kind": "request", "label": "MEDIUM ticket" },
+            { "edge": "t-o", "dir": "fwd", "kind": "async", "label": "ticket.created" }
+          ],
+          "annotations": [ { "node": "cons", "text": "skip if ticket exists" } ],
+          "source": "questions"
+        }
+      ]
+    }
+  ]
+}

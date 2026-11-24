@@ -1,0 +1,204 @@
+{
+  "topicId": "hld/jwt",
+  "hook": "A JWT is a signed, self-contained token that lets any service holding the issuer's public key verify who the user is without a session lookup — at the cost of revocation and exposure.",
+  "mentalModel": {
+    "analogy": "A festival wristband: every gate checks the hologram itself instead of phoning the box office, but once it is handed out nobody can take it back before it expires.",
+    "chunks": [
+      "header.payload.signature — encoded, not encrypted",
+      "Sign once, verify anywhere with public key",
+      "JWKS + kid make rotation possible",
+      "Check exp, iss, aud — not just signature",
+      "Short access token, rotating refresh token",
+      "Revocation brings server state back"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "issue-and-verify",
+      "title": "Issue once, verify locally",
+      "kind": "flow",
+      "source": "s7",
+      "legend": ["request", "response", "async", "error"],
+      "nodes": [
+        { "id": "client", "label": "Client", "icon": "browser", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "auth", "label": "Auth server", "icon": "lock", "shape": "hex", "x": 2, "y": 0, "tier": "app" },
+        { "id": "jwks", "label": "JWKS endpoint", "icon": "key", "shape": "box", "x": 4, "y": 0, "tier": "data" },
+        { "id": "api", "label": "API service", "icon": "server", "shape": "stack", "x": 4, "y": 2, "tier": "app" },
+        { "id": "sessions", "label": "Session store", "icon": "db", "shape": "cylinder", "x": 4, "y": 4, "tier": "data", "rejected": true }
+      ],
+      "edges": [
+        { "id": "c-auth", "from": "client", "to": "auth", "label": "credentials" },
+        { "id": "c-api", "from": "client", "to": "api", "label": "Bearer token" },
+        { "id": "auth-jwks", "from": "auth", "to": "jwks", "label": "public keys", "style": "dashed" },
+        { "id": "jwks-api", "from": "jwks", "to": "api", "label": "fetch + cache" },
+        { "id": "api-sess", "from": "api", "to": "sessions", "label": "lookup", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "A session lookup per request",
+          "tag": "problem",
+          "text": "In a distributed system, every service must either query the session store or call the auth service, adding latency and a shared dependency on the critical path.",
+          "keyIdea": "Sessions put a store lookup on every request; signed claims let each service verify locally instead.",
+          "show": ["client", "auth", "jwks", "api", "sessions"],
+          "focus": ["api", "sessions"],
+          "flow": [
+            { "edge": "c-api", "dir": "fwd", "kind": "request", "label": "session ID" },
+            { "edge": "api-sess", "dir": "fwd", "kind": "error", "label": "lookup every request" }
+          ],
+          "annotations": [ { "node": "sessions", "text": "shared dependency on hot path" } ],
+          "source": "s1"
+        },
+        {
+          "title": "Login: verify, then sign",
+          "tag": "solution",
+          "text": "The server builds a payload with subject, issuer, audience, expiry, and needed claims, then signs it.",
+          "keyIdea": "The auth server checks credentials once and signs header.payload; the token is only Base64URL-encoded, not encrypted.",
+          "focus": ["client", "auth"],
+          "flow": [
+            { "edge": "c-auth", "dir": "fwd", "kind": "request", "label": "credentials" },
+            { "edge": "c-auth", "dir": "back", "kind": "response", "label": "signed JWT" }
+          ],
+          "annotations": [ { "node": "auth", "text": "signs with private key" } ],
+          "source": "s7"
+        },
+        {
+          "title": "Verify signature and claims",
+          "tag": "key",
+          "text": "The API verifies the signature, then checks `exp`, `iss`, `aud`, and required scopes or permissions.",
+          "keyIdea": "No call to the issuer: check signature, then exp, iss, aud and scopes. 401 if authentication fails, 403 if permission is missing.",
+          "focus": ["client", "api"],
+          "flow": [
+            { "edge": "c-api", "dir": "fwd", "kind": "request", "label": "Bearer token" },
+            { "edge": "c-api", "dir": "back", "kind": "response", "label": "200, 401, or 403" }
+          ],
+          "annotations": [ { "node": "api", "text": "verifies locally" } ],
+          "source": "s7"
+        },
+        {
+          "title": "JWKS and kid for rotation",
+          "tag": "solution",
+          "text": "Services fetch and cache the key set, then use `kid` from the header to pick the right key.",
+          "keyIdea": "Publish the new public key first, sign with the new key, keep the old one until its tokens expire, then remove it.",
+          "focus": ["auth", "jwks", "api"],
+          "flow": [
+            { "edge": "auth-jwks", "dir": "fwd", "kind": "async", "label": "publish new key" },
+            { "edge": "jwks-api", "dir": "fwd", "kind": "response", "label": "pick key by kid" }
+          ],
+          "annotations": [ { "node": "jwks", "text": "old + new keys coexist" } ],
+          "source": "s8"
+        },
+        {
+          "title": "✗ Trusting the alg header",
+          "tag": "trap",
+          "text": "Prevent RS256-to-HS256 confusion: an attacker signs a forged token with HMAC using the issuer's *public* key as the secret, so never use a public key as an HMAC secret.",
+          "keyIdea": "The header is attacker-controlled: allowlist algorithms server-side and reject alg: none.",
+          "focus": ["client", "api"],
+          "flow": [ { "edge": "c-api", "dir": "fwd", "kind": "error", "label": "forged HS256 token" } ],
+          "annotations": [ { "node": "api", "text": "allowlist algorithms server-side" } ],
+          "source": "s13"
+        },
+        {
+          "title": "HS256 versus RS256",
+          "tag": "tradeoff",
+          "text": "**Symmetric signing (HS256)** is simple and fast but every verifier holds the signing secret, so one compromised service can forge tokens for all.",
+          "keyIdea": "RS256/ES256: services verify with the public key but cannot mint tokens — the usual microservice pattern.",
+          "focus": ["auth", "jwks", "api"],
+          "source": "tradeoffs"
+        }
+      ]
+    },
+    {
+      "id": "lifetimes-revocation",
+      "title": "Lifetimes and revocation",
+      "kind": "flow",
+      "source": "s11",
+      "legend": ["request", "response", "error"],
+      "nodes": [
+        { "id": "client", "label": "Client", "icon": "browser", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "auth", "label": "Auth server", "icon": "lock", "shape": "hex", "x": 2, "y": 0, "tier": "app" },
+        { "id": "refresh", "label": "Refresh tokens", "icon": "db", "shape": "cylinder", "x": 4, "y": 0, "tier": "data" },
+        { "id": "attacker", "label": "Token thief", "icon": "warning", "shape": "actor", "x": 2, "y": 4, "tier": "ext" },
+        { "id": "api", "label": "API service", "icon": "server", "shape": "stack", "x": 4, "y": 2, "tier": "app" },
+        { "id": "deny", "label": "Deny list", "icon": "shield", "shape": "cylinder", "x": 6, "y": 2, "tier": "data" }
+      ],
+      "edges": [
+        { "id": "c-auth", "from": "client", "to": "auth", "label": "refresh token" },
+        { "id": "auth-rt", "from": "auth", "to": "refresh", "label": "rotate" },
+        { "id": "c-api", "from": "client", "to": "api", "label": "access token" },
+        { "id": "att-api", "from": "attacker", "to": "api", "label": "stolen token" },
+        { "id": "api-deny", "from": "api", "to": "deny", "label": "check jti", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "Issuer can't pull it back",
+          "tag": "problem",
+          "text": "Revocation is the hardest operational problem with JWTs: a self-contained token can be verified without the issuer, so the issuer cannot pull it back.",
+          "keyIdea": "A bearer token works for whoever holds it until it expires — logout or a stolen device can't reach it.",
+          "show": ["client", "auth", "refresh", "attacker", "api", "deny"],
+          "focus": ["attacker", "api"],
+          "flow": [
+            { "edge": "att-api", "dir": "fwd", "kind": "error", "label": "stolen token" },
+            { "edge": "att-api", "dir": "back", "kind": "response", "label": "still accepted" }
+          ],
+          "source": "s11"
+        },
+        {
+          "title": "Short access, rotating refresh",
+          "tag": "solution",
+          "text": "Splitting them limits blast radius: a stolen access token dies quickly, while the user stays signed in via refresh.",
+          "keyIdea": "Access token goes to APIs for minutes; refresh token goes only to the auth server, tracked and rotated.",
+          "focus": ["client", "auth", "refresh", "api"],
+          "flow": [
+            { "edge": "c-api", "dir": "fwd", "kind": "request", "label": "access token" },
+            { "edge": "c-auth", "dir": "fwd", "kind": "request", "label": "refresh token" },
+            { "edge": "auth-rt", "dir": "fwd", "kind": "request", "label": "rotate" },
+            { "edge": "c-auth", "dir": "back", "kind": "response", "label": "new token pair" }
+          ],
+          "annotations": [
+            { "node": "client", "text": "access: minutes to an hour" },
+            { "node": "refresh", "text": "days to weeks" }
+          ],
+          "source": "s9"
+        },
+        {
+          "title": "Reuse signals theft",
+          "tag": "key",
+          "text": "Refresh token rotation issues a new refresh token on each use and invalidates the old one; reuse of an old token signals theft and can revoke the whole family.",
+          "keyIdea": "Each refresh returns a new refresh token; presenting an old one revokes the whole family.",
+          "focus": ["auth", "refresh"],
+          "flow": [ { "edge": "auth-rt", "dir": "fwd", "kind": "error", "label": "old token reused" } ],
+          "annotations": [ { "node": "refresh", "text": "revoke whole family" } ],
+          "source": "s9"
+        },
+        {
+          "title": "Deny list brings state back",
+          "tag": "tradeoff",
+          "text": "Strategy 3 — **deny list**: store revoked `jti` values until natural expiry and check them on each request, which adds a lookup.",
+          "keyIdea": "Deny lists or token versions restore immediate revocation but reintroduce the per-request lookup JWTs were meant to remove.",
+          "focus": ["api", "deny"],
+          "flow": [ { "edge": "api-deny", "dir": "fwd", "kind": "request", "label": "check jti" } ],
+          "annotations": [ { "node": "deny", "text": "high-risk: fail closed" } ],
+          "source": "s11"
+        },
+        {
+          "title": "Where the browser keeps it",
+          "tag": "tradeoff",
+          "text": "A common pattern is a short-lived access token in memory plus a refresh token in an HTTP-only, SameSite cookie.",
+          "keyIdea": "Local storage turns XSS into token theft; HTTP-only cookies resist XSS but need SameSite and CSRF protection.",
+          "focus": ["client"],
+          "annotations": [ { "node": "client", "text": "never in URLs or logs" } ],
+          "source": "s10"
+        },
+        {
+          "title": "✗ Role change, stale claims",
+          "tag": "trap",
+          "text": "Putting roles in the token and expecting permission changes to take effect immediately.",
+          "keyIdea": "Claims are a snapshot: bump a token version or revoke refresh tokens, and re-check privileged actions server-side.",
+          "focus": ["api", "auth"],
+          "flow": [ { "edge": "c-api", "dir": "fwd", "kind": "error", "label": "still says admin" } ],
+          "source": "traps"
+        }
+      ]
+    }
+  ]
+}

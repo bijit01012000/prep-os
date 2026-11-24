@@ -1,0 +1,188 @@
+{
+  "topicId": "tixolve/s11-chat-service-and-sse-streaming",
+  "hook": "Walk me through what happens on send-message.",
+  "mentalModel": {
+    "analogy": "A waiter takes your order, hands you a buzzer and walks off; the kitchen keeps buzzing it dish by dish, carrying your ID badge copied at the door.",
+    "chunks": [
+      "Return SseEmitter in ~1ms",
+      "@Async on chatExecutor, servlet thread freed",
+      "Search → history → prompt → Flux tokens",
+      "SSE: one-way, plain HTTP, auto-reconnect",
+      "Copy SecurityContext to the worker",
+      "Disconnect → IOException; bound history"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "stream",
+      "title": "Send-message stream",
+      "kind": "flow",
+      "source": "11-chat-service-sse-streaming",
+      "metrics": [
+        { "id": "ret", "label": "Emitter returned" },
+        { "id": "gen", "label": "Generation time" },
+        { "id": "hist", "label": "History messages" }
+      ],
+      "legend": ["request", "response", "async", "error"],
+      "nodes": [
+        { "id": "browser", "label": "Browser", "icon": "browser", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "ws", "label": "WebSocket", "icon": "bolt", "shape": "box", "x": 0, "y": 4, "tier": "ext", "rejected": true },
+        { "id": "ctrl", "label": "Controller", "icon": "server", "shape": "box", "x": 2, "y": 2, "tier": "app" },
+        { "id": "tomcat", "label": "Tomcat thread", "icon": "gear", "shape": "hex", "x": 2, "y": 0, "tier": "app" },
+        { "id": "async", "label": "chatExecutor", "icon": "worker", "shape": "box", "x": 4, "y": 2, "tier": "async" },
+        { "id": "search", "label": "knowledge /search", "icon": "magnifier", "shape": "box", "x": 4, "y": 0, "tier": "app" },
+        { "id": "db", "label": "Messages", "icon": "db", "shape": "cylinder", "x": 4, "y": 4, "tier": "data" },
+        { "id": "llm", "label": "LLM", "icon": "cloud", "shape": "box", "x": 6, "y": 2, "tier": "ext" }
+      ],
+      "edges": [
+        { "id": "b-c", "from": "browser", "to": "ctrl", "label": "POST messages" },
+        { "id": "c-t", "from": "ctrl", "to": "tomcat", "label": "release", "style": "dashed" },
+        { "id": "c-a", "from": "ctrl", "to": "async", "label": "@Async streamChat" },
+        { "id": "a-s", "from": "async", "to": "search", "label": "top chunks" },
+        { "id": "a-db", "from": "async", "to": "db", "label": "save + history" },
+        { "id": "a-llm", "from": "async", "to": "llm", "label": "stream()" },
+        { "id": "ws-b", "from": "ws", "to": "browser", "label": "bidirectional", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "Return the emitter at once",
+          "tag": "key",
+          "text": "The controller creates an `SseEmitter` and returns it in ~1ms; the actual LLM call runs on the `chatExecutor` pool via `@Async`. Spring MVC hands the emitter to Tomcat's async processing, releasing the servlet thread.",
+          "keyIdea": "SseEmitter back in ~1ms; the LLM call runs on chatExecutor. No servlet thread is held during the 10–60s generation.",
+          "show": ["browser", "ws", "ctrl", "tomcat", "async", "search", "db", "llm"],
+          "focus": ["browser", "ctrl", "tomcat", "async"],
+          "flow": [
+            { "edge": "b-c", "dir": "fwd", "kind": "request", "label": "POST messages" },
+            { "edge": "c-a", "dir": "fwd", "kind": "async", "label": "@Async streamChat" },
+            { "edge": "c-t", "dir": "fwd", "kind": "response", "label": "thread released" },
+            { "edge": "b-c", "dir": "back", "kind": "response", "label": "SseEmitter" }
+          ],
+          "metrics": { "ret": "~1ms", "gen": "10–60s", "hist": "~10" },
+          "annotations": [ { "node": "tomcat", "text": "like DeferredResult" } ],
+          "source": "questions"
+        },
+        {
+          "title": "Prepare the prompt",
+          "tag": "solution",
+          "text": "load + validate conversation is ACTIVE → save the user message → call knowledge-service `/search` for top chunks → fetch last ~10 messages, oldest-first, excluding the just-saved turn → build the 3-layer prompt",
+          "keyIdea": "Validate ACTIVE, save the user turn, search top chunks, load ~10 prior messages oldest-first, build the 3-layer prompt.",
+          "focus": ["async", "db", "search"],
+          "flow": [
+            { "edge": "a-db", "dir": "fwd", "kind": "request", "label": "save user message" },
+            { "edge": "a-s", "dir": "fwd", "kind": "request", "label": "/search" },
+            { "edge": "a-s", "dir": "back", "kind": "response", "label": "top chunks" },
+            { "edge": "a-db", "dir": "back", "kind": "response", "label": "last ~10" }
+          ],
+          "source": "questions"
+        },
+        {
+          "title": "Tokens out, then done",
+          "tag": "solution",
+          "text": "`chatClient.prompt().stream().content()` gives a `Flux<String>` → each token `emitter.send(...)` → on complete: save assistant message with citation refs, bump conversation timestamp, check escalation marker, write outbox if escalating, send `done` event with messageId + citations + escalated flag → `emitter.complete()`.",
+          "keyIdea": "Each Flux token goes out via emitter.send; on complete: save the reply + citations, check escalation, send done, complete.",
+          "focus": ["async", "llm", "ctrl", "browser", "db"],
+          "flow": [
+            { "edge": "a-llm", "dir": "fwd", "kind": "request", "label": "stream()" },
+            { "edge": "a-llm", "dir": "back", "kind": "response", "label": "Flux<String>" },
+            { "edge": "c-a", "dir": "back", "kind": "response", "label": "token" },
+            { "edge": "b-c", "dir": "back", "kind": "response", "label": "SSE token" },
+            { "edge": "a-db", "dir": "fwd", "kind": "request", "label": "save assistant" },
+            { "edge": "b-c", "dir": "back", "kind": "response", "label": "done event" }
+          ],
+          "source": "questions"
+        },
+        {
+          "title": "Why not WebSocket?",
+          "tag": "tradeoff",
+          "text": "Token streaming is unidirectional — server pushes tokens. SSE is plain HTTP/ 1.1, so it traverses proxies/CDNs/load balancers with no upgrade handshake, and the browser's `EventSource` auto-reconnects. WebSocket is bidirectional with more overhead and only pays off if the client sends data mid-stream (e.g. interrupting generation).",
+          "keyIdea": "Server-only push: SSE is plain HTTP, passes proxies, EventSource auto-reconnects. WebSocket pays off only if the client sends mid-stream.",
+          "focus": ["ws", "browser", "ctrl"],
+          "flow": [
+            { "edge": "ws-b", "dir": "fwd", "kind": "error", "label": "more overhead" },
+            { "edge": "b-c", "dir": "back", "kind": "response", "label": "plain HTTP" }
+          ],
+          "annotations": [ { "node": "browser", "text": "EventSource auto-reconnects" } ],
+          "source": "questions"
+        }
+      ]
+    },
+    {
+      "id": "pitfalls",
+      "title": "Async thread pitfalls",
+      "kind": "flow",
+      "source": "11-chat-service-sse-streaming",
+      "legend": ["request", "response", "error"],
+      "nodes": [
+        { "id": "req", "label": "Request thread", "icon": "server", "shape": "box", "x": 0, "y": 1, "tier": "app" },
+        { "id": "wrap", "label": "Context wrapper", "icon": "shield", "shape": "hex", "x": 2, "y": 1, "tier": "app" },
+        { "id": "plain", "label": "Plain executor", "icon": "gear", "shape": "box", "x": 2, "y": 3, "tier": "ext", "rejected": true },
+        { "id": "worker", "label": "Async worker", "icon": "worker", "shape": "box", "x": 4, "y": 1, "tier": "async" },
+        { "id": "hist", "label": "History", "icon": "db", "shape": "cylinder", "x": 4, "y": 4, "tier": "data" },
+        { "id": "browser", "label": "Browser", "icon": "browser", "shape": "actor", "x": 6, "y": 1, "tier": "edge" },
+        { "id": "llm", "label": "LLM stream", "icon": "cloud", "shape": "box", "x": 6, "y": 3, "tier": "ext" }
+      ],
+      "edges": [
+        { "id": "r-w", "from": "req", "to": "wrap", "label": "snapshot context" },
+        { "id": "w-k", "from": "wrap", "to": "worker", "label": "restore" },
+        { "id": "r-p", "from": "req", "to": "plain", "style": "dashed" },
+        { "id": "p-k", "from": "plain", "to": "worker", "label": "empty context", "style": "dashed" },
+        { "id": "k-b", "from": "worker", "to": "browser", "label": "emitter.send" },
+        { "id": "k-l", "from": "worker", "to": "llm", "label": "Flux subscription" },
+        { "id": "k-h", "from": "worker", "to": "hist", "label": "last N" }
+      ],
+      "steps": [
+        {
+          "title": "Lost security context",
+          "tag": "trap",
+          "text": "Without it, Spring Security's cleanup on the async thread sees an empty context and throws `AccessDeniedException` after the stream finishes — a race that only shows up under real concurrent load.",
+          "keyIdea": "SecurityContextHolder is ThreadLocal; a plain executor gives the worker an empty context → AccessDeniedException under real load.",
+          "show": ["req", "wrap", "plain", "worker", "hist", "browser", "llm"],
+          "focus": ["req", "plain", "worker"],
+          "flow": [
+            { "edge": "r-p", "dir": "fwd", "kind": "request" },
+            { "edge": "p-k", "dir": "fwd", "kind": "error", "label": "access denied" }
+          ],
+          "source": "questions"
+        },
+        {
+          "title": "Snapshot and restore",
+          "tag": "solution",
+          "text": "I wrap the executor with `DelegatingSecurityContextAsyncTaskExecutor`, which snapshots the context at dispatch and restores it on the worker.",
+          "keyIdea": "DelegatingSecurityContextAsyncTaskExecutor copies the context at dispatch and restores it on the worker.",
+          "focus": ["req", "wrap", "worker"],
+          "flow": [
+            { "edge": "r-w", "dir": "fwd", "kind": "request", "label": "snapshot context" },
+            { "edge": "w-k", "dir": "fwd", "kind": "request", "label": "restore" }
+          ],
+          "source": "questions"
+        },
+        {
+          "title": "Client disconnects mid-stream",
+          "tag": "trap",
+          "text": "The `Flux` subscription continues on the server briefly but the emitter is done. In production I'd also cancel the upstream LLM subscription on disconnect to stop paying for tokens nobody will read — a noted refinement.",
+          "keyIdea": "emitter.send throws IOException — caught and logged. Next: cancel the upstream LLM subscription so nobody pays for unread tokens.",
+          "focus": ["worker", "browser", "llm"],
+          "flow": [
+            { "edge": "k-b", "dir": "fwd", "kind": "error", "label": "IOException" },
+            { "edge": "k-l", "dir": "fwd", "kind": "request", "label": "cancel upstream" }
+          ],
+          "annotations": [ { "node": "llm", "text": "tokens nobody will read" } ],
+          "source": "questions"
+        },
+        {
+          "title": "Bound the history",
+          "tag": "tradeoff",
+          "text": "Configurable `app.chat.max-history-messages` (default 10). I fetch the last N messages, reverse to oldest-first for prompt order, and drop the current turn. Bounding history controls prompt token cost and latency; unbounded history would blow the context window and slow every call.",
+          "keyIdea": "Default 10 messages, oldest-first, current turn dropped. Unbounded history blows the context window and slows every call.",
+          "focus": ["worker", "hist"],
+          "flow": [
+            { "edge": "k-h", "dir": "fwd", "kind": "request", "label": "last N" },
+            { "edge": "k-h", "dir": "back", "kind": "response", "label": "oldest-first" }
+          ],
+          "annotations": [ { "node": "hist", "text": "default 10" } ],
+          "source": "questions"
+        }
+      ]
+    }
+  ]
+}

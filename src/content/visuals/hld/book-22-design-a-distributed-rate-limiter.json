@@ -1,0 +1,860 @@
+{
+  "topicId": "hld/book-22-design-a-distributed-rate-limiter",
+  "hook": "What it really tests: algorithm choice with maths, atomic shared state across many servers, latency budget, and behaviour when the limiter itself fails.",
+  "mentalModel": {
+    "analogy": "Every client has a jar of tokens in one shared pantry; any of the 100 doors takes one token per visit in a single locked grab, and when the pantry is closed most doors wave people through — except the vault.",
+    "chunks": [
+      "Identify client → match rule",
+      "One atomic Lua bucket in Redis",
+      "Pass, or 429 + Retry-After",
+      "Token bucket: tokens + timestamp",
+      "Redis down → open, except OTP"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "big-picture",
+      "title": "Big picture",
+      "kind": "flow",
+      "source": "5-architecture",
+      "metrics": [
+        {
+          "id": "checks",
+          "label": "Checks",
+          "unit": "/s"
+        },
+        {
+          "id": "budget",
+          "label": "Added p99"
+        },
+        {
+          "id": "memory",
+          "label": "Memory"
+        },
+        {
+          "id": "shards",
+          "label": "Redis shards"
+        }
+      ],
+      "legend": [
+        "request",
+        "response",
+        "error"
+      ],
+      "nodes": [
+        {
+          "id": "clients",
+          "label": "Clients",
+          "icon": "user",
+          "shape": "actor",
+          "x": 0,
+          "y": 2,
+          "tier": "edge"
+        },
+        {
+          "id": "lb",
+          "label": "Load balancer",
+          "icon": "lb",
+          "shape": "hex",
+          "x": 1,
+          "y": 2,
+          "tier": "edge"
+        },
+        {
+          "id": "gw",
+          "label": "API gateways",
+          "icon": "gateway",
+          "shape": "stack",
+          "x": 2,
+          "y": 2,
+          "tier": "edge"
+        },
+        {
+          "id": "redis",
+          "label": "Redis cluster",
+          "icon": "cache",
+          "shape": "cylinder",
+          "x": 4,
+          "y": 0,
+          "tier": "data"
+        },
+        {
+          "id": "backend",
+          "label": "Backends",
+          "icon": "server",
+          "shape": "stack",
+          "x": 5,
+          "y": 2,
+          "tier": "app"
+        },
+        {
+          "id": "rules",
+          "label": "Rules service",
+          "icon": "gear",
+          "shape": "box",
+          "x": 4,
+          "y": 4,
+          "tier": "app"
+        },
+        {
+          "id": "rulesdb",
+          "label": "Rules DB",
+          "icon": "db",
+          "shape": "cylinder",
+          "x": 6,
+          "y": 4,
+          "tier": "data"
+        }
+      ],
+      "edges": [
+        {
+          "id": "c-lb",
+          "from": "clients",
+          "to": "lb"
+        },
+        {
+          "id": "lb-gw",
+          "from": "lb",
+          "to": "gw"
+        },
+        {
+          "id": "gw-redis",
+          "from": "gw",
+          "to": "redis",
+          "label": "EVALSHA"
+        },
+        {
+          "id": "gw-backend",
+          "from": "gw",
+          "to": "backend",
+          "label": "allowed"
+        },
+        {
+          "id": "gw-rules",
+          "from": "gw",
+          "to": "rules",
+          "label": "cache rules",
+          "style": "dashed"
+        },
+        {
+          "id": "rules-db",
+          "from": "rules",
+          "to": "rulesdb"
+        }
+      ],
+      "steps": [
+        {
+          "title": "1M checks/s, under 5 ms",
+          "tag": "problem",
+          "text": "adds **< 5 ms** p99; highly available (a limiter outage must not take the API down); accurate within a few percent; scales horizontally.",
+          "keyIdea": "Every request is a check: 1M/s across 100 gateways and 50M clients, adding under 5 ms.",
+          "show": [
+            "clients",
+            "lb",
+            "gw",
+            "redis",
+            "backend",
+            "rules",
+            "rulesdb"
+          ],
+          "focus": [
+            "clients",
+            "lb",
+            "gw"
+          ],
+          "flow": [
+            {
+              "edge": "c-lb",
+              "dir": "fwd",
+              "kind": "request"
+            },
+            {
+              "edge": "lb-gw",
+              "dir": "fwd",
+              "kind": "request"
+            }
+          ],
+          "metrics": {
+            "checks": "1M",
+            "budget": "< 5 ms",
+            "memory": "~6.4 GB",
+            "shards": "~10–20"
+          },
+          "annotations": [
+            {
+              "node": "redis",
+              "text": "~64 B per bucket"
+            }
+          ],
+          "source": "1-requirements"
+        },
+        {
+          "title": "Limit at the gateway",
+          "tag": "solution",
+          "text": "**Where it runs:** at the API gateway (one place, before any backend work).",
+          "keyIdea": "One enforcement point before any backend work; services may add their own per-dependency limiters.",
+          "focus": [
+            "gw",
+            "backend"
+          ],
+          "flow": [
+            {
+              "edge": "lb-gw",
+              "dir": "fwd",
+              "kind": "request"
+            },
+            {
+              "edge": "gw-backend",
+              "dir": "fwd",
+              "kind": "request",
+              "label": "allowed"
+            }
+          ],
+          "source": "5-architecture"
+        },
+        {
+          "title": "One atomic Lua call",
+          "tag": "key",
+          "text": "*Each gateway calls the limiter (in-process library) which runs one atomic Lua script on the client’s Redis shard.*",
+          "keyIdea": "The limiter is a library in the gateway; state is one token bucket per client and endpoint class in Redis.",
+          "focus": [
+            "gw",
+            "redis"
+          ],
+          "flow": [
+            {
+              "edge": "gw-redis",
+              "dir": "fwd",
+              "kind": "request",
+              "label": "EVALSHA"
+            },
+            {
+              "edge": "gw-redis",
+              "dir": "back",
+              "kind": "response",
+              "label": "allowed=1"
+            }
+          ],
+          "annotations": [
+            {
+              "node": "redis",
+              "text": "sharded by clientId"
+            }
+          ],
+          "source": "5-architecture"
+        },
+        {
+          "title": "Rules cached locally",
+          "tag": "solution",
+          "text": "Rules live in a config service cached locally.",
+          "keyIdea": "Rules per plan and endpoint (free 100/min, premium 1,000/min) are reloaded every 30 s or on change.",
+          "focus": [
+            "gw",
+            "rules",
+            "rulesdb"
+          ],
+          "flow": [
+            {
+              "edge": "rules-db",
+              "dir": "fwd",
+              "kind": "request"
+            },
+            {
+              "edge": "gw-rules",
+              "dir": "back",
+              "kind": "response",
+              "label": "cache rules"
+            }
+          ],
+          "annotations": [
+            {
+              "node": "rules",
+              "text": "reloaded every 30 s"
+            }
+          ],
+          "source": "9-wrap-up-say-this"
+        },
+        {
+          "title": "Counters in each gateway",
+          "tag": "trap",
+          "text": "Requests for one client are spread across 100 gateways by the load balancer, so each gateway would only see a fraction and the client could get up to 100 times its limit.",
+          "keyIdea": "Per-gateway memory lets a client get up to 100× its limit; a shared store gives one consistent view.",
+          "focus": [
+            "lb",
+            "gw",
+            "redis"
+          ],
+          "flow": [
+            {
+              "edge": "lb-gw",
+              "dir": "fwd",
+              "kind": "error",
+              "label": "spread over 100"
+            }
+          ],
+          "annotations": [
+            {
+              "node": "gw",
+              "text": "in-memory: fallback only"
+            }
+          ],
+          "source": "interviewer-follow-ups"
+        }
+      ]
+    },
+    {
+      "id": "one-request",
+      "title": "One request, atomically",
+      "kind": "flow",
+      "source": "6-request-flow",
+      "metrics": [
+        {
+          "id": "rtt",
+          "label": "Redis round trip"
+        },
+        {
+          "id": "budget",
+          "label": "Budget"
+        }
+      ],
+      "legend": [
+        "request",
+        "response",
+        "error"
+      ],
+      "nodes": [
+        {
+          "id": "client",
+          "label": "Client",
+          "icon": "browser",
+          "shape": "actor",
+          "x": 0,
+          "y": 1,
+          "tier": "edge"
+        },
+        {
+          "id": "gwa",
+          "label": "Gateway A",
+          "icon": "gateway",
+          "shape": "hex",
+          "x": 2,
+          "y": 1,
+          "tier": "edge"
+        },
+        {
+          "id": "gwb",
+          "label": "Gateway B",
+          "icon": "gateway",
+          "shape": "hex",
+          "x": 2,
+          "y": 3,
+          "tier": "edge"
+        },
+        {
+          "id": "redis",
+          "label": "Redis shard",
+          "icon": "cache",
+          "shape": "cylinder",
+          "x": 4,
+          "y": 2,
+          "tier": "data"
+        },
+        {
+          "id": "backend",
+          "label": "Backend",
+          "icon": "server",
+          "shape": "box",
+          "x": 6,
+          "y": 1,
+          "tier": "app"
+        }
+      ],
+      "edges": [
+        {
+          "id": "c-a",
+          "from": "client",
+          "to": "gwa",
+          "label": "GET /search"
+        },
+        {
+          "id": "a-redis",
+          "from": "gwa",
+          "to": "redis",
+          "label": "EVALSHA"
+        },
+        {
+          "id": "b-redis",
+          "from": "gwb",
+          "to": "redis",
+          "label": "EVALSHA"
+        },
+        {
+          "id": "a-backend",
+          "from": "gwa",
+          "to": "backend",
+          "label": "forward"
+        }
+      ],
+      "steps": [
+        {
+          "title": "Identify, match, one round trip",
+          "tag": "solution",
+          "text": "*One Redis round trip per request; the script refills, checks and decrements atomically.*",
+          "keyIdea": "Identify client + match rule from local cache → EVALSHA → forward → 200 with X-RateLimit headers.",
+          "show": [
+            "client",
+            "gwa",
+            "gwb",
+            "redis",
+            "backend"
+          ],
+          "focus": [
+            "client",
+            "gwa",
+            "redis",
+            "backend"
+          ],
+          "flow": [
+            {
+              "edge": "c-a",
+              "dir": "fwd",
+              "kind": "request",
+              "label": "GET /search"
+            },
+            {
+              "edge": "a-redis",
+              "dir": "fwd",
+              "kind": "request",
+              "label": "EVALSHA"
+            },
+            {
+              "edge": "a-redis",
+              "dir": "back",
+              "kind": "response",
+              "label": "remaining=37"
+            },
+            {
+              "edge": "a-backend",
+              "dir": "fwd",
+              "kind": "request",
+              "label": "forward"
+            },
+            {
+              "edge": "c-a",
+              "dir": "back",
+              "kind": "response",
+              "label": "200 + headers"
+            }
+          ],
+          "metrics": {
+            "rtt": "~0.3–1 ms",
+            "budget": "< 5 ms"
+          },
+          "source": "6-request-flow"
+        },
+        {
+          "title": "Two gateways race",
+          "tag": "trap",
+          "text": "Read-modify-write from many gateways races: two gateways both read 1 token and both allow.",
+          "keyIdea": "GET-then-SET from separate gateways interleaves, so the last token is spent twice.",
+          "focus": [
+            "gwa",
+            "gwb",
+            "redis"
+          ],
+          "flow": [
+            {
+              "edge": "a-redis",
+              "dir": "back",
+              "kind": "error",
+              "label": "read 1 token"
+            },
+            {
+              "edge": "b-redis",
+              "dir": "back",
+              "kind": "error",
+              "label": "read 1 token"
+            }
+          ],
+          "source": "7-2-atomicity-and-correctness"
+        },
+        {
+          "title": "Lua makes it atomic",
+          "tag": "solution",
+          "text": "A **Lua script executes atomically** on the Redis shard, so refill+check+decrement can’t interleave.",
+          "keyIdea": "Refill, check and decrement run as one script on the shard; use Redis TIME to avoid clock skew.",
+          "focus": [
+            "gwa",
+            "gwb",
+            "redis"
+          ],
+          "flow": [
+            {
+              "edge": "a-redis",
+              "dir": "fwd",
+              "kind": "request",
+              "label": "EVALSHA"
+            },
+            {
+              "edge": "a-redis",
+              "dir": "back",
+              "kind": "response",
+              "label": "allowed=1"
+            },
+            {
+              "edge": "b-redis",
+              "dir": "fwd",
+              "kind": "request",
+              "label": "EVALSHA"
+            },
+            {
+              "edge": "b-redis",
+              "dir": "back",
+              "kind": "response",
+              "label": "allowed=0"
+            }
+          ],
+          "annotations": [
+            {
+              "node": "redis",
+              "text": "Redis TIME, not gateway clock"
+            }
+          ],
+          "source": "7-2-atomicity-and-correctness"
+        },
+        {
+          "title": "Denied: 429",
+          "tag": "key",
+          "text": "Identify → match rule → one atomic Lua bucket in Redis → pass or 429; Redis down → open, except OTP.",
+          "keyIdea": "No token left → 429 Too Many Requests with Retry-After; every response carries X-RateLimit headers.",
+          "focus": [
+            "client",
+            "gwa"
+          ],
+          "flow": [
+            {
+              "edge": "c-a",
+              "dir": "back",
+              "kind": "error",
+              "label": "429 Retry-After: 12"
+            }
+          ],
+          "source": "interviewer-follow-ups"
+        },
+        {
+          "title": "Lease tokens at extreme scale",
+          "tag": "tradeoff",
+          "text": "At extreme scale, **local token leasing**: each gateway takes a batch (e.g. 10% of a client’s limit) from Redis and spends it locally, returning leftovers — orders of magnitude fewer Redis calls for slight inaccuracy.",
+          "keyIdea": "Batches of ~10% of a limit spent locally: far fewer Redis calls, slightly less accurate.",
+          "focus": [
+            "gwa",
+            "gwb",
+            "redis"
+          ],
+          "flow": [
+            {
+              "edge": "a-redis",
+              "dir": "back",
+              "kind": "response",
+              "label": "lease 10%"
+            },
+            {
+              "edge": "b-redis",
+              "dir": "back",
+              "kind": "response",
+              "label": "lease 10%"
+            }
+          ],
+          "annotations": [
+            {
+              "node": "gwb",
+              "text": "local pre-filter for abusers"
+            }
+          ],
+          "source": "7-3-latency-and-cost-at-very-high"
+        }
+      ]
+    },
+    {
+      "id": "algorithm-and-failure",
+      "title": "Algorithm and Redis failure",
+      "kind": "flow",
+      "source": "7-1-algorithm",
+      "legend": [
+        "request",
+        "error"
+      ],
+      "nodes": [
+        {
+          "id": "gw",
+          "label": "Gateway",
+          "icon": "gateway",
+          "shape": "hex",
+          "x": 0,
+          "y": 2,
+          "tier": "edge"
+        },
+        {
+          "id": "fixed",
+          "label": "Fixed window",
+          "icon": "clock",
+          "shape": "box",
+          "x": 1,
+          "y": 0,
+          "tier": "ext",
+          "rejected": true
+        },
+        {
+          "id": "slog",
+          "label": "Sliding log",
+          "icon": "file",
+          "shape": "box",
+          "x": 3,
+          "y": 0,
+          "tier": "ext",
+          "rejected": true
+        },
+        {
+          "id": "token",
+          "label": "Token bucket",
+          "icon": "key",
+          "shape": "box",
+          "x": 2,
+          "y": 2,
+          "tier": "app"
+        },
+        {
+          "id": "swc",
+          "label": "Sliding counter",
+          "icon": "counter",
+          "shape": "box",
+          "x": 1,
+          "y": 4,
+          "tier": "app"
+        },
+        {
+          "id": "redis",
+          "label": "Redis cluster",
+          "icon": "cache",
+          "shape": "cylinder",
+          "x": 4,
+          "y": 2,
+          "tier": "data"
+        },
+        {
+          "id": "local",
+          "label": "Local limit",
+          "icon": "server",
+          "shape": "box",
+          "x": 6,
+          "y": 4,
+          "tier": "app"
+        },
+        {
+          "id": "closed",
+          "label": "Fail-closed",
+          "icon": "lock",
+          "shape": "box",
+          "x": 6,
+          "y": 2,
+          "tier": "ext"
+        }
+      ],
+      "edges": [
+        {
+          "id": "gw-fixed",
+          "from": "gw",
+          "to": "fixed",
+          "rejected": true
+        },
+        {
+          "id": "gw-slog",
+          "from": "gw",
+          "to": "slog",
+          "rejected": true
+        },
+        {
+          "id": "gw-token",
+          "from": "gw",
+          "to": "token",
+          "label": "choice"
+        },
+        {
+          "id": "gw-swc",
+          "from": "gw",
+          "to": "swc",
+          "style": "dashed"
+        },
+        {
+          "id": "token-redis",
+          "from": "token",
+          "to": "redis",
+          "label": "tokens + ts"
+        },
+        {
+          "id": "redis-local",
+          "from": "redis",
+          "to": "local",
+          "label": "fail-open",
+          "style": "dashed"
+        },
+        {
+          "id": "redis-closed",
+          "from": "redis",
+          "to": "closed",
+          "label": "OTP/SMS"
+        }
+      ],
+      "steps": [
+        {
+          "title": "✗ Fixed window",
+          "tag": "trap",
+          "text": "Up to 2× at boundaries",
+          "keyIdea": "One counter per window is cheap, but a burst at the boundary can let through 2× the limit — too coarse.",
+          "show": [
+            "gw",
+            "fixed",
+            "slog",
+            "token",
+            "swc",
+            "redis",
+            "local",
+            "closed"
+          ],
+          "focus": [
+            "gw",
+            "fixed"
+          ],
+          "flow": [
+            {
+              "edge": "gw-fixed",
+              "dir": "fwd",
+              "kind": "error",
+              "label": "2× burst"
+            }
+          ],
+          "source": "7-1-algorithm"
+        },
+        {
+          "title": "✗ Sliding log",
+          "tag": "trap",
+          "text": "Memory O(limit) per client — only for small limits (OTP 5/hour)",
+          "keyIdea": "Exact, but stores every timestamp — memory grows with the limit.",
+          "focus": [
+            "gw",
+            "slog"
+          ],
+          "flow": [
+            {
+              "edge": "gw-slog",
+              "dir": "fwd",
+              "kind": "error",
+              "label": "all timestamps"
+            }
+          ],
+          "source": "7-1-algorithm"
+        },
+        {
+          "title": "✓ Token bucket",
+          "tag": "solution",
+          "text": "**Choice** — O(1), intuitive parameters",
+          "keyIdea": "Tokens + last refill timestamp; refill by elapsed time × rate, allow bursts up to capacity, exact average.",
+          "focus": [
+            "gw",
+            "token",
+            "redis"
+          ],
+          "flow": [
+            {
+              "edge": "gw-token",
+              "dir": "fwd",
+              "kind": "request",
+              "label": "choice"
+            },
+            {
+              "edge": "token-redis",
+              "dir": "fwd",
+              "kind": "request",
+              "label": "tokens + ts"
+            }
+          ],
+          "annotations": [
+            {
+              "node": "token",
+              "text": "~64 B per client"
+            }
+          ],
+          "source": "7-1-algorithm"
+        },
+        {
+          "title": "Sliding window counter",
+          "tag": "tradeoff",
+          "text": "Sliding window counter: keep counts for the current and previous fixed windows, and estimate `current + previous × (1 − elapsed fraction of current window)` ; deny when it exceeds the limit.",
+          "keyIdea": "Two integers per key, ~99% accurate, smooths the fixed-window boundary burst — a good alternative.",
+          "focus": [
+            "gw",
+            "swc"
+          ],
+          "flow": [
+            {
+              "edge": "gw-swc",
+              "dir": "fwd",
+              "kind": "request"
+            }
+          ],
+          "source": "interviewer-follow-ups"
+        },
+        {
+          "title": "Redis down: fail open",
+          "tag": "tradeoff",
+          "text": "Allow traffic; local in-memory approximate limiter per gateway",
+          "keyIdea": "For most read APIs availability comes first: allow traffic and fall back to a local approximate limiter.",
+          "focus": [
+            "redis",
+            "local"
+          ],
+          "flow": [
+            {
+              "edge": "token-redis",
+              "dir": "fwd",
+              "kind": "error",
+              "label": "Redis down"
+            },
+            {
+              "edge": "redis-local",
+              "dir": "fwd",
+              "kind": "request",
+              "label": "fail-open"
+            }
+          ],
+          "annotations": [
+            {
+              "node": "redis",
+              "text": "replicas + automatic failover"
+            }
+          ],
+          "source": "7-4-when-redis-fails"
+        },
+        {
+          "title": "Sensitive endpoints fail closed",
+          "tag": "trap",
+          "text": "Costly/abusable endpoints: OTP/SMS, password attempts, payment creation",
+          "keyIdea": "Where abuse is costly — OTP/SMS, passwords, payments — a Redis outage means deny.",
+          "focus": [
+            "redis",
+            "closed"
+          ],
+          "flow": [
+            {
+              "edge": "redis-closed",
+              "dir": "fwd",
+              "kind": "error",
+              "label": "deny"
+            }
+          ],
+          "source": "7-4-when-redis-fails"
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,974 @@
+{
+  "topicId": "hld/q-search-typeahead",
+  "hook": "Keep the transactional database as the source of truth, build a sharded inverted index for ranked search, and serve typeahead from cached prefix top-k with debouncing and a separate latency budget.",
+  "mentalModel": {
+    "analogy": "A library where the catalogue cards are copied from the ledger and can be reprinted any night, while a quick-answer desk at the door hands out the ten most asked titles for each first few letters.",
+    "chunks": [
+      "DB is truth, index is derived",
+      "Inverted index: terms to postings",
+      "Fan out to shards, merge top-k",
+      "Slowest shard sets p99: hedge",
+      "Typeahead: own service, prefix top-k",
+      "Deletes and permissions first"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "big-picture",
+      "title": "Big picture",
+      "kind": "flow",
+      "source": "architecture",
+      "metrics": [
+        {
+          "id": "docs",
+          "label": "Documents"
+        },
+        {
+          "id": "raw",
+          "label": "Raw text"
+        },
+        {
+          "id": "sqps",
+          "label": "Search",
+          "unit": "QPS"
+        },
+        {
+          "id": "tqps",
+          "label": "Typeahead",
+          "unit": "QPS"
+        }
+      ],
+      "legend": [
+        "request",
+        "response",
+        "async",
+        "error"
+      ],
+      "nodes": [
+        {
+          "id": "user",
+          "label": "User",
+          "icon": "phone",
+          "shape": "actor",
+          "x": 0,
+          "y": 2,
+          "tier": "edge"
+        },
+        {
+          "id": "cdn",
+          "label": "Edge cache",
+          "icon": "cdn",
+          "shape": "hex",
+          "x": 1,
+          "y": 2,
+          "tier": "edge"
+        },
+        {
+          "id": "api",
+          "label": "Search API",
+          "icon": "gateway",
+          "shape": "hex",
+          "x": 2,
+          "y": 2,
+          "tier": "edge"
+        },
+        {
+          "id": "search",
+          "label": "Search service",
+          "icon": "magnifier",
+          "shape": "stack",
+          "x": 3,
+          "y": 1,
+          "tier": "app"
+        },
+        {
+          "id": "ta",
+          "label": "Typeahead",
+          "icon": "bolt",
+          "shape": "box",
+          "x": 3,
+          "y": 3,
+          "tier": "app"
+        },
+        {
+          "id": "shards",
+          "label": "Index shards",
+          "icon": "db",
+          "shape": "stack",
+          "x": 5,
+          "y": 1,
+          "tier": "data"
+        },
+        {
+          "id": "prefix",
+          "label": "Prefix cache",
+          "icon": "cache",
+          "shape": "cylinder",
+          "x": 5,
+          "y": 3,
+          "tier": "data"
+        },
+        {
+          "id": "worker",
+          "label": "Index worker",
+          "icon": "worker",
+          "shape": "box",
+          "x": 6,
+          "y": 2,
+          "tier": "async"
+        },
+        {
+          "id": "db",
+          "label": "Source DB",
+          "icon": "db",
+          "shape": "cylinder",
+          "x": 5,
+          "y": 4,
+          "tier": "data"
+        },
+        {
+          "id": "outbox",
+          "label": "Outbox / CDC",
+          "icon": "queue",
+          "shape": "box",
+          "x": 6,
+          "y": 4,
+          "tier": "async"
+        }
+      ],
+      "edges": [
+        {
+          "id": "u-cdn",
+          "from": "user",
+          "to": "cdn"
+        },
+        {
+          "id": "cdn-api",
+          "from": "cdn",
+          "to": "api"
+        },
+        {
+          "id": "api-search",
+          "from": "api",
+          "to": "search",
+          "label": "/v1/search"
+        },
+        {
+          "id": "api-ta",
+          "from": "api",
+          "to": "ta",
+          "label": "/v1/suggest"
+        },
+        {
+          "id": "search-shards",
+          "from": "search",
+          "to": "shards",
+          "label": "fan out"
+        },
+        {
+          "id": "ta-prefix",
+          "from": "ta",
+          "to": "prefix",
+          "label": "top-k"
+        },
+        {
+          "id": "prefix-shards",
+          "from": "prefix",
+          "to": "shards",
+          "label": "long tail",
+          "style": "dashed"
+        },
+        {
+          "id": "db-outbox",
+          "from": "db",
+          "to": "outbox",
+          "label": "change",
+          "style": "dashed"
+        },
+        {
+          "id": "outbox-worker",
+          "from": "outbox",
+          "to": "worker",
+          "style": "dashed"
+        },
+        {
+          "id": "worker-shards",
+          "from": "worker",
+          "to": "shards",
+          "label": "versioned update",
+          "style": "dashed"
+        },
+        {
+          "id": "worker-prefix",
+          "from": "worker",
+          "to": "prefix",
+          "style": "dashed"
+        }
+      ],
+      "steps": [
+        {
+          "title": "Typeahead is ten times search",
+          "tag": "problem",
+          "text": "Assume 5k search QPS and 50k typeahead QPS at peak, so typeahead is ten times the traffic and needs its own capacity.",
+          "keyIdea": "Two budgets: search p95 around 200 ms, typeahead p99 under 100 ms, measured separately.",
+          "show": [
+            "user",
+            "cdn",
+            "api",
+            "search",
+            "ta",
+            "shards",
+            "prefix",
+            "worker",
+            "db",
+            "outbox"
+          ],
+          "focus": [
+            "user",
+            "search",
+            "ta"
+          ],
+          "metrics": {
+            "docs": "50M",
+            "raw": "100 GB",
+            "sqps": "5k",
+            "tqps": "50k"
+          },
+          "annotations": [
+            {
+              "node": "search",
+              "text": "p95 ~200 ms"
+            },
+            {
+              "node": "ta",
+              "text": "p99 < 100 ms"
+            }
+          ],
+          "source": "requirements"
+        },
+        {
+          "title": "Inverted index, then rank",
+          "tag": "solution",
+          "text": "It maps each analyzed term to a posting list of documents and positions, so a query intersects only the terms it contains instead of scanning every document.",
+          "keyIdea": "Retrieve candidates from posting lists, score with BM25 and field boosts, rerank the top few.",
+          "focus": [
+            "user",
+            "cdn",
+            "api",
+            "search",
+            "shards"
+          ],
+          "flow": [
+            {
+              "edge": "u-cdn",
+              "dir": "fwd",
+              "kind": "request"
+            },
+            {
+              "edge": "cdn-api",
+              "dir": "fwd",
+              "kind": "request"
+            },
+            {
+              "edge": "api-search",
+              "dir": "fwd",
+              "kind": "request",
+              "label": "/v1/search"
+            },
+            {
+              "edge": "search-shards",
+              "dir": "fwd",
+              "kind": "request",
+              "label": "term lookup"
+            },
+            {
+              "edge": "search-shards",
+              "dir": "back",
+              "kind": "response",
+              "label": "BM25 top-k"
+            }
+          ],
+          "annotations": [
+            {
+              "node": "cdn",
+              "text": "head queries, short TTL"
+            }
+          ],
+          "source": "followups"
+        },
+        {
+          "title": "Typeahead runs on its own",
+          "tag": "key",
+          "text": "Typeahead is a separate service with its own cluster, cache, and latency budget so a search outage does not break the search box.",
+          "keyIdea": "Suggestions come from a prefix cache, not the full search path.",
+          "focus": [
+            "api",
+            "ta",
+            "prefix"
+          ],
+          "flow": [
+            {
+              "edge": "api-ta",
+              "dir": "fwd",
+              "kind": "request",
+              "label": "/v1/suggest"
+            },
+            {
+              "edge": "ta-prefix",
+              "dir": "fwd",
+              "kind": "request",
+              "label": "top-k"
+            },
+            {
+              "edge": "api-ta",
+              "dir": "back",
+              "kind": "response",
+              "label": "8 suggestions"
+            }
+          ],
+          "source": "architecture"
+        },
+        {
+          "title": "Index is a derived view",
+          "tag": "solution",
+          "text": "Search is a derived read model: the transactional database owns truth, and the index can be rebuilt from it.",
+          "keyIdea": "DB → outbox or CDC → idempotent versioned workers; rebuild behind an alias swap.",
+          "focus": [
+            "db",
+            "outbox",
+            "worker",
+            "shards",
+            "prefix"
+          ],
+          "flow": [
+            {
+              "edge": "db-outbox",
+              "dir": "fwd",
+              "kind": "async",
+              "label": "change"
+            },
+            {
+              "edge": "outbox-worker",
+              "dir": "fwd",
+              "kind": "async"
+            },
+            {
+              "edge": "worker-shards",
+              "dir": "fwd",
+              "kind": "async",
+              "label": "versioned update"
+            },
+            {
+              "edge": "worker-prefix",
+              "dir": "fwd",
+              "kind": "async"
+            }
+          ],
+          "annotations": [
+            {
+              "node": "db",
+              "text": "500 writes/s"
+            },
+            {
+              "node": "worker",
+              "text": "ten-second visibility target"
+            }
+          ],
+          "source": "architecture"
+        },
+        {
+          "title": "Stale index leaks content",
+          "tag": "trap",
+          "text": "Deletes and permission changes propagate at higher priority than creates, because a stale index can leak content.",
+          "keyIdea": "Deletes and ACL changes jump the queue; authorization is still enforced at read time.",
+          "focus": [
+            "outbox",
+            "worker",
+            "shards"
+          ],
+          "flow": [
+            {
+              "edge": "outbox-worker",
+              "dir": "fwd",
+              "kind": "async",
+              "label": "delete first"
+            },
+            {
+              "edge": "worker-shards",
+              "dir": "fwd",
+              "kind": "error",
+              "label": "stale = leak"
+            }
+          ],
+          "source": "architecture"
+        },
+        {
+          "title": "Index as source of truth",
+          "tag": "trap",
+          "text": "Treating the search index as the source of truth and losing data when it is rebuilt.",
+          "keyIdea": "The index must be rebuildable from the database without losing source data.",
+          "focus": [
+            "db",
+            "shards"
+          ],
+          "flow": [
+            {
+              "edge": "worker-shards",
+              "dir": "fwd",
+              "kind": "error",
+              "label": "rebuild loses data"
+            }
+          ],
+          "source": "traps"
+        }
+      ]
+    },
+    {
+      "id": "fan-out",
+      "title": "Fan-out and tail latency",
+      "kind": "flow",
+      "source": "model",
+      "metrics": [
+        {
+          "id": "shards",
+          "label": "Shards"
+        },
+        {
+          "id": "replicas",
+          "label": "Replicas"
+        },
+        {
+          "id": "copies",
+          "label": "Index copies"
+        }
+      ],
+      "legend": [
+        "request",
+        "response",
+        "error"
+      ],
+      "nodes": [
+        {
+          "id": "client",
+          "label": "User",
+          "icon": "phone",
+          "shape": "actor",
+          "x": 0,
+          "y": 2,
+          "tier": "edge"
+        },
+        {
+          "id": "search",
+          "label": "Search service",
+          "icon": "magnifier",
+          "shape": "stack",
+          "x": 2,
+          "y": 2,
+          "tier": "app"
+        },
+        {
+          "id": "a",
+          "label": "Shard A",
+          "icon": "db",
+          "shape": "cylinder",
+          "x": 4,
+          "y": 0,
+          "tier": "data"
+        },
+        {
+          "id": "b",
+          "label": "Shard B",
+          "icon": "db",
+          "shape": "cylinder",
+          "x": 5,
+          "y": 1,
+          "tier": "data"
+        },
+        {
+          "id": "c",
+          "label": "Shard C",
+          "icon": "db",
+          "shape": "cylinder",
+          "x": 5,
+          "y": 3,
+          "tier": "data"
+        },
+        {
+          "id": "slow",
+          "label": "Slow shard",
+          "icon": "clock",
+          "shape": "cylinder",
+          "x": 4,
+          "y": 4,
+          "tier": "data"
+        },
+        {
+          "id": "like",
+          "label": "SQL LIKE",
+          "icon": "db",
+          "shape": "box",
+          "x": 2,
+          "y": 4,
+          "tier": "ext",
+          "rejected": true
+        }
+      ],
+      "edges": [
+        {
+          "id": "c-s",
+          "from": "client",
+          "to": "search",
+          "label": "q=..."
+        },
+        {
+          "id": "s-a",
+          "from": "search",
+          "to": "a"
+        },
+        {
+          "id": "s-b",
+          "from": "search",
+          "to": "b"
+        },
+        {
+          "id": "s-c",
+          "from": "search",
+          "to": "c"
+        },
+        {
+          "id": "s-slow",
+          "from": "search",
+          "to": "slow"
+        },
+        {
+          "id": "like-s",
+          "from": "like",
+          "to": "search",
+          "style": "dashed"
+        }
+      ],
+      "steps": [
+        {
+          "title": "The slowest shard sets p99",
+          "tag": "problem",
+          "text": "A query fans out to all 20 shards, so p99 is set by the slowest shard unless requests are hedged or timed out.",
+          "keyIdea": "Twenty shards with two replicas is 40 copies; every query waits on all of them.",
+          "show": [
+            "client",
+            "search",
+            "a",
+            "b",
+            "c",
+            "slow",
+            "like"
+          ],
+          "focus": [
+            "search",
+            "slow"
+          ],
+          "metrics": {
+            "shards": "20",
+            "replicas": "2",
+            "copies": "40"
+          },
+          "source": "requirements"
+        },
+        {
+          "title": "Scatter, then merge top-k",
+          "tag": "solution",
+          "text": "Partition by document ID; each query fans out to all shards and merges top-k results",
+          "keyIdea": "Shard by document ID so scoring is comparable; merge each shard's top-k.",
+          "focus": [
+            "client",
+            "search",
+            "a",
+            "b",
+            "c",
+            "slow"
+          ],
+          "flow": [
+            {
+              "edge": "c-s",
+              "dir": "fwd",
+              "kind": "request",
+              "label": "q=..."
+            },
+            {
+              "edge": "s-a",
+              "dir": "fwd",
+              "kind": "request"
+            },
+            {
+              "edge": "s-b",
+              "dir": "fwd",
+              "kind": "request"
+            },
+            {
+              "edge": "s-c",
+              "dir": "fwd",
+              "kind": "request"
+            },
+            {
+              "edge": "s-slow",
+              "dir": "fwd",
+              "kind": "request"
+            },
+            {
+              "edge": "s-a",
+              "dir": "back",
+              "kind": "response",
+              "label": "limit + 1"
+            },
+            {
+              "edge": "c-s",
+              "dir": "back",
+              "kind": "response",
+              "label": "merged top-k"
+            }
+          ],
+          "annotations": [
+            {
+              "node": "search",
+              "text": "merge top-k"
+            }
+          ],
+          "source": "model"
+        },
+        {
+          "title": "Hedge or time out",
+          "tag": "tradeoff",
+          "text": "Every query waits for every shard, so the slowest shard sets latency; hedge, time out, or return partial results to bound it.",
+          "keyIdea": "Bound the tail: hedge the slow shard, time it out, or answer without it.",
+          "focus": [
+            "search",
+            "slow"
+          ],
+          "flow": [
+            {
+              "edge": "s-slow",
+              "dir": "fwd",
+              "kind": "request",
+              "label": "hedge"
+            },
+            {
+              "edge": "s-slow",
+              "dir": "back",
+              "kind": "error",
+              "label": "timed out"
+            }
+          ],
+          "annotations": [
+            {
+              "node": "slow",
+              "text": "sets the tail"
+            }
+          ],
+          "source": "followups"
+        },
+        {
+          "title": "Partial results, flagged",
+          "tag": "trap",
+          "text": "Relevant documents can be silently missing, so the degraded state must be signalled.",
+          "keyIdea": "A failed shard returns partial results with a degraded flag, never a 500 for the whole query.",
+          "focus": [
+            "client",
+            "search",
+            "slow"
+          ],
+          "flow": [
+            {
+              "edge": "s-slow",
+              "dir": "back",
+              "kind": "error",
+              "label": "shard down"
+            },
+            {
+              "edge": "c-s",
+              "dir": "back",
+              "kind": "response",
+              "label": "partial + degraded"
+            }
+          ],
+          "source": "tradeoffs"
+        },
+        {
+          "title": "✗ LIKE with a wildcard",
+          "tag": "trap",
+          "text": "A leading-wildcard LIKE cannot use a normal index and cannot rank by relevance, and it lacks tokenization, synonyms, phrase proximity, and facet aggregation.",
+          "keyIdea": "LIKE with a leading wildcard is a full scan with no ranking; it is not search.",
+          "focus": [
+            "like",
+            "search"
+          ],
+          "flow": [
+            {
+              "edge": "like-s",
+              "dir": "fwd",
+              "kind": "error",
+              "label": "full scan, no rank"
+            }
+          ],
+          "source": "followups"
+        }
+      ]
+    },
+    {
+      "id": "typeahead",
+      "title": "One keystroke of typeahead",
+      "kind": "flow",
+      "source": "tradeoffs",
+      "metrics": [
+        {
+          "id": "p99",
+          "label": "p99 target"
+        },
+        {
+          "id": "qps",
+          "label": "Typeahead",
+          "unit": "QPS"
+        },
+        {
+          "id": "cached",
+          "label": "Cached prefixes"
+        }
+      ],
+      "legend": [
+        "request",
+        "response",
+        "async",
+        "error"
+      ],
+      "nodes": [
+        {
+          "id": "box",
+          "label": "Search box",
+          "icon": "browser",
+          "shape": "actor",
+          "x": 0,
+          "y": 2,
+          "tier": "edge"
+        },
+        {
+          "id": "ta",
+          "label": "Typeahead service",
+          "icon": "bolt",
+          "shape": "stack",
+          "x": 2,
+          "y": 2,
+          "tier": "app"
+        },
+        {
+          "id": "prefix",
+          "label": "Prefix top-k",
+          "icon": "cache",
+          "shape": "cylinder",
+          "x": 4,
+          "y": 1,
+          "tier": "data"
+        },
+        {
+          "id": "fst",
+          "label": "Trie / FST",
+          "icon": "code",
+          "shape": "box",
+          "x": 4,
+          "y": 3,
+          "tier": "data"
+        },
+        {
+          "id": "logs",
+          "label": "Query logs",
+          "icon": "chart",
+          "shape": "box",
+          "x": 6,
+          "y": 1,
+          "tier": "async"
+        },
+        {
+          "id": "full",
+          "label": "Full search path",
+          "icon": "magnifier",
+          "shape": "box",
+          "x": 2,
+          "y": 0,
+          "tier": "ext",
+          "rejected": true
+        }
+      ],
+      "edges": [
+        {
+          "id": "b-ta",
+          "from": "box",
+          "to": "ta",
+          "label": "suggest?prefix"
+        },
+        {
+          "id": "ta-prefix",
+          "from": "ta",
+          "to": "prefix",
+          "label": "GET prefix"
+        },
+        {
+          "id": "ta-fst",
+          "from": "ta",
+          "to": "fst",
+          "label": "rare prefix",
+          "style": "dashed"
+        },
+        {
+          "id": "logs-prefix",
+          "from": "logs",
+          "to": "prefix",
+          "label": "refresh top-k",
+          "style": "dashed"
+        },
+        {
+          "id": "full-ta",
+          "from": "full",
+          "to": "ta",
+          "style": "dashed"
+        }
+      ],
+      "steps": [
+        {
+          "title": "Never block the search box",
+          "tag": "problem",
+          "text": "Typeahead absorbs a much higher query rate than full search and must never block the search box.",
+          "keyIdea": "Typeahead has the strictest budget and the highest rate in the system.",
+          "show": [
+            "box",
+            "ta",
+            "prefix",
+            "fst",
+            "logs",
+            "full"
+          ],
+          "focus": [
+            "box",
+            "ta"
+          ],
+          "metrics": {
+            "p99": "< 100 ms",
+            "qps": "50k",
+            "cached": "100k"
+          },
+          "source": "requirements"
+        },
+        {
+          "title": "Precomputed top-k per prefix",
+          "tag": "solution",
+          "text": "Most suggestions are served without traversing an index, and the fallback keeps rare prefixes useful without precomputing every string.",
+          "keyIdea": "Hot prefixes hit a KV cache of top-k; rare prefixes fall back to a trie or FST.",
+          "focus": [
+            "box",
+            "ta",
+            "prefix",
+            "fst"
+          ],
+          "flow": [
+            {
+              "edge": "b-ta",
+              "dir": "fwd",
+              "kind": "request",
+              "label": "suggest?prefix"
+            },
+            {
+              "edge": "ta-prefix",
+              "dir": "fwd",
+              "kind": "request",
+              "label": "GET prefix"
+            },
+            {
+              "edge": "ta-fst",
+              "dir": "fwd",
+              "kind": "request",
+              "label": "rare prefix"
+            },
+            {
+              "edge": "b-ta",
+              "dir": "back",
+              "kind": "response",
+              "label": "top-k"
+            }
+          ],
+          "annotations": [
+            {
+              "node": "prefix",
+              "text": "top 100k prefixes"
+            }
+          ],
+          "source": "model"
+        },
+        {
+          "title": "Debounce and cancel",
+          "tag": "key",
+          "text": "Debounce on the client, require a minimum prefix length, and cancel stale in-flight requests.",
+          "keyIdea": "Fewer requests per word typed, and old answers never overwrite newer ones.",
+          "focus": [
+            "box",
+            "ta"
+          ],
+          "flow": [
+            {
+              "edge": "b-ta",
+              "dir": "fwd",
+              "kind": "request",
+              "label": "debounced"
+            },
+            {
+              "edge": "b-ta",
+              "dir": "back",
+              "kind": "error",
+              "label": "stale cancelled"
+            }
+          ],
+          "annotations": [
+            {
+              "node": "box",
+              "text": "minimum prefix length"
+            }
+          ],
+          "source": "tradeoffs"
+        },
+        {
+          "title": "Lists go stale",
+          "tag": "tradeoff",
+          "text": "Memory footprint and staleness as query popularity shifts.",
+          "keyIdea": "Precomputed lists are fast but cost memory and drift; refresh them from query logs on a schedule.",
+          "focus": [
+            "logs",
+            "prefix"
+          ],
+          "flow": [
+            {
+              "edge": "logs-prefix",
+              "dir": "fwd",
+              "kind": "async",
+              "label": "refresh top-k"
+            }
+          ],
+          "source": "tradeoffs"
+        },
+        {
+          "title": "✗ Typeahead via full search",
+          "tag": "trap",
+          "text": "Putting typeahead on the full search path with no cache, debounce, or separate budget.",
+          "keyIdea": "Sharing the search path means every keystroke fans out to all shards.",
+          "focus": [
+            "full",
+            "ta"
+          ],
+          "flow": [
+            {
+              "edge": "full-ta",
+              "dir": "fwd",
+              "kind": "error",
+              "label": "no cache, no budget"
+            }
+          ],
+          "source": "traps"
+        }
+      ]
+    }
+  ]
+}

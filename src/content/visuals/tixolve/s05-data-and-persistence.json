@@ -1,0 +1,116 @@
+{
+  "topicId": "tixolve/s05-data-and-persistence",
+  "hook": "Explain database-per-service and its benefit.",
+  "mentalModel": {
+    "analogy": "Every flat has its own fridge with a dated label log: nobody raids a neighbour's shelf, you only complain if the label changed while you cooked, and the frozen vectors sit in a separate drawer.",
+    "chunks": [
+      "Own schema, no cross-service joins",
+      "Flyway V1__, V2__ per service",
+      "@Version: optimistic, no row locks",
+      "VARCHAR + CHECK, not native enum",
+      "Embeddings in their own table",
+      "JPA for chunks, JdbcTemplate for vectors"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "persistence",
+      "title": "Schemas, locks and vectors",
+      "kind": "flow",
+      "source": "5-data-persistence",
+      "legend": ["request", "response", "error"],
+      "nodes": [
+        { "id": "flyway", "label": "Flyway", "icon": "file", "shape": "note", "x": 0, "y": 0, "tier": "app" },
+        { "id": "ticket", "label": "ticket-service", "icon": "server", "shape": "box", "x": 0, "y": 2, "tier": "app" },
+        { "id": "enum", "label": "Native enum", "icon": "lock", "shape": "box", "x": 2, "y": 0, "tier": "ext", "rejected": true },
+        { "id": "tdb", "label": "ticket_db", "icon": "db", "shape": "cylinder", "x": 2, "y": 2, "tier": "data" },
+        { "id": "other", "label": "chat-service", "icon": "chat", "shape": "box", "x": 2, "y": 4, "tier": "ext", "rejected": true },
+        { "id": "know", "label": "knowledge-service", "icon": "book", "shape": "box", "x": 4, "y": 2, "tier": "app" },
+        { "id": "docs", "label": "documents", "icon": "db", "shape": "cylinder", "x": 4, "y": 0, "tier": "data" },
+        { "id": "rowlock", "label": "Row lock", "icon": "lock", "shape": "box", "x": 4, "y": 4, "tier": "ext", "rejected": true },
+        { "id": "chunks", "label": "chunks", "icon": "file", "shape": "cylinder", "x": 6, "y": 1, "tier": "data" },
+        { "id": "emb", "label": "embeddings", "icon": "db", "shape": "cylinder", "x": 6, "y": 3, "tier": "data" }
+      ],
+      "edges": [
+        { "id": "ticket-tdb", "from": "ticket", "to": "tdb", "label": "own schema" },
+        { "id": "flyway-tdb", "from": "flyway", "to": "tdb", "label": "V1__, V2__", "style": "dashed" },
+        { "id": "enum-tdb", "from": "enum", "to": "tdb", "label": "ALTER TYPE", "style": "dashed", "rejected": true },
+        { "id": "other-tdb", "from": "other", "to": "tdb", "label": "lazy join", "style": "dashed", "rejected": true },
+        { "id": "know-docs", "from": "know", "to": "docs", "label": "WHERE version = ?" },
+        { "id": "know-rowlock", "from": "know", "to": "rowlock", "style": "dashed", "rejected": true },
+        { "id": "know-chunks", "from": "know", "to": "chunks", "label": "JPA saveAndFlush" },
+        { "id": "know-emb", "from": "know", "to": "emb", "label": "JdbcTemplate" },
+        { "id": "emb-chunks", "from": "emb", "to": "chunks", "label": "FK chunk_id", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "Each service, its own schema",
+          "tag": "key",
+          "text": "Each service owns its schema; no cross-service joins. That gives schema autonomy — ticket-service can add a column or change a type without coordinating with anyone.",
+          "keyIdea": "No cross-service joins: ticket-service changes its schema alone. A shared DB turns migrations into negotiations and invites the coupling \"lazy join\".",
+          "show": ["flyway", "ticket", "enum", "tdb", "other", "know", "docs", "rowlock", "chunks", "emb"],
+          "focus": ["ticket", "tdb", "other"],
+          "flow": [
+            { "edge": "ticket-tdb", "dir": "fwd", "kind": "request", "label": "add a column" },
+            { "edge": "other-tdb", "dir": "fwd", "kind": "error", "label": "lazy join" }
+          ],
+          "source": "questions"
+        },
+        {
+          "title": "Versioned migrations per service",
+          "tag": "solution",
+          "text": "Each service migrates its own DB on startup. This keeps schema changes in version control, ordered, and repeatable — and reinforces database-per-service because each service's migrations only touch its own tables.",
+          "keyIdea": "Flyway runs versioned SQL (V1__, V2__) on startup, touching only that service's tables.",
+          "focus": ["flyway", "tdb", "ticket"],
+          "flow": [ { "edge": "flyway-tdb", "dir": "fwd", "kind": "request", "label": "V1__, V2__" } ],
+          "source": "questions"
+        },
+        {
+          "title": "Optimistic lock with @Version",
+          "tag": "solution",
+          "text": "Each update reads the current version, and the UPDATE includes `WHERE version = ?`; if someone else updated the row in between, zero rows match and Hibernate throws `OptimisticLockException`.",
+          "keyIdea": "Used for document status transitions: the UPDATE checks the version; a concurrent change matches zero rows → OptimisticLockException.",
+          "focus": ["know", "docs"],
+          "flow": [
+            { "edge": "know-docs", "dir": "fwd", "kind": "request", "label": "WHERE version = ?" },
+            { "edge": "know-docs", "dir": "back", "kind": "error", "label": "zero rows matched" }
+          ],
+          "annotations": [ { "node": "docs", "text": "V3 adds version column" } ],
+          "source": "questions"
+        },
+        {
+          "title": "Why not pessimistic locking?",
+          "tag": "tradeoff",
+          "text": "Pessimistic locking would hold a DB lock across the whole ingestion, which is exactly what I want to avoid.",
+          "keyIdea": "Conflicts are rare; optimistic pays only on collision. A row lock held through long ingestion is what to avoid.",
+          "focus": ["know", "rowlock"],
+          "flow": [ { "edge": "know-rowlock", "dir": "fwd", "kind": "error", "label": "lock whole ingestion" } ],
+          "source": "questions"
+        },
+        {
+          "title": "Native enum for status?",
+          "tag": "trap",
+          "text": "can't run inside a transaction and historically needs an exclusive lock — so adding a new ticket status becomes a downtime migration. With VARCHAR + CHECK, adding a status is a transactional `DROP/ADD CONSTRAINT` that runs online.",
+          "keyIdea": "ALTER TYPE ... ADD VALUE can't run in a transaction → downtime. VARCHAR + CHECK changes online; @Enumerated(STRING) validates values.",
+          "focus": ["enum", "tdb"],
+          "flow": [ { "edge": "enum-tdb", "dir": "fwd", "kind": "error", "label": "exclusive lock" } ],
+          "source": "questions"
+        },
+        {
+          "title": "Vectors: own table, raw JDBC",
+          "tag": "key",
+          "text": "Hibernate can't map `float[]` to pgvector's `vector(768)` type. So chunks go through JPA but embeddings use `JdbcTemplate` with an explicit `?::vector` cast.",
+          "keyIdea": "chunk_embeddings keeps 768 floats out of chunk reads and isolates re-embedding. saveAndFlush the chunk first — the FK needs it.",
+          "focus": ["know", "chunks", "emb"],
+          "flow": [
+            { "edge": "know-chunks", "dir": "fwd", "kind": "request", "label": "saveAndFlush" },
+            { "edge": "know-emb", "dir": "fwd", "kind": "request", "label": "?::vector" },
+            { "edge": "emb-chunks", "dir": "fwd", "kind": "request", "label": "FK chunk_id" }
+          ],
+          "annotations": [ { "node": "emb", "text": "chunk_embeddings, vector(768)" } ],
+          "source": "questions"
+        }
+      ]
+    }
+  ]
+}

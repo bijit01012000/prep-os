@@ -1,0 +1,235 @@
+{
+  "topicId": "ai/rag-end-to-end",
+  "hook": "RAG fixes frozen knowledge by retrieving relevant passages at question time and putting them in the prompt, with instructions to answer from those passages and cite them.",
+  "mentalModel": {
+    "analogy": "An open-book exam: a librarian files every page properly beforehand, and at exam time the student may only answer from the pages handed over — citing page numbers, or saying the book doesn’t cover it.",
+    "chunks": [
+      "Two pipelines: ingestion and query",
+      "Most failures are in ingestion",
+      "Auth → retrieve → rerank → threshold",
+      "Grounded prompt: sources, cite, refuse",
+      "Verify citations; ACL from server identity",
+      "Debug the failure ladder in order"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "ingestion",
+      "title": "Ingestion pipeline",
+      "kind": "flow",
+      "source": "3-ingestion",
+      "metrics": [
+        { "id": "chunk", "label": "Chunk size", "unit": "tokens" }
+      ],
+      "legend": ["request", "async", "error"],
+      "nodes": [
+        { "id": "src", "label": "Sources", "icon": "file", "shape": "stack", "x": 0, "y": 2, "tier": "ext" },
+        { "id": "parse", "label": "Parse", "icon": "code", "shape": "hex", "x": 1, "y": 2, "tier": "app" },
+        { "id": "chunker", "label": "Chunk", "icon": "gear", "shape": "hex", "x": 2, "y": 2, "tier": "app" },
+        { "id": "enrich", "label": "Enrich + ACL", "icon": "lock", "shape": "hex", "x": 3, "y": 2, "tier": "app" },
+        { "id": "embed", "label": "Embed", "icon": "worker", "shape": "box", "x": 4, "y": 2, "tier": "app" },
+        { "id": "index", "label": "Hybrid index", "icon": "db", "shape": "cylinder", "x": 6, "y": 1, "tier": "data" },
+        { "id": "store", "label": "Document store", "icon": "db", "shape": "cylinder", "x": 6, "y": 3, "tier": "data" },
+        { "id": "changes", "label": "Change events", "icon": "queue", "shape": "box", "x": 4, "y": 4, "tier": "async" }
+      ],
+      "edges": [
+        { "id": "s-p", "from": "src", "to": "parse", "label": "connect" },
+        { "id": "p-c", "from": "parse", "to": "chunker", "label": "text + tables" },
+        { "id": "c-e", "from": "chunker", "to": "enrich", "label": "chunks" },
+        { "id": "e-m", "from": "enrich", "to": "embed", "label": "metadata" },
+        { "id": "m-i", "from": "embed", "to": "index", "label": "vectors + BM25" },
+        { "id": "m-s", "from": "embed", "to": "store", "label": "text + IDs" },
+        { "id": "ch-m", "from": "changes", "to": "embed", "label": "upserts, deletes", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "Frozen knowledge",
+          "tag": "problem",
+          "text": "An LLM’s knowledge is frozen in its weights. It can be stale, incomplete, unauditable and unaware of your permissions.",
+          "keyIdea": "RAG adds freshness, provenance, access control and a smaller context — evidence to verify, not truthfulness by itself.",
+          "show": ["src", "parse", "chunker", "enrich", "embed", "index", "store", "changes"],
+          "focus": ["src", "index"],
+          "metrics": { "chunk": "300–800" },
+          "source": "1-why-rag-exists"
+        },
+        {
+          "title": "Failures start upstream",
+          "tag": "key",
+          "text": "Most RAG failures are in the left pipeline. If the document was never parsed correctly, no prompt can recover it.",
+          "keyIdea": "Connect → parse → chunk → enrich metadata/ACLs → embed → index; most failures live here, not in the prompt.",
+          "focus": ["src", "parse", "chunker", "enrich", "embed", "index", "store"],
+          "flow": [
+            { "edge": "s-p", "dir": "fwd", "kind": "request", "label": "PDFs, wiki, tickets" },
+            { "edge": "p-c", "dir": "fwd", "kind": "request", "label": "text + tables" },
+            { "edge": "c-e", "dir": "fwd", "kind": "request", "label": "chunks" },
+            { "edge": "e-m", "dir": "fwd", "kind": "request", "label": "metadata" },
+            { "edge": "m-i", "dir": "fwd", "kind": "request", "label": "vectors + BM25" },
+            { "edge": "m-s", "dir": "fwd", "kind": "request", "label": "text + IDs" }
+          ],
+          "source": "2-the-two-pipelines"
+        },
+        {
+          "title": "Table became a number column",
+          "tag": "trap",
+          "text": "Parsing is where many “RAG is bad” stories begin. A scanned table extracted as a column of numbers is not a retrieval problem; it is a parsing problem.",
+          "keyIdea": "Bad parsing means the right evidence never enters the index — no retriever or prompt can fix it later.",
+          "focus": ["src", "parse"],
+          "flow": [
+            { "edge": "s-p", "dir": "fwd", "kind": "error", "label": "scanned table" },
+            { "edge": "p-c", "dir": "fwd", "kind": "error", "label": "column of numbers" }
+          ],
+          "annotations": [
+            { "node": "parse", "text": "layout, tables, OCR" }
+          ],
+          "source": "3-ingestion"
+        },
+        {
+          "title": "Metadata rides on chunks",
+          "tag": "solution",
+          "text": "**Enrich** metadata: source, document ID, section, date, tenant, ACL.",
+          "keyIdea": "Structure-aware chunks of 300–800 tokens, each tagged with source, ID, section, date, tenant and ACL.",
+          "focus": ["chunker", "enrich", "embed"],
+          "flow": [
+            { "edge": "c-e", "dir": "fwd", "kind": "request", "label": "chunks" },
+            { "edge": "e-m", "dir": "fwd", "kind": "request", "label": "tenant + ACL" }
+          ],
+          "annotations": [
+            { "node": "chunker", "text": "300–800 tokens" }
+          ],
+          "source": "3-ingestion"
+        },
+        {
+          "title": "Ingestion never stops",
+          "tag": "tradeoff",
+          "text": "Ingestion is continuous. Use change events where possible, content hashes to skip unchanged text, versioned upserts, tombstones for deletes, and index-lag monitoring. Invalidate response caches when a source changes.",
+          "keyIdea": "Change events, content hashes, versioned upserts, tombstones and index-lag monitoring keep answers fresh.",
+          "focus": ["changes", "embed", "index"],
+          "flow": [
+            { "edge": "ch-m", "dir": "fwd", "kind": "async", "label": "upserts, deletes" },
+            { "edge": "m-i", "dir": "fwd", "kind": "async", "label": "tombstones" }
+          ],
+          "annotations": [
+            { "node": "index", "text": "watch index lag" }
+          ],
+          "source": "8-permissions-and-freshness"
+        }
+      ]
+    },
+    {
+      "id": "query",
+      "title": "Query pipeline",
+      "kind": "flow",
+      "source": "4-the-query-pipeline",
+      "metrics": [
+        { "id": "cand", "label": "Rerank in" },
+        { "id": "top", "label": "Rerank out" }
+      ],
+      "legend": ["request", "response", "error"],
+      "nodes": [
+        { "id": "user", "label": "User", "icon": "user", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "auth", "label": "Authenticate", "icon": "lock", "shape": "hex", "x": 1, "y": 2, "tier": "edge" },
+        { "id": "retrieve", "label": "Retrieve", "icon": "magnifier", "shape": "hex", "x": 2, "y": 2, "tier": "app" },
+        { "id": "index", "label": "Hybrid index", "icon": "db", "shape": "cylinder", "x": 2, "y": 4, "tier": "data" },
+        { "id": "rerank", "label": "Rerank", "icon": "chart", "shape": "box", "x": 3, "y": 2, "tier": "app" },
+        { "id": "gate", "label": "Threshold", "icon": "shield", "shape": "hex", "x": 4, "y": 2, "tier": "app" },
+        { "id": "noans", "label": "No-answer path", "icon": "file", "shape": "note", "x": 4, "y": 4, "tier": "app" },
+        { "id": "llm", "label": "Generate", "icon": "cloud", "shape": "box", "x": 5, "y": 2, "tier": "ext" },
+        { "id": "verify", "label": "Verify + cite", "icon": "check", "shape": "hex", "x": 6, "y": 2, "tier": "app" }
+      ],
+      "edges": [
+        { "id": "u-a", "from": "user", "to": "auth", "label": "question" },
+        { "id": "a-r", "from": "auth", "to": "retrieve", "label": "standalone + ACL" },
+        { "id": "r-i", "from": "retrieve", "to": "index", "label": "hybrid + ACL" },
+        { "id": "r-k", "from": "retrieve", "to": "rerank", "label": "20–100" },
+        { "id": "k-g", "from": "rerank", "to": "gate", "label": "top 5–10" },
+        { "id": "g-n", "from": "gate", "to": "noans", "label": "nothing relevant", "style": "dashed" },
+        { "id": "g-l", "from": "gate", "to": "llm", "label": "numbered sources" },
+        { "id": "l-v", "from": "llm", "to": "verify", "label": "answer + [1]" }
+      ],
+      "steps": [
+        {
+          "title": "Eight steps online",
+          "tag": "solution",
+          "text": "Authenticate → rewrite → retrieve → rerank → pack context → generate → cite → verify.",
+          "keyIdea": "Authenticate, rewrite to a standalone question, hybrid retrieve with ACLs, rerank, threshold, pack, generate, verify.",
+          "show": ["user", "auth", "retrieve", "index", "rerank", "gate", "noans", "llm", "verify"],
+          "focus": ["user", "auth", "retrieve", "rerank", "gate", "llm", "verify"],
+          "flow": [
+            { "edge": "u-a", "dir": "fwd", "kind": "request", "label": "question" },
+            { "edge": "a-r", "dir": "fwd", "kind": "request", "label": "standalone + ACL" },
+            { "edge": "r-k", "dir": "fwd", "kind": "request", "label": "20–100" },
+            { "edge": "k-g", "dir": "fwd", "kind": "request", "label": "top 5–10" },
+            { "edge": "g-l", "dir": "fwd", "kind": "request", "label": "numbered sources" },
+            { "edge": "l-v", "dir": "fwd", "kind": "response", "label": "answer + [1]" }
+          ],
+          "metrics": { "cand": "20–100", "top": "5–10" },
+          "source": "2-the-two-pipelines"
+        },
+        {
+          "title": "Permissions inside the query",
+          "tag": "key",
+          "text": "Resolve identity server-side, apply ACL filters in the query, and do a late check on the final chunks for sensitive data.",
+          "keyIdea": "Cache keys include tenant, permission scope, model and prompt version; test with a tenant-A-only canary document.",
+          "focus": ["auth", "retrieve", "index"],
+          "flow": [
+            { "edge": "a-r", "dir": "fwd", "kind": "request", "label": "groups/permissions" },
+            { "edge": "r-i", "dir": "fwd", "kind": "request", "label": "hybrid + ACL" }
+          ],
+          "annotations": [
+            { "node": "index", "text": "canary doc: tenant A only" }
+          ],
+          "source": "8-permissions-and-freshness"
+        },
+        {
+          "title": "A procedure, not “be accurate”",
+          "tag": "solution",
+          "text": "Why this works: it gives the model a job, a boundary, a citation format and a refusal path. It does not say “be accurate”; it gives a procedure.",
+          "keyIdea": "Answer only from the sources, cite [1] per claim, refuse if missing, prefer the newest on conflict.",
+          "focus": ["gate", "llm", "verify"],
+          "flow": [
+            { "edge": "g-l", "dir": "fwd", "kind": "request", "label": "[1] policy-2026-03" },
+            { "edge": "l-v", "dir": "fwd", "kind": "response", "label": "answer + [1]" }
+          ],
+          "source": "5-the-grounded-prompt"
+        },
+        {
+          "title": "Nothing relevant came back",
+          "tag": "trap",
+          "text": "The no-answer path needs a relevance threshold. Without it, the retriever always returns its nearest neighbours, even when they are irrelevant, and the model answers from noise.",
+          "keyIdea": "ANN always returns neighbours — a relevance threshold routes weak evidence to “I couldn’t find that”.",
+          "focus": ["rerank", "gate", "noans"],
+          "flow": [
+            { "edge": "k-g", "dir": "fwd", "kind": "error", "label": "irrelevant neighbours" },
+            { "edge": "g-n", "dir": "fwd", "kind": "response", "label": "“I couldn’t find that”" }
+          ],
+          "source": "6-citations-and-i-don-t-know"
+        },
+        {
+          "title": "Beautiful answer, dead link",
+          "tag": "trap",
+          "text": "A beautiful answer with a dead link is worse than an honest refusal.",
+          "keyIdea": "Verify each cited span supports its claim; measure citation precision and citation recall separately.",
+          "focus": ["llm", "verify"],
+          "flow": [
+            { "edge": "l-v", "dir": "fwd", "kind": "error", "label": "dead link" }
+          ],
+          "annotations": [
+            { "node": "verify", "text": "citation precision + recall" }
+          ],
+          "source": "6-citations-and-i-don-t-know"
+        },
+        {
+          "title": "Rewrite the prompt first?",
+          "tag": "trap",
+          "text": "**Debug in order.** Do not rewrite the prompt when the chunk is not indexed. Do not blame the model when the retriever returned an old policy.",
+          "keyIdea": "Ladder: missing doc → ingestion/filters; rank 20 → retrieval; right chunk, wrong answer → generation; stale → freshness/cache.",
+          "focus": ["index", "retrieve", "llm"],
+          "flow": [
+            { "edge": "r-i", "dir": "fwd", "kind": "error", "label": "chunk not indexed" }
+          ],
+          "source": "7-the-rag-failure-ladder"
+        }
+      ]
+    }
+  ]
+}

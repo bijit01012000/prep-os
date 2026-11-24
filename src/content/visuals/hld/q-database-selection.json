@@ -1,0 +1,229 @@
+{
+  "topicId": "hld/q-database-selection",
+  "hook": "Pick the engine whose storage layout matches the hardest access pattern, start with one relational database, and add specialised stores only when a measured workload outgrows it.",
+  "mentalModel": {
+    "analogy": "One main stove cooks every real meal; a fridge, a spice rack and a ledger are added only when a dish truly needs them — and each one must be cleaned and restocked.",
+    "chunks": [
+      "Access pattern picks the engine",
+      "One relational core: orders, payments, inventory",
+      "Redis carts with a TTL",
+      "Search and warehouse are derived copies",
+      "Reports off a replica, never primary",
+      "Every extra store costs operations"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "big-picture",
+      "title": "Big picture",
+      "kind": "flow",
+      "source": "architecture",
+      "metrics": [
+        { "id": "writes", "label": "Order writes", "unit": "/s peak" },
+        { "id": "reads", "label": "Catalog reads", "unit": "/s peak" },
+        { "id": "catalog", "label": "Catalog data" },
+        { "id": "carts", "label": "Carts in Redis" }
+      ],
+      "legend": ["request", "response", "async", "error"],
+      "nodes": [
+        { "id": "client", "label": "Client", "icon": "phone", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "api", "label": "App services", "icon": "server", "shape": "stack", "x": 1, "y": 2, "tier": "app" },
+        { "id": "pg", "label": "PostgreSQL OLTP", "icon": "db", "shape": "cylinder", "x": 2, "y": 0, "tier": "data" },
+        { "id": "redis", "label": "Redis carts", "icon": "cache", "shape": "cylinder", "x": 2, "y": 3, "tier": "data" },
+        { "id": "ts", "label": "Time-series DB", "icon": "chart", "shape": "cylinder", "x": 1, "y": 4, "tier": "data" },
+        { "id": "replica", "label": "Read replica", "icon": "db", "shape": "cylinder", "x": 3, "y": 0, "tier": "data" },
+        { "id": "cdc", "label": "CDC stream", "icon": "queue", "shape": "box", "x": 3, "y": 1, "tier": "async" },
+        { "id": "reporting", "label": "Reporting", "icon": "chart", "shape": "box", "x": 4, "y": 0, "tier": "app" },
+        { "id": "search", "label": "Search index", "icon": "file", "shape": "cylinder", "x": 4, "y": 2, "tier": "data" },
+        { "id": "warehouse", "label": "Warehouse", "icon": "chart", "shape": "cylinder", "x": 5, "y": 1, "tier": "data" }
+      ],
+      "edges": [
+        { "id": "c-api", "from": "client", "to": "api" },
+        { "id": "api-pg", "from": "api", "to": "pg", "label": "orders, payments" },
+        { "id": "api-redis", "from": "api", "to": "redis", "label": "cart + TTL" },
+        { "id": "api-ts", "from": "api", "to": "ts", "label": "metrics", "style": "dashed" },
+        { "id": "api-search", "from": "api", "to": "search", "label": "text query" },
+        { "id": "pg-replica", "from": "pg", "to": "replica", "style": "dashed" },
+        { "id": "pg-cdc", "from": "pg", "to": "cdc", "label": "change events", "style": "dashed" },
+        { "id": "cdc-search", "from": "cdc", "to": "search", "style": "dashed" },
+        { "id": "cdc-wh", "from": "cdc", "to": "warehouse", "style": "dashed" },
+        { "id": "replica-rep", "from": "replica", "to": "reporting" }
+      ],
+      "steps": [
+        {
+          "title": "Reads, not writes, are the load",
+          "tag": "problem",
+          "text": "Catalog reads are about 10k/s at peak, which is a read-scaling problem rather than a write problem.",
+          "keyIdea": "About 12 order writes/s on average, roughly 50/s at peak; 10k catalog reads/s is the read-scaling problem.",
+          "show": ["client", "api", "pg", "redis", "ts", "replica", "cdc", "reporting", "search", "warehouse"],
+          "focus": ["client", "api", "pg", "search"],
+          "metrics": { "writes": "~50", "reads": "~10k", "catalog": "~500 MB", "carts": "~4 GB" },
+          "annotations": [
+            { "node": "pg", "text": "~50 writes/s at peak" },
+            { "node": "redis", "text": "~4 GB carts" }
+          ],
+          "source": "requirements"
+        },
+        {
+          "title": "One relational database first",
+          "tag": "solution",
+          "text": "Start with one well-tuned relational database; JSON columns, full-text search, and extensions cover many early needs before another engine is justified.",
+          "keyIdea": "Orders, payments and inventory live together so one local transaction protects the invariant.",
+          "focus": ["client", "api", "pg"],
+          "flow": [
+            { "edge": "c-api", "dir": "fwd", "kind": "request", "label": "POST /v1/orders" },
+            { "edge": "api-pg", "dir": "fwd", "kind": "request", "label": "one transaction" },
+            { "edge": "api-pg", "dir": "back", "kind": "response", "label": "committed" },
+            { "edge": "c-api", "dir": "back", "kind": "response" }
+          ],
+          "annotations": [ { "node": "pg", "text": "ACID, constraints, joins" } ],
+          "source": "architecture"
+        },
+        {
+          "title": "Copies fed by CDC",
+          "tag": "key",
+          "text": "A search index, cache, and warehouse are derived copies; each needs a propagation path, a reconciliation job, and a full rebuild procedure.",
+          "keyIdea": "Search and warehouse are fed from an outbox or CDC stream; each copy can be reconciled and rebuilt.",
+          "focus": ["pg", "cdc", "search", "warehouse"],
+          "flow": [
+            { "edge": "pg-cdc", "dir": "fwd", "kind": "async", "label": "change events" },
+            { "edge": "cdc-search", "dir": "fwd", "kind": "async", "label": "idempotent consumer" },
+            { "edge": "cdc-wh", "dir": "fwd", "kind": "async" }
+          ],
+          "annotations": [ { "node": "search", "text": "lags up to 5 s" } ],
+          "source": "architecture"
+        },
+        {
+          "title": "Reports on the checkout primary",
+          "tag": "trap",
+          "text": "Reporting and analytics read from a replica or warehouse, never from the checkout primary during peak traffic.",
+          "keyIdea": "Large analytical scans go to a replica or warehouse with precomputed aggregates — never the primary at peak.",
+          "focus": ["pg", "replica", "reporting", "warehouse"],
+          "flow": [
+            { "edge": "pg-replica", "dir": "fwd", "kind": "async", "label": "replicate" },
+            { "edge": "replica-rep", "dir": "fwd", "kind": "request", "label": "sales report" }
+          ],
+          "annotations": [ { "node": "warehouse", "text": "precomputed sales aggregates" } ],
+          "source": "architecture"
+        },
+        {
+          "title": "Sharding before it is needed",
+          "tag": "trap",
+          "text": "Do not shard until a measured write or storage limit requires it; at 50 order writes/s, one primary is not the bottleneck.",
+          "keyIdea": "At 50 order writes/s one primary copes; shard only when a measured write or storage limit demands it.",
+          "focus": ["api", "pg"],
+          "flow": [ { "edge": "api-pg", "dir": "fwd", "kind": "error", "label": "shard too early" } ],
+          "annotations": [ { "node": "pg", "text": "partition orders by month" } ],
+          "source": "architecture"
+        }
+      ]
+    },
+    {
+      "id": "store-per-pattern",
+      "title": "Match store to access pattern",
+      "kind": "flow",
+      "source": "model",
+      "metrics": [
+        { "id": "checkout", "label": "Checkout p99" },
+        { "id": "catalog", "label": "Catalog p99" },
+        { "id": "cart", "label": "Cart p99" },
+        { "id": "lag", "label": "Search lag" }
+      ],
+      "legend": ["request", "response", "async", "error"],
+      "nodes": [
+        { "id": "api", "label": "App services", "icon": "server", "shape": "stack", "x": 0, "y": 2, "tier": "app" },
+        { "id": "rep", "label": "Pick by reputation", "icon": "magnifier", "shape": "box", "x": 0, "y": 4, "tier": "ext", "rejected": true },
+        { "id": "pg", "label": "PostgreSQL", "icon": "db", "shape": "cylinder", "x": 2, "y": 0, "tier": "data" },
+        { "id": "redis", "label": "Redis", "icon": "cache", "shape": "cylinder", "x": 2, "y": 2, "tier": "data" },
+        { "id": "ts", "label": "Metrics TSDB", "icon": "chart", "shape": "cylinder", "x": 2, "y": 4, "tier": "data" },
+        { "id": "search", "label": "Elasticsearch", "icon": "file", "shape": "cylinder", "x": 4, "y": 0, "tier": "data" }
+      ],
+      "edges": [
+        { "id": "api-pg", "from": "api", "to": "pg", "label": "order + items" },
+        { "id": "api-redis", "from": "api", "to": "redis", "label": "cart + TTL" },
+        { "id": "redis-pg", "from": "redis", "to": "pg", "label": "on checkout" },
+        { "id": "api-ts", "from": "api", "to": "ts", "label": "metric points" },
+        { "id": "pg-search", "from": "pg", "to": "search", "label": "outbox / CDC", "style": "dashed" },
+        { "id": "rep-api", "from": "rep", "to": "api", "label": "ignores queries", "style": "dashed", "rejected": true }
+      ],
+      "steps": [
+        {
+          "title": "Orders and payments need ACID",
+          "tag": "solution",
+          "text": "Multi-row correctness, refunds, and reconciliation need ACID; the write volume is small enough for one primary.",
+          "keyIdea": "PostgreSQL with foreign keys, unique constraints, integer minor units and an append-only ledger.",
+          "show": ["api", "rep", "pg", "redis", "ts", "search"],
+          "focus": ["api", "pg"],
+          "flow": [
+            { "edge": "api-pg", "dir": "fwd", "kind": "request", "label": "order + items" },
+            { "edge": "api-pg", "dir": "back", "kind": "response", "label": "committed" }
+          ],
+          "metrics": { "checkout": "< 200 ms", "catalog": "< 100 ms", "cart": "< 10 ms", "lag": "≤ 5 s" },
+          "annotations": [ { "node": "pg", "text": "money in integer minor units" } ],
+          "source": "model"
+        },
+        {
+          "title": "Carts in Redis",
+          "tag": "tradeoff",
+          "text": "Reads are by a known key and must be fast; losing an unsubmitted cart is acceptable, losing a placed order is not.",
+          "keyIdea": "Redis hash with a TTL for the active cart; on checkout it is persisted to the transactional database first.",
+          "focus": ["api", "redis", "pg"],
+          "flow": [
+            { "edge": "api-redis", "dir": "fwd", "kind": "request", "label": "PUT /v1/cart/items" },
+            { "edge": "redis-pg", "dir": "fwd", "kind": "request", "label": "on checkout" }
+          ],
+          "annotations": [ { "node": "redis", "text": "p99 under 10 ms" } ],
+          "source": "model"
+        },
+        {
+          "title": "✗ Search as source of truth",
+          "tag": "trap",
+          "text": "Why is the search index not the source of truth? It is a denormalised index optimised for ranking, it lags the primary, and it can be rebuilt; using it as the source loses transactional guarantees.",
+          "keyIdea": "The index is a derived copy fed by an outbox: it lags, it can be rebuilt, it has no transactions.",
+          "focus": ["pg", "search"],
+          "flow": [
+            { "edge": "pg-search", "dir": "fwd", "kind": "async", "label": "outbox / CDC" },
+            { "edge": "pg-search", "dir": "back", "kind": "error", "label": "not authoritative" }
+          ],
+          "annotations": [ { "node": "search", "text": "derived copy, rebuildable" } ],
+          "source": "followups"
+        },
+        {
+          "title": "✗ user_id label on metrics",
+          "tag": "trap",
+          "text": "Keep time-series labels low-cardinality; a user ID on every metric destroys the index and compression.",
+          "keyIdea": "Time-series stores compress time-ordered points; a high-cardinality label like user_id destroys the index.",
+          "focus": ["api", "ts"],
+          "flow": [
+            { "edge": "api-ts", "dir": "fwd", "kind": "request", "label": "metric points" },
+            { "edge": "api-ts", "dir": "fwd", "kind": "error", "label": "+ user_id label" }
+          ],
+          "annotations": [ { "node": "ts", "text": "7-day raw retention" } ],
+          "source": "tradeoffs"
+        },
+        {
+          "title": "✗ Choosing by reputation",
+          "tag": "trap",
+          "text": "Does NoSQL automatically scale writes? No; many systems still have a single primary or a partition limit, and all of them need a shard key, hot-partition handling, and operational work.",
+          "keyIdea": "Choose from access pattern, consistency, write volume, schema churn and team expertise — not popularity.",
+          "focus": ["rep", "api"],
+          "flow": [ { "edge": "rep-api", "dir": "fwd", "kind": "error", "label": "NoSQL scales writes?" } ],
+          "source": "followups"
+        },
+        {
+          "title": "Every extra store costs",
+          "tag": "tradeoff",
+          "text": "Every extra store adds deployment, monitoring, backup, upgrades, and a sync path",
+          "keyIdea": "Polyglot persistence fits each workload, but adopted before a workload needs it, it multiplies operational cost.",
+          "focus": ["pg", "redis", "ts", "search"],
+          "flow": [
+            { "edge": "api-redis", "dir": "fwd", "kind": "request" },
+            { "edge": "api-ts", "dir": "fwd", "kind": "request" },
+            { "edge": "pg-search", "dir": "fwd", "kind": "async", "label": "sync path" }
+          ],
+          "source": "tradeoffs"
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,211 @@
+{
+  "topicId": "tixolve/s07-kafka-and-event-driven",
+  "hook": "What are your topics, producers, and consumers?",
+  "mentalModel": {
+    "analogy": "A post office where every letter about one ticket lands in the same pigeonhole, and each clerk ticks a ledger so a re-delivered letter is ignored.",
+    "chunks": [
+      "created, status-changed, ingested, escalated",
+      "One consumer group per service",
+      "Key by aggregate ID → in order",
+      "At-least-once + idempotent consumers",
+      "processed_events vs business key",
+      "Poison message → dead-letter topic (next)"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "topics",
+      "title": "Topics and consumers",
+      "kind": "flow",
+      "source": "7-kafka-event-driven",
+      "legend": ["request", "async", "error"],
+      "nodes": [
+        { "id": "ticket", "label": "ticket-service", "icon": "server", "shape": "box", "x": 0, "y": 1, "tier": "app" },
+        { "id": "knowledge", "label": "knowledge-service", "icon": "file", "shape": "box", "x": 0, "y": 3, "tier": "app" },
+        { "id": "kafka", "label": "Kafka topics", "icon": "queue", "shape": "stack", "x": 3, "y": 2, "tier": "async" },
+        { "id": "chat", "label": "chat-service", "icon": "server", "shape": "box", "x": 6, "y": 1, "tier": "app" },
+        { "id": "notif", "label": "notification svc", "icon": "bolt", "shape": "box", "x": 6, "y": 3, "tier": "app" },
+        { "id": "rest", "label": "Inbound REST", "icon": "globe", "shape": "box", "x": 4, "y": 4, "tier": "ext", "rejected": true }
+      ],
+      "edges": [
+        { "id": "t-k", "from": "ticket", "to": "kafka", "label": "ticket.created" },
+        { "id": "k-t", "from": "kafka", "to": "ticket", "label": "chat.escalated", "style": "dashed" },
+        { "id": "kn-k", "from": "knowledge", "to": "kafka", "label": "document.ingested" },
+        { "id": "k-c", "from": "kafka", "to": "chat", "label": "ticket.created", "style": "dashed" },
+        { "id": "c-k", "from": "chat", "to": "kafka", "label": "chat.escalated" },
+        { "id": "k-n", "from": "kafka", "to": "notif", "label": "ticket events", "style": "dashed" },
+        { "id": "rest-n", "from": "rest", "to": "notif", "label": "direct calls", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "A ticket is created",
+          "tag": "key",
+          "text": "`ticket.created` — produced by ticket-service; consumed by notification-service and chat-service.",
+          "keyIdea": "ticket-service publishes ticket.created; notification-service and chat-service both consume it. status-changed goes to notifications only.",
+          "show": ["ticket", "knowledge", "kafka", "chat", "notif", "rest"],
+          "focus": ["ticket", "kafka", "chat", "notif"],
+          "flow": [
+            { "edge": "t-k", "dir": "fwd", "kind": "async", "label": "ticket.created" },
+            { "edge": "k-n", "dir": "fwd", "kind": "async", "label": "ticket.created" },
+            { "edge": "k-c", "dir": "fwd", "kind": "async", "label": "ticket.created" }
+          ],
+          "annotations": [ { "node": "kafka", "text": "at-least-once" } ],
+          "source": "questions"
+        },
+        {
+          "title": "Ingested docs reach chat",
+          "tag": "key",
+          "text": "`document.ingested` — knowledge-service → chat-service.",
+          "keyIdea": "knowledge-service announces a newly ingested document; chat-service consumes it.",
+          "focus": ["knowledge", "kafka", "chat"],
+          "flow": [
+            { "edge": "kn-k", "dir": "fwd", "kind": "async", "label": "document.ingested" },
+            { "edge": "k-c", "dir": "fwd", "kind": "async", "label": "document.ingested" }
+          ],
+          "source": "questions"
+        },
+        {
+          "title": "Escalation opens a human ticket",
+          "tag": "key",
+          "text": "`chat.escalated` — chat-service → ticket-service (creates the human ticket). One consumer group per consuming service.",
+          "keyIdea": "chat.escalated flows back to ticket-service, which creates the human ticket. Each consuming service has its own consumer group.",
+          "focus": ["chat", "kafka", "ticket"],
+          "flow": [
+            { "edge": "c-k", "dir": "fwd", "kind": "async", "label": "chat.escalated" },
+            { "edge": "k-t", "dir": "fwd", "kind": "async", "label": "chat.escalated" }
+          ],
+          "annotations": [ { "node": "ticket", "text": "creates the human ticket" } ],
+          "source": "questions"
+        },
+        {
+          "title": "Ordering by aggregate key",
+          "tag": "solution",
+          "text": "I key events by aggregate ID (e.g. ticketId/conversationId), so all events for one aggregate land on the same partition and are consumed in order.",
+          "keyIdea": "Same ticketId or conversationId → same partition → consumed in order.",
+          "focus": ["ticket", "kafka", "notif"],
+          "flow": [
+            { "edge": "t-k", "dir": "fwd", "kind": "async", "label": "key = ticketId" },
+            { "edge": "k-n", "dir": "fwd", "kind": "async", "label": "in order" }
+          ],
+          "annotations": [ { "node": "kafka", "text": "same key → same partition" } ],
+          "source": "questions"
+        },
+        {
+          "title": "No global ordering",
+          "tag": "tradeoff",
+          "text": "Cross-aggregate ordering isn't guaranteed, which is fine — there's no business rule that requires ticket A's events to be ordered relative to ticket B's.",
+          "keyIdea": "Ticket A vs ticket B order is not guaranteed — and no business rule needs it.",
+          "focus": ["kafka", "notif", "chat"],
+          "source": "questions"
+        },
+        {
+          "title": "Why no REST on notifications?",
+          "tag": "trap",
+          "text": "If it had REST endpoints, services would call it directly and couple to it. With Kafka as the only input, producers don't know it exists — adding a notification trigger means adding a consumer, not discovering and calling an endpoint.",
+          "keyIdea": "REST invites direct calls and coupling. Kafka as the only input: producers don't know it exists; new trigger = new consumer.",
+          "focus": ["rest", "notif", "kafka"],
+          "flow": [
+            { "edge": "rest-n", "dir": "fwd", "kind": "error", "label": "couples callers" },
+            { "edge": "k-n", "dir": "fwd", "kind": "async", "label": "only input" }
+          ],
+          "source": "questions"
+        }
+      ]
+    },
+    {
+      "id": "delivery",
+      "title": "Duplicates and failures",
+      "kind": "flow",
+      "source": "7-kafka-event-driven",
+      "legend": ["request", "response", "async", "error"],
+      "nodes": [
+        { "id": "kafka", "label": "Kafka", "icon": "queue", "shape": "box", "x": 0, "y": 2, "tier": "async" },
+        { "id": "notif", "label": "notification svc", "icon": "bolt", "shape": "box", "x": 2, "y": 1, "tier": "app" },
+        { "id": "pe", "label": "processed_events", "icon": "db", "shape": "cylinder", "x": 4, "y": 0, "tier": "data" },
+        { "id": "dlt", "label": "Dead-letter topic", "icon": "warning", "shape": "box", "x": 5, "y": 2, "tier": "async" },
+        { "id": "ticket", "label": "Escalation handler", "icon": "server", "shape": "box", "x": 2, "y": 3, "tier": "app" },
+        { "id": "tickets", "label": "Tickets", "icon": "db", "shape": "cylinder", "x": 4, "y": 4, "tier": "data" },
+        { "id": "txn", "label": "Kafka transactions", "icon": "lock", "shape": "box", "x": 0, "y": 4, "tier": "ext", "rejected": true }
+      ],
+      "edges": [
+        { "id": "k-n", "from": "kafka", "to": "notif", "label": "eventId" },
+        { "id": "n-pe", "from": "notif", "to": "pe", "label": "check, then record" },
+        { "id": "n-dlt", "from": "notif", "to": "dlt", "label": "poison message", "style": "dashed" },
+        { "id": "k-t", "from": "kafka", "to": "ticket", "label": "chat.escalated" },
+        { "id": "t-db", "from": "ticket", "to": "tickets", "label": "exists for conv?" },
+        { "id": "txn-k", "from": "txn", "to": "kafka", "label": "exactly-once", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "Messages can arrive twice",
+          "tag": "problem",
+          "text": "Idempotent consumers. Kafka is at-least-once, so I dedupe.",
+          "keyIdea": "Kafka is at-least-once, so every consumer must be idempotent.",
+          "show": ["kafka", "notif", "pe", "dlt", "ticket", "tickets", "txn"],
+          "focus": ["kafka", "notif", "ticket"],
+          "flow": [
+            { "edge": "k-n", "dir": "fwd", "kind": "async", "label": "same event twice" },
+            { "edge": "k-t", "dir": "fwd", "kind": "async", "label": "same event twice" }
+          ],
+          "source": "questions"
+        },
+        {
+          "title": "Generic dedup table",
+          "tag": "solution",
+          "text": "notification-service keeps a `processed_events` table keyed by `eventId` — check before processing, record after, in the same transaction as the effect.",
+          "keyIdea": "Check eventId before processing, record it after — in the same transaction as the effect.",
+          "focus": ["kafka", "notif", "pe"],
+          "flow": [
+            { "edge": "k-n", "dir": "fwd", "kind": "async", "label": "eventId" },
+            { "edge": "n-pe", "dir": "fwd", "kind": "request", "label": "seen?" },
+            { "edge": "n-pe", "dir": "fwd", "kind": "request", "label": "record" }
+          ],
+          "annotations": [ { "node": "pe", "text": "same transaction as effect" } ],
+          "source": "questions"
+        },
+        {
+          "title": "Business idempotency key",
+          "tag": "solution",
+          "text": "ticket-service's escalation handler uses a *business* idempotency key instead: it short-circuits if a ticket already exists for that `conversationId`, because \"one ticket per conversation\" is the natural invariant. Both give effectively-once.",
+          "keyIdea": "Ticket already exists for this conversationId → short-circuit. One ticket per conversation is the invariant.",
+          "focus": ["kafka", "ticket", "tickets"],
+          "flow": [
+            { "edge": "k-t", "dir": "fwd", "kind": "async", "label": "chat.escalated" },
+            { "edge": "t-db", "dir": "fwd", "kind": "request", "label": "exists for conv?" },
+            { "edge": "t-db", "dir": "back", "kind": "response", "label": "yes → skip" }
+          ],
+          "annotations": [ { "node": "tickets", "text": "one per conversation" } ],
+          "source": "questions"
+        },
+        {
+          "title": "Table or business key?",
+          "tag": "tradeoff",
+          "text": "A generic `processed_events` table is universal but adds a row and a lookup per event. When there's a natural unique invariant — one ticket per conversation — using it as the idempotency key is cleaner and self-documenting: the dedup is enforced by domain meaning, not bookkeeping.",
+          "keyIdea": "The table works everywhere but costs a row + lookup per event. A natural invariant is cleaner — use the table only where none exists.",
+          "focus": ["pe", "tickets", "notif", "ticket"],
+          "source": "questions"
+        },
+        {
+          "title": "A message that always fails",
+          "tag": "trap",
+          "text": "Right now a failing consumer logs and moves on (the `@KafkaListener` catches and logs). The production answer is a dead-letter topic with a retry/backoff policy (Spring Kafka's `DefaultErrorHandler` + `DeadLetterPublishingRecoverer` ) so a poison message doesn't block the partition.",
+          "keyIdea": "Today it logs and moves on. Production answer: DefaultErrorHandler + DeadLetterPublishingRecoverer, retry/backoff — flagged as a next step, not done.",
+          "focus": ["notif", "dlt"],
+          "flow": [ { "edge": "n-dlt", "dir": "fwd", "kind": "error", "label": "poison message" } ],
+          "annotations": [ { "node": "dlt", "text": "documented next step" } ],
+          "source": "questions"
+        },
+        {
+          "title": "Why not exactly-once?",
+          "tag": "tradeoff",
+          "text": "True exactly-once needs Kafka transactions (transactional producer + `read_process_write` with consumer offsets committed in the same transaction). I deliberately chose at-least-once + idempotent consumers because it's simpler, more robust to consumer restarts, and the standard industry pattern.",
+          "keyIdea": "Exactly-once needs transactional producer + offsets in the same transaction. At-least-once + idempotency is simpler and the standard pattern.",
+          "focus": ["txn", "kafka"],
+          "flow": [ { "edge": "txn-k", "dir": "fwd", "kind": "error", "label": "more complex" } ],
+          "annotations": [ { "node": "txn", "text": "noted upgrade path" } ],
+          "source": "questions"
+        }
+      ]
+    }
+  ]
+}

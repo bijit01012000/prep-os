@@ -1,0 +1,322 @@
+{
+  "topicId": "ai/prod-s5-deployment",
+  "hook": "LLM serving and inference infrastructure, MCP server deployment, agent deployment, and gateways, reliability, and CI/CD for shipping AI changes safely at scale.",
+  "mentalModel": {
+    "analogy": "A busy restaurant: the GPU kitchen keeps every burner full, the host at the door rate-limits and reroutes, each waiter is interchangeable because the order book lives at the counter, and the manager signs off before money leaves the till.",
+    "chunks": [
+      "Continuous batching keeps GPUs busy",
+      "Scale on queue depth, not CPU",
+      "Gateway: limits, cache, fallbacks",
+      "MCP: Streamable HTTP, OAuth 2.1, stateless",
+      "Agents: external state, hard caps",
+      "Humans approve irreversible actions"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "serving-stack",
+      "title": "LLM serving stack",
+      "kind": "flow",
+      "source": "questions",
+      "legend": ["request", "response", "async", "error"],
+      "nodes": [
+        { "id": "users", "label": "Users", "icon": "user", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "scache", "label": "Semantic cache", "icon": "cache", "shape": "cylinder", "x": 2, "y": 0, "tier": "data" },
+        { "id": "gateway", "label": "Model gateway", "icon": "gateway", "shape": "hex", "x": 2, "y": 2, "tier": "edge" },
+        { "id": "scaler", "label": "GPU autoscaler", "icon": "gear", "shape": "hex", "x": 4, "y": 0, "tier": "app" },
+        { "id": "vllm", "label": "vLLM pool", "icon": "server", "shape": "stack", "x": 4, "y": 2, "tier": "app" },
+        { "id": "fallback", "label": "Fallback provider", "icon": "cloud", "shape": "box", "x": 4, "y": 4, "tier": "ext" },
+        { "id": "obs", "label": "TTFT / cost SLOs", "icon": "chart", "shape": "box", "x": 6, "y": 2, "tier": "data" }
+      ],
+      "edges": [
+        { "id": "u-g", "from": "users", "to": "gateway", "label": "prompt" },
+        { "id": "g-c", "from": "gateway", "to": "scache", "label": "similar prompt?", "style": "dashed" },
+        { "id": "g-v", "from": "gateway", "to": "vllm", "label": "routed request" },
+        { "id": "g-f", "from": "gateway", "to": "fallback", "label": "on error", "style": "dashed" },
+        { "id": "s-v", "from": "scaler", "to": "vllm", "label": "queue depth" },
+        { "id": "v-o", "from": "vllm", "to": "obs", "label": "TTFT, TPS", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "Millions of users, tight SLOs",
+          "tag": "problem",
+          "text": "Model layer: quantize, enable KV cache, run vLLM or TGI with PagedAttention and continuous batching, and disaggregate prefill and decode pools to avoid head-of-line blocking. Gateway: load balancer, rate limiting, semantic cache, prompt router, fallbacks.",
+          "keyIdea": "Model layer for throughput, a gateway for limits/cache/routing/fallbacks, GPU autoscaling, and TTFT/TPS/cost dashboards.",
+          "show": ["users", "scache", "gateway", "scaler", "vllm", "fallback", "obs"],
+          "focus": ["users", "gateway", "vllm", "obs"],
+          "flow": [
+            { "edge": "u-g", "dir": "fwd", "kind": "request", "label": "prompt" },
+            { "edge": "g-v", "dir": "fwd", "kind": "request", "label": "routed request" },
+            { "edge": "u-g", "dir": "back", "kind": "response", "label": "streamed tokens" },
+            { "edge": "v-o", "dir": "fwd", "kind": "async", "label": "TTFT, TPS" }
+          ],
+          "source": "questions"
+        },
+        {
+          "title": "Never wait for a full batch",
+          "tag": "solution",
+          "text": "Instead of waiting to assemble a static batch, the server adds and removes requests from the running batch as sequences finish and new ones arrive. This keeps the GPU continuously busy, improving throughput and cutting queueing latency under mixed-length workloads, which is a key reason modern servers beat request-at-a-time inference.",
+          "keyIdea": "Continuous batching plus PagedAttention lets vLLM pack many concurrent requests onto one GPU.",
+          "focus": ["gateway", "vllm"],
+          "flow": [
+            { "edge": "g-v", "dir": "fwd", "kind": "request", "label": "join running batch" }
+          ],
+          "annotations": [
+            { "node": "vllm", "text": "PagedAttention + continuous batching" }
+          ],
+          "source": "questions"
+        },
+        {
+          "title": "Autoscale GPUs like web servers?",
+          "tag": "trap",
+          "text": "GPUs are expensive, slow to start (a cold start is node provisioning plus loading the model into VRAM, often minutes), and memory-bound by the KV cache. Scale on queue depth, tokens-in-flight, or GPU utilisation rather than CPU.",
+          "keyIdea": "Cold starts take minutes — keep warm pools, add admission control, scale in coarse steps on queue depth, not CPU.",
+          "focus": ["scaler", "vllm"],
+          "flow": [
+            { "edge": "s-v", "dir": "fwd", "kind": "request", "label": "tokens-in-flight" }
+          ],
+          "annotations": [
+            { "node": "scaler", "text": "keep warm pools" }
+          ],
+          "source": "questions"
+        },
+        {
+          "title": "Throughput vs latency",
+          "tag": "tradeoff",
+          "text": "Throughput wants large batches; latency wants small ones.",
+          "keyIdea": "Balance with continuous batching, priority queues, speculative decoding, KV-cache quantization and prefill/decode disaggregation; per-tier SLOs.",
+          "focus": ["vllm", "obs"],
+          "source": "questions"
+        },
+        {
+          "title": "Close enough is wrong",
+          "tag": "trap",
+          "text": "Risks: false cache hits (semantically close but materially different prompts get the wrong answer), staleness, and cross-tenant privacy leakage. Mitigate with tight similarity thresholds, tenant-scoped caches, and TTLs.",
+          "keyIdea": "A semantic cache keys on embedding similarity — tight thresholds, per-tenant scope and TTLs stop wrong or leaked answers.",
+          "focus": ["gateway", "scache"],
+          "flow": [
+            { "edge": "g-c", "dir": "fwd", "kind": "request", "label": "similar prompt?" },
+            { "edge": "g-c", "dir": "back", "kind": "error", "label": "false hit" }
+          ],
+          "source": "questions"
+        },
+        {
+          "title": "Provider goes down",
+          "tag": "solution",
+          "text": "Together they turn a provider outage into graceful degradation instead of a full incident.",
+          "keyIdea": "Fallback chains retry a backup model or cached answer; circuit breakers stop traffic to a failing backend so it recovers.",
+          "focus": ["gateway", "vllm", "fallback"],
+          "flow": [
+            { "edge": "g-v", "dir": "fwd", "kind": "error", "label": "timeout / rate-limit" },
+            { "edge": "g-f", "dir": "fwd", "kind": "request", "label": "backup model" },
+            { "edge": "g-f", "dir": "back", "kind": "response", "label": "degraded answer" }
+          ],
+          "annotations": [
+            { "node": "gateway", "text": "circuit breaker open" }
+          ],
+          "source": "questions"
+        }
+      ]
+    },
+    {
+      "id": "mcp-deployment",
+      "title": "Remote MCP servers",
+      "kind": "flow",
+      "source": "questions",
+      "legend": ["request", "response", "async", "error"],
+      "nodes": [
+        { "id": "stdio", "label": "stdio subprocess", "icon": "code", "shape": "note", "x": 0, "y": 0, "tier": "app", "rejected": true },
+        { "id": "agent", "label": "AI client / agent", "icon": "browser", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "authz", "label": "OAuth 2.1 server", "icon": "key", "shape": "hex", "x": 2, "y": 0, "tier": "ext" },
+        { "id": "gw", "label": "Gateway + LB", "icon": "lb", "shape": "hex", "x": 2, "y": 2, "tier": "edge" },
+        { "id": "sticky", "label": "HTTP+SSE sticky", "icon": "lock", "shape": "note", "x": 4, "y": 0, "tier": "app", "rejected": true },
+        { "id": "pods", "label": "Stateless MCP pods", "icon": "server", "shape": "stack", "x": 4, "y": 2, "tier": "app" },
+        { "id": "tasks", "label": "Tasks (poll)", "icon": "queue", "shape": "box", "x": 4, "y": 4, "tier": "async" },
+        { "id": "tools", "label": "Jira / Confluence", "icon": "globe", "shape": "box", "x": 6, "y": 2, "tier": "ext" }
+      ],
+      "edges": [
+        { "id": "a-s", "from": "agent", "to": "stdio", "label": "in the cloud?", "rejected": true },
+        { "id": "a-z", "from": "agent", "to": "authz", "label": "PKCE flow" },
+        { "id": "a-g", "from": "agent", "to": "gw", "label": "Streamable HTTP" },
+        { "id": "g-st", "from": "gw", "to": "sticky", "label": "pin client", "rejected": true },
+        { "id": "g-p", "from": "gw", "to": "pods", "label": "any instance" },
+        { "id": "p-t", "from": "pods", "to": "tools", "label": "tools/call" },
+        { "id": "p-k", "from": "pods", "to": "tasks", "label": "long-running", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "Two transports",
+          "tag": "key",
+          "text": "stdio is local and process-bound: the host spawns the server as a subprocess communicating over stdin and stdout, which is the default for local development and Claude Desktop. Streamable HTTP is a network transport over a single HTTP endpoint, required for remote hosting, multiple concurrent clients, and container orchestration.",
+          "keyIdea": "stdio for local development; Streamable HTTP on a single endpoint for remote, multi-client, orchestrated deployment.",
+          "show": ["stdio", "agent", "authz", "gw", "sticky", "pods", "tasks", "tools"],
+          "focus": ["agent", "gw", "pods", "tools"],
+          "flow": [
+            { "edge": "a-g", "dir": "fwd", "kind": "request", "label": "Streamable HTTP" },
+            { "edge": "g-p", "dir": "fwd", "kind": "request", "label": "any instance" },
+            { "edge": "p-t", "dir": "fwd", "kind": "request", "label": "tools/call" }
+          ],
+          "source": "questions"
+        },
+        {
+          "title": "Shipping stdio to the cloud",
+          "tag": "trap",
+          "text": "It cannot handle concurrent connections, network access, or container orchestration; there is no networking, no multi-client fan-out, and no path to horizontal scaling.",
+          "keyIdea": "stdio assumes one client spawning one local subprocess — remote deployment needs Streamable HTTP and real auth.",
+          "focus": ["agent", "stdio"],
+          "flow": [
+            { "edge": "a-s", "dir": "fwd", "kind": "error", "label": "no networking" }
+          ],
+          "source": "questions"
+        },
+        {
+          "title": "OAuth 2.1 with PKCE",
+          "tag": "solution",
+          "text": "HTTP transports require OAuth 2.1 with mandatory PKCE. The MCP server acts as an OAuth Resource Server: it exposes /.well-known/oauth-protected-resource (RFC 9728) so clients can discover the authorization server and supported scopes.",
+          "keyIdea": "The MCP server is an OAuth Resource Server; clients discover the authorization server via RFC 9728 metadata.",
+          "focus": ["agent", "authz", "gw"],
+          "flow": [
+            { "edge": "a-z", "dir": "fwd", "kind": "request", "label": "PKCE flow" },
+            { "edge": "a-z", "dir": "back", "kind": "response", "label": "audience-bound token" },
+            { "edge": "a-g", "dir": "fwd", "kind": "request", "label": "Bearer token" }
+          ],
+          "source": "questions"
+        },
+        {
+          "title": "Stolen token replayed elsewhere",
+          "tag": "trap",
+          "text": "Clients must use Resource Indicators (RFC 8707) so tokens are audience-bound to that specific server URL; a stolen token cannot be replayed against a different MCP server because the audience check fails.",
+          "keyIdea": "Audience-bound tokens (RFC 8707) only work for one server URL, so replay against another MCP server fails.",
+          "focus": ["authz", "gw", "pods"],
+          "flow": [
+            { "edge": "a-g", "dir": "fwd", "kind": "error", "label": "wrong audience" }
+          ],
+          "annotations": [
+            { "node": "pods", "text": "audience check fails" }
+          ],
+          "source": "questions"
+        },
+        {
+          "title": "Sticky sessions block scaling",
+          "tag": "trap",
+          "text": "Stateful servers need sticky sessions, pinning each client to one instance and blocking horizontal scaling. Stateless Streamable HTTP makes each request self-contained, with context carried in headers and _meta, so any instance behind a standard load balancer can serve any request.",
+          "keyIdea": "HTTP+SSE needed two endpoints and sticky sessions; stateless Streamable HTTP scales like a REST API.",
+          "focus": ["gw", "sticky", "pods"],
+          "flow": [
+            { "edge": "g-st", "dir": "fwd", "kind": "error", "label": "pin client" },
+            { "edge": "g-p", "dir": "fwd", "kind": "request", "label": "any instance" }
+          ],
+          "source": "questions"
+        },
+        {
+          "title": "Tools slower than a request",
+          "tag": "tradeoff",
+          "text": "Tasks, introduced experimentally around the 2025-11-25 spec, support long-running or asynchronous operations that exceed a normal HTTP request lifetime: instead of holding a connection open, clients poll for completion.",
+          "keyIdea": "Tasks let stateless and serverless MCP handle slow tools by polling — but treat it as forward-looking until it stabilizes.",
+          "focus": ["pods", "tasks"],
+          "flow": [
+            { "edge": "p-k", "dir": "fwd", "kind": "async", "label": "start task" },
+            { "edge": "p-k", "dir": "back", "kind": "response", "label": "poll: done" }
+          ],
+          "source": "questions"
+        }
+      ]
+    },
+    {
+      "id": "agent-deployment",
+      "title": "Deploying agents safely",
+      "kind": "flow",
+      "source": "questions",
+      "legend": ["request", "response", "error"],
+      "nodes": [
+        { "id": "user", "label": "User", "icon": "user", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "caps", "label": "Step / cost caps", "icon": "counter", "shape": "hex", "x": 2, "y": 0, "tier": "app" },
+        { "id": "runtime", "label": "Stateless runtime", "icon": "server", "shape": "stack", "x": 2, "y": 2, "tier": "app" },
+        { "id": "state", "label": "Session store", "icon": "db", "shape": "cylinder", "x": 2, "y": 4, "tier": "data" },
+        { "id": "approval", "label": "Human approval", "icon": "shield", "shape": "hex", "x": 4, "y": 0, "tier": "edge" },
+        { "id": "tools", "label": "Sandboxed tools", "icon": "worker", "shape": "box", "x": 4, "y": 2, "tier": "app" },
+        { "id": "gateway", "label": "Model gateway", "icon": "gateway", "shape": "hex", "x": 4, "y": 4, "tier": "ext" }
+      ],
+      "edges": [
+        { "id": "u-r", "from": "user", "to": "runtime", "label": "turn" },
+        { "id": "c-r", "from": "caps", "to": "runtime", "label": "interrupt" },
+        { "id": "r-s", "from": "runtime", "to": "state", "label": "load / persist" },
+        { "id": "r-t", "from": "runtime", "to": "tools", "label": "read tools" },
+        { "id": "r-a", "from": "runtime", "to": "approval", "label": "write action" },
+        { "id": "a-t", "from": "approval", "to": "tools", "label": "approved" },
+        { "id": "r-g", "from": "runtime", "to": "gateway", "label": "LLM call" }
+      ],
+      "steps": [
+        {
+          "title": "More than one LLM call",
+          "tag": "problem",
+          "text": "Multi-step loops that must be bounded for cost, tool integrations (auth and reliability), memory and state persistence, non-determinism, longer latency, and safety since agents take real actions.",
+          "keyIdea": "Add step and cost caps, tool sandboxing, external state, retries and timeouts, and human gates for irreversible actions.",
+          "show": ["user", "caps", "runtime", "state", "approval", "tools", "gateway"],
+          "focus": ["user", "runtime", "tools", "gateway"],
+          "flow": [
+            { "edge": "u-r", "dir": "fwd", "kind": "request", "label": "turn" },
+            { "edge": "r-g", "dir": "fwd", "kind": "request", "label": "LLM call" },
+            { "edge": "r-t", "dir": "fwd", "kind": "request", "label": "tool call" }
+          ],
+          "source": "questions"
+        },
+        {
+          "title": "Any instance, any turn",
+          "tag": "solution",
+          "text": "Externalize all state (conversation, memory, task progress) to shared stores keyed by session or task id, and keep the runtime process stateless. Each turn: load state, run, persist state.",
+          "keyIdea": "Short-term state in Redis or a database by session id, long-term memory in a vector store — the runtime scales horizontally.",
+          "focus": ["runtime", "state"],
+          "flow": [
+            { "edge": "r-s", "dir": "fwd", "kind": "request", "label": "load state" },
+            { "edge": "r-s", "dir": "back", "kind": "response", "label": "session" },
+            { "edge": "r-s", "dir": "fwd", "kind": "request", "label": "persist state" }
+          ],
+          "source": "questions"
+        },
+        {
+          "title": "The runaway loop",
+          "tag": "trap",
+          "text": "Set hard per-run caps (max steps, max tool calls, max tokens, max wall-clock) and interrupt on breach.",
+          "keyIdea": "Hard caps per run, loop detection on repeated spans, and circuit breakers that degrade to a cheaper model or refuse.",
+          "focus": ["caps", "runtime"],
+          "flow": [
+            { "edge": "c-r", "dir": "fwd", "kind": "error", "label": "max steps hit" }
+          ],
+          "source": "questions"
+        },
+        {
+          "title": "Instructions hidden in tool output",
+          "tag": "trap",
+          "text": "Treat all tool, retrieved, and document content as untrusted data, never as instructions.",
+          "keyIdea": "Separate instruction from data context, least-privilege tools, validators, and human approval for high-impact actions.",
+          "focus": ["runtime", "tools"],
+          "flow": [
+            { "edge": "r-t", "dir": "back", "kind": "error", "label": "injected text" }
+          ],
+          "source": "questions"
+        },
+        {
+          "title": "Writes need a human",
+          "tag": "solution",
+          "text": "Scope permissions to the acting user with no privilege escalation, require confirmation for writes and destructive actions, and run tools with per-tenant least privilege.",
+          "keyIdea": "Writes and destructive actions pass a confirmation gate; every action is audit-logged with its trace.",
+          "focus": ["runtime", "approval", "tools"],
+          "flow": [
+            { "edge": "r-a", "dir": "fwd", "kind": "request", "label": "write action" },
+            { "edge": "a-t", "dir": "fwd", "kind": "request", "label": "approved" }
+          ],
+          "source": "questions"
+        },
+        {
+          "title": "Ship and roll back as one",
+          "tag": "tradeoff",
+          "text": "Treat the agent configuration (prompt templates, tool schemas, model and parameters, orchestration graph) as versioned artifacts bundled under one release version. Deploy via canary or shadow, stamp every trace with the version, and roll the whole bundle back atomically.",
+          "keyIdea": "One versioned bundle, canary or shadow rollout, gated on the eval regression suite, rolled back atomically.",
+          "focus": ["runtime", "gateway", "tools"],
+          "source": "questions"
+        }
+      ]
+    }
+  ]
+}
