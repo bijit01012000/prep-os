@@ -193,7 +193,7 @@ for (const file of files) {
       }
       if (st.keyIdea !== undefined) { if (!isStr(st.keyIdea)) E(`${T}: keyIdea empty`); else { if (words(st.keyIdea) > 25) E(`${T}: keyIdea > 25 words`); checkNums(`${T}.keyIdea`, st.keyIdea); } }
       if (st.metrics) for (const [k, val] of Object.entries(st.metrics)) { if (!metricIds.has(k)) E(`${T}: metric "${k}" not declared on the scene`); checkNums(`${T}.metrics.${k}`, String(val)); }
-      for (const [k, x] of Object.entries(st)) if (!['text', 'source', 'title', 'keyIdea', 'tag', 'metrics'].includes(k)) (function rec(y, where) {
+      for (const [k, x] of Object.entries(st)) if (!['text', 'source', 'title', 'keyIdea', 'tag', 'metrics', 'questions', 'clusters', 'msgs', 'focus', 'href'].includes(k)) (function rec(y, where) {
         if (typeof y === 'string') return checkNums(where, y);
         if (Array.isArray(y)) return y.forEach((z, i) => rec(z, `${where}[${i}]`));
         if (y && typeof y === 'object') for (const [kk, z] of Object.entries(y)) if (!['edge', 'node', 'from', 'to', 'dir', 'kind', 'id'].includes(kk)) rec(z, `${where}.${kk}`);

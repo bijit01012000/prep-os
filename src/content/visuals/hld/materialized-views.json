@@ -1,0 +1,171 @@
+{
+  "topicId": "hld/materialized-views",
+  "hook": "A materialized view computes the expensive answer once and stores it, so reads are cheap and slightly stale.",
+  "mentalModel": {
+    "analogy": "A printed daily newspaper: the stories were gathered once, and readers get the same paper until the next edition.",
+    "chunks": [
+      "Stored result, not stored query",
+      "Read the rows, not the base tables",
+      "Refresh keeps it derived",
+      "Staleness is a budget you set",
+      "Surface the last refresh time"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "stored-result",
+      "title": "Read the stored rows",
+      "kind": "flow",
+      "source": "s2",
+      "metrics": [
+        { "id": "reads", "label": "Base reads per load" },
+        { "id": "age", "label": "Data age" }
+      ],
+      "legend": ["request", "response", "async", "error"],
+      "nodes": [
+        { "id": "dash", "label": "Dashboard", "icon": "browser", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "mv", "label": "Daily rollup", "icon": "chart", "shape": "cylinder", "x": 2, "y": 2, "tier": "data" },
+        { "id": "refresh", "label": "Refresh job", "icon": "gear", "shape": "hex", "x": 2, "y": 0, "tier": "app" },
+        { "id": "base", "label": "Events table", "icon": "db", "shape": "cylinder", "x": 4, "y": 2, "tier": "data" },
+        { "id": "rerun", "label": "Re-run query", "icon": "warning", "shape": "box", "x": 2, "y": 4, "tier": "ext", "rejected": true }
+      ],
+      "edges": [
+        { "id": "d-mv", "from": "dash", "to": "mv", "label": "read" },
+        { "id": "rf-mv", "from": "refresh", "to": "mv", "label": "write", "style": "dashed" },
+        { "id": "rf-base", "from": "refresh", "to": "base", "label": "scan", "style": "dashed" },
+        { "id": "d-rerun", "from": "dash", "to": "rerun", "label": "every load", "style": "dashed" },
+        { "id": "rerun-base", "from": "rerun", "to": "base", "label": "join + scan" }
+      ],
+      "steps": [
+        {
+          "title": "Same answer, paid again",
+          "tag": "problem",
+          "text": "When a dashboard or API endpoint runs that query on every page load, the database pays the same cost again and again for the same answer.",
+          "keyIdea": "A dashboard that reruns the query pays the same cost on every load.",
+          "show": ["dash", "mv", "refresh", "base", "rerun"],
+          "focus": ["dash", "rerun"],
+          "flow": [ { "edge": "d-rerun", "dir": "fwd", "kind": "error", "label": "every load" } ],
+          "source": "s1"
+        },
+        {
+          "title": "✗ Recompute per request",
+          "tag": "trap",
+          "text": "Repeated identical queries waste CPU and I/O that could serve other traffic.",
+          "keyIdea": "Identical repeated queries waste I/O that other traffic needs.",
+          "focus": ["rerun", "base"],
+          "flow": [ { "edge": "rerun-base", "dir": "fwd", "kind": "error", "label": "join + scan" } ],
+          "source": "s1"
+        },
+        {
+          "title": "Stored rows, plain read",
+          "tag": "solution",
+          "text": "A materialized view executes the query and stores the rows, so reads fetch a result set instead of computing one.",
+          "keyIdea": "The view stores the result, so reads fetch rows instead of computing them.",
+          "focus": ["dash", "mv"],
+          "flow": [
+            { "edge": "d-mv", "dir": "fwd", "kind": "request", "label": "read" },
+            { "edge": "d-mv", "dir": "back", "kind": "response", "label": "rows" }
+          ],
+          "metrics": { "reads": "none", "age": "last refresh" },
+          "source": "s2"
+        },
+        {
+          "title": "Refresh keeps it derived",
+          "tag": "key",
+          "text": "It is derived data, so it must be refreshed when the base tables change.",
+          "keyIdea": "The view is derived data and must follow base-table changes.",
+          "focus": ["refresh", "base", "mv"],
+          "flow": [
+            { "edge": "rf-base", "dir": "fwd", "kind": "async", "label": "scan" },
+            { "edge": "rf-mv", "dir": "fwd", "kind": "async", "label": "write" }
+          ],
+          "source": "s2"
+        },
+        {
+          "title": "Staleness is a budget",
+          "tag": "tradeoff",
+          "text": "Staleness must be bounded by business need, not by refresh speed alone.",
+          "keyIdea": "Set staleness from business need, not from how fast refresh runs.",
+          "focus": ["mv", "refresh"],
+          "annotations": [ { "node": "mv", "text": "snapshot of the past" } ],
+          "source": "s4"
+        }
+      ]
+    },
+    {
+      "id": "trust-refresh",
+      "title": "Trust the refresh",
+      "kind": "flow",
+      "source": "s8",
+      "metrics": [
+        { "id": "fresh", "label": "Last refresh" }
+      ],
+      "legend": ["request", "response", "async", "error"],
+      "nodes": [
+        { "id": "refresh", "label": "Refresh job", "icon": "gear", "shape": "hex", "x": 0, "y": 2, "tier": "app" },
+        { "id": "alert", "label": "Pager", "icon": "pager", "shape": "box", "x": 0, "y": 0, "tier": "ext" },
+        { "id": "sh", "label": "Shadow table", "icon": "db", "shape": "cylinder", "x": 2, "y": 4, "tier": "data" },
+        { "id": "mv", "label": "Rollup view", "icon": "chart", "shape": "cylinder", "x": 2, "y": 2, "tier": "data" },
+        { "id": "rd", "label": "Dashboard", "icon": "browser", "shape": "actor", "x": 4, "y": 2, "tier": "edge" }
+      ],
+      "edges": [
+        { "id": "t-sh", "from": "refresh", "to": "sh", "label": "rebuild" },
+        { "id": "t-swap", "from": "sh", "to": "mv", "label": "swap" },
+        { "id": "t-read", "from": "rd", "to": "mv", "label": "read" },
+        { "id": "t-alert", "from": "refresh", "to": "alert", "label": "failed", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "A snapshot of the past",
+          "tag": "problem",
+          "text": "A materialized view is a snapshot; between refreshes it reports the past.",
+          "keyIdea": "Between refreshes, the view reports the past.",
+          "show": ["refresh", "alert", "sh", "mv", "rd"],
+          "focus": ["rd", "mv"],
+          "flow": [ { "edge": "t-read", "dir": "fwd", "kind": "request", "label": "read" } ],
+          "source": "s4"
+        },
+        {
+          "title": "Old or new, never half",
+          "tag": "solution",
+          "text": "Readers should see either the previous complete result or the new one, not a half-applied state.",
+          "keyIdea": "Readers see the old complete result or the new one, never a mix.",
+          "focus": ["refresh", "sh", "mv"],
+          "flow": [
+            { "edge": "t-sh", "dir": "fwd", "kind": "async", "label": "rebuild" },
+            { "edge": "t-swap", "dir": "fwd", "kind": "async", "label": "swap" }
+          ],
+          "source": "s8"
+        },
+        {
+          "title": "✗ Silent refresh failure",
+          "tag": "trap",
+          "text": "A view that has been failing for days looks healthy to the application while returning old numbers.",
+          "keyIdea": "A failing refresh looks healthy while returning old numbers.",
+          "focus": ["refresh", "alert", "mv"],
+          "flow": [ { "edge": "t-alert", "dir": "fwd", "kind": "error", "label": "failed" } ],
+          "annotations": [ { "node": "mv", "text": "old numbers" } ],
+          "source": "s8"
+        },
+        {
+          "title": "Refresh must be idempotent",
+          "tag": "key",
+          "text": "Refresh must be idempotent: a retried or failed run should not double-count rows.",
+          "keyIdea": "A retried refresh must not double-count rows.",
+          "focus": ["refresh", "sh"],
+          "annotations": [ { "node": "refresh", "text": "retry safe" } ],
+          "source": "s8"
+        },
+        {
+          "title": "Show when it last ran",
+          "tag": "recap",
+          "text": "Track and expose the last successful refresh time; silent refresh failures are the worst failure mode.",
+          "keyIdea": "Expose the last successful refresh time so staleness is visible.",
+          "focus": ["rd", "alert"],
+          "metrics": { "fresh": "shown on dashboard" },
+          "source": "s8"
+        }
+      ]
+    }
+  ]
+}

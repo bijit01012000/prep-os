@@ -1,0 +1,212 @@
+{
+  "topicId": "hld/idempotency",
+  "hook": "An operation is idempotent when repeating it has the same intended effect as doing it once, which is what makes safe retries possible when the client cannot tell whether the first attempt worked.",
+  "mentalModel": {
+    "analogy": "A cloakroom ticket: show the same ticket twice and you get the same coat back, never a second coat — but a fresh ticket each time gets you nothing.",
+    "chunks": [
+      "Timeout = no information, so clients retry",
+      "Client key reused on every retry",
+      "Reserve atomically, then store the result",
+      "Repeat → stored result, no re-execution",
+      "Hash the request; mismatch → reject",
+      "Key and business change: one transaction"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "safe-retry",
+      "title": "Lost response, safe retry",
+      "kind": "flow",
+      "source": "s5",
+      "legend": ["request", "response", "error"],
+      "nodes": [
+        { "id": "client", "label": "Client", "icon": "phone", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "api", "label": "Payment API", "icon": "server", "shape": "box", "x": 2, "y": 2, "tier": "app" },
+        { "id": "store", "label": "Idempotency store", "icon": "key", "shape": "cylinder", "x": 4, "y": 0, "tier": "data" },
+        { "id": "card", "label": "Card charge", "icon": "money", "shape": "box", "x": 6, "y": 2, "tier": "ext" }
+      ],
+      "edges": [
+        { "id": "c-api", "from": "client", "to": "api", "label": "POST /payments" },
+        { "id": "api-store", "from": "api", "to": "store", "label": "key lookup" },
+        { "id": "api-card", "from": "api", "to": "card", "label": "charge" }
+      ],
+      "steps": [
+        {
+          "title": "Charged, but the response is lost",
+          "tag": "problem",
+          "text": "A user pays ₹1,000. The payment service charges the card successfully, but the response is lost before the client sees it.",
+          "keyIdea": "A timeout is not a failure but an absence of information: succeeded, failed, or never arrived?",
+          "show": ["client", "api", "store", "card"],
+          "focus": ["client", "api", "card"],
+          "flow": [
+            { "edge": "c-api", "dir": "fwd", "kind": "request", "label": "pay ₹1,000" },
+            { "edge": "api-card", "dir": "fwd", "kind": "request", "label": "charge" },
+            { "edge": "api-card", "dir": "back", "kind": "response", "label": "charged" },
+            { "edge": "c-api", "dir": "back", "kind": "error", "label": "response lost" }
+          ],
+          "source": "s1"
+        },
+        {
+          "title": "✗ Blind retry charges twice",
+          "tag": "trap",
+          "text": "Retrying is destructive when the first attempt succeeded, because the user is charged twice.",
+          "keyIdea": "Without a key the retry looks like a new payment; the response may look identical while the charge duplicates.",
+          "focus": ["client", "api", "card"],
+          "flow": [
+            { "edge": "c-api", "dir": "fwd", "kind": "request", "label": "retry" },
+            { "edge": "api-card", "dir": "fwd", "kind": "error", "label": "second charge" }
+          ],
+          "source": "s1"
+        },
+        {
+          "title": "Send a key, store the outcome",
+          "tag": "solution",
+          "text": "The server stores the key together with the status and result of processing.",
+          "keyIdea": "Read the key, reserve it as IN_PROGRESS, charge, then store the result and mark it COMPLETED.",
+          "focus": ["client", "api", "store", "card"],
+          "flow": [
+            { "edge": "c-api", "dir": "fwd", "kind": "request", "label": "Idempotency-Key" },
+            { "edge": "api-store", "dir": "fwd", "kind": "request", "label": "reserve IN_PROGRESS" },
+            { "edge": "api-card", "dir": "fwd", "kind": "request", "label": "charge" },
+            { "edge": "api-store", "dir": "fwd", "kind": "request", "label": "COMPLETED + result" }
+          ],
+          "annotations": [ { "node": "store", "text": "key, owner, hash, status" } ],
+          "source": "s5"
+        },
+        {
+          "title": "Retry returns the stored result",
+          "tag": "key",
+          "text": "On a repeat, the server finds the key and returns the stored result instead of executing again.",
+          "keyIdea": "Same key → lookup hits → original response returned; the card is never charged again.",
+          "focus": ["client", "api", "store"],
+          "flow": [
+            { "edge": "c-api", "dir": "fwd", "kind": "request", "label": "retry, same key" },
+            { "edge": "api-store", "dir": "fwd", "kind": "request", "label": "key lookup" },
+            { "edge": "api-store", "dir": "back", "kind": "response", "label": "stored result" },
+            { "edge": "c-api", "dir": "back", "kind": "response", "label": "original response" }
+          ],
+          "annotations": [ { "node": "card", "text": "not called again" } ],
+          "source": "s5"
+        },
+        {
+          "title": "✗ New key on every retry",
+          "tag": "trap",
+          "text": "Crucially, the client must reuse the **same** key on retries; a new key per attempt defeats the mechanism entirely.",
+          "keyIdea": "Generate the key once per user action, before the first attempt — not once per HTTP call.",
+          "focus": ["client", "api", "card"],
+          "flow": [
+            { "edge": "c-api", "dir": "fwd", "kind": "request", "label": "fresh key" },
+            { "edge": "api-card", "dir": "fwd", "kind": "error", "label": "duplicate charge" }
+          ],
+          "source": "s5"
+        },
+        {
+          "title": "Same key, different payload",
+          "tag": "trap",
+          "text": "Reject mismatches explicitly, typically with a 4xx response, rather than executing or returning the old result.",
+          "keyIdea": "Store a hash of the significant fields; a ₹2,000 charge reusing the ₹1,000 key is rejected, not answered with the old result.",
+          "focus": ["client", "api", "store"],
+          "flow": [
+            { "edge": "c-api", "dir": "fwd", "kind": "request", "label": "₹2,000, key A" },
+            { "edge": "api-store", "dir": "back", "kind": "error", "label": "hash mismatch" },
+            { "edge": "c-api", "dir": "back", "kind": "error", "label": "4xx rejected" }
+          ],
+          "annotations": [ { "node": "store", "text": "h1 ≠ h2" } ],
+          "source": "s7"
+        }
+      ]
+    },
+    {
+      "id": "concurrency-consistency",
+      "title": "Races and crashes",
+      "kind": "flow",
+      "source": "s8",
+      "legend": ["request", "response", "async", "error"],
+      "nodes": [
+        { "id": "ra", "label": "Request A", "icon": "phone", "shape": "actor", "x": 0, "y": 0, "tier": "edge" },
+        { "id": "rb", "label": "Retry B", "icon": "phone", "shape": "actor", "x": 0, "y": 4, "tier": "edge" },
+        { "id": "api", "label": "Payment API", "icon": "server", "shape": "stack", "x": 2, "y": 2, "tier": "app" },
+        { "id": "keys", "label": "idempotency_keys", "icon": "key", "shape": "cylinder", "x": 5, "y": 0, "tier": "data" },
+        { "id": "biz", "label": "Business rows", "icon": "db", "shape": "cylinder", "x": 5, "y": 4, "tier": "data" },
+        { "id": "recovery", "label": "Recovery job", "icon": "clock", "shape": "box", "x": 6, "y": 2, "tier": "async" }
+      ],
+      "edges": [
+        { "id": "a-api", "from": "ra", "to": "api", "label": "key K" },
+        { "id": "b-api", "from": "rb", "to": "api", "label": "key K" },
+        { "id": "api-keys", "from": "api", "to": "keys", "label": "INSERT" },
+        { "id": "api-biz", "from": "api", "to": "biz", "label": "same transaction" },
+        { "id": "rec-keys", "from": "recovery", "to": "keys", "label": "expire stale", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "✗ Check-then-insert race",
+          "tag": "trap",
+          "text": "A naive check-then-insert lets both requests see no record, so both execute.",
+          "keyIdea": "A client times out and retries immediately; both lookups miss and the duplicate is back.",
+          "show": ["ra", "rb", "api", "keys", "biz", "recovery"],
+          "focus": ["ra", "rb", "api", "keys"],
+          "flow": [
+            { "edge": "a-api", "dir": "fwd", "kind": "request", "label": "key K" },
+            { "edge": "b-api", "dir": "fwd", "kind": "request", "label": "key K" },
+            { "edge": "api-keys", "dir": "back", "kind": "response", "label": "absent ×2" },
+            { "edge": "api-biz", "dir": "fwd", "kind": "error", "label": "executes twice" }
+          ],
+          "source": "s8"
+        },
+        {
+          "title": "Unique constraint: first insert wins",
+          "tag": "solution",
+          "text": "The first insert wins; the second detects the conflict and must not execute the operation.",
+          "keyIdea": "INSERT … ON CONFLICT DO NOTHING: zero rows inserted means another request owns the key.",
+          "focus": ["api", "keys", "rb"],
+          "flow": [
+            { "edge": "api-keys", "dir": "fwd", "kind": "request", "label": "ON CONFLICT DO NOTHING" },
+            { "edge": "api-keys", "dir": "back", "kind": "error", "label": "0 rows for B" }
+          ],
+          "annotations": [ { "node": "keys", "text": "unique (key, owner)" } ],
+          "source": "s8"
+        },
+        {
+          "title": "Retry while still running",
+          "tag": "tradeoff",
+          "text": "Any of these is acceptable; what is not acceptable is starting a second copy of the operation.",
+          "keyIdea": "202 Accepted and poll, wait briefly for the result, or 409 Conflict — never a second execution.",
+          "focus": ["rb", "api"],
+          "flow": [ { "edge": "b-api", "dir": "back", "kind": "response", "label": "202 or 409" } ],
+          "source": "s9"
+        },
+        {
+          "title": "Key and change: one transaction",
+          "tag": "solution",
+          "text": "The fix is to write the business change and the idempotency record in the **same transaction**.",
+          "keyIdea": "Crash after the order but before COMPLETED would allow a second order; one transaction commits both or neither.",
+          "focus": ["api", "keys", "biz"],
+          "flow": [
+            { "edge": "api-biz", "dir": "fwd", "kind": "request", "label": "create order" },
+            { "edge": "api-keys", "dir": "fwd", "kind": "request", "label": "COMPLETED" }
+          ],
+          "annotations": [ { "node": "biz", "text": "other system → outbox" } ],
+          "source": "s11"
+        },
+        {
+          "title": "Stale IN_PROGRESS blocks the key",
+          "tag": "trap",
+          "text": "Stale `IN_PROGRESS` records must eventually expire, or a crashed request blocks the key forever.",
+          "keyIdea": "Recovery jobs expire or reconcile stuck records against the real business state.",
+          "focus": ["recovery", "keys", "biz"],
+          "flow": [ { "edge": "rec-keys", "dir": "fwd", "kind": "async", "label": "expire stale" } ],
+          "source": "s9"
+        },
+        {
+          "title": "✗ Cache as the only guard",
+          "tag": "trap",
+          "text": "A cache that can lose data must never be the only protection for a financial operation.",
+          "keyIdea": "Store records as durably as the side effect demands; keep them for the retry window you promise.",
+          "focus": ["keys"],
+          "annotations": [ { "node": "keys", "text": "durable DB for payments" } ],
+          "source": "s10"
+        }
+      ]
+    }
+  ]
+}

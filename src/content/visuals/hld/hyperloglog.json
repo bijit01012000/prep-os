@@ -1,0 +1,172 @@
+{
+  "topicId": "hld/hyperloglog",
+  "hook": "HyperLogLog estimates how many distinct items a stream contains by recording the longest run of leading zeros seen per register.",
+  "mentalModel": {
+    "analogy": "HyperLogLog is a crowd counter that trusts the rarest badge it has seen: the rarer the badge, the bigger the crowd.",
+    "chunks": [
+      "Hash, then split the bits",
+      "Pick a register by first bits",
+      "Rank from leading zeros",
+      "Registers keep the maximum",
+      "Merge by taking the max"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "registers-rank",
+      "title": "Registers and rank",
+      "kind": "flow",
+      "source": "s5",
+      "legend": ["request", "error"],
+      "nodes": [
+        { "id": "item", "label": "Reader ID", "icon": "user", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "hash", "label": "Hash value", "icon": "key", "shape": "hex", "x": 2, "y": 2, "tier": "app" },
+        { "id": "pick", "label": "Pick slot", "icon": "gear", "shape": "box", "x": 4, "y": 1, "tier": "app" },
+        { "id": "rank", "label": "Rank of rest", "icon": "code", "shape": "box", "x": 4, "y": 3, "tier": "app" },
+        { "id": "regs", "label": "Registers", "icon": "db", "shape": "cylinder", "x": 6, "y": 2, "tier": "data" }
+      ],
+      "edges": [
+        { "id": "e-hash", "from": "item", "to": "hash", "label": "hash item" },
+        { "id": "e-pick", "from": "hash", "to": "pick", "label": "first p bits" },
+        { "id": "e-rank", "from": "hash", "to": "rank", "label": "remaining bits" },
+        { "id": "e-sel", "from": "pick", "to": "regs", "label": "select register" },
+        { "id": "e-max", "from": "rank", "to": "regs", "label": "keep maximum" }
+      ],
+      "steps": [
+        {
+          "title": "Distinct readers, not views",
+          "tag": "problem",
+          "text": "The metric is distinct users, not total views: one person reading ten times counts once.",
+          "keyIdea": "Repeat views of one reader must count once.",
+          "show": ["item", "hash", "pick", "rank", "regs"],
+          "focus": ["item", "regs"],
+          "source": "s1"
+        },
+        {
+          "title": "First bits pick a register",
+          "tag": "solution",
+          "text": "Use the first p bits of the hash to select one of m = 2^p registers.",
+          "keyIdea": "The first p bits choose one of the registers.",
+          "focus": ["hash", "pick"],
+          "flow": [
+            { "edge": "e-hash", "dir": "fwd", "kind": "request", "label": "hash item" },
+            { "edge": "e-pick", "dir": "fwd", "kind": "request", "label": "first p bits" },
+            { "edge": "e-sel", "dir": "fwd", "kind": "request", "label": "select register" }
+          ],
+          "source": "s5"
+        },
+        {
+          "title": "Remaining bits give the rank",
+          "tag": "solution",
+          "text": "Use the remaining bits to compute the rank: one plus the number of leading zeros, or the position of the first 1.",
+          "keyIdea": "The rank is one plus the leading zeros of the remaining bits.",
+          "focus": ["rank"],
+          "flow": [
+            { "edge": "e-rank", "dir": "fwd", "kind": "request", "label": "remaining bits" }
+          ],
+          "source": "s5"
+        },
+        {
+          "title": "Keep the maximum rank",
+          "tag": "key",
+          "text": "Store the maximum rank per register, since duplicates and ordering do not affect a maximum.",
+          "keyIdea": "Each register keeps only its largest rank.",
+          "focus": ["regs"],
+          "flow": [
+            { "edge": "e-max", "dir": "fwd", "kind": "response", "label": "keep maximum" }
+          ],
+          "source": "s5"
+        },
+        {
+          "title": "One lucky hash dominates",
+          "tag": "trap",
+          "text": "A single maximum is far too noisy: one lucky hash would dominate the estimate.",
+          "keyIdea": "One rare hash would swing a single maximum too far.",
+          "focus": ["rank", "regs"],
+          "flow": [
+            { "edge": "e-max", "dir": "fwd", "kind": "error", "label": "lucky hash" }
+          ],
+          "source": "s4"
+        }
+      ]
+    },
+    {
+      "id": "estimate-merge",
+      "title": "Estimate, correct, merge",
+      "kind": "flow",
+      "source": "s6",
+      "legend": ["response", "error", "request"],
+      "nodes": [
+        { "id": "regs", "label": "Registers", "icon": "db", "shape": "cylinder", "x": 0, "y": 2, "tier": "data" },
+        { "id": "est", "label": "Harmonic estimate", "icon": "chart", "shape": "box", "x": 2, "y": 2, "tier": "app" },
+        { "id": "small", "label": "Linear count", "icon": "gear", "shape": "box", "x": 4, "y": 0, "tier": "app" },
+        { "id": "big", "label": "Large range", "icon": "gear", "shape": "box", "x": 4, "y": 4, "tier": "app" },
+        { "id": "other", "label": "Other sketch", "icon": "cloud", "shape": "stack", "x": 0, "y": 0, "tier": "data" }
+      ],
+      "edges": [
+        { "id": "e-est", "from": "regs", "to": "est", "label": "harmonic sum" },
+        { "id": "e-small", "from": "est", "to": "small", "label": "small range", "style": "dashed" },
+        { "id": "e-big", "from": "est", "to": "big", "label": "large range", "style": "dashed" },
+        { "id": "e-merge", "from": "other", "to": "regs", "label": "register max" }
+      ],
+      "steps": [
+        {
+          "title": "Merge by register maximum",
+          "tag": "solution",
+          "text": "Two sketches with the same precision merge by taking the register-wise maximum.",
+          "keyIdea": "Merging takes the maximum of each register across sketches.",
+          "show": ["regs", "est", "small", "big", "other"],
+          "focus": ["other", "regs"],
+          "flow": [
+            { "edge": "e-merge", "dir": "fwd", "kind": "request", "label": "register max" }
+          ],
+          "source": "s9"
+        },
+        {
+          "title": "Harmonic estimate over registers",
+          "tag": "solution",
+          "text": "The classic estimator is E = alpha * m^2 / sum(2^-M[j]) over all registers.",
+          "keyIdea": "One pass over the registers gives the estimate.",
+          "focus": ["regs", "est"],
+          "flow": [
+            { "edge": "e-est", "dir": "fwd", "kind": "request", "label": "harmonic sum" }
+          ],
+          "source": "s6"
+        },
+        {
+          "title": "Raw estimate overshoots when sparse",
+          "tag": "trap",
+          "text": "At small cardinalities most registers are still zero, and the raw estimator overestimates badly.",
+          "keyIdea": "Few set registers make the raw formula overshoot.",
+          "focus": ["est", "small"],
+          "flow": [
+            { "edge": "e-small", "dir": "fwd", "kind": "error", "label": "overestimates" }
+          ],
+          "source": "s8"
+        },
+        {
+          "title": "Linear counting fixes small values",
+          "tag": "solution",
+          "text": "Linear counting handles this by treating the number of occupied registers as a sample of a coupon-collector process.",
+          "keyIdea": "Occupied registers estimate small cardinalities.",
+          "focus": ["small"],
+          "flow": [
+            { "edge": "e-small", "dir": "fwd", "kind": "response", "label": "linear count" }
+          ],
+          "source": "s8"
+        },
+        {
+          "title": "Huge counts saturate",
+          "tag": "key",
+          "text": "At extremely large cardinalities, hash collisions and the finite hash width make the estimate saturate.",
+          "keyIdea": "Very large counts need a large-range correction.",
+          "focus": ["big"],
+          "flow": [
+            { "edge": "e-big", "dir": "fwd", "kind": "response", "label": "saturates" }
+          ],
+          "source": "s8"
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,274 @@
+{
+  "topicId": "hld/dead-letter-queues",
+  "hook": "A dead letter queue is a quarantine for messages that fail repeatedly, so one poison message cannot stall a stream or be silently thrown away.",
+  "mentalModel": {
+    "analogy": "A quarantine ward: the sick message is isolated, never thrown out, so the healthy queue keeps moving.",
+    "chunks": [
+      "Poison message loops on redelivery",
+      "Discarding loses data; retrying blocks",
+      "After max attempts, move to DLQ",
+      "Retry with backoff, cap, then quarantine",
+      "Record metadata, alert, replay safely"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "poison-loop",
+      "title": "The poison message",
+      "kind": "flow",
+      "source": "s1",
+      "legend": ["request", "error", "async"],
+      "nodes": [
+        { "id": "orders", "label": "Orders queue", "icon": "queue", "shape": "box", "x": 0, "y": 2, "tier": "async" },
+        { "id": "consumer", "label": "Order consumer", "icon": "worker", "shape": "box", "x": 2, "y": 2, "tier": "app" },
+        { "id": "db", "label": "Inventory DB", "icon": "db", "shape": "cylinder", "x": 4, "y": 0, "tier": "data" },
+        { "id": "dlq", "label": "Dead letter queue", "icon": "warning", "shape": "box", "x": 6, "y": 2, "tier": "async" },
+        { "id": "drop", "label": "Drop message", "icon": "bolt", "shape": "note", "x": 4, "y": 4, "tier": "ext", "rejected": true }
+      ],
+      "edges": [
+        { "id": "e-o-c", "from": "orders", "to": "consumer" },
+        { "id": "e-c-db", "from": "consumer", "to": "db", "label": "update" },
+        { "id": "e-c-dlq", "from": "consumer", "to": "dlq", "label": "over threshold" },
+        { "id": "e-c-drop", "from": "consumer", "to": "drop", "label": "delete it", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "Healthy messages flow",
+          "tag": "problem",
+          "text": "An order consumer reads messages that validate an order, reserve inventory, and update the database. Almost all messages succeed.",
+          "keyIdea": "Almost all messages succeed; the stream must keep moving.",
+          "show": ["orders", "consumer", "db", "dlq", "drop"],
+          "focus": ["orders", "consumer", "db"],
+          "flow": [
+            { "edge": "e-o-c", "dir": "fwd", "kind": "request", "label": "message" },
+            { "edge": "e-c-db", "dir": "fwd", "kind": "request", "label": "update" }
+          ],
+          "source": "s1"
+        },
+        {
+          "title": "One bad message throws",
+          "tag": "problem",
+          "text": "One day a message arrives with a product ID that does not exist, and the handler throws.",
+          "keyIdea": "One unknown product ID makes the handler throw.",
+          "focus": ["orders", "consumer"],
+          "flow": [
+            { "edge": "e-o-c", "dir": "fwd", "kind": "request", "label": "bad product ID" }
+          ],
+          "annotations": [ { "node": "consumer", "text": "handler throws" } ],
+          "source": "s1"
+        },
+        {
+          "title": "Redelivery loops forever",
+          "tag": "problem",
+          "text": "Because the message was never acknowledged, the broker delivers it again.",
+          "keyIdea": "No acknowledgement means the same message comes back.",
+          "focus": ["orders", "consumer"],
+          "flow": [
+            { "edge": "e-o-c", "dir": "back", "kind": "error", "label": "redelivered" }
+          ],
+          "source": "s1"
+        },
+        {
+          "title": "Ordered stream stalls",
+          "tag": "trap",
+          "text": "In ordered systems — a Kafka partition or an SQS FIFO message group — it also blocks every message behind it.",
+          "keyIdea": "In an ordered stream, one poison message blocks everything behind it.",
+          "focus": ["orders"],
+          "annotations": [ { "node": "orders", "text": "blocks every message behind" } ],
+          "source": "s1"
+        },
+        {
+          "title": "Discarding loses data",
+          "tag": "trap",
+          "text": "Discarding after a few attempts is easy and stops the loop, but it destroys data.",
+          "keyIdea": "Discarding stops the loop but destroys data, so it is rejected.",
+          "focus": ["consumer", "drop"],
+          "flow": [
+            { "edge": "e-c-drop", "dir": "fwd", "kind": "error", "label": "delete it" }
+          ],
+          "annotations": [ { "node": "drop", "text": "data destroyed" } ],
+          "source": "s2"
+        },
+        {
+          "title": "Quarantine in a DLQ",
+          "tag": "solution",
+          "text": "A DLQ is a **separate queue** that receives messages after they exceed a failure threshold.",
+          "keyIdea": "Past the threshold a message moves aside intact, not deleted.",
+          "focus": ["consumer", "dlq"],
+          "flow": [
+            { "edge": "e-c-dlq", "dir": "fwd", "kind": "async", "label": "over threshold" }
+          ],
+          "source": "s3"
+        }
+      ]
+    },
+    {
+      "id": "retry-path",
+      "title": "Retries before the DLQ",
+      "kind": "flow",
+      "source": "s5",
+      "legend": ["request", "async", "error"],
+      "nodes": [
+        { "id": "main", "label": "Main queue", "icon": "queue", "shape": "box", "x": 0, "y": 2, "tier": "async" },
+        { "id": "consumer", "label": "Consumer", "icon": "worker", "shape": "box", "x": 2, "y": 2, "tier": "app" },
+        { "id": "retry", "label": "Retry queue", "icon": "clock", "shape": "box", "x": 2, "y": 4, "tier": "async" },
+        { "id": "route", "label": "DL exchange", "icon": "gear", "shape": "hex", "x": 4, "y": 2, "tier": "app" },
+        { "id": "dlq", "label": "Dead letter queue", "icon": "warning", "shape": "box", "x": 6, "y": 2, "tier": "async" }
+      ],
+      "edges": [
+        { "id": "m-c", "from": "main", "to": "consumer" },
+        { "id": "c-retry", "from": "consumer", "to": "retry", "label": "delayed retry" },
+        { "id": "c-route", "from": "consumer", "to": "route", "label": "over cap" },
+        { "id": "route-dlq", "from": "route", "to": "dlq" }
+      ],
+      "steps": [
+        {
+          "title": "Retry budget first",
+          "tag": "solution",
+          "text": "Separate **immediate retries** (in-process, tiny count) from **delayed retries** (via a retry queue).",
+          "keyIdea": "Tiny immediate retries stay in-process; delayed retries use a retry queue.",
+          "show": ["main", "consumer", "retry", "route", "dlq"],
+          "focus": ["consumer", "retry"],
+          "flow": [
+            { "edge": "m-c", "dir": "fwd", "kind": "request", "label": "message" },
+            { "edge": "c-retry", "dir": "fwd", "kind": "async", "label": "delayed retry" }
+          ],
+          "source": "s5"
+        },
+        {
+          "title": "Backoff with jitter",
+          "tag": "key",
+          "text": "Use exponential backoff with jitter so a downstream outage does not produce a synchronized retry wave.",
+          "keyIdea": "Exponential backoff with jitter avoids synchronized retry waves.",
+          "focus": ["retry"],
+          "flow": [
+            { "edge": "c-retry", "dir": "back", "kind": "async", "label": "retry later" }
+          ],
+          "source": "s5"
+        },
+        {
+          "title": "Cap the attempts",
+          "tag": "solution",
+          "text": "Cap total attempts; beyond the cap, the message belongs in the DLQ.",
+          "keyIdea": "Past the attempt cap, the message belongs in the DLQ.",
+          "focus": ["route", "dlq"],
+          "flow": [
+            { "edge": "c-route", "dir": "fwd", "kind": "error", "label": "over cap" },
+            { "edge": "route-dlq", "dir": "fwd", "kind": "async", "label": "to DLQ" }
+          ],
+          "source": "s5"
+        },
+        {
+          "title": "Permanent errors skip retries",
+          "tag": "trap",
+          "text": "Permanent errors should go straight to the DLQ instead of consuming the whole retry budget.",
+          "keyIdea": "Permanent errors skip the retry budget and go straight to the DLQ.",
+          "focus": ["consumer", "route"],
+          "flow": [
+            { "edge": "c-route", "dir": "fwd", "kind": "error", "label": "bad schema" }
+          ],
+          "source": "s5"
+        },
+        {
+          "title": "Retryable or permanent?",
+          "tag": "key",
+          "text": "Distinguish **retryable** errors such as timeouts from **permanent** ones such as schema violations.",
+          "keyIdea": "Timeouts retry with backoff; schema violations go straight to the DLQ.",
+          "focus": ["retry"],
+          "flow": [
+            { "edge": "c-retry", "dir": "fwd", "kind": "async", "label": "timeout" }
+          ],
+          "source": "s5"
+        },
+        {
+          "title": "Wrong threshold",
+          "tag": "trap",
+          "text": "Wrong threshold: too low dead-letters transient blips; too high wastes capacity on hopeless retries.",
+          "keyIdea": "A threshold set too low or too high breaks the retry budget.",
+          "focus": ["consumer"],
+          "annotations": [ { "node": "consumer", "text": "too low or too high" } ],
+          "source": "s11"
+        }
+      ]
+    },
+    {
+      "id": "triage-replay",
+      "title": "Triage and replay",
+      "kind": "flow",
+      "source": "s8",
+      "legend": ["request", "error", "async"],
+      "nodes": [
+        { "id": "owner", "label": "Triage owner", "icon": "people", "shape": "actor", "x": 0, "y": 0, "tier": "app" },
+        { "id": "alert", "label": "Depth alert", "icon": "pager", "shape": "box", "x": 2, "y": 0, "tier": "async" },
+        { "id": "dlq", "label": "Dead letter queue", "icon": "warning", "shape": "box", "x": 2, "y": 2, "tier": "async" },
+        { "id": "replay", "label": "Replay job", "icon": "worker", "shape": "box", "x": 4, "y": 2, "tier": "app" },
+        { "id": "main", "label": "Main queue", "icon": "queue", "shape": "box", "x": 6, "y": 2, "tier": "async" }
+      ],
+      "edges": [
+        { "id": "owner-dlq", "from": "owner", "to": "dlq", "label": "inspect", "style": "dashed" },
+        { "id": "dlq-alert", "from": "dlq", "to": "alert", "label": "depth rising" },
+        { "id": "dlq-replay", "from": "dlq", "to": "replay", "label": "replay" },
+        { "id": "replay-main", "from": "replay", "to": "main", "label": "re-inject" }
+      ],
+      "steps": [
+        {
+          "title": "Alert on rising depth",
+          "tag": "key",
+          "text": "Alert on **DLQ depth increasing**, not only on absolute size; a steady trickle is still a bug.",
+          "keyIdea": "Alert when depth rises; a steady trickle still signals a bug.",
+          "show": ["owner", "alert", "dlq", "replay", "main"],
+          "focus": ["dlq", "alert"],
+          "flow": [
+            { "edge": "dlq-alert", "dir": "fwd", "kind": "async", "label": "depth rising" }
+          ],
+          "annotations": [ { "node": "dlq", "text": "watch age too" } ],
+          "source": "s7"
+        },
+        {
+          "title": "Replay before the fix",
+          "tag": "trap",
+          "text": "Replay is only safe after the root cause is fixed; otherwise the messages fail again and re-enter the DLQ.",
+          "keyIdea": "Replaying before the root cause is fixed cycles messages back to the DLQ.",
+          "focus": ["replay", "dlq"],
+          "flow": [
+            { "edge": "dlq-replay", "dir": "back", "kind": "error", "label": "fails again" }
+          ],
+          "source": "s8"
+        },
+        {
+          "title": "Filter, then re-inject slowly",
+          "tag": "solution",
+          "text": "Re-inject slowly with rate limiting; a large replay is a synthetic traffic spike for downstream systems.",
+          "keyIdea": "Re-inject a filtered subset slowly; large replays spike traffic.",
+          "focus": ["replay", "main"],
+          "flow": [
+            { "edge": "dlq-replay", "dir": "fwd", "kind": "request", "label": "subset" },
+            { "edge": "replay-main", "dir": "fwd", "kind": "request", "label": "re-inject" }
+          ],
+          "source": "s8"
+        },
+        {
+          "title": "Replay needs idempotency",
+          "tag": "trap",
+          "text": "Replay must respect idempotency, because some failed messages may have partially applied effects.",
+          "keyIdea": "Partly applied messages can apply twice without idempotency.",
+          "focus": ["replay", "main"],
+          "flow": [
+            { "edge": "replay-main", "dir": "fwd", "kind": "error", "label": "double effect" }
+          ],
+          "annotations": [ { "node": "main", "text": "idempotent consumers" } ],
+          "source": "s8"
+        },
+        {
+          "title": "Archive only after confirm",
+          "tag": "key",
+          "text": "Keep the DLQ message until replay is confirmed, then archive or delete deliberately.",
+          "keyIdea": "Keep the DLQ copy until replay is confirmed.",
+          "focus": ["dlq"],
+          "annotations": [ { "node": "dlq", "text": "archive after confirm" } ],
+          "source": "s8"
+        }
+      ]
+    }
+  ]
+}

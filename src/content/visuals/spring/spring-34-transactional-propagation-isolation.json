@@ -1,0 +1,184 @@
+{
+  "topicId": "spring/spring-34-transactional-propagation-isolation",
+  "hook": "@Transactional decides how a method joins, creates, suspends or refuses a transaction, and how concurrent transactions see each other's data.",
+  "mentalModel": {
+    "analogy": "Propagation is whether a visitor shares the host's taxi or hails their own; isolation is how much of the neighbour's mess you may see.",
+    "chunks": [
+      "Defaults: REQUIRED, DEFAULT, read-write",
+      "REQUIRED joins, REQUIRES_NEW owns",
+      "Rollback-only survives a catch",
+      "NESTED = savepoint, not a new tx",
+      "Three reads: dirty, non-repeatable, phantom",
+      "Pick the weakest sufficient level"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "propagation",
+      "title": "Propagation modes",
+      "kind": "flow",
+      "source": "5-propagation-modes-at-a-glance",
+      "legend": ["request", "response", "error"],
+      "nodes": [
+        { "id": "audit", "label": "recordAttempt", "icon": "file", "shape": "box", "x": 4, "y": 0, "tier": "async" },
+        { "id": "txb", "label": "Tx B", "icon": "gear", "shape": "hex", "x": 6, "y": 0, "tier": "async" },
+        { "id": "outer", "label": "placeOrder()", "icon": "code", "shape": "box", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "txa", "label": "Tx A", "icon": "gear", "shape": "hex", "x": 2, "y": 2, "tier": "app" },
+        { "id": "stock", "label": "reserveStock", "icon": "server", "shape": "box", "x": 4, "y": 2, "tier": "app" },
+        { "id": "catch", "label": "catch+commit", "icon": "warning", "shape": "note", "x": 6, "y": 2, "tier": "ext", "rejected": true },
+        { "id": "sp", "label": "Savepoint", "icon": "flag", "shape": "note", "x": 4, "y": 4, "tier": "data" }
+      ],
+      "edges": [
+        { "id": "o-a", "from": "outer", "to": "txa", "label": "starts" },
+        { "id": "a-s", "from": "txa", "to": "stock", "label": "REQUIRED joins" },
+        { "id": "s-c", "from": "stock", "to": "catch", "label": "RuntimeException", "style": "dashed" },
+        { "id": "a-au", "from": "txa", "to": "audit", "label": "suspend Tx A" },
+        { "id": "au-b", "from": "audit", "to": "txb", "label": "new physical tx" },
+        { "id": "a-sp", "from": "txa", "to": "sp", "label": "NESTED" }
+      ],
+      "steps": [
+        {
+          "title": "REQUIRED joins the outer",
+          "tag": "key",
+          "text": "They normally share the same physical database transaction, JDBC connection, transaction-bound `EntityManager`, persistence context, and final commit-or-rollback decision.",
+          "keyIdea": "An inner REQUIRED method cannot commit independently, and the outer isolation and timeout win.",
+          "show": ["audit", "txb", "outer", "txa", "stock", "catch", "sp"],
+          "focus": ["outer", "txa", "stock"],
+          "flow": [
+            { "edge": "o-a", "dir": "fwd", "kind": "request", "label": "starts" },
+            { "edge": "a-s", "dir": "fwd", "kind": "request", "label": "joins" }
+          ],
+          "source": "joining-an-existing-transaction"
+        },
+        {
+          "title": "✗ Catch cancels the rollback",
+          "tag": "trap",
+          "text": "Catching the original exception prevents it from propagating further in Java. It does not remove the rollback-only state already placed on the shared transaction.",
+          "keyIdea": "Commit then throws UnexpectedRollbackException; the shared transaction remembers.",
+          "focus": ["stock", "catch", "txa"],
+          "flow": [ { "edge": "s-c", "dir": "fwd", "kind": "error", "label": "rollback-only" } ],
+          "annotations": [ { "node": "catch", "text": "UnexpectedRollbackException" } ],
+          "source": "7-the-rollback-only-trap-unexpectedrollbackexception"
+        },
+        {
+          "title": "REQUIRES_NEW suspends and resumes",
+          "tag": "solution",
+          "text": "`REQUIRES_NEW` always executes the method inside a new physical transaction. If an outer transaction exists: suspend it, create a separate transaction, and after the inner transaction completes, resume the outer transaction.",
+          "keyIdea": "Suspending is not committing: the outer transaction resumes later, neither committed nor rolled back.",
+          "focus": ["txa", "audit", "txb"],
+          "flow": [
+            { "edge": "a-au", "dir": "fwd", "kind": "request", "label": "suspend Tx A" },
+            { "edge": "au-b", "dir": "fwd", "kind": "async", "label": "new physical tx" },
+            { "edge": "a-au", "dir": "back", "kind": "response", "label": "resume" }
+          ],
+          "annotations": [ { "node": "audit", "text": "audit survives rollback" } ],
+          "source": "8-propagationrequiresnew-suspend-and-resume"
+        },
+        {
+          "title": "REQUIRES_NEW costs a connection",
+          "tag": "tradeoff",
+          "text": "`REQUIRES_NEW` is a resource decision, not just a code convenience. It consumes a second connection and suspends the outer transaction until the inner one finishes.",
+          "keyIdea": "Use it deliberately, e.g. audit logging that must survive a failed business transaction.",
+          "focus": ["txb", "audit"],
+          "source": "9-requiresnew-in-practice-audit-logging-and-visibility"
+        },
+        {
+          "title": "✗ NESTED is a second tx",
+          "tag": "trap",
+          "text": "`NESTED` normally does not create a second independent physical transaction. It uses the existing physical transaction and creates a database savepoint.",
+          "keyIdea": "A failure rolls back to the savepoint; the outer transaction still owns the final commit.",
+          "focus": ["txa", "sp"],
+          "flow": [ { "edge": "a-sp", "dir": "fwd", "kind": "request", "label": "NESTED" } ],
+          "annotations": [ { "node": "sp", "text": "keeps ops 1 and 2" } ],
+          "source": "11-propagationnested-savepoints"
+        }
+      ]
+    },
+    {
+      "id": "isolation",
+      "title": "Isolation and read anomalies",
+      "kind": "flow",
+      "source": "12-isolation-and-the-three-read-phenomena",
+      "legend": ["request", "response", "error"],
+      "nodes": [
+        { "id": "t1", "label": "T1", "icon": "user", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "lvl", "label": "Isolation lvl", "icon": "lock", "shape": "hex", "x": 2, "y": 0, "tier": "app" },
+        { "id": "acct", "label": "Account A", "icon": "money", "shape": "cylinder", "x": 4, "y": 2, "tier": "data" },
+        { "id": "emp", "label": "Employees", "icon": "people", "shape": "stack", "x": 4, "y": 4, "tier": "data" },
+        { "id": "t2", "label": "T2", "icon": "user", "shape": "actor", "x": 0, "y": 4, "tier": "edge" },
+        { "id": "dflt", "label": "DEFAULT", "icon": "gear", "shape": "note", "x": 4, "y": 0, "tier": "ext", "rejected": true }
+      ],
+      "edges": [
+        { "id": "t2-a", "from": "t2", "to": "acct", "label": "updates 2,000" },
+        { "id": "t1-a", "from": "t1", "to": "acct", "label": "reads" },
+        { "id": "t2-e", "from": "t2", "to": "emp", "label": "inserts row" },
+        { "id": "t1-e", "from": "t1", "to": "emp", "label": "repeats query", "style": "dashed" },
+        { "id": "l-t1", "from": "lvl", "to": "t1", "label": "prevents" },
+        { "id": "d-l", "from": "dflt", "to": "lvl", "label": "not a level", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "Dirty read",
+          "tag": "problem",
+          "text": "A dirty read occurs when one transaction reads a change made by another transaction that has not committed.",
+          "keyIdea": "T2 used a value that never became part of the committed database state.",
+          "show": ["t1", "lvl", "acct", "emp", "t2", "dflt"],
+          "focus": ["t1", "t2", "acct"],
+          "flow": [
+            { "edge": "t2-a", "dir": "fwd", "kind": "request", "label": "updates 2,000" },
+            { "edge": "t1-a", "dir": "fwd", "kind": "error", "label": "reads 2,000" }
+          ],
+          "source": "dirty-read"
+        },
+        {
+          "title": "Non-repeatable read",
+          "tag": "problem",
+          "text": "A non-repeatable read occurs when a transaction reads the same row twice and receives different committed values.",
+          "keyIdea": "The second value is committed, not dirty; the same row just isn't repeatable inside T1.",
+          "focus": ["t1", "acct"],
+          "flow": [ { "edge": "t1-a", "dir": "fwd", "kind": "error", "label": "10,000 then 8,000" } ],
+          "source": "non-repeatable-read"
+        },
+        {
+          "title": "Phantom read",
+          "tag": "problem",
+          "text": "A phantom read concerns a set of rows selected by a condition rather than a change to one previously read row.",
+          "keyIdea": "T1 repeats a query and finds a new matching row that T2 inserted and committed.",
+          "focus": ["t1", "t2", "emp"],
+          "flow": [
+            { "edge": "t2-e", "dir": "fwd", "kind": "request", "label": "inserts row" },
+            { "edge": "t1-e", "dir": "fwd", "kind": "error", "label": "3 then 4 rows" }
+          ],
+          "source": "phantom-read"
+        },
+        {
+          "title": "READ_COMMITTED blocks dirty",
+          "tag": "solution",
+          "text": "A transaction cannot read another transaction's uncommitted changes.",
+          "keyIdea": "Two reads in one transaction can still differ; SERIALIZABLE is the strongest level.",
+          "focus": ["lvl", "t1"],
+          "flow": [ { "edge": "l-t1", "dir": "fwd", "kind": "response", "label": "no dirty reads" } ],
+          "annotations": [ { "node": "lvl", "text": "READ_COMMITTED" } ],
+          "source": "readcommitted"
+        },
+        {
+          "title": "✗ DEFAULT is a new level",
+          "tag": "trap",
+          "text": "`Isolation.DEFAULT` is not an additional database isolation level created by Spring.",
+          "keyIdea": "Spring just uses the underlying infrastructure's default, commonly set by the database.",
+          "focus": ["dflt", "lvl"],
+          "flow": [ { "edge": "d-l", "dir": "fwd", "kind": "error", "label": "not a level" } ],
+          "source": "13-spring-isolation-levels-compared"
+        },
+        {
+          "title": "Weakest sufficient level",
+          "tag": "tradeoff",
+          "text": "Do not choose the strongest isolation level automatically. Choose the weakest level that still preserves the correctness rules of the business operation.",
+          "keyIdea": "Stronger isolation means more blocking, retries and deadlocks; weaker means more anomalies.",
+          "focus": ["lvl"],
+          "source": "14-choosing-the-right-isolation-level"
+        }
+      ]
+    }
+  ]
+}

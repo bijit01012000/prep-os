@@ -1,0 +1,217 @@
+{
+  "topicId": "hld/book-03-api-design-and-real-time-communication",
+  "hook": "The API is the contract between clients and your system, and it forces you to be precise about what the system does.",
+  "mentalModel": {
+    "analogy": "A restaurant menu plus a pager system: the menu fixes exactly what can be ordered and how, and the host keeps a board of which table holds which pager so a ready dish finds its guest.",
+    "chunks": [
+      "3–6 core endpoints, method + path",
+      "Idempotency-Key on creates with money",
+      "Cursor pagination, never deep OFFSET",
+      "Pick push by direction and frequency",
+      "Gateways hold sockets; registry finds them",
+      "Offline → inbox + push notification"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "realtime-fan-in",
+      "title": "Reach one user's socket",
+      "kind": "flow",
+      "source": "4-real-time-delivery-options",
+      "metrics": [
+        { "id": "conns", "label": "Connections" },
+        { "id": "gws", "label": "Gateway servers" },
+        { "id": "per", "label": "Per gateway" }
+      ],
+      "legend": ["request", "response", "async", "error"],
+      "nodes": [
+        { "id": "a", "label": "Client A", "icon": "phone", "shape": "actor", "x": 0, "y": 1, "tier": "edge" },
+        { "id": "b", "label": "Client B", "icon": "phone", "shape": "actor", "x": 0, "y": 3, "tier": "edge" },
+        { "id": "gw1", "label": "Gateway 1", "icon": "gateway", "shape": "hex", "x": 2, "y": 1, "tier": "edge" },
+        { "id": "gw2", "label": "Gateway 2", "icon": "gateway", "shape": "hex", "x": 2, "y": 3, "tier": "edge" },
+        { "id": "registry", "label": "Registry", "icon": "key", "shape": "cylinder", "x": 4, "y": 0, "tier": "data" },
+        { "id": "backend", "label": "Backend service", "icon": "server", "shape": "box", "x": 4, "y": 2, "tier": "app" },
+        { "id": "inbox", "label": "Inbox", "icon": "db", "shape": "cylinder", "x": 6, "y": 2, "tier": "data" }
+      ],
+      "edges": [
+        { "id": "a-gw1", "from": "a", "to": "gw1", "label": "WebSocket" },
+        { "id": "b-gw2", "from": "b", "to": "gw2", "label": "WebSocket" },
+        { "id": "gw1-reg", "from": "gw1", "to": "registry", "label": "register A" },
+        { "id": "gw2-reg", "from": "gw2", "to": "registry", "label": "register B" },
+        { "id": "be-reg", "from": "backend", "to": "registry", "label": "where is B?" },
+        { "id": "be-gw2", "from": "backend", "to": "gw2", "label": "push to B" },
+        { "id": "be-inbox", "from": "backend", "to": "inbox", "label": "offline", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "Which gateway holds B?",
+          "tag": "problem",
+          "text": "You have 10 million concurrent WebSocket connections. How do you deliver a message to one user?",
+          "keyIdea": "Connections terminate on a gateway fleet — say 200 servers at 50K each — so the backend must find the right one.",
+          "show": ["a", "b", "gw1", "gw2", "registry", "backend", "inbox"],
+          "focus": ["gw1", "gw2", "backend"],
+          "metrics": { "conns": "10 million", "gws": "200", "per": "50K" },
+          "source": "5-interviewer-probes"
+        },
+        {
+          "title": "Gateways register users",
+          "tag": "solution",
+          "text": "When a client connects, the gateway records `userId → gatewayId` in a Redis registry with a TTL refreshed by heartbeats.",
+          "keyIdea": "Gateways only hold connections; the registry maps each user to the gateway holding their socket.",
+          "focus": ["a", "b", "gw1", "gw2", "registry"],
+          "flow": [
+            { "edge": "a-gw1", "dir": "fwd", "kind": "request", "label": "connect" },
+            { "edge": "gw1-reg", "dir": "fwd", "kind": "request", "label": "register A" },
+            { "edge": "b-gw2", "dir": "fwd", "kind": "request", "label": "connect" },
+            { "edge": "gw2-reg", "dir": "fwd", "kind": "request", "label": "register B" }
+          ],
+          "annotations": [ { "node": "registry", "text": "TTL refreshed by heartbeats" } ],
+          "source": "5-interviewer-probes"
+        },
+        {
+          "title": "Look up, then push",
+          "tag": "key",
+          "text": "To deliver, the chat service looks up the user’s gateway and sends the message to it — over an internal RPC or by publishing to that gateway’s channel — and the gateway writes it to the socket.",
+          "keyIdea": "Registry lookup gives Gateway 2; the backend sends there by RPC or its pub/sub channel, and it writes to B's socket.",
+          "focus": ["backend", "registry", "gw2", "b"],
+          "flow": [
+            { "edge": "be-reg", "dir": "fwd", "kind": "request", "label": "where is B?" },
+            { "edge": "be-reg", "dir": "back", "kind": "response", "label": "Gateway 2" },
+            { "edge": "be-gw2", "dir": "fwd", "kind": "request", "label": "push to B" },
+            { "edge": "b-gw2", "dir": "back", "kind": "response", "label": "message.new" }
+          ],
+          "source": "5-interviewer-probes"
+        },
+        {
+          "title": "Offline: inbox plus push",
+          "tag": "key",
+          "text": "If the user isn’t in the registry, they’re offline, so the message waits in their inbox and a push notification goes out.",
+          "keyIdea": "No registry entry means offline: store in the inbox and notify through APNs/FCM.",
+          "focus": ["backend", "registry", "inbox"],
+          "flow": [
+            { "edge": "be-reg", "dir": "fwd", "kind": "request", "label": "where is B?" },
+            { "edge": "be-reg", "dir": "back", "kind": "error", "label": "not found" },
+            { "edge": "be-inbox", "dir": "fwd", "kind": "async", "label": "inbox + push" }
+          ],
+          "source": "5-interviewer-probes"
+        },
+        {
+          "title": "✗ Gateway dies",
+          "tag": "trap",
+          "text": "On gateway failure, clients reconnect (with backoff and jitter) to another gateway and resync from their last-seen event id.",
+          "keyIdea": "Without backoff and jitter every client of the dead gateway reconnects at once; resync uses the last-seen event id.",
+          "focus": ["b", "gw2", "gw1"],
+          "flow": [ { "edge": "b-gw2", "dir": "fwd", "kind": "error", "label": "gateway fails" } ],
+          "annotations": [ { "node": "b", "text": "backoff + jitter, resync" } ],
+          "source": "4-real-time-delivery-options"
+        },
+        {
+          "title": "One-way? SSE is enough",
+          "tag": "tradeoff",
+          "text": "Notifications flow one way, server to client, so SSE is enough and simpler: it’s plain HTTP, works through proxies, and reconnects automatically with the last event id so nothing is missed.",
+          "keyIdea": "WebSockets only when the client also sends frequent messages — chat, collaborative editing; webhooks for server-to-server.",
+          "focus": ["a", "gw1"],
+          "source": "5-interviewer-probes"
+        }
+      ]
+    },
+    {
+      "id": "api-contract",
+      "title": "API contract essentials",
+      "kind": "flow",
+      "source": "2-rest-design-rules-to-apply-in-every",
+      "legend": ["request", "response", "error"],
+      "nodes": [
+        { "id": "client", "label": "Client", "icon": "phone", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "api", "label": "API gateway", "icon": "gateway", "shape": "hex", "x": 2, "y": 2, "tier": "edge" },
+        { "id": "orders", "label": "Orders", "icon": "server", "shape": "box", "x": 4, "y": 1, "tier": "app" },
+        { "id": "feed", "label": "Feed service", "icon": "server", "shape": "box", "x": 4, "y": 3, "tier": "app" },
+        { "id": "ordersdb", "label": "Orders DB", "icon": "db", "shape": "cylinder", "x": 6, "y": 1, "tier": "data" },
+        { "id": "feeddb", "label": "Feed store", "icon": "db", "shape": "cylinder", "x": 6, "y": 3, "tier": "data" },
+        { "id": "offset", "label": "OFFSET 100000", "icon": "warning", "shape": "box", "x": 6, "y": 4, "tier": "data", "rejected": true }
+      ],
+      "edges": [
+        { "id": "c-api", "from": "client", "to": "api", "label": "Bearer JWT" },
+        { "id": "api-orders", "from": "api", "to": "orders", "label": "POST /orders" },
+        { "id": "api-feed", "from": "api", "to": "feed", "label": "GET /feed?cursor" },
+        { "id": "orders-db", "from": "orders", "to": "ordersdb", "label": "key + order" },
+        { "id": "feed-db", "from": "feed", "to": "feeddb", "label": "index seek" },
+        { "id": "feed-offset", "from": "feed", "to": "offset", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "Core endpoints, precisely",
+          "tag": "problem",
+          "text": "Write 3–6 endpoints for the **core features only**, each with method, path, key request fields and response shape.",
+          "keyIdea": "Nouns plus HTTP methods, correct status codes; auth once, pagination for lists, idempotency for money or creation.",
+          "show": ["client", "api", "orders", "feed", "ordersdb", "feeddb", "offset"],
+          "focus": ["client", "api", "orders", "feed"],
+          "annotations": [ { "node": "api", "text": "429 + Retry-After" } ],
+          "source": "3-writing-the-api-section-in-an-interview"
+        },
+        {
+          "title": "Idempotency-Key on create",
+          "tag": "solution",
+          "text": "The client generates an idempotency key per logical order and sends it in a header.",
+          "keyIdea": "The key and the outcome are stored under a unique constraint in the same transaction that creates the order.",
+          "focus": ["client", "api", "orders", "ordersdb"],
+          "flow": [
+            { "edge": "c-api", "dir": "fwd", "kind": "request", "label": "Idempotency-Key" },
+            { "edge": "api-orders", "dir": "fwd", "kind": "request", "label": "POST /orders" },
+            { "edge": "orders-db", "dir": "fwd", "kind": "request", "label": "key + order" },
+            { "edge": "c-api", "dir": "back", "kind": "response", "label": "201 Created" }
+          ],
+          "annotations": [ { "node": "ordersdb", "text": "unique key, 24 hours" } ],
+          "source": "5-interviewer-probes"
+        },
+        {
+          "title": "Retry gets the stored answer",
+          "tag": "key",
+          "text": "If the same key arrives again, it returns the stored response instead of creating another order; if the first request is still in progress, it returns a 409 or waits.",
+          "keyIdea": "A retry with the same key never creates a second order — it replays the first response.",
+          "focus": ["client", "api", "orders", "ordersdb"],
+          "flow": [
+            { "edge": "c-api", "dir": "fwd", "kind": "request", "label": "retry, same key" },
+            { "edge": "api-orders", "dir": "fwd", "kind": "request" },
+            { "edge": "orders-db", "dir": "back", "kind": "response", "label": "stored response" },
+            { "edge": "c-api", "dir": "back", "kind": "response", "label": "same 201" }
+          ],
+          "source": "5-interviewer-probes"
+        },
+        {
+          "title": "✗ Deep OFFSET pagination",
+          "tag": "trap",
+          "text": "**Offset vs cursor pagination:** `OFFSET 100000` forces the DB to scan and discard 100K rows, and pages shift when new items arrive.",
+          "keyIdea": "Deep pages get slower and slower, and inserts make users see duplicates or miss items.",
+          "focus": ["api", "feed", "offset"],
+          "flow": [
+            { "edge": "api-feed", "dir": "fwd", "kind": "request", "label": "deep page" },
+            { "edge": "feed-offset", "dir": "fwd", "kind": "error", "label": "scan 100K rows" }
+          ],
+          "source": "2-rest-design-rules-to-apply-in-every"
+        },
+        {
+          "title": "Cursor means index seek",
+          "tag": "solution",
+          "text": "A cursor encodes the last item’s sort key (e.g. `(created_at, id)` ), so the next query is `WHERE (created_at, id) < (?, ?) ORDER BY … LIMIT 20` — an index seek, stable under inserts.",
+          "keyIdea": "Equally fast on page 1 and page 1,000; the response returns items plus nextCursor.",
+          "focus": ["client", "api", "feed", "feeddb"],
+          "flow": [
+            { "edge": "api-feed", "dir": "fwd", "kind": "request", "label": "limit=20&cursor" },
+            { "edge": "feed-db", "dir": "fwd", "kind": "request", "label": "index seek" },
+            { "edge": "c-api", "dir": "back", "kind": "response", "label": "items, nextCursor" }
+          ],
+          "source": "2-rest-design-rules-to-apply-in-every"
+        },
+        {
+          "title": "REST at edge, gRPC inside",
+          "tag": "tradeoff",
+          "text": "REST stays at the public edge because every client can use it and responses are easy to cache and debug.",
+          "keyIdea": "Internally gRPC: smaller, faster Protobuf, typed contracts, HTTP/2 multiplexing, deadlines and streaming.",
+          "focus": ["api", "orders", "feed"],
+          "source": "5-interviewer-probes"
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,163 @@
+{
+  "topicId": "lld/concurrency-interview-questions",
+  "hook": "Two users book the same seat at the same moment. How do you prevent double booking?",
+  "mentalModel": {
+    "analogy": "A cinema seat with a sticky note: the first to stick it wins, the note expires if they don't pay, and everyone else is told the seat is taken.",
+    "chunks": ["Shared + mutable + uncoordinated = race", "Check-then-act must be atomic", "One winner: putIfAbsent or conditional update", "HELD with expiry, then BOOKED", "CAS: set if unchanged, else retry"]
+  },
+  "scenes": [
+    {
+      "id": "double-booking",
+      "title": "Prevent double booking",
+      "kind": "sequence",
+      "source": "questions",
+      "legend": ["request", "response", "error"],
+      "actors": [
+        { "id": "asha", "label": "user A", "icon": "user", "shape": "actor", "tier": "edge" },
+        { "id": "svc", "label": "BookingService", "icon": "server", "tier": "app" },
+        { "id": "db", "label": "seat table", "icon": "db", "shape": "cylinder", "tier": "data" },
+        { "id": "ravi", "label": "user B", "icon": "user", "shape": "actor", "tier": "edge" }
+      ],
+      "messages": [
+        { "id": "a-hold", "from": "asha", "to": "svc", "label": "hold(seat)" },
+        { "id": "b-hold", "from": "ravi", "to": "svc", "label": "hold(seat)" },
+        { "id": "a-upd", "from": "svc", "to": "db", "label": "set HELD if FREE" },
+        { "id": "a-rows", "from": "db", "to": "svc", "label": "one row", "reply": true },
+        { "id": "a-ok", "from": "svc", "to": "asha", "label": "HELD(user, until)", "reply": true },
+        { "id": "b-upd", "from": "svc", "to": "db", "label": "set HELD if FREE" },
+        { "id": "b-rows", "from": "db", "to": "svc", "label": "no rows", "reply": true, "kind": "error" },
+        { "id": "b-no", "from": "svc", "to": "ravi", "label": "seat taken", "reply": true },
+        { "id": "a-pay", "from": "asha", "to": "svc", "label": "pay" },
+        { "id": "a-book", "from": "svc", "to": "db", "label": "HELD → BOOKED" },
+        { "id": "a-bk", "from": "db", "to": "svc", "label": "updated", "reply": true },
+        { "id": "a-done", "from": "svc", "to": "asha", "label": "BOOKED", "reply": true }
+      ],
+      "activations": [
+        { "actor": "svc", "from": "a-hold", "to": "a-ok" },
+        { "actor": "db", "from": "a-upd", "to": "a-rows" },
+        { "actor": "svc", "from": "b-upd", "to": "b-no" },
+        { "actor": "db", "from": "b-upd", "to": "b-rows" },
+        { "actor": "svc", "from": "a-pay", "to": "a-done" },
+        { "actor": "db", "from": "a-book", "to": "a-bk" }
+      ],
+      "steps": [
+        {
+          "title": "Two users, one seat",
+          "tag": "problem",
+          "text": "In designs it is usually check-then-act: two users both see a seat free and both book it.",
+          "keyIdea": "Both requests arrive at the same moment; a separate check and book would let both win.",
+          "msgs": ["a-hold", "b-hold"],
+          "focus": ["asha", "svc", "db", "ravi"],
+          "source": "questions"
+        },
+        {
+          "title": "Conditional update, one winner",
+          "tag": "solution",
+          "text": "Across servers: a DB unique constraint or `UPDATE seat SET status='HELD' WHERE id=? AND status='FREE'` and check affected rows.",
+          "keyIdea": "Check and act become one SQL statement: only the update that still finds the seat FREE changes a row.",
+          "msgs": ["a-upd", "a-rows", "a-ok"],
+          "annotations": [{ "msg": "a-upd", "text": "WHERE status='FREE'" }],
+          "source": "questions"
+        },
+        {
+          "title": "No rows means you lost",
+          "tag": "trap",
+          "text": "Fix by making the compound step atomic: a lock, an atomic, or `ConcurrentHashMap.putIfAbsent` .",
+          "keyIdea": "B's update matches nothing; skip the affected-rows check and B would be told it booked the seat too.",
+          "msgs": ["b-upd", "b-rows", "b-no"],
+          "annotations": [{ "msg": "b-rows", "text": "check affected rows" }],
+          "source": "questions"
+        },
+        {
+          "title": "HELD with expiry for payment",
+          "tag": "solution",
+          "text": "For payment time, add a HELD state with expiry: FREE → HELD(user, until) → BOOKED.",
+          "keyIdea": "The hold carries the user and an expiry; paying moves it to BOOKED, an expired hold frees the seat.",
+          "msgs": ["a-pay", "a-book", "a-bk", "a-done"],
+          "source": "questions"
+        },
+        {
+          "title": "Optimistic or pessimistic",
+          "tag": "tradeoff",
+          "text": "Optimistic for low contention and long think-times (seat holds during payment); pessimistic for hot contention where retries waste work.",
+          "keyIdea": "Pessimistic waits for a lock before touching data; optimistic commits only if nothing changed and retries otherwise.",
+          "msgs": ["a-upd", "b-upd"],
+          "focus": ["db"],
+          "source": "questions"
+        }
+      ]
+    },
+    {
+      "id": "cas-retry",
+      "title": "CAS: set if unchanged",
+      "kind": "sequence",
+      "source": "questions",
+      "legend": ["request", "response", "error"],
+      "actors": [
+        { "id": "t1", "label": "Thread 1", "icon": "worker", "shape": "actor", "tier": "app" },
+        { "id": "at", "label": "AtomicInteger", "icon": "counter", "tier": "data" },
+        { "id": "t2", "label": "Thread 2", "icon": "worker", "shape": "actor", "tier": "app" }
+      ],
+      "messages": [
+        { "id": "g1", "from": "t1", "to": "at", "label": "get()" },
+        { "id": "g1r", "from": "at", "to": "t1", "label": "expected", "reply": true },
+        { "id": "g2", "from": "t2", "to": "at", "label": "get()" },
+        { "id": "g2r", "from": "at", "to": "t2", "label": "same expected", "reply": true },
+        { "id": "c1", "from": "t1", "to": "at", "label": "compareAndSet()" },
+        { "id": "c1r", "from": "at", "to": "t1", "label": "true", "reply": true },
+        { "id": "c2", "from": "t2", "to": "at", "label": "compareAndSet()" },
+        { "id": "c2r", "from": "at", "to": "t2", "label": "false", "reply": true, "kind": "error" },
+        { "id": "rt", "from": "t2", "to": "t2", "label": "retry" },
+        { "id": "g3", "from": "t2", "to": "at", "label": "get()" },
+        { "id": "g3r", "from": "at", "to": "t2", "label": "new expected", "reply": true },
+        { "id": "c3", "from": "t2", "to": "at", "label": "compareAndSet()" },
+        { "id": "c3r", "from": "at", "to": "t2", "label": "true", "reply": true }
+      ],
+      "activations": [
+        { "actor": "at", "from": "g1", "to": "g1r" },
+        { "actor": "at", "from": "g2", "to": "g2r" },
+        { "actor": "at", "from": "c1", "to": "c1r" },
+        { "actor": "at", "from": "c2", "to": "c2r" },
+        { "actor": "at", "from": "g3", "to": "g3r" },
+        { "actor": "at", "from": "c3", "to": "c3r" }
+      ],
+      "steps": [
+        {
+          "title": "Atomic counter, no lock",
+          "tag": "key",
+          "text": "`AtomicInteger` for a single counter: compare-and-swap, never blocks, scales.",
+          "keyIdea": "Both threads read the current value as their expected value — nobody holds a lock.",
+          "msgs": ["g1", "g1r", "g2", "g2r"],
+          "focus": ["t1", "at", "t2"],
+          "source": "questions"
+        },
+        {
+          "title": "Set only if unchanged",
+          "tag": "solution",
+          "text": "CAS sets a value only if it still equals the expected value and reports success, so callers retry on conflict.",
+          "keyIdea": "Thread 1's CAS matches and succeeds; Thread 2's expected value is now stale, so its CAS reports false.",
+          "msgs": ["c1", "c1r", "c2", "c2r"],
+          "source": "questions"
+        },
+        {
+          "title": "The loser re-reads and retries",
+          "tag": "key",
+          "text": "Optimistic reads a version, works without a lock, and commits only if the version is unchanged, retrying otherwise.",
+          "keyIdea": "Thread 2 reads the new value and tries again; the same idea as an optimistic version check on a row.",
+          "msgs": ["rt", "g3", "g3r", "c3", "c3r"],
+          "source": "questions"
+        },
+        {
+          "title": "Two atomics are not atomic",
+          "tag": "trap",
+          "text": "Use a lock when several variables must change together — two atomic ops in a row are not atomic.",
+          "keyIdea": "CAS protects one variable; when two must change together another thread can run between the two calls.",
+          "msgs": ["c1", "c3"],
+          "focus": ["at"],
+          "annotations": [{ "node": "at", "text": "one variable only" }],
+          "source": "questions"
+        }
+      ]
+    }
+  ]
+}

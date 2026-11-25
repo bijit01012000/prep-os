@@ -1,0 +1,162 @@
+{
+  "topicId": "hld/acid-transactions",
+  "hook": "In one line: ACID transactions let an application group several operations into one all-or-nothing unit, so a crash or a concurrent request cannot leave the data half-updated.",
+  "mentalModel": {
+    "analogy": "A transfer is two pencil marks that must be kept together or erased together.",
+    "chunks": [
+      "Group operations into one unit",
+      "Commit all, or roll back",
+      "Isolation: no half-finished peeks",
+      "WAL makes commits durable",
+      "Cost: latency, locks, throughput"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "transfer-as-one-unit",
+      "title": "Transfer as one unit",
+      "kind": "flow",
+      "source": "s1",
+      "legend": ["request", "response", "error"],
+      "nodes": [
+        { "id": "client", "label": "Client", "icon": "user", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "second", "label": "Second call", "icon": "user", "shape": "actor", "x": 0, "y": 0, "tier": "edge" },
+        { "id": "svc", "label": "Transfer service", "icon": "server", "shape": "box", "x": 2, "y": 2, "tier": "app" },
+        { "id": "crash", "label": "Server crash", "icon": "bolt", "shape": "note", "x": 2, "y": 0, "tier": "app" },
+        { "id": "db", "label": "Accounts DB", "icon": "db", "shape": "cylinder", "x": 4, "y": 2, "tier": "data" }
+      ],
+      "edges": [
+        { "id": "c-svc", "from": "client", "to": "svc", "label": "transfer $100" },
+        { "id": "second-svc", "from": "second", "to": "svc", "label": "transfer $100" },
+        { "id": "crash-svc", "from": "crash", "to": "svc", "label": "crash", "style": "dashed" },
+        { "id": "svc-db", "from": "svc", "to": "db", "label": "one transaction" }
+      ],
+      "steps": [
+        {
+          "title": "Two writes that must agree",
+          "tag": "problem",
+          "text": "The application must deduct from Alice and credit Bob — two writes that only make sense together.",
+          "keyIdea": "Deducting and crediting are two writes that only make sense together.",
+          "show": ["client", "second", "svc", "crash", "db"],
+          "focus": ["client", "svc", "db"],
+          "flow": [ { "edge": "c-svc", "dir": "fwd", "kind": "request", "label": "transfer $100" } ],
+          "source": "s1"
+        },
+        {
+          "title": "Commit all, or roll back",
+          "tag": "solution",
+          "text": "Commit makes all changes permanent and visible; rollback undoes every change the transaction made.",
+          "keyIdea": "A transaction either commits every change or rolls back every change it made.",
+          "focus": ["svc", "db"],
+          "flow": [
+            { "edge": "svc-db", "dir": "fwd", "kind": "request", "label": "BEGIN … writes" },
+            { "edge": "svc-db", "dir": "back", "kind": "response", "label": "COMMIT" }
+          ],
+          "source": "s2"
+        },
+        {
+          "title": "Crash mid-way: rolled back",
+          "tag": "key",
+          "text": "If the crash happens mid-transaction, recovery rolls back the partial work, so both balances return to their pre-transfer values.",
+          "keyIdea": "A crash mid-transaction rolls back the partial work, so no half-applied transfer remains.",
+          "focus": ["crash", "svc", "db"],
+          "flow": [
+            { "edge": "crash-svc", "dir": "fwd", "kind": "error", "label": "crash" },
+            { "edge": "svc-db", "dir": "back", "kind": "response", "label": "rollback" }
+          ],
+          "source": "s3"
+        },
+        {
+          "title": "✗ Both read the same balance",
+          "tag": "trap",
+          "text": "Two transfer requests can arrive at the same time, both read a $100 balance, and both proceed.",
+          "keyIdea": "Two concurrent read-modify-write cycles can both succeed unless isolation stops them.",
+          "focus": ["second", "svc", "db"],
+          "flow": [
+            { "edge": "second-svc", "dir": "fwd", "kind": "request", "label": "transfer $100" },
+            { "edge": "svc-db", "dir": "fwd", "kind": "error", "label": "lost update" }
+          ],
+          "source": "s1"
+        },
+        {
+          "title": "Keep transactions short",
+          "tag": "tradeoff",
+          "text": "Keep transactions short: never hold a lock while waiting on a slow network call.",
+          "keyIdea": "Locks held during a slow network call multiply contention.",
+          "focus": ["svc", "db"],
+          "annotations": [ { "node": "db", "text": "lock held during call" } ],
+          "source": "s10"
+        }
+      ]
+    },
+    {
+      "id": "durable-commit",
+      "title": "Commit survives a crash",
+      "kind": "flow",
+      "source": "s9",
+      "legend": ["request", "async", "error"],
+      "nodes": [
+        { "id": "client", "label": "Client", "icon": "user", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "engine", "label": "DB engine", "icon": "server", "shape": "box", "x": 2, "y": 2, "tier": "app" },
+        { "id": "wal", "label": "Write-ahead log", "icon": "file", "shape": "cylinder", "x": 4, "y": 1, "tier": "data" },
+        { "id": "data", "label": "Data pages", "icon": "db", "shape": "cylinder", "x": 4, "y": 3, "tier": "data" }
+      ],
+      "edges": [
+        { "id": "c-engine", "from": "client", "to": "engine", "label": "COMMIT" },
+        { "id": "engine-wal", "from": "engine", "to": "wal", "label": "append + flush" },
+        { "id": "engine-data", "from": "engine", "to": "data", "label": "write later", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "Commit must be durable",
+          "tag": "problem",
+          "text": "The commit must therefore be recorded on durable storage before the application is told it succeeded.",
+          "keyIdea": "A commit is recorded on durable storage before the application is told it succeeded.",
+          "show": ["client", "engine", "wal", "data"],
+          "focus": ["client", "engine"],
+          "flow": [ { "edge": "c-engine", "dir": "fwd", "kind": "request", "label": "COMMIT" } ],
+          "source": "s9"
+        },
+        {
+          "title": "Append and flush the log",
+          "tag": "solution",
+          "text": "Write-ahead logging appends the change records sequentially, flushes the log at commit, and writes data pages later in the background.",
+          "keyIdea": "The log is flushed at commit; data pages are written later in the background.",
+          "focus": ["engine", "wal"],
+          "flow": [ { "edge": "engine-wal", "dir": "fwd", "kind": "request", "label": "append + flush" } ],
+          "source": "s9"
+        },
+        {
+          "title": "Sequential writes are cheap",
+          "tag": "key",
+          "text": "Sequential log writes are far cheaper than updating scattered pages, which is what makes fast commits possible.",
+          "keyIdea": "Sequential log writes beat scattered page updates, which makes fast commits possible.",
+          "focus": ["wal", "data"],
+          "flow": [ { "edge": "engine-data", "dir": "fwd", "kind": "async", "label": "write later" } ],
+          "source": "s9"
+        },
+        {
+          "title": "Replay after a crash",
+          "tag": "key",
+          "text": "After a crash, the log is replayed: committed records reach the data files, incomplete transactions are discarded.",
+          "keyIdea": "After a crash the log is replayed: committed work survives, incomplete work is discarded.",
+          "focus": ["wal", "engine", "data"],
+          "flow": [
+            { "edge": "engine-wal", "dir": "back", "kind": "async", "label": "replay log" },
+            { "edge": "engine-data", "dir": "fwd", "kind": "async", "label": "committed only" }
+          ],
+          "source": "s9"
+        },
+        {
+          "title": "✗ Relaxed durability loses commits",
+          "tag": "trap",
+          "text": "Some engines let you relax durability — for example by acknowledging before the log is flushed — and then recently committed transactions can vanish in a crash.",
+          "keyIdea": "Acknowledging before the log flush can lose recently committed transactions in a crash.",
+          "focus": ["client", "engine"],
+          "flow": [ { "edge": "c-engine", "dir": "back", "kind": "error", "label": "lost on crash" } ],
+          "source": "s9"
+        }
+      ]
+    }
+  ]
+}

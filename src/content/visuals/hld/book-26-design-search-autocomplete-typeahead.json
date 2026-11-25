@@ -1,0 +1,217 @@
+{
+  "topicId": "hld/book-26-design-search-autocomplete-typeahead",
+  "hook": "What it really tests: an extreme latency budget, precomputation (trie with top-K per node), an offline data pipeline, and serving from memory at high QPS.",
+  "mentalModel": {
+    "analogy": "A dictionary where every page corner already lists the ten most-looked-up words on that page, reprinted every night, with a sticky note of today's hot words on top.",
+    "chunks": [
+      "Log searches → daily count with decay",
+      "Trie with top-10 at every node",
+      "Snapshot → in-memory walk",
+      "CDN caches short prefixes",
+      "Trending layer merged in"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "big-picture",
+      "title": "Big picture",
+      "kind": "flow",
+      "source": "5-architecture",
+      "metrics": [
+        { "id": "qps", "label": "Suggest requests", "unit": "/s" },
+        { "id": "peak", "label": "Peak", "unit": "/s" },
+        { "id": "p99", "label": "Server p99" },
+        { "id": "logs", "label": "Search logs" }
+      ],
+      "legend": ["request", "response", "async", "error"],
+      "nodes": [
+        { "id": "client", "label": "Browser / app", "icon": "browser", "shape": "actor", "x": 0, "y": 1, "tier": "edge" },
+        { "id": "cdn", "label": "CDN", "icon": "cdn", "shape": "hex", "x": 1, "y": 1, "tier": "edge" },
+        { "id": "suggest", "label": "Suggest servers", "icon": "server", "shape": "stack", "x": 3, "y": 1, "tier": "app" },
+        { "id": "trending", "label": "Trending", "icon": "fire", "shape": "cylinder", "x": 5, "y": 1, "tier": "data" },
+        { "id": "snap", "label": "Snapshots", "icon": "file", "shape": "cylinder", "x": 4, "y": 2, "tier": "data" },
+        { "id": "kafka", "label": "Kafka logs", "icon": "queue", "shape": "box", "x": 1, "y": 3, "tier": "async" },
+        { "id": "flink", "label": "Flink", "icon": "bolt", "shape": "box", "x": 5, "y": 3, "tier": "async" },
+        { "id": "spark", "label": "Daily Spark", "icon": "worker", "shape": "box", "x": 3, "y": 4, "tier": "async" }
+      ],
+      "edges": [
+        { "id": "c-cdn", "from": "client", "to": "cdn", "label": "GET /suggest" },
+        { "id": "cdn-s", "from": "cdn", "to": "suggest", "label": "miss" },
+        { "id": "s-trend", "from": "suggest", "to": "trending", "label": "merge" },
+        { "id": "c-kafka", "from": "client", "to": "kafka", "label": "completed searches", "style": "dashed" },
+        { "id": "kafka-spark", "from": "kafka", "to": "spark", "label": "data lake", "style": "dashed" },
+        { "id": "spark-snap", "from": "spark", "to": "snap", "label": "build trie" },
+        { "id": "snap-s", "from": "snap", "to": "suggest", "label": "hot-swap" },
+        { "id": "kafka-flink", "from": "kafka", "to": "flink", "style": "dashed" },
+        { "id": "flink-trend", "from": "flink", "to": "trending", "label": "last hour" }
+      ],
+      "steps": [
+        {
+          "title": "Under 50 ms per keystroke",
+          "tag": "problem",
+          "text": "**Non-functional: p99 < 50 ms server-side** (< 100 ms end to end), very high availability, high QPS; slightly stale results acceptable.",
+          "keyIdea": "100M DAU × 10 searches × 4 keystrokes ≈ 46K requests/s, peak ~150K — slightly stale is fine.",
+          "show": ["client", "cdn", "suggest", "trending", "snap", "kafka", "flink", "spark"],
+          "focus": ["client", "cdn", "suggest"],
+          "metrics": { "qps": "~46K", "peak": "~150K", "p99": "< 50 ms", "logs": "50 GB/day" },
+          "annotations": [ { "node": "client", "text": "debounce ~100–150 ms" } ],
+          "source": "1-requirements"
+        },
+        {
+          "title": "Do the work offline",
+          "tag": "key",
+          "text": "Typeahead is solved by doing the work offline: a daily pipeline aggregates search logs with decay and builds a trie where every node already holds its top-10 completions.",
+          "keyIdea": "Logs → Kafka → data lake → daily Spark (normalise, filter, count with decay) → versioned trie snapshot.",
+          "focus": ["client", "kafka", "spark", "snap"],
+          "flow": [
+            { "edge": "c-kafka", "dir": "fwd", "kind": "async", "label": "completed searches" },
+            { "edge": "kafka-spark", "dir": "fwd", "kind": "async", "label": "data lake" },
+            { "edge": "spark-snap", "dir": "fwd", "kind": "async", "label": "build trie" },
+            { "edge": "snap-s", "dir": "fwd", "kind": "request", "label": "hot-swap" }
+          ],
+          "source": "9-wrap-up-say-this"
+        },
+        {
+          "title": "CDN or in-memory walk",
+          "tag": "solution",
+          "text": "*A keystroke: served from CDN or from an in-memory trie walk.*",
+          "keyIdea": "Short prefixes are few and hot → CDN with a 5-minute TTL; misses walk the trie in memory.",
+          "focus": ["client", "cdn", "suggest"],
+          "flow": [
+            { "edge": "c-cdn", "dir": "fwd", "kind": "request", "label": "GET /suggest" },
+            { "edge": "cdn-s", "dir": "fwd", "kind": "request", "label": "miss" },
+            { "edge": "cdn-s", "dir": "back", "kind": "response", "label": "stored top-10" },
+            { "edge": "c-cdn", "dir": "back", "kind": "response", "label": "max-age=300" }
+          ],
+          "annotations": [ { "node": "suggest", "text": "sharded by prefix range" } ],
+          "source": "6-request-flow"
+        },
+        {
+          "title": "Breaking news, stale trie",
+          "tag": "tradeoff",
+          "text": "The daily trie can’t react, so a streaming job counts queries over a sliding one-hour window and maintains top-K per prefix for terms that spike relative to their baseline.",
+          "keyIdea": "Flink keeps last-hour top-K per prefix in Redis; servers merge it into the daily list with a boost.",
+          "focus": ["kafka", "flink", "trending", "suggest"],
+          "flow": [
+            { "edge": "kafka-flink", "dir": "fwd", "kind": "async" },
+            { "edge": "flink-trend", "dir": "fwd", "kind": "async", "label": "last hour" },
+            { "edge": "s-trend", "dir": "fwd", "kind": "request", "label": "merge" }
+          ],
+          "source": "interviewer-follow-ups"
+        },
+        {
+          "title": "A bad snapshot ships",
+          "tag": "trap",
+          "text": "Versioned snapshots, canary load on a few servers, instant rollback",
+          "keyIdea": "Servers hot-swap snapshots atomically and keep the previous version for an instant rollback.",
+          "focus": ["snap", "suggest"],
+          "flow": [ { "edge": "snap-s", "dir": "fwd", "kind": "error", "label": "bad snapshot" } ],
+          "annotations": [ { "node": "snap", "text": "canary first" } ],
+          "source": "8-scaling-and-failures"
+        },
+        {
+          "title": "Offensive suggestion goes viral",
+          "tag": "trap",
+          "text": "Blocklist applied at serve time too (immediate), not only in the batch",
+          "keyIdea": "Filtering only in the daily batch is too slow; a serve-time blocklist removes terms instantly.",
+          "focus": ["suggest", "trending"],
+          "flow": [ { "edge": "s-trend", "dir": "back", "kind": "error", "label": "blocked term" } ],
+          "source": "8-scaling-and-failures"
+        }
+      ]
+    },
+    {
+      "id": "trie",
+      "title": "Trie with top-K",
+      "kind": "flow",
+      "source": "7-1-trie-with-top-k-per-node",
+      "legend": ["request", "response", "error"],
+      "nodes": [
+        { "id": "server", "label": "Suggest server", "icon": "server", "shape": "box", "x": 0, "y": 0, "tier": "app" },
+        { "id": "es", "label": "Elasticsearch", "icon": "magnifier", "shape": "box", "x": 3, "y": 0, "tier": "ext", "rejected": true },
+        { "id": "kv", "label": "Prefix KV table", "icon": "db", "shape": "cylinder", "x": 6, "y": 0, "tier": "data" },
+        { "id": "root", "label": "root", "icon": "code", "shape": "hex", "x": 0, "y": 2, "tier": "app" },
+        { "id": "h", "label": "h", "icon": "code", "shape": "hex", "x": 1, "y": 2, "tier": "app" },
+        { "id": "how", "label": "how", "icon": "code", "shape": "hex", "x": 3, "y": 2, "tier": "app" },
+        { "id": "howtom", "label": "how to m", "icon": "star", "shape": "hex", "x": 5, "y": 2, "tier": "app" },
+        { "id": "scan", "label": "Scan descendants", "icon": "magnifier", "shape": "box", "x": 1, "y": 4, "tier": "ext", "rejected": true }
+      ],
+      "edges": [
+        { "id": "s-root", "from": "server", "to": "root", "label": "walk prefix" },
+        { "id": "root-h", "from": "root", "to": "h" },
+        { "id": "h-how", "from": "h", "to": "how" },
+        { "id": "how-m", "from": "how", "to": "howtom" },
+        { "id": "h-scan", "from": "h", "to": "scan", "rejected": true },
+        { "id": "s-es", "from": "server", "to": "es", "rejected": true }
+      ],
+      "steps": [
+        {
+          "title": "✗ Search the subtree",
+          "tag": "trap",
+          "text": "Without precomputation, “a” would require scanning millions of descendants per keystroke — impossible in 50 ms.",
+          "keyIdea": "Ranking completions at request time means scanning every descendant of a short prefix.",
+          "show": ["server", "es", "kv", "root", "h", "how", "howtom", "scan"],
+          "focus": ["h", "scan"],
+          "flow": [ { "edge": "h-scan", "dir": "fwd", "kind": "error", "label": "millions of nodes" } ],
+          "source": "7-1-trie-with-top-k-per-node"
+        },
+        {
+          "title": "✓ Top-10 stored per node",
+          "tag": "solution",
+          "text": "Walk the prefix: O(length of prefix). If each node stores its **top-10 completions precomputed**, the answer is ready — no subtree search.",
+          "keyIdea": "Walk to the node for the prefix and return its stored top-10 — no ranking at request time.",
+          "focus": ["server", "root", "h", "how", "howtom"],
+          "flow": [
+            { "edge": "s-root", "dir": "fwd", "kind": "request", "label": "walk prefix" },
+            { "edge": "root-h", "dir": "fwd", "kind": "request" },
+            { "edge": "h-how", "dir": "fwd", "kind": "request" },
+            { "edge": "how-m", "dir": "fwd", "kind": "request" },
+            { "edge": "how-m", "dir": "back", "kind": "response", "label": "stored top-10" }
+          ],
+          "annotations": [ { "node": "howtom", "text": "top-10 (query, score)" } ],
+          "source": "7-1-trie-with-top-k-per-node"
+        },
+        {
+          "title": "Built bottom-up, offline",
+          "tag": "key",
+          "text": "Build the trie bottom-up: each node’s top-10 = merge of children’s top-10s + queries ending at the node.",
+          "keyIdea": "Scores use time decay (count × 0.9^daysAgo); each parent merges its children's top-10s.",
+          "focus": ["how", "howtom", "h"],
+          "flow": [
+            { "edge": "how-m", "dir": "back", "kind": "response", "label": "child top-10" },
+            { "edge": "h-how", "dir": "back", "kind": "response", "label": "merged top-10" }
+          ],
+          "annotations": [ { "node": "how", "text": "decay 0.9^daysAgo" } ],
+          "source": "7-2-building-it-offline"
+        },
+        {
+          "title": "✗ Elasticsearch prefix queries",
+          "tag": "trap",
+          "text": "Elasticsearch can do prefix or edge-n-gram completion and it’s a reasonable choice at moderate scale, but at 150K requests per second with a sub-50 ms budget, a precomputed in-memory structure is far cheaper and more predictable: a lookup is a few pointer hops, with no scoring at request time.",
+          "keyIdea": "Fine at moderate scale; at 150K/s under 50 ms, in-memory pointer hops are cheaper and predictable.",
+          "focus": ["server", "es"],
+          "flow": [ { "edge": "s-es", "dir": "fwd", "kind": "error", "label": "scoring per request" } ],
+          "annotations": [ { "node": "es", "text": "keep for full results" } ],
+          "source": "interviewer-follow-ups"
+        },
+        {
+          "title": "Prefix KV table instead?",
+          "tag": "tradeoff",
+          "text": "Alternative representation: a KV table `prefix → top-10 list` (e.g. in Redis/Cassandra), precomputed for all prefixes up to N characters — simpler to shard, more storage.",
+          "keyIdea": "Precompute prefix → top-10 rows in Redis/Cassandra: simpler to shard, but more storage.",
+          "focus": ["kv", "howtom"],
+          "source": "4-data-model"
+        },
+        {
+          "title": "Keep the trie small",
+          "tag": "key",
+          "text": "Memory optimisations: compressed (radix) trie, store query ids instead of strings in node lists, cap depth (prefixes > 20 chars are rare → fall back to search).",
+          "keyIdea": "Radix trie, query ids not strings, depth cap at 20 chars — tens of GB fits in memory.",
+          "focus": ["root", "h", "how", "howtom"],
+          "annotations": [ { "node": "root", "text": "tens of GB in memory" } ],
+          "source": "7-1-trie-with-top-k-per-node"
+        }
+      ]
+    }
+  ]
+}

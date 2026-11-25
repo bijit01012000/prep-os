@@ -1,0 +1,356 @@
+{
+  "topicId": "hld/book-04-caching-in-depth",
+  "hook": "The deep dive is never “use Redis”: what you cache, how it stays correct, what happens on a miss storm, and how big it is.",
+  "mentalModel": {
+    "analogy": "A pantry beside the stove: grab from it first, restock from the store on a miss, throw stale jars out instead of relabelling them, and never send everyone to the store at once.",
+    "chunks": [
+      "Layers: browser → CDN → proxy → Redis",
+      "Read: cache-aside fills on a miss",
+      "Write: update DB, then DEL key",
+      "Race left → TTL, double delete, CDC",
+      "Storms: single-flight, jitter, Bloom filter",
+      "Redis: single-threaded, 16,384 hash slots"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "read-path",
+      "title": "Layers and the read path",
+      "kind": "flow",
+      "source": "2-read-strategies",
+      "metrics": [
+        { "id": "lat", "label": "Redis latency" },
+        { "id": "hit", "label": "Hit ratio target" },
+        { "id": "ttl", "label": "Example TTL" }
+      ],
+      "legend": ["request", "response", "error"],
+      "nodes": [
+        { "id": "client", "label": "Client", "icon": "browser", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "cdn", "label": "CDN edge", "icon": "cdn", "shape": "hex", "x": 1, "y": 2, "tier": "edge" },
+        { "id": "gw", "label": "Reverse proxy", "icon": "gateway", "shape": "hex", "x": 2, "y": 2, "tier": "edge" },
+        { "id": "app", "label": "App", "icon": "server", "shape": "stack", "x": 3, "y": 2, "tier": "app" },
+        { "id": "local", "label": "In-process cache", "icon": "cache", "shape": "box", "x": 3, "y": 0, "tier": "app" },
+        { "id": "redis", "label": "Redis", "icon": "cache", "shape": "cylinder", "x": 5, "y": 1, "tier": "data" },
+        { "id": "db", "label": "DB", "icon": "db", "shape": "cylinder", "x": 5, "y": 3, "tier": "data" }
+      ],
+      "edges": [
+        { "id": "c-cdn", "from": "client", "to": "cdn" },
+        { "id": "cdn-gw", "from": "cdn", "to": "gw" },
+        { "id": "gw-app", "from": "gw", "to": "app" },
+        { "id": "app-local", "from": "app", "to": "local", "label": "per-instance" },
+        { "id": "app-redis", "from": "app", "to": "redis", "label": "GET / SET" },
+        { "id": "app-db", "from": "app", "to": "db", "label": "on miss", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "Cache at every layer",
+          "tag": "problem",
+          "text": "Nearly every design is read-heavy somewhere, and “add a cache” is the first scaling move.",
+          "keyIdea": "Browser, CDN, proxy, in-process and Redis can each cache; Redis is the shared default in front of the DB.",
+          "show": ["client", "cdn", "gw", "app", "local", "redis", "db"],
+          "focus": ["client", "cdn", "gw", "local", "redis"],
+          "flow": [
+            { "edge": "c-cdn", "dir": "fwd", "kind": "request" },
+            { "edge": "cdn-gw", "dir": "fwd", "kind": "request" },
+            { "edge": "gw-app", "dir": "fwd", "kind": "request" }
+          ],
+          "metrics": { "lat": "~0.5 ms", "hit": "90–99%", "ttl": "10 min" },
+          "annotations": [
+            { "node": "cdn", "text": "offloads bandwidth" },
+            { "node": "gw", "text": "micro-caching 1–5 s" },
+            { "node": "redis", "text": "shared; ~0.5 ms" }
+          ],
+          "source": "1-cache-layers"
+        },
+        {
+          "title": "Cache-aside: app fills on miss",
+          "tag": "solution",
+          "text": "*Cache-aside read: the application fills the cache on a miss.*",
+          "keyIdea": "GET from Redis; on a miss SELECT from the DB, then SET the key with a TTL.",
+          "focus": ["app", "redis", "db"],
+          "flow": [
+            { "edge": "app-redis", "dir": "fwd", "kind": "request", "label": "GET user:42" },
+            { "edge": "app-redis", "dir": "back", "kind": "response", "label": "miss" },
+            { "edge": "app-db", "dir": "fwd", "kind": "request", "label": "SELECT id = 42" },
+            { "edge": "app-db", "dir": "back", "kind": "response", "label": "row" },
+            { "edge": "app-redis", "dir": "fwd", "kind": "request", "label": "SET (TTL 10 min)" }
+          ],
+          "source": "2-read-strategies"
+        },
+        {
+          "title": "Read-through and refresh-ahead",
+          "tag": "solution",
+          "text": "**Read-through:** the cache library/proxy loads from the DB itself on a miss (same behaviour, less app code). **Refresh-ahead:** reload popular keys shortly before they expire to avoid miss spikes.",
+          "keyIdea": "Read-through moves the miss-load into the cache layer; refresh-ahead reloads popular keys before expiry.",
+          "focus": ["redis", "db"],
+          "flow": [
+            { "edge": "app-db", "dir": "fwd", "kind": "request", "label": "reload before expiry" },
+            { "edge": "app-redis", "dir": "fwd", "kind": "request", "label": "SET fresh" }
+          ],
+          "source": "2-read-strategies"
+        },
+        {
+          "title": "Local cache: fastest, inconsistent",
+          "tag": "tradeoff",
+          "text": "Fastest (ns); inconsistent between instances",
+          "keyIdea": "In-process caches are nanoseconds but differ per instance; Redis is shared at ~0.5 ms.",
+          "focus": ["app", "local", "redis"],
+          "flow": [
+            { "edge": "app-local", "dir": "fwd", "kind": "request", "label": "ns lookup" },
+            { "edge": "app-redis", "dir": "fwd", "kind": "request", "label": "~0.5 ms" }
+          ],
+          "annotations": [ { "node": "local", "text": "TTL; per-instance" } ],
+          "source": "1-cache-layers"
+        },
+        {
+          "title": "Where does a key live?",
+          "tag": "key",
+          "text": "It hashes the key with CRC16 modulo 16,384 slots, and each primary owns a range of slots; clients cache the slot map and get redirected if it changes.",
+          "keyIdea": "CRC16(key) mod 16384 picks the slot; hash tags like {cart:42} keep related keys in one slot.",
+          "focus": ["app", "redis"],
+          "flow": [ { "edge": "app-redis", "dir": "fwd", "kind": "request", "label": "CRC16(key) mod 16384" } ],
+          "annotations": [ { "node": "redis", "text": "16,384 hash slots" } ],
+          "source": "6-redis-internals-worth-knowing"
+        },
+        {
+          "title": "One slow command blocks all",
+          "tag": "trap",
+          "text": "Single-threaded command execution (I/O threads optional) → each command atomic; one slow command ( `KEYS *` , huge `LRANGE` ) blocks everyone",
+          "keyIdea": "Each Redis command is atomic because execution is single-threaded — so KEYS * or a huge LRANGE stalls every client.",
+          "focus": ["app", "redis"],
+          "flow": [ { "edge": "app-redis", "dir": "fwd", "kind": "error", "label": "KEYS *" } ],
+          "annotations": [ { "node": "redis", "text": "blocks everyone" } ],
+          "source": "6-redis-internals-worth-knowing"
+        }
+      ]
+    },
+    {
+      "id": "write-path",
+      "title": "Writes and the race",
+      "kind": "flow",
+      "source": "3-write-strategies",
+      "legend": ["request", "response", "async", "error"],
+      "nodes": [
+        { "id": "writer", "label": "Writer", "icon": "server", "shape": "box", "x": 0, "y": 2, "tier": "app" },
+        { "id": "upd", "label": "Update cache", "icon": "cache", "shape": "box", "x": 1, "y": 0, "tier": "ext", "rejected": true },
+        { "id": "redis", "label": "Redis", "icon": "cache", "shape": "cylinder", "x": 3, "y": 1, "tier": "data" },
+        { "id": "db", "label": "DB", "icon": "db", "shape": "cylinder", "x": 3, "y": 3, "tier": "data" },
+        { "id": "cdc", "label": "CDC stream", "icon": "queue", "shape": "box", "x": 5, "y": 4, "tier": "async" },
+        { "id": "reader", "label": "Reader", "icon": "server", "shape": "box", "x": 6, "y": 2, "tier": "app" }
+      ],
+      "edges": [
+        { "id": "w-db", "from": "writer", "to": "db", "label": "update DB" },
+        { "id": "w-redis", "from": "writer", "to": "redis", "label": "DEL key" },
+        { "id": "upd-redis", "from": "upd", "to": "redis", "label": "set cache", "style": "dashed" },
+        { "id": "r-redis", "from": "reader", "to": "redis", "label": "GET" },
+        { "id": "r-db", "from": "reader", "to": "db", "label": "read on miss" },
+        { "id": "redis-db", "from": "redis", "to": "db", "label": "async batch", "style": "dashed" },
+        { "id": "db-cdc", "from": "db", "to": "cdc", "label": "change stream", "style": "dashed" },
+        { "id": "cdc-redis", "from": "cdc", "to": "redis", "label": "DEL", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "Update DB, then delete key",
+          "tag": "solution",
+          "text": "On writes, I update the database first and then delete the cache key, rather than updating it, so concurrent writers can’t leave an older value behind.",
+          "keyIdea": "Write the DB first, then DEL the key; every key keeps a TTL as a safety net.",
+          "show": ["writer", "upd", "redis", "db", "cdc", "reader"],
+          "focus": ["writer", "redis", "db"],
+          "flow": [
+            { "edge": "w-db", "dir": "fwd", "kind": "request", "label": "update DB" },
+            { "edge": "w-redis", "dir": "fwd", "kind": "request", "label": "DEL key" }
+          ],
+          "annotations": [ { "node": "redis", "text": "TTL as safety net" } ],
+          "source": "8-interviewer-probes"
+        },
+        {
+          "title": "✗ Updating the cache instead",
+          "tag": "trap",
+          "text": "Two concurrent writers: W1 updates DB to v1, W2 updates DB to v2, then W2 sets cache=v2, then W1 sets cache=v1 → cache holds stale v1 indefinitely.",
+          "keyIdea": "Cache writes can land out of order and leave stale v1 forever; deleting avoids the out-of-order overwrite.",
+          "focus": ["upd", "redis", "db"],
+          "flow": [
+            { "edge": "upd-redis", "dir": "fwd", "kind": "request", "label": "W2 sets v2" },
+            { "edge": "upd-redis", "dir": "fwd", "kind": "error", "label": "W1 sets v1" }
+          ],
+          "annotations": [ { "node": "redis", "text": "stale v1 indefinitely" } ],
+          "source": "3-write-strategies"
+        },
+        {
+          "title": "Slow reader brings back old",
+          "tag": "trap",
+          "text": "**The remaining race:** reader R misses, reads old v1 from DB; writer W updates DB to v2 and deletes the key; R then sets cache=v1 (stale).",
+          "keyIdea": "Even with delete-on-write, a slow reader can SET the old value after the DEL.",
+          "focus": ["reader", "writer", "redis", "db"],
+          "flow": [
+            { "edge": "r-redis", "dir": "fwd", "kind": "request", "label": "miss" },
+            { "edge": "r-db", "dir": "back", "kind": "response", "label": "old v1" },
+            { "edge": "w-db", "dir": "fwd", "kind": "request", "label": "v2" },
+            { "edge": "w-redis", "dir": "fwd", "kind": "request", "label": "DEL key" },
+            { "edge": "r-redis", "dir": "fwd", "kind": "error", "label": "SET v1 (stale)" }
+          ],
+          "source": "3-write-strategies"
+        },
+        {
+          "title": "Bound it: TTL, double delete, CDC",
+          "tag": "solution",
+          "text": "Mitigations: short TTLs (bound the damage), **delayed double delete** (delete again ~1 s later), versioned values (only set if version newer), or invalidate from the DB’s change stream (CDC) so deletes follow commit order.",
+          "keyIdea": "Short TTLs, a second delete ~1 s later, versioned values, or deletes driven by the DB's change stream in commit order.",
+          "focus": ["writer", "redis", "db", "cdc"],
+          "flow": [
+            { "edge": "w-redis", "dir": "fwd", "kind": "request", "label": "DEL again" },
+            { "edge": "db-cdc", "dir": "fwd", "kind": "async", "label": "commit order" },
+            { "edge": "cdc-redis", "dir": "fwd", "kind": "async", "label": "DEL" }
+          ],
+          "annotations": [ { "node": "writer", "text": "delete again ~1 s later" } ],
+          "source": "3-write-strategies"
+        },
+        {
+          "title": "Like counter: write-back",
+          "tag": "tradeoff",
+          "text": "Write-back. Likes are extremely write-heavy and slight lag or even losing a few seconds of increments on a crash is acceptable.",
+          "keyIdea": "Increment in Redis, flush aggregated counts every few seconds; write-through would put every like on the DB's critical path.",
+          "focus": ["writer", "redis", "db"],
+          "flow": [
+            { "edge": "w-redis", "dir": "fwd", "kind": "request", "label": "INCR like" },
+            { "edge": "redis-db", "dir": "fwd", "kind": "async", "label": "flush every few s" }
+          ],
+          "annotations": [ { "node": "redis", "text": "data loss before flush" } ],
+          "source": "3-write-strategies"
+        },
+        {
+          "title": "Never-stale data skips cache",
+          "tag": "key",
+          "text": "For data that must never be stale — balances, inventory at checkout — I read from the database, not the cache.",
+          "keyIdea": "Accept bounded staleness for most entities; balances and checkout inventory read the DB directly.",
+          "focus": ["reader", "db"],
+          "flow": [
+            { "edge": "r-db", "dir": "fwd", "kind": "request", "label": "read balance" },
+            { "edge": "r-db", "dir": "back", "kind": "response", "label": "fresh row" }
+          ],
+          "source": "8-interviewer-probes"
+        }
+      ]
+    },
+    {
+      "id": "failure-modes",
+      "title": "Miss storms and hot keys",
+      "kind": "flow",
+      "source": "5-failure-modes-and-fixes",
+      "metrics": [
+        { "id": "hot", "label": "Celebrity key" },
+        { "id": "flood", "label": "DB load, cache down" }
+      ],
+      "legend": ["request", "response", "error"],
+      "nodes": [
+        { "id": "clients", "label": "Clients", "icon": "user", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "app", "label": "App", "icon": "server", "shape": "stack", "x": 2, "y": 2, "tier": "app" },
+        { "id": "local", "label": "In-process cache", "icon": "cache", "shape": "box", "x": 2, "y": 0, "tier": "app" },
+        { "id": "bloom", "label": "Bloom filter", "icon": "shield", "shape": "hex", "x": 2, "y": 4, "tier": "app" },
+        { "id": "redis", "label": "Redis cluster", "icon": "cache", "shape": "stack", "x": 4, "y": 1, "tier": "data" },
+        { "id": "breaker", "label": "Circuit breaker", "icon": "bolt", "shape": "hex", "x": 3, "y": 3, "tier": "app" },
+        { "id": "db", "label": "DB", "icon": "db", "shape": "cylinder", "x": 4, "y": 3, "tier": "data" }
+      ],
+      "edges": [
+        { "id": "c-app", "from": "clients", "to": "app", "label": "reads" },
+        { "id": "app-local", "from": "app", "to": "local", "label": "local hit" },
+        { "id": "app-bloom", "from": "app", "to": "bloom", "label": "id exists?" },
+        { "id": "app-redis", "from": "app", "to": "redis", "label": "GET" },
+        { "id": "app-br", "from": "app", "to": "breaker", "label": "on miss" },
+        { "id": "br-db", "from": "breaker", "to": "db" }
+      ],
+      "steps": [
+        {
+          "title": "Hot key expires: stampede",
+          "tag": "problem",
+          "text": "Hot key expires → thousands of concurrent misses → DB overload",
+          "keyIdea": "One popular key expiring sends a burst of identical misses straight to the database.",
+          "show": ["clients", "app", "local", "bloom", "redis", "breaker", "db"],
+          "focus": ["clients", "app", "redis", "db"],
+          "flow": [
+            { "edge": "c-app", "dir": "fwd", "kind": "request", "label": "thousands of reads" },
+            { "edge": "app-redis", "dir": "fwd", "kind": "request", "label": "miss" },
+            { "edge": "app-br", "dir": "fwd", "kind": "error" },
+            { "edge": "br-db", "dir": "fwd", "kind": "error", "label": "DB overload" }
+          ],
+          "metrics": { "hot": "500K reads/s", "flood": "10–100×" },
+          "source": "5-failure-modes-and-fixes"
+        },
+        {
+          "title": "One loader, others wait",
+          "tag": "solution",
+          "text": "**Request coalescing / single-flight** (one loader, others wait), a short mutex key ( `SET lock NX PX` ), serve-stale-while-revalidate, refresh-ahead, TTL jitter",
+          "keyIdea": "Only the lock holder reloads; the rest wait or get stale data. TTL = base ± random(10%) spreads expiries.",
+          "focus": ["app", "redis", "breaker", "db"],
+          "flow": [
+            { "edge": "app-redis", "dir": "fwd", "kind": "request", "label": "SET lock NX PX" },
+            { "edge": "app-br", "dir": "fwd", "kind": "request", "label": "one loader" },
+            { "edge": "br-db", "dir": "fwd", "kind": "request" },
+            { "edge": "app-redis", "dir": "fwd", "kind": "request", "label": "SET + jitter" }
+          ],
+          "annotations": [ { "node": "app", "text": "others wait" } ],
+          "source": "5-failure-modes-and-fixes"
+        },
+        {
+          "title": "Keys that never exist",
+          "tag": "trap",
+          "text": "Negative caching; **Bloom filter** of existing ids; input validation; rate limits",
+          "keyIdea": "Penetration: requests for non-existent keys always miss — cache “not found” and reject unknown ids at a Bloom filter.",
+          "focus": ["clients", "app", "bloom", "redis"],
+          "flow": [
+            { "edge": "c-app", "dir": "fwd", "kind": "request", "label": "random id" },
+            { "edge": "app-bloom", "dir": "fwd", "kind": "request", "label": "id exists?" },
+            { "edge": "app-bloom", "dir": "back", "kind": "error", "label": "no → reject" }
+          ],
+          "annotations": [ { "node": "redis", "text": "cache “not found” briefly" } ],
+          "source": "5-failure-modes-and-fixes"
+        },
+        {
+          "title": "One celebrity key, one node",
+          "tag": "trap",
+          "text": "That key hashes to a single Redis node, which saturates its CPU or network — a hot key.",
+          "keyIdea": "An in-process cache absorbs most reads; replicate the key as profile:42#0..#9 and read one at random.",
+          "focus": ["clients", "app", "local", "redis"],
+          "flow": [
+            { "edge": "c-app", "dir": "fwd", "kind": "request", "label": "500K reads/s" },
+            { "edge": "app-local", "dir": "fwd", "kind": "response", "label": "local hit" },
+            { "edge": "app-redis", "dir": "fwd", "kind": "request", "label": "random replica" }
+          ],
+          "annotations": [ { "node": "redis", "text": "k#1..k#N random read" } ],
+          "source": "8-interviewer-probes"
+        },
+        {
+          "title": "Whole cache cluster down",
+          "tag": "trap",
+          "text": "All reads fall through, often 10–100× the database’s normal load, which can take it down too — a cascading failure.",
+          "keyIdea": "Losing the cache can flood the DB with 10–100× its normal load and cascade.",
+          "focus": ["app", "redis", "breaker", "db"],
+          "flow": [
+            { "edge": "app-redis", "dir": "fwd", "kind": "error", "label": "cluster down" },
+            { "edge": "app-br", "dir": "fwd", "kind": "request", "label": "all reads" },
+            { "edge": "br-db", "dir": "fwd", "kind": "error", "label": "cascading failure" }
+          ],
+          "annotations": [ { "node": "db", "text": "10–100× normal load" } ],
+          "source": "8-interviewer-probes"
+        },
+        {
+          "title": "Shed load, warm up gradually",
+          "tag": "solution",
+          "text": "TTL jitter, cache cluster with replicas, warm-up before cut-over, circuit breaker / load shedding in front of DB",
+          "keyIdea": "Replicas across zones, a breaker and load shedding so the DB serves a fraction rather than none, then warm the cache gradually.",
+          "focus": ["app", "redis", "breaker", "db"],
+          "flow": [
+            { "edge": "app-br", "dir": "fwd", "kind": "request" },
+            { "edge": "br-db", "dir": "fwd", "kind": "request", "label": "a fraction" },
+            { "edge": "app-br", "dir": "back", "kind": "response", "label": "shed / stale" }
+          ],
+          "annotations": [
+            { "node": "breaker", "text": "load shedding" },
+            { "node": "redis", "text": "replicas across zones" }
+          ],
+          "source": "5-failure-modes-and-fixes"
+        }
+      ]
+    }
+  ]
+}

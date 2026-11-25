@@ -1,0 +1,156 @@
+{
+  "topicId": "lld/concurrency-locking-granularity",
+  "hook": "How to answer ‘is it thread-safe?'",
+  "mentalModel": {
+    "analogy": "One cashier for the whole mall, one per shop, one per till, or no queue at all and you re-check the price at payment.",
+    "chunks": ["One lock: simple, everyone queues", "Per aggregate: the good default", "Per key: most throughput", "Optimistic: version check, retry", "Across servers: let the DB decide"]
+  },
+  "scenes": [
+    {
+      "id": "one-lock-vs-per-key",
+      "title": "One lock versus per key",
+      "kind": "sequence",
+      "source": "5-locking-granularity-say-this-in-every-design",
+      "legend": ["request", "response"],
+      "actors": [
+        { "id": "ra", "label": "request A", "icon": "user", "shape": "actor", "tier": "edge" },
+        { "id": "lock", "label": "one service lock", "icon": "lock", "tier": "app" },
+        { "id": "map", "label": "ConcurrentHashMap", "icon": "db", "shape": "cylinder", "tier": "data" },
+        { "id": "rb", "label": "request B", "icon": "user", "shape": "actor", "tier": "edge" }
+      ],
+      "messages": [
+        { "id": "s-a", "from": "ra", "to": "lock", "label": "book(seat)" },
+        { "id": "s-b", "from": "rb", "to": "lock", "label": "book(other): waits" },
+        { "id": "s-ar", "from": "lock", "to": "ra", "label": "booked", "reply": true },
+        { "id": "s-br", "from": "lock", "to": "rb", "label": "booked", "reply": true },
+        { "id": "p-a", "from": "ra", "to": "map", "label": "putIfAbsent(seat)" },
+        { "id": "p-b", "from": "rb", "to": "map", "label": "putIfAbsent(other)" },
+        { "id": "p-ar", "from": "map", "to": "ra", "label": "null", "reply": true },
+        { "id": "p-br", "from": "map", "to": "rb", "label": "null", "reply": true }
+      ],
+      "frames": [
+        { "from": "s-a", "to": "s-br", "kind": "alt", "label": "one lock" },
+        { "from": "p-a", "to": "p-br", "kind": "par", "label": "per key" }
+      ],
+      "activations": [
+        { "actor": "lock", "from": "s-a", "to": "s-ar" },
+        { "actor": "lock", "from": "s-ar", "to": "s-br" },
+        { "actor": "map", "from": "p-a", "to": "p-br" }
+      ],
+      "steps": [
+        {
+          "title": "Name state, action, guard",
+          "tag": "key",
+          "text": "Shared mutable state is X. The compound action is Y. I guard it with Z.",
+          "keyIdea": "Say it in every design: what is shared, which check-then-act must be one step, and which lock level guards it.",
+          "msgs": ["s-a", "s-b"],
+          "focus": ["ra", "lock", "map", "rb"],
+          "source": "5-locking-granularity-say-this-in-every-design"
+        },
+        {
+          "title": "One lock: everyone queues",
+          "tag": "problem",
+          "text": "Simple, every request queues",
+          "keyIdea": "A and B want different seats, yet B waits for A because the whole service has one lock.",
+          "msgs": ["s-a", "s-b", "s-ar", "s-br"],
+          "annotations": [{ "msg": "s-b", "text": "waits for A" }],
+          "source": "5-locking-granularity-say-this-in-every-design"
+        },
+        {
+          "title": "Per key: no shared wait",
+          "tag": "solution",
+          "text": "`ConcurrentHashMap` atomic ops per seat",
+          "keyIdea": "Each seat is its own key, so bookings for different seats run side by side — the highest throughput.",
+          "msgs": ["p-a", "p-b", "p-ar", "p-br"],
+          "annotations": [{ "node": "lock", "text": "middle: lock per show" }],
+          "source": "5-locking-granularity-say-this-in-every-design"
+        },
+        {
+          "title": "Multi-key needs ordering",
+          "tag": "trap",
+          "text": "Highest throughput; multi-key needs ordering",
+          "keyIdea": "Booking several seats at once takes several keys — take them in one global order or you invite deadlock.",
+          "msgs": ["p-a", "p-b"],
+          "focus": ["map"],
+          "annotations": [{ "node": "map", "text": "lock keys in order" }],
+          "source": "5-locking-granularity-say-this-in-every-design"
+        },
+        {
+          "title": "Start coarse, then split",
+          "tag": "tradeoff",
+          "text": "If contention shows up I’d move from one lock to per-key locking.",
+          "keyIdea": "One lock is simple and correct; move to per aggregate or per key only when contention shows up.",
+          "msgs": ["s-b", "p-b"],
+          "source": "5-locking-granularity-say-this-in-every-design"
+        }
+      ]
+    },
+    {
+      "id": "optimistic",
+      "title": "Optimistic version check",
+      "kind": "sequence",
+      "source": "5-locking-granularity-say-this-in-every-design",
+      "legend": ["request", "response", "error"],
+      "actors": [
+        { "id": "ra", "label": "request A", "icon": "user", "shape": "actor", "tier": "edge" },
+        { "id": "db", "label": "seat row (DB)", "icon": "db", "shape": "cylinder", "tier": "data" },
+        { "id": "rb", "label": "request B", "icon": "user", "shape": "actor", "tier": "edge" }
+      ],
+      "messages": [
+        { "id": "a-read", "from": "ra", "to": "db", "label": "read row, version" },
+        { "id": "a-v", "from": "db", "to": "ra", "label": "version", "reply": true },
+        { "id": "b-read", "from": "rb", "to": "db", "label": "read row, version" },
+        { "id": "b-v", "from": "db", "to": "rb", "label": "same version", "reply": true },
+        { "id": "a-upd", "from": "ra", "to": "db", "label": "update if version" },
+        { "id": "a-ok", "from": "db", "to": "ra", "label": "updated", "reply": true },
+        { "id": "b-upd", "from": "rb", "to": "db", "label": "stale update", "rejected": true },
+        { "id": "b-conf", "from": "db", "to": "rb", "label": "conflict", "reply": true, "kind": "error" },
+        { "id": "b-retry", "from": "rb", "to": "rb", "label": "retry on conflict" }
+      ],
+      "activations": [
+        { "actor": "db", "from": "a-read", "to": "a-v" },
+        { "actor": "db", "from": "b-read", "to": "b-v" },
+        { "actor": "db", "from": "a-upd", "to": "a-ok" },
+        { "actor": "db", "from": "b-upd", "to": "b-conf" }
+      ],
+      "steps": [
+        {
+          "title": "Read the version, no lock",
+          "tag": "key",
+          "text": "Version check, CAS, `UPDATE … WHERE version = ?`",
+          "keyIdea": "Both requests read the row and its version without waiting for anyone.",
+          "msgs": ["a-read", "a-v", "b-read", "b-v"],
+          "focus": ["ra", "db", "rb"],
+          "source": "5-locking-granularity-say-this-in-every-design"
+        },
+        {
+          "title": "First update wins, second retries",
+          "tag": "tradeoff",
+          "text": "No waiting; retry on conflict",
+          "keyIdea": "A's conditional update matches the version and bumps it; B's no longer matches, so B re-reads and retries.",
+          "msgs": ["a-upd", "a-ok", "b-upd", "b-conf", "b-retry"],
+          "annotations": [{ "msg": "b-upd", "text": "version changed" }],
+          "source": "5-locking-granularity-say-this-in-every-design"
+        },
+        {
+          "title": "Across servers, the DB decides",
+          "tag": "solution",
+          "text": "Across servers: a DB unique constraint or conditional update.",
+          "keyIdea": "A Java lock only guards one JVM; with several servers the database's constraint or conditional update is the guard.",
+          "msgs": ["a-upd", "b-upd"],
+          "focus": ["db"],
+          "annotations": [{ "node": "db", "text": "unique constraint" }],
+          "source": "5-locking-granularity-say-this-in-every-design"
+        },
+        {
+          "title": "Immutable values need nothing",
+          "tag": "recap",
+          "text": "Value objects are immutable so they need nothing.",
+          "keyIdea": "Only the shared mutable row needs a guard; values read from it can be shared freely.",
+          "msgs": ["a-v", "b-v"],
+          "source": "5-locking-granularity-say-this-in-every-design"
+        }
+      ]
+    }
+  ]
+}

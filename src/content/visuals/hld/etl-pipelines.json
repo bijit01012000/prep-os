@@ -1,0 +1,276 @@
+{
+  "topicId": "hld/etl-pipelines",
+  "hook": "A pipeline is a product with an owner, a freshness SLA, tests, and documentation — not a one-off script.",
+  "mentalModel": {
+    "analogy": "A water plant: pipe in from many rivers, hold raw water, filter it, test it, and only then open the tap to the city.",
+    "chunks": [
+      "Extract changes, not whole tables",
+      "Land raw, then transform",
+      "Quality gate before publish",
+      "Load atomically, reruns stay idempotent",
+      "ETL vs ELT: where compute runs"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "pipeline",
+      "title": "Extract, transform, load",
+      "kind": "flow",
+      "source": "s7",
+      "legend": ["request", "response", "error"],
+      "nodes": [
+        { "id": "src", "label": "Source DBs", "icon": "db", "shape": "cylinder", "x": 0, "y": 2, "tier": "data" },
+        { "id": "poll", "label": "Timestamp poll", "icon": "clock", "shape": "box", "x": 1, "y": 0, "tier": "ext", "rejected": true },
+        { "id": "cdc", "label": "CDC extract", "icon": "bolt", "shape": "hex", "x": 1, "y": 2, "tier": "app" },
+        { "id": "raw", "label": "Raw zone", "icon": "file", "shape": "cylinder", "x": 2, "y": 3, "tier": "data" },
+        { "id": "xf", "label": "Transform", "icon": "gear", "shape": "box", "x": 3, "y": 2, "tier": "app" },
+        { "id": "gate", "label": "Quality gate", "icon": "shield", "shape": "hex", "x": 4, "y": 2, "tier": "app" },
+        { "id": "quar", "label": "Quarantine", "icon": "warning", "shape": "box", "x": 4, "y": 4, "tier": "ext" },
+        { "id": "wh", "label": "Warehouse", "icon": "chart", "shape": "stack", "x": 6, "y": 2, "tier": "data" }
+      ],
+      "edges": [
+        { "id": "s-c", "from": "src", "to": "cdc", "label": "change log" },
+        { "id": "p-s", "from": "poll", "to": "src", "label": "updated_at", "style": "dashed" },
+        { "id": "c-r", "from": "cdc", "to": "raw", "label": "land raw" },
+        { "id": "r-x", "from": "raw", "to": "xf", "label": "parse" },
+        { "id": "x-g", "from": "xf", "to": "gate", "label": "checks" },
+        { "id": "g-q", "from": "gate", "to": "quar", "label": "bad rows", "style": "dashed" },
+        { "id": "g-w", "from": "gate", "to": "wh", "label": "atomic publish" }
+      ],
+      "steps": [
+        {
+          "title": "Data lives in many systems",
+          "tag": "problem",
+          "text": "Orders live in an OLTP database, payments at a provider, tickets in a helpdesk, and clicks in an analytics tool.",
+          "keyIdea": "Every source has its own format and IDs; the pipeline makes them agree in one store.",
+          "show": ["src", "poll", "cdc", "raw", "xf", "gate", "quar", "wh"],
+          "focus": ["src", "wh"],
+          "source": "s1"
+        },
+        {
+          "title": "Extract changes with CDC",
+          "tag": "solution",
+          "text": "**CDC** reads the database log to capture inserts, updates, and deletes with far less query load than repeated scans.",
+          "keyIdea": "Reading the change log captures every insert, update and delete without scanning the source.",
+          "focus": ["src", "cdc"],
+          "flow": [ { "edge": "s-c", "dir": "fwd", "kind": "request", "label": "change log" } ],
+          "annotations": [ { "node": "cdc", "text": "store the watermark" } ],
+          "source": "s2"
+        },
+        {
+          "title": "✗ Timestamps miss deletes",
+          "tag": "trap",
+          "text": "Deletes are the classic gap. A timestamp-based extract sees updates but not rows that vanished, so CDC or a periodic reconciliation is needed.",
+          "keyIdea": "An updated_at watermark never sees deleted rows; use CDC or reconcile.",
+          "focus": ["poll", "src"],
+          "flow": [ { "edge": "p-s", "dir": "fwd", "kind": "error", "label": "deletes missed" } ],
+          "source": "s2"
+        },
+        {
+          "title": "Land raw, then transform",
+          "tag": "solution",
+          "text": "File drops should be landed untouched in a raw zone first, then parsed, so a bad parse never destroys the original.",
+          "keyIdea": "Keep the untouched original; transforms clean, conform and enrich a copy.",
+          "focus": ["cdc", "raw", "xf"],
+          "flow": [
+            { "edge": "c-r", "dir": "fwd", "kind": "request", "label": "land raw" },
+            { "edge": "r-x", "dir": "fwd", "kind": "request", "label": "parse" }
+          ],
+          "annotations": [ { "node": "xf", "text": "UTC, dedupe, conform" } ],
+          "source": "s2"
+        },
+        {
+          "title": "Gate before publishing",
+          "tag": "key",
+          "text": "Publish only after quality checks pass; on failure keep the previous good version and mark the new partition failed.",
+          "keyIdea": "Bad data never reaches dashboards: failed checks keep the last good version live.",
+          "focus": ["gate", "quar"],
+          "flow": [
+            { "edge": "x-g", "dir": "fwd", "kind": "request", "label": "checks" },
+            { "edge": "g-q", "dir": "fwd", "kind": "error", "label": "bad rows" }
+          ],
+          "annotations": [ { "node": "gate", "text": "schema, volume, freshness" } ],
+          "source": "s4"
+        },
+        {
+          "title": "Load atomically",
+          "tag": "recap",
+          "text": "Load inside a transaction or swap a partition atomically so consumers never see half a batch.",
+          "keyIdea": "Consumers see the whole batch or none of it; an audit row records counts.",
+          "focus": ["gate", "wh"],
+          "flow": [ { "edge": "g-w", "dir": "fwd", "kind": "response", "label": "atomic publish" } ],
+          "annotations": [ { "node": "wh", "text": "audit row per batch" } ],
+          "source": "s4"
+        }
+      ]
+    },
+    {
+      "id": "idempotent",
+      "title": "Reruns must not corrupt",
+      "kind": "flow",
+      "source": "s8",
+      "legend": ["request", "response", "error"],
+      "nodes": [
+        { "id": "orch", "label": "Orchestrator", "icon": "calendar", "shape": "hex", "x": 0, "y": 2, "tier": "app" },
+        { "id": "task", "label": "Load task", "icon": "worker", "shape": "box", "x": 2, "y": 2, "tier": "app" },
+        { "id": "app", "label": "Blind append", "icon": "warning", "shape": "box", "x": 4, "y": 4, "tier": "ext", "rejected": true },
+        { "id": "tmp", "label": "Temp write", "icon": "file", "shape": "box", "x": 4, "y": 2, "tier": "data" },
+        { "id": "tgt", "label": "Target table", "icon": "db", "shape": "cylinder", "x": 6, "y": 2, "tier": "data" },
+        { "id": "wm", "label": "Watermark", "icon": "key", "shape": "box", "x": 6, "y": 4, "tier": "data" }
+      ],
+      "edges": [
+        { "id": "o-t", "from": "orch", "to": "task", "label": "retry" },
+        { "id": "t-a", "from": "task", "to": "app", "label": "append", "style": "dashed" },
+        { "id": "t-tmp", "from": "task", "to": "tmp", "label": "batch ID" },
+        { "id": "tmp-t", "from": "tmp", "to": "tgt", "label": "MERGE / swap" },
+        { "id": "t-wm", "from": "tgt", "to": "wm", "label": "same txn" }
+      ],
+      "steps": [
+        {
+          "title": "Retries are normal",
+          "tag": "problem",
+          "text": "Networks time out, workers die, and orchestrators retry. A pipeline that appends on every attempt will duplicate data.",
+          "keyIdea": "Every task will be retried someday, so a retry must not add data twice.",
+          "show": ["orch", "task", "app", "tmp", "tgt", "wm"],
+          "focus": ["orch", "task"],
+          "flow": [ { "edge": "o-t", "dir": "fwd", "kind": "request", "label": "retry" } ],
+          "source": "s8"
+        },
+        {
+          "title": "✗ Append on every retry",
+          "tag": "trap",
+          "text": "Append-only loads duplicate rows on retry; use a merge key or delete-and-reinsert for the affected partition.",
+          "keyIdea": "Plain appends double the rows on each retry; merge by key or replace the partition.",
+          "focus": ["task", "app"],
+          "flow": [ { "edge": "t-a", "dir": "fwd", "kind": "error", "label": "duplicates" } ],
+          "source": "s8"
+        },
+        {
+          "title": "Write temp, swap on success",
+          "tag": "solution",
+          "text": "Write to a temporary location and atomically rename or swap the partition only after success.",
+          "keyIdea": "Half-written output stays in a temp location; only a finished batch is swapped in.",
+          "focus": ["task", "tmp", "tgt"],
+          "flow": [
+            { "edge": "t-tmp", "dir": "fwd", "kind": "request", "label": "batch ID" },
+            { "edge": "tmp-t", "dir": "fwd", "kind": "response", "label": "swap" }
+          ],
+          "source": "s8"
+        },
+        {
+          "title": "MERGE on a stable key",
+          "tag": "solution",
+          "text": "**Upsert or MERGE** matches on a key and updates or inserts; deduplicate the batch first or the merge becomes ambiguous.",
+          "keyIdea": "MERGE by key updates or inserts, so the same batch twice gives the same table.",
+          "focus": ["tmp", "tgt"],
+          "flow": [ { "edge": "tmp-t", "dir": "fwd", "kind": "request", "label": "MERGE order_id" } ],
+          "annotations": [ { "node": "tmp", "text": "dedupe batch first" } ],
+          "source": "s4"
+        },
+        {
+          "title": "Offset commits with output",
+          "tag": "key",
+          "text": "Store processed offsets or watermarks in the same transaction as the output when the store allows it.",
+          "keyIdea": "Output and watermark commit together, so a crash never leaves them out of step.",
+          "focus": ["tgt", "wm"],
+          "flow": [ { "edge": "t-wm", "dir": "fwd", "kind": "response", "label": "same txn" } ],
+          "source": "s8"
+        },
+        {
+          "title": "At-least-once plus idempotent",
+          "tag": "recap",
+          "text": "End-to-end exactly-once is rare; at-least-once delivery plus idempotent writes is the practical target.",
+          "keyIdea": "Accept redelivery and make every write idempotent instead of chasing exactly-once.",
+          "focus": ["orch", "tgt"],
+          "source": "s8"
+        }
+      ]
+    },
+    {
+      "id": "etl-vs-elt",
+      "title": "ETL versus ELT",
+      "kind": "flow",
+      "source": "s5",
+      "legend": ["request", "response", "error"],
+      "nodes": [
+        { "id": "src", "label": "Sources", "icon": "db", "shape": "cylinder", "x": 0, "y": 2, "tier": "data" },
+        { "id": "eng", "label": "ETL engine", "icon": "gear", "shape": "hex", "x": 2, "y": 1, "tier": "app" },
+        { "id": "lost", "label": "Detail dropped", "icon": "warning", "shape": "box", "x": 4, "y": 0, "tier": "ext", "rejected": true },
+        { "id": "raw", "label": "Raw tables", "icon": "file", "shape": "cylinder", "x": 2, "y": 3, "tier": "data" },
+        { "id": "sql", "label": "SQL in place", "icon": "code", "shape": "hex", "x": 4, "y": 3, "tier": "app" },
+        { "id": "mart", "label": "Curated marts", "icon": "chart", "shape": "stack", "x": 6, "y": 2, "tier": "data" }
+      ],
+      "edges": [
+        { "id": "s-e", "from": "src", "to": "eng", "label": "ETL" },
+        { "id": "e-m", "from": "eng", "to": "mart", "label": "curated only" },
+        { "id": "e-l", "from": "eng", "to": "lost", "label": "discard", "style": "dashed" },
+        { "id": "s-r", "from": "src", "to": "raw", "label": "ELT load" },
+        { "id": "r-s", "from": "raw", "to": "sql", "label": "transform" },
+        { "id": "q-m", "from": "sql", "to": "mart", "label": "publish" }
+      ],
+      "steps": [
+        {
+          "title": "Where does transform run?",
+          "tag": "key",
+          "text": "The difference is where the transformation compute runs and whether raw data is preserved in the target.",
+          "keyIdea": "ETL vs ELT is about where transform compute runs and whether raw data is kept.",
+          "show": ["src", "eng", "lost", "raw", "sql", "mart"],
+          "focus": ["eng", "sql"],
+          "source": "s5"
+        },
+        {
+          "title": "ETL: transform before load",
+          "tag": "solution",
+          "text": "**ETL** transforms in a separate engine before loading, so the warehouse receives only curated data.",
+          "keyIdea": "A separate engine shapes the data; the warehouse only ever sees curated rows.",
+          "focus": ["src", "eng", "mart"],
+          "flow": [
+            { "edge": "s-e", "dir": "fwd", "kind": "request", "label": "ETL" },
+            { "edge": "e-m", "dir": "fwd", "kind": "response", "label": "curated only" }
+          ],
+          "annotations": [ { "node": "eng", "text": "pre-load masking" } ],
+          "source": "s5"
+        },
+        {
+          "title": "ELT: load raw, SQL in place",
+          "tag": "solution",
+          "text": "**ELT** loads raw data into a scalable warehouse or lakehouse, then transforms it with SQL in place.",
+          "keyIdea": "Raw data lands first; SQL inside the warehouse builds the models.",
+          "focus": ["src", "raw", "sql", "mart"],
+          "flow": [
+            { "edge": "s-r", "dir": "fwd", "kind": "request", "label": "ELT load" },
+            { "edge": "r-s", "dir": "fwd", "kind": "request", "label": "transform" },
+            { "edge": "q-m", "dir": "fwd", "kind": "response", "label": "publish" }
+          ],
+          "source": "s5"
+        },
+        {
+          "title": "✗ ETL loses history",
+          "tag": "trap",
+          "text": "ELT keeps the ability to derive new metrics from history; ETL may discard the intermediate detail that would enable it.",
+          "keyIdea": "Detail discarded before load cannot feed a new metric later; ELT keeps it.",
+          "focus": ["eng", "lost"],
+          "flow": [ { "edge": "e-l", "dir": "fwd", "kind": "error", "label": "discard" } ],
+          "source": "s5"
+        },
+        {
+          "title": "ELT costs: sprawl and compute",
+          "tag": "tradeoff",
+          "text": "**ELT** preserves raw history and speeds iteration but can create raw sprawl and uncontrolled warehouse compute cost.",
+          "keyIdea": "Raw history and fast iteration come with raw sprawl and warehouse compute bills.",
+          "focus": ["raw", "sql"],
+          "annotations": [ { "node": "raw", "text": "raw sprawl" } ],
+          "source": "tradeoffs"
+        },
+        {
+          "title": "Real pipelines blend both",
+          "tag": "recap",
+          "text": "Real pipelines often blend the two: extract to staging, transform in the warehouse, then publish curated marts.",
+          "keyIdea": "Stage raw, transform in the warehouse, publish curated marts.",
+          "focus": ["raw", "sql", "mart"],
+          "source": "s5"
+        }
+      ]
+    }
+  ]
+}

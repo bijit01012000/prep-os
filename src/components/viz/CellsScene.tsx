@@ -113,7 +113,8 @@ export default function CellsScene({ scene: raw, active, replay, reduced, label 
   const ov = Math.min(Math.max(sc.overview ?? sc.steps.length - 1, 0), sc.steps.length - 1);
   const snap = (active >= 0 ? sc.steps[active] : sc.steps[ov]) ?? ({} as CellsStep);
   const isCube = sc.structure !== 'tree' && sc.structure !== 'graph';
-  const tall = (p: number) => (isCube ? H : 6) + 58 + p * 28;
+  let lane = 28;                                        // pin lane spacing; grows with the label scale (below)
+  const tall = (p: number) => (isCube ? H : 6) + 58 + p * lane;
 
   // values for this snapshot
   const vals = new Map(L.cells.map((c) => [c.k, c.v]));
@@ -131,8 +132,12 @@ export default function CellsScene({ scene: raw, active, replay, reduced, label 
     : [0, 0, 100, 100];
   for (const m of L.marks) { all[0] = Math.min(all[0], m.x - 40); all[1] = Math.min(all[1], m.y - 20); }
   const narrow = w < 620;
+  // legibility floor: chips, pins and index labels never render below their design size on screen (cap 2.2×)
+  const kOf = (sc: number) => Math.round(Math.min(2.2, Math.max(1, 1 / sc)) * 100) / 100;
+  const k0 = kOf(camera(w, h, all, null, 0, narrow ? 1.15 : 1.3).s);
+  if (ptrs.length > 1 && k0 > 1) { lane = 28 * k0; all[1] -= (lane - 28) * (ptrs.length - 1); }
   const cam = camera(w, h, all, null, 0, narrow ? 1.15 : 1.3);
-  const k = Math.round(Math.min(1.5, Math.max(1, 0.85 / cam.s)) * 100) / 100;
+  const k = kOf(cam.s);
 
   const base: Pt[] = [[-U / 2 + 3, -U / 2 + 3], [U / 2 - 3, -U / 2 + 3], [U / 2 - 3, U / 2 - 3], [-U / 2 + 3, U / 2 - 3]];
   const listBase: Pt[] = [[-U / 2 + 3, -U / 2 + 6], [U / 2 + 16, -U / 2 + 6], [U / 2 + 16, U / 2 - 6], [-U / 2 + 3, U / 2 - 6]];
@@ -225,7 +230,7 @@ export default function CellsScene({ scene: raw, active, replay, reduced, label 
           {order.map((c) => {
             const v = vals.get(c.k) ?? '';
             const st = `${hl.has(c.k) ? ' is-hl' : ''}${dim.has(c.k) ? ' is-dim' : ''}${ok.has(c.k) ? ' is-ok' : ''}${bad.has(c.k) ? ' is-bad' : ''}`;
-            const fs = v.length > 4 ? 12 : v.length > 3 ? 14 : 17;
+            const fs0 = v.length > 4 ? 12 : v.length > 3 ? 14 : 17, fs = Math.round(fs0 * Math.max(1, Math.min(11 / (fs0 * cam.s), 1.6)) * 10) / 10;
             const topY = c.kind === 'disc' ? 0 : -H;
             return (
               <g key={`${sc.id}-${c.k}`} class={`vk-cell vk-cell--${c.kind}${st}`} transform={`translate(${r1(c.x)} ${r1(c.y)})`}>
@@ -242,7 +247,7 @@ export default function CellsScene({ scene: raw, active, replay, reduced, label 
                   {ok.has(c.k) && <OkBadge x={c.kind === 'disc' ? 20 : 28} y={c.kind === 'disc' ? -16 : -H - 18} />}
                   {bad.has(c.k) && <XBadge x={c.kind === 'disc' ? 20 : 28} y={c.kind === 'disc' ? -16 : -H - 18} />}
                 </g>
-                {c.idx !== undefined && (() => { const [ix, iy] = iso(0, U / 2 + 17); return <text class="vk-idx" x={r1(ix)} y={r1(iy + 4)} text-anchor="middle">{c.idx}</text>; })()}
+                {c.idx !== undefined && (() => { const [ix, iy] = iso(0, U / 2 + 9 + 8 * k); return <text class="vk-idx" x={r1(ix)} y={r1(iy + 4 * k)} text-anchor="middle" style={{ fontSize: `${r1(11.5 * k)}px` }}>{c.idx}</text>; })()}
               </g>
             );
           })}
@@ -275,7 +280,7 @@ export default function CellsScene({ scene: raw, active, replay, reduced, label 
       {/* note (top-left), variables + complexity dock (bottom) */}
       {snap.note && <p key={`note-${active}-${replay}`} class={`vk-note vk-note--${snap.tag ?? 'key'}`}>{snap.note}</p>}
       {((sc.vars?.length ?? 0) > 0 || (sc.complexity?.length ?? 0) > 0) && (
-        <div class="vk-dock" aria-hidden={active >= 0 ? undefined : undefined}>
+        <div class="vk-dock">
           {(sc.vars ?? []).map((vr) => { const val = snap.vars?.[vr.id]; return <span key={vr.id} class={`vk-var${val === undefined ? ' is-empty' : ''}`}><small>{vr.label}</small><b key={`${val}-${replay}`}>{val ?? '—'}</b></span>; })}
           {(sc.complexity ?? []).map((c, i) => <span key={`cx${i}`} class="vk-cx"><small>{c.label}</small><b>{c.value}</b></span>)}
         </div>

@@ -1,0 +1,178 @@
+{
+  "topicId": "lld/concurrency-race-conditions",
+  "hook": "Enough concurrency to answer “is your design thread-safe?” with a reasoned yes",
+  "mentalModel": {
+    "analogy": "Two cashiers updating one paper ledger from memory: both read the same total, both write, and one sale vanishes.",
+    "chunks": ["count++ = read, add, write", "Interleaving loses an update", "Check-then-act double-books", "Race = shared + mutable + uncoordinated", "Cure: don't share, don't mutate, coordinate"]
+  },
+  "scenes": [
+    {
+      "id": "lost-update",
+      "title": "count++ loses an update",
+      "kind": "sequence",
+      "source": "1-race-conditions",
+      "legend": ["request", "response", "error"],
+      "actors": [
+        { "id": "ta", "label": "Thread A", "icon": "worker", "shape": "actor", "tier": "app" },
+        { "id": "cnt", "label": "count (shared)", "icon": "counter", "shape": "cylinder", "tier": "data" },
+        { "id": "tb", "label": "Thread B", "icon": "worker", "shape": "actor", "tier": "app" }
+      ],
+      "messages": [
+        { "id": "a-read", "from": "ta", "to": "cnt", "label": "read count" },
+        { "id": "a-val", "from": "cnt", "to": "ta", "label": "value", "reply": true },
+        { "id": "b-read", "from": "tb", "to": "cnt", "label": "read count" },
+        { "id": "b-val", "from": "cnt", "to": "tb", "label": "same value", "reply": true },
+        { "id": "a-add", "from": "ta", "to": "ta", "label": "add 1" },
+        { "id": "a-write", "from": "ta", "to": "cnt", "label": "write" },
+        { "id": "b-add", "from": "tb", "to": "tb", "label": "add 1" },
+        { "id": "b-write", "from": "tb", "to": "cnt", "label": "write: lost update", "rejected": true },
+        { "id": "a-inc", "from": "ta", "to": "cnt", "label": "incrementAndGet()" },
+        { "id": "a-inc-r", "from": "cnt", "to": "ta", "label": "new value", "reply": true },
+        { "id": "b-inc", "from": "tb", "to": "cnt", "label": "incrementAndGet()" },
+        { "id": "b-inc-r", "from": "cnt", "to": "tb", "label": "next value", "reply": true }
+      ],
+      "frames": [
+        { "from": "a-read", "to": "b-write", "kind": "par", "label": "UnsafeCounter" },
+        { "from": "a-inc", "to": "b-inc-r", "kind": "alt", "label": "AtomicCounter" }
+      ],
+      "activations": [
+        { "actor": "cnt", "from": "a-read", "to": "a-val" },
+        { "actor": "cnt", "from": "b-read", "to": "b-val" },
+        { "actor": "ta", "from": "a-val", "to": "a-write" },
+        { "actor": "tb", "from": "b-val", "to": "b-write" },
+        { "actor": "cnt", "from": "a-inc", "to": "a-inc-r" },
+        { "actor": "cnt", "from": "b-inc", "to": "b-inc-r" }
+      ],
+      "steps": [
+        {
+          "title": "Threads hammer one counter",
+          "tag": "key",
+          "text": "4 threads x 100,000 calls",
+          "keyIdea": "Every thread calls `increment()` on the same object, so 400000 is expected — two lifelines stand in for the four.",
+          "msgs": ["a-read", "b-read"],
+          "focus": ["ta", "cnt", "tb"],
+          "annotations": [{ "node": "cnt", "text": "expected 400000" }],
+          "source": "1-race-conditions"
+        },
+        {
+          "title": "Both read the same value",
+          "tag": "problem",
+          "text": "`count++` is read → add → write; two threads interleave and one update is lost.",
+          "keyIdea": "`count++` looks like one step but is really three, so B can read before A has written.",
+          "msgs": ["a-read", "a-val", "b-read", "b-val"],
+          "source": "1-race-conditions"
+        },
+        {
+          "title": "Second write wins",
+          "tag": "trap",
+          "text": "unsafe : 333686",
+          "keyIdea": "Both add 1 to the same value and write; B overwrites A, so the unsafe counter ends far below 400000.",
+          "msgs": ["a-add", "a-write", "b-add", "b-write"],
+          "annotations": [{ "msg": "b-write", "text": "333686, not 400000" }],
+          "source": "1-race-conditions"
+        },
+        {
+          "title": "Atomic: one indivisible step",
+          "tag": "solution",
+          "text": "(3) a single indivisible hardware step",
+          "keyIdea": "`incrementAndGet()` reads, adds and writes as one step, so no update is lost and atomic prints 400000.",
+          "msgs": ["a-inc", "a-inc-r", "b-inc", "b-inc-r"],
+          "annotations": [{ "msg": "b-inc-r", "text": "atomic : 400000" }],
+          "source": "1-race-conditions"
+        },
+        {
+          "title": "synchronized also fixes it",
+          "tag": "tradeoff",
+          "text": "(1) one thread at a time, per object",
+          "keyIdea": "`SynchronizedCounter` also prints 400000, but threads queue for the object's lock and readers lock too.",
+          "msgs": ["a-read", "b-read"],
+          "focus": ["cnt"],
+          "annotations": [{ "node": "cnt", "text": "readers lock too" }],
+          "source": "1-race-conditions"
+        }
+      ]
+    },
+    {
+      "id": "check-then-act",
+      "title": "Check-then-act double booking",
+      "kind": "sequence",
+      "source": "1-race-conditions",
+      "legend": ["request", "response", "error"],
+      "actors": [
+        { "id": "ta", "label": "Thread A", "icon": "user", "shape": "actor", "tier": "edge" },
+        { "id": "map", "label": "booked map", "icon": "db", "shape": "cylinder", "tier": "data" },
+        { "id": "tb", "label": "Thread B", "icon": "user", "shape": "actor", "tier": "edge" }
+      ],
+      "messages": [
+        { "id": "a-check", "from": "ta", "to": "map", "label": "containsKey(seat)" },
+        { "id": "a-free", "from": "map", "to": "ta", "label": "free", "reply": true },
+        { "id": "b-check", "from": "tb", "to": "map", "label": "containsKey(seat)" },
+        { "id": "b-free", "from": "map", "to": "tb", "label": "free", "reply": true },
+        { "id": "a-put", "from": "ta", "to": "map", "label": "put(seat, user)" },
+        { "id": "b-put", "from": "tb", "to": "map", "label": "B books too", "rejected": true },
+        { "id": "a-atomic", "from": "ta", "to": "map", "label": "one atomic method" },
+        { "id": "a-ok", "from": "map", "to": "ta", "label": "booked", "reply": true },
+        { "id": "b-atomic", "from": "tb", "to": "map", "label": "one atomic method" },
+        { "id": "b-no", "from": "map", "to": "tb", "label": "already taken", "reply": true }
+      ],
+      "frames": [
+        { "from": "a-check", "to": "b-put", "kind": "par", "label": "check, then act" },
+        { "from": "a-atomic", "to": "b-no", "kind": "alt", "label": "coordinate" }
+      ],
+      "activations": [
+        { "actor": "map", "from": "a-check", "to": "a-free" },
+        { "actor": "map", "from": "b-check", "to": "b-free" },
+        { "actor": "ta", "from": "a-free", "to": "a-put" },
+        { "actor": "tb", "from": "b-free", "to": "b-put" },
+        { "actor": "map", "from": "a-atomic", "to": "a-ok" },
+        { "actor": "map", "from": "b-atomic", "to": "b-no" }
+      ],
+      "steps": [
+        {
+          "title": "The dangerous LLD version",
+          "tag": "problem",
+          "text": "The dangerous LLD version is **check-then-act**:",
+          "keyIdea": "A booking checks `containsKey(seat)` and then calls `put` — two steps another thread can slip between.",
+          "msgs": ["a-check", "a-free", "b-check", "b-free"],
+          "focus": ["ta", "map", "tb"],
+          "source": "1-race-conditions"
+        },
+        {
+          "title": "Both see free, both book",
+          "tag": "trap",
+          "text": "A books B books too",
+          "keyIdea": "A and B both saw the seat free, so both `put` — one seat, two users, and no error anywhere.",
+          "msgs": ["a-put", "b-put"],
+          "annotations": [{ "msg": "b-put", "text": "double booking" }],
+          "source": "1-race-conditions"
+        },
+        {
+          "title": "Three ingredients of a race",
+          "tag": "key",
+          "text": "A race needs **shared + mutable + uncoordinated**. Remove one:",
+          "keyIdea": "The booked map is shared and mutable and the two steps are uncoordinated — remove any one and the race is gone.",
+          "msgs": ["a-check", "b-check"],
+          "focus": ["map"],
+          "source": "1-race-conditions"
+        },
+        {
+          "title": "Coordinate the check and put",
+          "tag": "solution",
+          "text": "Lock, atomic, or an atomic method on a concurrent collection",
+          "keyIdea": "Make check and book one atomic call on a concurrent collection, so the second thread is told the seat is taken.",
+          "msgs": ["a-atomic", "a-ok", "b-atomic", "b-no"],
+          "source": "1-race-conditions"
+        },
+        {
+          "title": "Or don't share, don't mutate",
+          "tag": "tradeoff",
+          "text": "Immutable values, records, snapshots",
+          "keyIdea": "The other two cures: keep state local or per-request so it is not shared, or make it immutable so it never changes.",
+          "focus": ["ta", "tb"],
+          "annotations": [{ "node": "ta", "text": "per-request objects" }],
+          "source": "1-race-conditions"
+        }
+      ]
+    }
+  ]
+}

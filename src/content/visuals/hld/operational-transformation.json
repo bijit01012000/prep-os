@@ -1,0 +1,146 @@
+{
+  "topicId": "hld/operational-transformation",
+  "hook": "Operational transformation rewrites concurrent edits so every replica converges on the same document.",
+  "mentalModel": {
+    "analogy": "Two editors each move their own sentence, and a referee rewrites each move so it still lands where its author meant.",
+    "chunks": [
+      "Apply locally at once",
+      "Transform remote edits against pending ones",
+      "Server orders and assigns revisions",
+      "Pairs: tie-break inserts, shrink deletes",
+      "Divergence is the worst failure"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "central-server",
+      "title": "Central server model",
+      "kind": "flow",
+      "source": "s7",
+      "legend": ["request", "response", "error"],
+      "nodes": [
+        { "id": "ca", "label": "Client A", "icon": "phone", "shape": "actor", "x": 0, "y": 0, "tier": "edge" },
+        { "id": "cb", "label": "Client B", "icon": "phone", "shape": "actor", "x": 0, "y": 4, "tier": "edge" },
+        { "id": "srv", "label": "OT server", "icon": "server", "shape": "stack", "x": 3, "y": 2, "tier": "app" },
+        { "id": "rev", "label": "Revision log", "icon": "db", "shape": "cylinder", "x": 6, "y": 2, "tier": "data" },
+        { "id": "resync", "label": "Resync", "icon": "warning", "shape": "box", "x": 3, "y": 4, "tier": "ext", "rejected": true }
+      ],
+      "edges": [
+        { "id": "a-s", "from": "ca", "to": "srv", "label": "op + revision" },
+        { "id": "b-s", "from": "cb", "to": "srv", "label": "op + revision" },
+        { "id": "s-r", "from": "srv", "to": "rev", "label": "new revision" },
+        { "id": "b-x", "from": "cb", "to": "resync", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "Concurrent edits collide",
+          "tag": "problem",
+          "text": "Two users can insert, delete, and replace in the same region before either sees the other's change.",
+          "keyIdea": "Two users can insert, delete, and replace in the same region before seeing each other's change.",
+          "show": ["ca", "cb", "srv", "rev", "resync"],
+          "focus": ["ca", "cb"],
+          "flow": [
+            { "edge": "a-s", "dir": "fwd", "kind": "request" },
+            { "edge": "b-s", "dir": "fwd", "kind": "request" }
+          ],
+          "source": "s1"
+        },
+        {
+          "title": "Server assigns revisions",
+          "tag": "solution",
+          "text": "The server holds the authoritative document and assigns a monotonically increasing **revision** to each accepted operation.",
+          "keyIdea": "The server holds the document and gives each accepted operation a new revision.",
+          "focus": ["srv", "rev"],
+          "flow": [ { "edge": "s-r", "dir": "fwd", "kind": "request", "label": "new revision" } ],
+          "source": "s7"
+        },
+        {
+          "title": "Transform, then broadcast",
+          "tag": "key",
+          "text": "The server transforms incoming operations against everything committed since that revision, then broadcasts the result.",
+          "keyIdea": "The server transforms each operation against newer commits, then broadcasts it.",
+          "focus": ["srv", "ca", "cb"],
+          "flow": [
+            { "edge": "a-s", "dir": "back", "kind": "response" },
+            { "edge": "b-s", "dir": "back", "kind": "response" }
+          ],
+          "source": "s7"
+        },
+        {
+          "title": "✗ Too far behind to transform",
+          "tag": "trap",
+          "text": "**History truncation** makes an old revision untransformable, so the client must be resynced.",
+          "keyIdea": "Once history is truncated, an old revision cannot be transformed and the client resyncs.",
+          "focus": ["cb", "resync"],
+          "flow": [ { "edge": "b-x", "dir": "fwd", "kind": "error", "label": "too far behind" } ],
+          "source": "s11"
+        }
+      ]
+    },
+    {
+      "id": "pair",
+      "title": "Transform a concurrent pair",
+      "kind": "flow",
+      "source": "s4",
+      "legend": ["request", "response", "error"],
+      "nodes": [
+        { "id": "opa", "label": "Insert text", "icon": "code", "shape": "note", "x": 0, "y": 0, "tier": "app" },
+        { "id": "opb", "label": "Delete range", "icon": "code", "shape": "note", "x": 0, "y": 4, "tier": "app" },
+        { "id": "tf", "label": "Transform", "icon": "gear", "shape": "hex", "x": 2, "y": 2, "tier": "app" },
+        { "id": "doc", "label": "Same text", "icon": "file", "shape": "cylinder", "x": 4, "y": 2, "tier": "data" },
+        { "id": "dd", "label": "Delete twice", "icon": "warning", "shape": "box", "x": 6, "y": 4, "tier": "ext", "rejected": true }
+      ],
+      "edges": [
+        { "id": "a-t", "from": "opa", "to": "tf", "label": "insert" },
+        { "id": "b-t", "from": "opb", "to": "tf", "label": "delete" },
+        { "id": "t-d", "from": "tf", "to": "doc", "label": "converged" },
+        { "id": "b-dd", "from": "opb", "to": "dd", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "Same position: tie-break",
+          "tag": "solution",
+          "text": "Two inserts at the same position: apply both, but order them by a **deterministic tie-break** so every site agrees.",
+          "keyIdea": "Concurrent inserts at one position: apply both, ordered by a shared tie-break.",
+          "show": ["opa", "opb", "tf", "doc", "dd"],
+          "focus": ["opa", "tf", "doc"],
+          "flow": [
+            { "edge": "a-t", "dir": "fwd", "kind": "request" },
+            { "edge": "t-d", "dir": "fwd", "kind": "response" }
+          ],
+          "source": "s4"
+        },
+        {
+          "title": "Insert before delete range",
+          "tag": "key",
+          "text": "An insert before a deletion's range: the insert's index is unaffected, and the remote deletion proceeds as-is.",
+          "keyIdea": "An insert before a deletion leaves the insert's index alone; the delete proceeds as-is.",
+          "focus": ["opb", "tf"],
+          "flow": [ { "edge": "b-t", "dir": "fwd", "kind": "request", "label": "delete" } ],
+          "source": "s4"
+        },
+        {
+          "title": "✗ Overlapping deletes",
+          "tag": "trap",
+          "text": "A deletion overlapping a deletion: the second delete must be shrunk or shifted to avoid removing text twice.",
+          "keyIdea": "Overlapping deletes: shrink or shift the second so text is not removed twice.",
+          "focus": ["opb", "dd"],
+          "flow": [ { "edge": "b-dd", "dir": "fwd", "kind": "error", "label": "removed twice" } ],
+          "source": "s4"
+        },
+        {
+          "title": "Both operations decide",
+          "tag": "key",
+          "text": "Transformation is a function of *both* operations, not of the document alone, which is why it is easy to get subtly wrong.",
+          "keyIdea": "Transformation depends on both operations, not on the document alone, so it is easy to get wrong.",
+          "focus": ["tf", "opa", "opb"],
+          "flow": [
+            { "edge": "a-t", "dir": "fwd", "kind": "request" },
+            { "edge": "b-t", "dir": "fwd", "kind": "request" }
+          ],
+          "source": "s4"
+        }
+      ]
+    }
+  ]
+}

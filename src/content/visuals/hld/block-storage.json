@@ -1,0 +1,140 @@
+{
+  "topicId": "hld/block-storage",
+  "hook": "Block storage exposes a volume as numbered fixed-size blocks, so small in-place reads and writes stay cheap.",
+  "mentalModel": {
+    "analogy": "A row of numbered parking bays where any single bay can be repainted without moving the cars in the others.",
+    "chunks": [
+      "Fixed-size blocks, addressed by number",
+      "File system gives blocks meaning",
+      "Local NVMe: fastest, tied to the machine",
+      "Network volume: survives, one server",
+      "IOPS, throughput and zone limits"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "blocks",
+      "title": "From file write to blocks",
+      "kind": "flow",
+      "source": "s3",
+      "legend": ["request", "error"],
+      "nodes": [
+        { "id": "dbsrv", "label": "Database", "icon": "server", "shape": "box", "x": 0, "y": 2, "tier": "app" },
+        { "id": "fs", "label": "File system", "icon": "file", "shape": "box", "x": 2, "y": 2, "tier": "app" },
+        { "id": "dev", "label": "Block device", "icon": "db", "shape": "cylinder", "x": 4, "y": 2, "tier": "data" },
+        { "id": "obj", "label": "Object store", "icon": "cloud", "shape": "box", "x": 0, "y": 4, "tier": "ext", "rejected": true }
+      ],
+      "edges": [
+        { "id": "d-f", "from": "dbsrv", "to": "fs", "label": "write at offset" },
+        { "id": "f-d", "from": "fs", "to": "dev", "label": "block addresses" },
+        { "id": "d-o", "from": "dbsrv", "to": "obj", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "Small changes, many files",
+          "tag": "problem",
+          "text": "A database updates thousands of small pieces of data per second: one balance, one order row, one index entry. Each change touches a few kilobytes somewhere in the middle of a large set of files.",
+          "keyIdea": "A database makes thousands of small in-place changes per second to a large set of files.",
+          "show": ["dbsrv", "fs", "dev", "obj"],
+          "focus": ["dbsrv"],
+          "flow": [ { "edge": "d-f", "dir": "fwd", "kind": "request", "label": "write at offset" } ],
+          "source": "s1"
+        },
+        {
+          "title": "✗ Whole-object rewrites",
+          "tag": "trap",
+          "text": "Object storage treats each object as an indivisible unit, so changing a few bytes means rewriting the whole object.",
+          "keyIdea": "Object storage rewrites the whole object to change a few bytes.",
+          "focus": ["dbsrv", "obj"],
+          "flow": [ { "edge": "d-o", "dir": "fwd", "kind": "error", "label": "rewrite whole object" } ],
+          "source": "s1"
+        },
+        {
+          "title": "File system maps offsets",
+          "tag": "solution",
+          "text": "The file system translates that offset into one or more block addresses.",
+          "keyIdea": "The file system turns a file offset into one or more block addresses.",
+          "focus": ["fs", "dev"],
+          "flow": [
+            { "edge": "d-f", "dir": "fwd", "kind": "request", "label": "write at offset" },
+            { "edge": "f-d", "dir": "fwd", "kind": "request", "label": "block addresses" }
+          ],
+          "source": "s3"
+        },
+        {
+          "title": "Only those blocks change",
+          "tag": "key",
+          "text": "The block device overwrites only those blocks; nothing else on the volume changes.",
+          "keyIdea": "The block device overwrites only the addressed blocks; nothing else changes.",
+          "focus": ["dev"],
+          "flow": [ { "edge": "f-d", "dir": "fwd", "kind": "response", "label": "overwrite blocks" } ],
+          "source": "s3"
+        }
+      ]
+    },
+    {
+      "id": "placement",
+      "title": "Where the volume lives",
+      "kind": "flow",
+      "source": "s5",
+      "legend": ["request", "response", "error"],
+      "nodes": [
+        { "id": "srv", "label": "App server", "icon": "server", "shape": "box", "x": 0, "y": 2, "tier": "app" },
+        { "id": "nvme", "label": "Local NVMe", "icon": "bolt", "shape": "cylinder", "x": 2, "y": 0, "tier": "data" },
+        { "id": "multi", "label": "Multi-attach", "icon": "warning", "shape": "box", "x": 2, "y": 2, "tier": "ext", "rejected": true },
+        { "id": "net", "label": "Network hop", "icon": "cloud", "shape": "hex", "x": 2, "y": 4, "tier": "async" },
+        { "id": "vol", "label": "Volume", "icon": "db", "shape": "cylinder", "x": 4, "y": 4, "tier": "data" },
+        { "id": "zone", "label": "One zone", "icon": "shield", "shape": "hex", "x": 6, "y": 4, "tier": "ext" }
+      ],
+      "edges": [
+        { "id": "s-n", "from": "srv", "to": "nvme", "label": "direct" },
+        { "id": "s-net", "from": "srv", "to": "net", "label": "network" },
+        { "id": "net-v", "from": "net", "to": "vol", "label": "block I/O" },
+        { "id": "m-v", "from": "multi", "to": "vol", "label": "corrupts both", "style": "dashed" },
+        { "id": "v-z", "from": "vol", "to": "zone", "label": "zone outage", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "Local disk: lowest latency",
+          "tag": "solution",
+          "text": "The disk is physically inside or directly attached to the server, typically NVMe or SSD.",
+          "keyIdea": "A local disk is inside or attached to the server, typically NVMe or SSD.",
+          "show": ["srv", "nvme", "multi", "net", "vol", "zone"],
+          "focus": ["srv", "nvme"],
+          "flow": [ { "edge": "s-n", "dir": "fwd", "kind": "request", "label": "direct" } ],
+          "source": "s4"
+        },
+        {
+          "title": "Network volume costs a hop",
+          "tag": "tradeoff",
+          "text": "The trade-off is a network hop, so latency is higher than a local NVMe drive.",
+          "keyIdea": "A network volume adds a hop, so latency is higher than local NVMe.",
+          "focus": ["net", "vol"],
+          "flow": [
+            { "edge": "s-net", "dir": "fwd", "kind": "request", "label": "network" },
+            { "edge": "net-v", "dir": "fwd", "kind": "response", "label": "block I/O" }
+          ],
+          "source": "s5"
+        },
+        {
+          "title": "✗ Two servers corrupt data",
+          "tag": "trap",
+          "text": "Two servers writing through ordinary file systems can allocate the same block to different files and corrupt both.",
+          "keyIdea": "Two servers on one ordinary file system can allocate the same block and corrupt both.",
+          "focus": ["multi", "vol"],
+          "flow": [ { "edge": "m-v", "dir": "fwd", "kind": "error", "label": "corrupts both" } ],
+          "source": "s8"
+        },
+        {
+          "title": "✗ Zone outage takes the volume",
+          "tag": "trap",
+          "text": "A zone-wide outage therefore makes the volume unavailable even though the data is replicated.",
+          "keyIdea": "A zone-wide outage makes the volume unavailable even though its data is replicated.",
+          "focus": ["vol", "zone"],
+          "flow": [ { "edge": "v-z", "dir": "fwd", "kind": "error", "label": "zone outage" } ],
+          "source": "s7"
+        }
+      ]
+    }
+  ]
+}

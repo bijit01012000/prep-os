@@ -1,0 +1,228 @@
+{
+  "topicId": "hld/book-24-design-a-chat-system-whatsapp-messenger",
+  "hook": "What it really tests: persistent connections at scale, message delivery guarantees and ordering, offline delivery, receipts, presence, and write-heavy storage.",
+  "mentalModel": {
+    "analogy": "A post office stamps and files every letter before handing you the receipt, then looks up which counter the recipient is standing at — or leaves it in their PO box and texts them.",
+    "chunks": [
+      "Socket to a thin gateway",
+      "Dedupe, assign id, persist → ✓",
+      "Registry lookup → deliver → ✓✓",
+      "Offline → inbox + push",
+      "Reconnect → sync by cursor"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "big-picture",
+      "title": "Big picture",
+      "kind": "flow",
+      "source": "5-architecture",
+      "metrics": [
+        { "id": "msgs", "label": "Messages", "unit": "/s" },
+        { "id": "sockets", "label": "Open sockets" },
+        { "id": "gws", "label": "Gateways" },
+        { "id": "p99", "label": "Delivery p99" }
+      ],
+      "legend": ["request", "response", "async", "error"],
+      "nodes": [
+        { "id": "alice", "label": "Sender", "icon": "phone", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "gw1", "label": "Gateway 1", "icon": "gateway", "shape": "stack", "x": 1, "y": 2, "tier": "edge" },
+        { "id": "registry", "label": "Registry", "icon": "map", "shape": "cylinder", "x": 3, "y": 0, "tier": "data" },
+        { "id": "chat", "label": "Chat service", "icon": "server", "shape": "box", "x": 3, "y": 2, "tier": "app" },
+        { "id": "presence", "label": "Presence", "icon": "clock", "shape": "box", "x": 5, "y": 0, "tier": "app" },
+        { "id": "gw7", "label": "Gateway 7", "icon": "gateway", "shape": "stack", "x": 5, "y": 2, "tier": "edge" },
+        { "id": "bob", "label": "Recipient", "icon": "phone", "shape": "actor", "x": 6, "y": 2, "tier": "edge" },
+        { "id": "cass", "label": "Cassandra", "icon": "db", "shape": "cylinder", "x": 4, "y": 4, "tier": "data" },
+        { "id": "kafka", "label": "Kafka", "icon": "queue", "shape": "box", "x": 2, "y": 4, "tier": "async" },
+        { "id": "push", "label": "APNs / FCM", "icon": "pager", "shape": "box", "x": 1, "y": 4, "tier": "ext" }
+      ],
+      "edges": [
+        { "id": "a-gw1", "from": "alice", "to": "gw1", "label": "WebSocket" },
+        { "id": "gw1-chat", "from": "gw1", "to": "chat", "label": "send frames" },
+        { "id": "chat-reg", "from": "chat", "to": "registry", "label": "lookup recipient" },
+        { "id": "chat-cass", "from": "chat", "to": "cass", "label": "persist" },
+        { "id": "chat-gw7", "from": "chat", "to": "gw7", "label": "deliver" },
+        { "id": "gw7-bob", "from": "gw7", "to": "bob", "label": "WebSocket" },
+        { "id": "gw7-pres", "from": "gw7", "to": "presence", "label": "heartbeats", "style": "dashed" },
+        { "id": "chat-kafka", "from": "chat", "to": "kafka", "label": "offline events", "style": "dashed" },
+        { "id": "kafka-push", "from": "kafka", "to": "push", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "150M sockets, zero loss",
+          "tag": "problem",
+          "text": "**Implications:** write-heavy append-only storage (Cassandra), a huge connection tier separate from business logic, and receipts/presence as significant traffic.",
+          "keyIdea": "~230K messages/s, ~150M open sockets on ~1,500 gateways, under 200 ms when both are online.",
+          "show": ["alice", "gw1", "registry", "chat", "presence", "gw7", "bob", "cass", "kafka", "push"],
+          "focus": ["gw1", "gw7", "cass"],
+          "metrics": { "msgs": "~230K", "sockets": "~150M", "gws": "~1,500", "p99": "< 200 ms" },
+          "annotations": [ { "node": "cass", "text": "4 TB/day, append-only" } ],
+          "source": "2-capacity-estimates"
+        },
+        {
+          "title": "Gateways only hold sockets",
+          "tag": "key",
+          "text": "*Gateways only hold sockets; the chat service persists, assigns ids and routes via the registry; offline users get push.*",
+          "keyIdea": "Gateways do TLS, auth, heartbeats and frame routing — no business logic, so they restart safely.",
+          "focus": ["alice", "gw1", "chat"],
+          "flow": [
+            { "edge": "a-gw1", "dir": "fwd", "kind": "request", "label": "send frame" },
+            { "edge": "gw1-chat", "dir": "fwd", "kind": "request", "label": "send frames" }
+          ],
+          "annotations": [ { "node": "gw1", "text": "~100K connections each" } ],
+          "source": "5-architecture"
+        },
+        {
+          "title": "Persist, ACK, then route",
+          "tag": "solution",
+          "text": "*1:1 send to an online user: persist first, then ACK, then route.*",
+          "keyIdea": "Dedupe + assign id → insert → sent ✓ to Alice → ask the registry where Bob is → deliver via his gateway.",
+          "focus": ["alice", "gw1", "chat", "cass", "registry", "gw7", "bob"],
+          "flow": [
+            { "edge": "gw1-chat", "dir": "fwd", "kind": "request", "label": "send" },
+            { "edge": "chat-cass", "dir": "fwd", "kind": "request", "label": "insert message" },
+            { "edge": "a-gw1", "dir": "back", "kind": "response", "label": "sent ✓" },
+            { "edge": "chat-reg", "dir": "fwd", "kind": "request", "label": "where is Bob?" },
+            { "edge": "chat-reg", "dir": "back", "kind": "response", "label": "gateway 7" },
+            { "edge": "chat-gw7", "dir": "fwd", "kind": "request", "label": "deliver" },
+            { "edge": "gw7-bob", "dir": "fwd", "kind": "request", "label": "message" }
+          ],
+          "source": "6-request-flows"
+        },
+        {
+          "title": "Offline → inbox + push",
+          "tag": "solution",
+          "text": "**Offline:** registry has no entry → write `(bob, cv9, messageId)` to inbox → push notification via Kafka → when Bob reconnects, client calls `/sync` with its last message ids → server returns everything newer → Bob acks → receipts flow back.",
+          "keyIdea": "No registry entry → inbox row + push; on reconnect the device calls /sync with its last ids.",
+          "focus": ["chat", "registry", "cass", "kafka", "push"],
+          "flow": [
+            { "edge": "chat-reg", "dir": "back", "kind": "error", "label": "no entry" },
+            { "edge": "chat-cass", "dir": "fwd", "kind": "request", "label": "inbox entry" },
+            { "edge": "chat-kafka", "dir": "fwd", "kind": "async", "label": "offline events" },
+            { "edge": "kafka-push", "dir": "fwd", "kind": "async", "label": "push" }
+          ],
+          "source": "6-request-flows"
+        },
+        {
+          "title": "A gateway crashes",
+          "tag": "trap",
+          "text": "Gateway crash → clients reconnect (backoff + jitter) to another gateway and `/sync` — nothing is lost because persistence happened before ACK.",
+          "keyIdea": "Clients reconnect elsewhere with backoff + jitter and sync; persisting before ACK means nothing is lost.",
+          "focus": ["gw7", "bob", "registry"],
+          "flow": [ { "edge": "gw7-bob", "dir": "fwd", "kind": "error", "label": "socket lost" } ],
+          "annotations": [ { "node": "registry", "text": "TTL, heartbeat ~30 s" } ],
+          "source": "7-1-connection-layer"
+        },
+        {
+          "title": "Presence storm",
+          "tag": "tradeoff",
+          "text": "Status changes are published only to **online contacts who have the chat open** or subscribed — not to every contact — and batched/throttled.",
+          "keyIdea": "Heartbeats set a TTL key; changes go only to contacts with the chat open, batched; last seen is coarse.",
+          "focus": ["gw7", "presence"],
+          "flow": [ { "edge": "gw7-pres", "dir": "fwd", "kind": "async", "label": "heartbeats" } ],
+          "annotations": [ { "node": "presence", "text": "Redis TTL ~60 s" } ],
+          "source": "7-4-presence"
+        }
+      ]
+    },
+    {
+      "id": "delivery",
+      "title": "Delivery guarantees",
+      "kind": "flow",
+      "source": "7-2-delivery-guarantees",
+      "legend": ["request", "response", "error"],
+      "nodes": [
+        { "id": "alice", "label": "Sender", "icon": "phone", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "dedupe", "label": "clientMsgId cache", "icon": "key", "shape": "box", "x": 2, "y": 0, "tier": "data" },
+        { "id": "chat", "label": "Chat service", "icon": "server", "shape": "box", "x": 2, "y": 2, "tier": "app" },
+        { "id": "cass", "label": "Cassandra", "icon": "db", "shape": "cylinder", "x": 2, "y": 4, "tier": "data" },
+        { "id": "early", "label": "Skip persist", "icon": "bolt", "shape": "box", "x": 4, "y": 0, "tier": "ext", "rejected": true },
+        { "id": "receipts", "label": "Receipt cursors", "icon": "check", "shape": "cylinder", "x": 4, "y": 4, "tier": "data" },
+        { "id": "phone", "label": "Bob's phone", "icon": "phone", "shape": "actor", "x": 6, "y": 1, "tier": "edge" },
+        { "id": "web", "label": "Bob's web", "icon": "browser", "shape": "actor", "x": 6, "y": 3, "tier": "edge" }
+      ],
+      "edges": [
+        { "id": "a-chat", "from": "alice", "to": "chat", "label": "send(clientMsgId)" },
+        { "id": "chat-dedupe", "from": "chat", "to": "dedupe", "label": "seen?" },
+        { "id": "chat-cass", "from": "chat", "to": "cass", "label": "quorum write" },
+        { "id": "chat-early", "from": "chat", "to": "early", "rejected": true },
+        { "id": "chat-phone", "from": "chat", "to": "phone", "label": "deliver" },
+        { "id": "chat-web", "from": "chat", "to": "web", "label": "deliver" },
+        { "id": "web-receipts", "from": "web", "to": "receipts", "label": "ack / read" }
+      ],
+      "steps": [
+        {
+          "title": "✗ Deliver before persisting",
+          "tag": "trap",
+          "text": "Because if we delivered first and then crashed before persisting, the sender would retry, the recipient might get it twice, or worse, the sender might think it was sent when no durable copy exists for other devices.",
+          "keyIdea": "Delivering first risks duplicates — or a ✓ with no durable copy for other devices.",
+          "show": ["alice", "dedupe", "chat", "cass", "early", "receipts", "phone", "web"],
+          "focus": ["chat", "early"],
+          "flow": [ { "edge": "chat-early", "dir": "fwd", "kind": "error", "label": "crash, no copy" } ],
+          "source": "interviewer-follow-ups"
+        },
+        {
+          "title": "✓ Persist, then sent ✓",
+          "tag": "solution",
+          "text": "Persist in Cassandra (quorum write) **before** sending `sent` to the sender; client retries until `sent`",
+          "keyIdea": "A quorum write costs only a few milliseconds and makes the “sent” tick a real promise.",
+          "focus": ["alice", "chat", "cass"],
+          "flow": [
+            { "edge": "a-chat", "dir": "fwd", "kind": "request", "label": "send(clientMsgId)" },
+            { "edge": "chat-cass", "dir": "fwd", "kind": "request", "label": "quorum write" },
+            { "edge": "a-chat", "dir": "back", "kind": "response", "label": "sent ✓" }
+          ],
+          "annotations": [ { "node": "cass", "text": "RF=3, quorum" } ],
+          "source": "7-2-delivery-guarantees"
+        },
+        {
+          "title": "Retries cause duplicates",
+          "tag": "trap",
+          "text": "`clientMsgId` dedupe (cache of recent ids per sender, + idempotent insert)",
+          "keyIdea": "The client retries with the same clientMsgId; the server dedupes it and inserts idempotently.",
+          "focus": ["alice", "chat", "dedupe"],
+          "flow": [
+            { "edge": "a-chat", "dir": "fwd", "kind": "request", "label": "retry c-77" },
+            { "edge": "chat-dedupe", "dir": "fwd", "kind": "request", "label": "seen?" },
+            { "edge": "chat-dedupe", "dir": "back", "kind": "response", "label": "yes → same id" }
+          ],
+          "source": "7-2-delivery-guarantees"
+        },
+        {
+          "title": "Order per conversation",
+          "tag": "key",
+          "text": "Server-assigned time-ordered `message_id` per conversation; clients sort by it; a single chat service shard handles a conversation at a time (route by `conversation_id` ) to avoid reordering",
+          "keyIdea": "Time-ordered server ids, and one chat-service shard per conversation, keep messages in order.",
+          "focus": ["chat", "cass"],
+          "annotations": [ { "node": "chat", "text": "route by conversation_id" } ],
+          "source": "7-2-delivery-guarantees"
+        },
+        {
+          "title": "Every device, own cursor",
+          "tag": "solution",
+          "text": "Deliver to every registered device; each device syncs from its own cursor",
+          "keyIdea": "Phone and web are both registered; each catches up from its own last message id.",
+          "focus": ["chat", "phone", "web"],
+          "flow": [
+            { "edge": "chat-phone", "dir": "fwd", "kind": "request", "label": "deliver" },
+            { "edge": "chat-web", "dir": "fwd", "kind": "request", "label": "deliver" }
+          ],
+          "source": "7-2-delivery-guarantees"
+        },
+        {
+          "title": "Receipts are cursors",
+          "tag": "tradeoff",
+          "text": "Device acks → update receipt row (one row per member per conversation: `last_delivered_id` , `last_read_id` ) → notify sender",
+          "keyIdea": "One row per member, not per message; groups show an aggregate (“read by 12”), not a storm.",
+          "focus": ["web", "receipts", "alice"],
+          "flow": [
+            { "edge": "web-receipts", "dir": "fwd", "kind": "request", "label": "ack / read" },
+            { "edge": "a-chat", "dir": "back", "kind": "response", "label": "✓✓ delivered" }
+          ],
+          "annotations": [ { "node": "receipts", "text": "read by 12" } ],
+          "source": "7-2-delivery-guarantees"
+        }
+      ]
+    }
+  ]
+}

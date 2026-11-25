@@ -1,0 +1,277 @@
+{
+  "topicId": "hld/mapreduce",
+  "hook": "MapReduce answers these questions once and asks the job author for only two functions.",
+  "mentalModel": {
+    "analogy": "Sort the mail: many clerks stamp letters, a sorting room bins them by street, and one carrier per street adds them up.",
+    "chunks": [
+      "Split input, one map per split",
+      "Map emits key-value pairs",
+      "Shuffle groups every value by key",
+      "Reduce once per key, part files",
+      "Retry, speculate, salt hot keys"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "job-flow",
+      "title": "A job end to end",
+      "kind": "flow",
+      "source": "s3",
+      "legend": ["request", "response", "error"],
+      "nodes": [
+        { "id": "input", "label": "Input splits", "icon": "file", "shape": "cylinder", "x": 0, "y": 2, "tier": "data" },
+        { "id": "m1", "label": "Map task 1", "icon": "worker", "shape": "box", "x": 2, "y": 1, "tier": "app" },
+        { "id": "m2", "label": "Map task 2", "icon": "worker", "shape": "box", "x": 2, "y": 3, "tier": "app" },
+        { "id": "shuffle", "label": "Shuffle", "icon": "globe", "shape": "hex", "x": 3, "y": 2, "tier": "async" },
+        { "id": "r1", "label": "Reducer A", "icon": "gear", "shape": "box", "x": 4, "y": 1, "tier": "app" },
+        { "id": "r2", "label": "Reducer B", "icon": "gear", "shape": "box", "x": 4, "y": 3, "tier": "app" },
+        { "id": "out", "label": "Part files", "icon": "file", "shape": "stack", "x": 6, "y": 2, "tier": "data" }
+      ],
+      "edges": [
+        { "id": "i-m1", "from": "input", "to": "m1", "label": "split" },
+        { "id": "i-m2", "from": "input", "to": "m2", "label": "split" },
+        { "id": "m1-s", "from": "m1", "to": "shuffle", "label": "partitions" },
+        { "id": "m2-s", "from": "m2", "to": "shuffle", "label": "partitions" },
+        { "id": "s-r1", "from": "shuffle", "to": "r1", "label": "fetch" },
+        { "id": "s-r2", "from": "shuffle", "to": "r2", "label": "fetch" },
+        { "id": "r1-o", "from": "r1", "to": "out", "label": "part file" },
+        { "id": "r2-o", "from": "r2", "to": "out", "label": "part file" }
+      ],
+      "steps": [
+        {
+          "title": "One map task per split",
+          "tag": "problem",
+          "text": "The framework divides input into splits and schedules one map task per split on nodes near the data.",
+          "keyIdea": "Input is cut into splits; each split gets its own map task, scheduled close to the data.",
+          "show": ["input", "m1", "m2", "shuffle", "r1", "r2", "out"],
+          "focus": ["input", "m1", "m2"],
+          "flow": [
+            { "edge": "i-m1", "dir": "fwd", "kind": "request", "label": "split" },
+            { "edge": "i-m2", "dir": "fwd", "kind": "request", "label": "split" }
+          ],
+          "annotations": [ { "node": "input", "text": "aligned with blocks" } ],
+          "source": "s3"
+        },
+        {
+          "title": "Map, buffer, sort, spill",
+          "tag": "solution",
+          "text": "When the buffer fills, its contents are partitioned by destination reducer, sorted by key, and spilled to disk.",
+          "keyIdea": "Map output sits in a memory buffer, then is partitioned per reducer, sorted and spilled.",
+          "focus": ["m1", "m2"],
+          "annotations": [ { "node": "m1", "text": "map(k1,v1) → (k2,v2)" } ],
+          "source": "s4"
+        },
+        {
+          "title": "Shuffle: the expensive middle",
+          "tag": "key",
+          "text": "Shuffle is where MapReduce earns its cost. Every reducer needs every value for its keys, so data crosses the network.",
+          "keyIdea": "Every reducer pulls its partition from every map task, so data crosses the network.",
+          "focus": ["m1", "m2", "shuffle", "r1", "r2"],
+          "flow": [
+            { "edge": "m1-s", "dir": "fwd", "kind": "request", "label": "partitions" },
+            { "edge": "m2-s", "dir": "fwd", "kind": "request", "label": "partitions" },
+            { "edge": "s-r1", "dir": "fwd", "kind": "request", "label": "fetch" },
+            { "edge": "s-r2", "dir": "fwd", "kind": "request", "label": "fetch" }
+          ],
+          "annotations": [ { "node": "shuffle", "text": "merge-sort by key" } ],
+          "source": "s5"
+        },
+        {
+          "title": "✗ Tuning code, not the shuffle",
+          "tag": "trap",
+          "text": "A job can be slow with fast map and reduce functions simply because the shuffle is moving too much data. Reduce what the map emits before tuning anything else.",
+          "keyIdea": "A slow job is often a shuffle moving too much data; shrink map output first.",
+          "focus": ["shuffle"],
+          "flow": [
+            { "edge": "m1-s", "dir": "fwd", "kind": "error", "label": "too much data" }
+          ],
+          "source": "s5"
+        },
+        {
+          "title": "Reduce once per key",
+          "tag": "solution",
+          "text": "The reduce function runs once per key, and its output is written to durable storage, usually one file per reducer.",
+          "keyIdea": "Each reducer runs once per key and writes one part file to durable storage.",
+          "focus": ["r1", "r2", "out"],
+          "flow": [
+            { "edge": "r1-o", "dir": "fwd", "kind": "response", "label": "part file" },
+            { "edge": "r2-o", "dir": "fwd", "kind": "response", "label": "part file" }
+          ],
+          "annotations": [ { "node": "out", "text": "files = reducers" } ],
+          "source": "s3"
+        },
+        {
+          "title": "Choosing the reducer count",
+          "tag": "tradeoff",
+          "text": "Too few reducers underuse the cluster; too many create small files and scheduling overhead.",
+          "keyIdea": "Reducer count trades parallelism against small files and scheduling overhead.",
+          "focus": ["r1", "r2", "out"],
+          "source": "s5"
+        }
+      ]
+    },
+    {
+      "id": "word-count",
+      "title": "Word count with a combiner",
+      "kind": "flow",
+      "source": "s12",
+      "legend": ["request", "response", "error"],
+      "nodes": [
+        { "id": "docs", "label": "Documents", "icon": "book", "shape": "cylinder", "x": 0, "y": 2, "tier": "data" },
+        { "id": "map", "label": "Map", "icon": "worker", "shape": "box", "x": 2, "y": 2, "tier": "app" },
+        { "id": "comb", "label": "Combiner", "icon": "counter", "shape": "hex", "x": 3, "y": 1, "tier": "app" },
+        { "id": "bad", "label": "Non-assoc op", "icon": "warning", "shape": "box", "x": 3, "y": 4, "tier": "ext", "rejected": true },
+        { "id": "part", "label": "Partitioner", "icon": "key", "shape": "hex", "x": 4, "y": 2, "tier": "async" },
+        { "id": "red", "label": "Reducer", "icon": "gear", "shape": "box", "x": 6, "y": 2, "tier": "app" }
+      ],
+      "edges": [
+        { "id": "d-m", "from": "docs", "to": "map", "label": "split" },
+        { "id": "m-c", "from": "map", "to": "comb", "label": "(word, 1)" },
+        { "id": "c-p", "from": "comb", "to": "part", "label": "partial count" },
+        { "id": "m-b", "from": "map", "to": "bad", "label": "wrong result", "style": "dashed" },
+        { "id": "p-r", "from": "part", "to": "red", "label": "hash(word)" }
+      ],
+      "steps": [
+        {
+          "title": "Map emits (word, 1)",
+          "tag": "problem",
+          "text": "The map function emits `(word, 1)` for every word in its split.",
+          "keyIdea": "Every word in the split becomes a (word, 1) pair.",
+          "show": ["docs", "map", "comb", "bad", "part", "red"],
+          "focus": ["docs", "map"],
+          "flow": [
+            { "edge": "d-m", "dir": "fwd", "kind": "request", "label": "split" },
+            { "edge": "m-c", "dir": "fwd", "kind": "request", "label": "(word, 1)" }
+          ],
+          "source": "s12"
+        },
+        {
+          "title": "Combiner sums on the map side",
+          "tag": "solution",
+          "text": "A combiner sums the ones per word on the map side, turning repeated words into a single partial count.",
+          "keyIdea": "The combiner pre-sums repeated words before shuffle, shrinking what crosses the network.",
+          "focus": ["comb"],
+          "flow": [ { "edge": "c-p", "dir": "fwd", "kind": "request", "label": "partial count" } ],
+          "annotations": [ { "node": "comb", "text": "runs zero or many times" } ],
+          "source": "s12"
+        },
+        {
+          "title": "✗ Non-associative combiner",
+          "tag": "trap",
+          "text": "Swapping the combiner for a non-associative operation would change results and is therefore invalid.",
+          "keyIdea": "Only associative, commutative operations (sum, count, min, max) are legal in a combiner.",
+          "focus": ["bad", "map"],
+          "flow": [ { "edge": "m-b", "dir": "fwd", "kind": "error", "label": "wrong result" } ],
+          "source": "s12"
+        },
+        {
+          "title": "Partition by word",
+          "tag": "key",
+          "text": "The partitioner hashes each word to a reducer, so all occurrences of a word reach the same place.",
+          "keyIdea": "Hashing the key sends every occurrence of a word to the same reducer.",
+          "focus": ["part", "red"],
+          "flow": [ { "edge": "p-r", "dir": "fwd", "kind": "request", "label": "hash(word)" } ],
+          "annotations": [ { "node": "part", "text": "must be deterministic" } ],
+          "source": "s12"
+        },
+        {
+          "title": "Reducer sums per word",
+          "tag": "recap",
+          "text": "The shuffle merge-sorts by word, and the reducer sums the partial counts for that word.",
+          "keyIdea": "Sorted by word, the reducer adds the partial counts into one total per word.",
+          "focus": ["red"],
+          "annotations": [ { "node": "red", "text": "(word, total)" } ],
+          "source": "s12"
+        }
+      ]
+    },
+    {
+      "id": "failure-skew",
+      "title": "Failures, stragglers, hot keys",
+      "kind": "flow",
+      "source": "s8",
+      "legend": ["request", "response", "error"],
+      "nodes": [
+        { "id": "master", "label": "Master", "icon": "pager", "shape": "hex", "x": 0, "y": 2, "tier": "app" },
+        { "id": "w1", "label": "Worker 1", "icon": "server", "shape": "box", "x": 2, "y": 0, "tier": "app" },
+        { "id": "w2", "label": "Worker 2", "icon": "server", "shape": "box", "x": 2, "y": 2, "tier": "app" },
+        { "id": "dup", "label": "Duplicate try", "icon": "clock", "shape": "box", "x": 2, "y": 4, "tier": "app" },
+        { "id": "hot", "label": "Hot reducer", "icon": "fire", "shape": "box", "x": 5, "y": 0, "tier": "ext", "rejected": true },
+        { "id": "salt", "label": "Salted keys", "icon": "puzzle", "shape": "stack", "x": 5, "y": 2, "tier": "app" },
+        { "id": "final", "label": "Final total", "icon": "check", "shape": "cylinder", "x": 5, "y": 4, "tier": "data" }
+      ],
+      "edges": [
+        { "id": "ms-w1", "from": "master", "to": "w1", "label": "heartbeat" },
+        { "id": "ms-w2", "from": "master", "to": "w2", "label": "reschedule" },
+        { "id": "ms-d", "from": "master", "to": "dup", "label": "speculate" },
+        { "id": "w1-h", "from": "w1", "to": "hot", "label": "one hot key", "style": "dashed" },
+        { "id": "w2-s", "from": "w2", "to": "salt", "label": "key + suffix" },
+        { "id": "s-f", "from": "salt", "to": "final", "label": "2nd pass" }
+      ],
+      "steps": [
+        {
+          "title": "Rerun failed tasks elsewhere",
+          "tag": "problem",
+          "text": "The master tracks task state and reschedules work when a worker stops heartbeating.",
+          "keyIdea": "Missed heartbeats make the master reschedule that worker's tasks on another node.",
+          "show": ["master", "w1", "w2", "dup", "hot", "salt", "final"],
+          "focus": ["master", "w1", "w2"],
+          "flow": [
+            { "edge": "ms-w1", "dir": "fwd", "kind": "error", "label": "no heartbeat" },
+            { "edge": "ms-w2", "dir": "fwd", "kind": "request", "label": "reschedule" }
+          ],
+          "annotations": [ { "node": "w1", "text": "map output lost" } ],
+          "source": "s8"
+        },
+        {
+          "title": "Recompute from durable input",
+          "tag": "key",
+          "text": "Map output is intermediate and can be recomputed from the durable input, which is why recomputation is an acceptable recovery strategy.",
+          "keyIdea": "Lost map output is simply recomputed from durable input; reduce output is written atomically.",
+          "focus": ["w2"],
+          "annotations": [ { "node": "master", "text": "single master = SPOF" } ],
+          "source": "s8"
+        },
+        {
+          "title": "Speculate on a straggler",
+          "tag": "solution",
+          "text": "**Speculative execution** launches a duplicate attempt for a task that is progressing far behind its peers.",
+          "keyIdea": "A lagging task gets a duplicate attempt; the first to finish wins, the other is killed.",
+          "focus": ["master", "dup"],
+          "flow": [ { "edge": "ms-d", "dir": "fwd", "kind": "request", "label": "speculate" } ],
+          "source": "s9"
+        },
+        {
+          "title": "✗ Side effects get duplicated",
+          "tag": "trap",
+          "text": "Writing side effects to an external system from map or reduce tasks, where retries duplicate them.",
+          "keyIdea": "Retries and speculation rerun tasks, so external side effects happen twice.",
+          "focus": ["dup", "w2"],
+          "flow": [ { "edge": "ms-d", "dir": "fwd", "kind": "error", "label": "double write" } ],
+          "source": "traps"
+        },
+        {
+          "title": "✗ More reducers, same hot key",
+          "tag": "trap",
+          "text": "The default hash partitioner cannot split a single key across reducers, because all values for a key must meet.",
+          "keyIdea": "One hot key lands on one reducer no matter how many reducers you add.",
+          "focus": ["w1", "hot"],
+          "flow": [ { "edge": "w1-h", "dir": "fwd", "kind": "error", "label": "one hot key" } ],
+          "source": "s10"
+        },
+        {
+          "title": "Salt, then aggregate twice",
+          "tag": "solution",
+          "text": "**Salting** appends a random suffix to a hot key in the map, computes partial results, then aggregates the partials in a second pass.",
+          "keyIdea": "Split the hot key into random subkeys, reduce the partials, then combine them by the original key.",
+          "focus": ["w2", "salt", "final"],
+          "flow": [
+            { "edge": "w2-s", "dir": "fwd", "kind": "request", "label": "key + suffix" },
+            { "edge": "s-f", "dir": "fwd", "kind": "response", "label": "2nd pass" }
+          ],
+          "source": "s10"
+        }
+      ]
+    }
+  ]
+}

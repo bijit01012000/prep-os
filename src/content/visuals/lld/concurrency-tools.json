@@ -1,0 +1,175 @@
+{
+  "topicId": "lld/concurrency-tools",
+  "hook": "The tools: synchronized, volatile, atomics, locks",
+  "mentalModel": {
+    "analogy": "A toolbox: volatile is a window (you see changes), synchronized is a door with one key, atomics are a turnstile, putIfAbsent is a per-seat ticket booth.",
+    "chunks": ["synchronized: exclusion + visibility", "volatile: visibility only, not count++", "Atomics: lock-free CAS counters", "ConcurrentHashMap: atomic per-key ops", "tryLock: don't wait forever"]
+  },
+  "scenes": [
+    {
+      "id": "book-per-key",
+      "title": "Book a seat, per key",
+      "kind": "sequence",
+      "source": "2-the-tools",
+      "legend": ["request", "response"],
+      "actors": [
+        { "id": "asha", "label": "asha", "icon": "user", "shape": "actor", "tier": "edge" },
+        { "id": "ravi", "label": "ravi", "icon": "user", "shape": "actor", "tier": "edge" },
+        { "id": "svc", "label": "BookingService", "icon": "server", "tier": "app" },
+        { "id": "att", "label": "attempts", "icon": "counter", "shape": "cylinder", "tier": "data" },
+        { "id": "bk", "label": "bookedBy", "icon": "db", "shape": "cylinder", "tier": "data" }
+      ],
+      "messages": [
+        { "id": "a-book", "from": "asha", "to": "svc", "label": "book(A1, asha)" },
+        { "id": "a-merge", "from": "svc", "to": "att", "label": "merge(seat, 1)" },
+        { "id": "a-put", "from": "svc", "to": "bk", "label": "putIfAbsent(A1)" },
+        { "id": "a-null", "from": "bk", "to": "svc", "label": "null", "reply": true },
+        { "id": "a-true", "from": "svc", "to": "asha", "label": "true", "reply": true },
+        { "id": "r-book", "from": "ravi", "to": "svc", "label": "book(A1, ravi)" },
+        { "id": "r-merge", "from": "svc", "to": "att", "label": "merge(seat, 1)" },
+        { "id": "r-put", "from": "svc", "to": "bk", "label": "putIfAbsent(A1)" },
+        { "id": "r-taken", "from": "bk", "to": "svc", "label": "asha", "reply": true },
+        { "id": "r-false", "from": "svc", "to": "ravi", "label": "false", "reply": true },
+        { "id": "c-cancel", "from": "ravi", "to": "svc", "label": "cancel(A1, ravi)" },
+        { "id": "c-remove", "from": "svc", "to": "bk", "label": "remove(seat, user)" },
+        { "id": "c-no", "from": "bk", "to": "svc", "label": "false", "reply": true },
+        { "id": "c-false", "from": "svc", "to": "ravi", "label": "false", "reply": true }
+      ],
+      "activations": [
+        { "actor": "svc", "from": "a-book", "to": "a-true" },
+        { "actor": "att", "from": "a-merge", "to": "a-merge" },
+        { "actor": "bk", "from": "a-put", "to": "a-null" },
+        { "actor": "svc", "from": "r-book", "to": "r-false" },
+        { "actor": "att", "from": "r-merge", "to": "r-merge" },
+        { "actor": "bk", "from": "r-put", "to": "r-taken" },
+        { "actor": "svc", "from": "c-cancel", "to": "c-false" },
+        { "actor": "bk", "from": "c-remove", "to": "c-no" }
+      ],
+      "steps": [
+        {
+          "title": "Check-and-insert as one step",
+          "tag": "key",
+          "text": "`putIfAbsent` is check-then-act as one atomic step for that key; bookings for different seats never wait for each other.",
+          "keyIdea": "The preferred answer: `BookingService` keeps seats in a `ConcurrentHashMap` and books with one atomic call per seat.",
+          "msgs": ["a-book", "a-put", "a-null", "a-true"],
+          "focus": ["asha", "ravi", "svc", "att", "bk"],
+          "annotations": [{ "node": "bk", "text": "ConcurrentHashMap" }],
+          "source": "2-the-tools"
+        },
+        {
+          "title": "Count every attempt atomically",
+          "tag": "solution",
+          "text": "(1) atomic \"add one\"",
+          "keyIdea": "`attempts.merge(seat, 1, Integer::sum)` adds one without a lock, so the test can assert every user was counted.",
+          "msgs": ["a-merge", "r-merge"],
+          "annotations": [{ "msg": "a-merge", "text": "Integer::sum" }],
+          "source": "2-the-tools"
+        },
+        {
+          "title": "Second booking gets false",
+          "tag": "key",
+          "text": "assertEquals(1, winners.get());",
+          "keyIdea": "`putIfAbsent` returns the existing owner, so ravi gets false — in the test 100 users race for A1 and exactly one wins.",
+          "msgs": ["r-book", "r-put", "r-taken", "r-false"],
+          "annotations": [{ "msg": "r-put", "text": "100 users, one winner" }],
+          "source": "2-the-tools"
+        },
+        {
+          "title": "Only the owner can cancel",
+          "tag": "trap",
+          "text": "(3) removes only if still owned by user",
+          "keyIdea": "A plain `remove(seat)` would let anyone cancel; `remove(seat, user)` is atomic and fails unless the user still owns the seat.",
+          "msgs": ["c-cancel", "c-remove", "c-no", "c-false"],
+          "source": "2-the-tools"
+        },
+        {
+          "title": "synchronized locks every seat",
+          "tag": "tradeoff",
+          "text": "(2) reads take the same lock",
+          "keyIdea": "The synchronized `SeatInventory` is also correct, but every booking and every read waits on one lock for all seats.",
+          "msgs": ["a-put", "r-put"],
+          "focus": ["svc", "bk"],
+          "annotations": [{ "node": "svc", "text": "guarded by \"this\"" }],
+          "source": "2-the-tools"
+        }
+      ]
+    },
+    {
+      "id": "pick-the-tool",
+      "title": "Visibility versus exclusion",
+      "kind": "sequence",
+      "source": "2-the-tools",
+      "legend": ["request", "response", "error"],
+      "actors": [
+        { "id": "t1", "label": "Thread 1", "icon": "worker", "shape": "actor", "tier": "app" },
+        { "id": "vol", "label": "volatile field", "icon": "bolt", "tier": "data" },
+        { "id": "atom", "label": "AtomicInteger", "icon": "counter", "tier": "data" },
+        { "id": "lock", "label": "ReentrantLock", "icon": "lock", "tier": "data" },
+        { "id": "t2", "label": "Thread 2", "icon": "worker", "shape": "actor", "tier": "app" }
+      ],
+      "messages": [
+        { "id": "v-write", "from": "t1", "to": "vol", "label": "running = false" },
+        { "id": "v-read", "from": "t2", "to": "vol", "label": "read running" },
+        { "id": "v-seen", "from": "vol", "to": "t2", "label": "false", "reply": true },
+        { "id": "v-inc", "from": "t1", "to": "vol", "label": "volatile count++", "rejected": true },
+        { "id": "a-inc", "from": "t1", "to": "atom", "label": "incrementAndGet()" },
+        { "id": "a-ret", "from": "atom", "to": "t1", "label": "new value", "reply": true },
+        { "id": "l-try", "from": "t2", "to": "lock", "label": "tryLock(timeout)" },
+        { "id": "l-ret", "from": "lock", "to": "t2", "label": "false: give up", "reply": true }
+      ],
+      "activations": [
+        { "actor": "vol", "from": "v-write", "to": "v-write" },
+        { "actor": "vol", "from": "v-read", "to": "v-seen" },
+        { "actor": "atom", "from": "a-inc", "to": "a-ret" },
+        { "actor": "lock", "from": "l-try", "to": "l-ret" }
+      ],
+      "steps": [
+        {
+          "title": "volatile: visibility only",
+          "tag": "key",
+          "text": "Visibility only",
+          "keyIdea": "A volatile write by one thread is seen by the next read in another — that is all it guarantees.",
+          "msgs": ["v-write", "v-read", "v-seen"],
+          "focus": ["t1", "vol", "atom", "lock", "t2"],
+          "source": "2-the-tools"
+        },
+        {
+          "title": "volatile is not count++",
+          "tag": "trap",
+          "text": "A flag written by one thread ( `running = false` ). **Not** `count++` .",
+          "keyIdea": "`count++` on a volatile is still read → add → write, so two threads still lose updates.",
+          "msgs": ["v-inc"],
+          "annotations": [{ "msg": "v-inc", "text": "still loses updates" }],
+          "source": "2-the-tools"
+        },
+        {
+          "title": "Atomics: CAS, no lock",
+          "tag": "solution",
+          "text": "Lock-free single-variable ops via CAS",
+          "keyIdea": "For one counter or id generator, `AtomicInteger/Long/Reference` gives a lock-free update via CAS.",
+          "msgs": ["a-inc", "a-ret"],
+          "annotations": [{ "node": "atom", "text": "counters, id generators" }],
+          "source": "2-the-tools"
+        },
+        {
+          "title": "synchronized for compound actions",
+          "tag": "key",
+          "text": "Any compound action on shared state",
+          "keyIdea": "`synchronized` gives mutual exclusion plus visibility — use it when several steps must happen as one.",
+          "msgs": ["v-inc", "a-inc"],
+          "focus": ["t1"],
+          "source": "2-the-tools"
+        },
+        {
+          "title": "tryLock: never wait forever",
+          "tag": "tradeoff",
+          "text": "When you must not wait forever",
+          "keyIdea": "`ReentrantLock` adds `tryLock`, timeouts and fairness — more control than `synchronized`, more code to get right.",
+          "msgs": ["l-try", "l-ret"],
+          "annotations": [{ "msg": "l-try", "text": "timeouts, fairness" }],
+          "source": "2-the-tools"
+        }
+      ]
+    }
+  ]
+}

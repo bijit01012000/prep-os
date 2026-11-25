@@ -1,0 +1,279 @@
+{
+  "topicId": "hld/raft-algorithm",
+  "hook": "Raft keeps a replicated log identical across servers by electing one leader per term.",
+  "mentalModel": {
+    "analogy": "One elected monitor copies every note to a majority of desks before it goes in the official book.",
+    "chunks": [
+      "One leader per term",
+      "Append through the leader",
+      "Commit at majority only",
+      "Election: timeout, vote, majority",
+      "Partitions: minority cannot commit",
+      "Reads: ReadIndex or leases"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "write-path",
+      "title": "Write path",
+      "kind": "flow",
+      "source": "s5",
+      "metrics": [
+        { "id": "size", "label": "Cluster size" },
+        { "id": "tol", "label": "Failures tolerated" }
+      ],
+      "legend": ["request", "response", "error"],
+      "nodes": [
+        { "id": "client", "label": "Client", "icon": "user", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "leader", "label": "Leader", "icon": "server", "shape": "box", "x": 2, "y": 2, "tier": "app" },
+        { "id": "fa", "label": "Follower A", "icon": "server", "shape": "box", "x": 4, "y": 0, "tier": "app" },
+        { "id": "fb", "label": "Follower B", "icon": "server", "shape": "box", "x": 4, "y": 2, "tier": "app" },
+        { "id": "fc", "label": "Follower C", "icon": "server", "shape": "box", "x": 4, "y": 4, "tier": "app" }
+      ],
+      "edges": [
+        { "id": "c-l", "from": "client", "to": "leader", "label": "command" },
+        { "id": "l-a", "from": "leader", "to": "fa", "label": "AppendEntries" },
+        { "id": "l-b", "from": "leader", "to": "fb" },
+        { "id": "l-c", "from": "leader", "to": "fc" }
+      ],
+      "steps": [
+        {
+          "title": "Replicas must agree",
+          "tag": "problem",
+          "text": "Replication without agreement gives you copies that disagree.",
+          "keyIdea": "Copies without agreement drift apart; Raft keeps one ordered log.",
+          "show": ["client", "leader", "fa", "fb", "fc"],
+          "focus": ["client", "leader"],
+          "flow": [ { "edge": "c-l", "dir": "fwd", "kind": "request" } ],
+          "metrics": { "size": "5", "tol": "2" },
+          "source": "s1"
+        },
+        {
+          "title": "Leader sends AppendEntries",
+          "tag": "solution",
+          "text": "The leader appends the client command at the next index and sends `AppendEntries` to followers.",
+          "keyIdea": "The leader appends at the next index, then sends the entry to every follower.",
+          "focus": ["leader", "fa", "fb", "fc"],
+          "flow": [
+            { "edge": "l-a", "dir": "fwd", "kind": "request" },
+            { "edge": "l-b", "dir": "fwd", "kind": "request" },
+            { "edge": "l-c", "dir": "fwd", "kind": "request" }
+          ],
+          "source": "s5"
+        },
+        {
+          "title": "Followers store and ack",
+          "tag": "key",
+          "text": "When the check passes the follower appends the entry, fsyncs it, and acknowledges.",
+          "keyIdea": "A follower acknowledges only after it has stored the entry durably.",
+          "focus": ["fa", "fb", "leader"],
+          "flow": [
+            { "edge": "l-a", "dir": "back", "kind": "response" },
+            { "edge": "l-b", "dir": "back", "kind": "response" }
+          ],
+          "annotations": [ { "node": "fa", "text": "fsync, then ack" } ],
+          "source": "s5"
+        },
+        {
+          "title": "✗ Gap means reject and retry",
+          "tag": "trap",
+          "text": "A follower that lacks the preceding entry rejects the request; the leader decrements its next index and retries.",
+          "keyIdea": "A follower missing the previous entry rejects the request; the leader backs up and retries.",
+          "focus": ["fc", "leader"],
+          "flow": [ { "edge": "l-c", "dir": "back", "kind": "error", "label": "reject" } ],
+          "annotations": [ { "node": "fc", "text": "log gap → retry" } ],
+          "source": "s5"
+        },
+        {
+          "title": "Commit at majority",
+          "tag": "key",
+          "text": "Once a majority has stored an entry, the leader advances its **commit index** and applies it.",
+          "keyIdea": "A majority of stored copies makes the entry committed; the leader then applies it.",
+          "focus": ["leader", "client"],
+          "flow": [ { "edge": "c-l", "dir": "back", "kind": "response", "label": "committed" } ],
+          "annotations": [ { "node": "leader", "text": "majority = 3 of 5" } ],
+          "source": "s5"
+        }
+      ]
+    },
+    {
+      "id": "leader-election",
+      "title": "Leader election",
+      "kind": "flow",
+      "source": "s4",
+      "legend": ["request", "response", "async", "error"],
+      "nodes": [
+        { "id": "timer", "label": "Timeout", "icon": "clock", "shape": "note", "x": 0, "y": 0, "tier": "app" },
+        { "id": "cand", "label": "Candidate", "icon": "server", "shape": "box", "x": 0, "y": 2, "tier": "app" },
+        { "id": "pa", "label": "Peer A", "icon": "server", "shape": "box", "x": 2, "y": 0, "tier": "app" },
+        { "id": "pb", "label": "Peer B", "icon": "server", "shape": "box", "x": 2, "y": 2, "tier": "app" },
+        { "id": "pc", "label": "Peer C", "icon": "server", "shape": "box", "x": 2, "y": 4, "tier": "app" },
+        { "id": "lag", "label": "Lagging node", "icon": "warning", "shape": "box", "x": 0, "y": 4, "tier": "ext", "rejected": true }
+      ],
+      "edges": [
+        { "id": "t-c", "from": "timer", "to": "cand", "label": "no heartbeat" },
+        { "id": "c-a", "from": "cand", "to": "pa", "label": "RequestVote" },
+        { "id": "c-b", "from": "cand", "to": "pb" },
+        { "id": "c-c", "from": "cand", "to": "pc" },
+        { "id": "lag-c", "from": "lag", "to": "pc", "label": "stale log", "style": "dashed", "rejected": true }
+      ],
+      "steps": [
+        {
+          "title": "Silence starts an election",
+          "tag": "problem",
+          "text": "A follower that hears nothing from a leader for its election timeout becomes a candidate.",
+          "keyIdea": "No heartbeat until the election timeout turns a follower into a candidate.",
+          "show": ["timer", "cand", "pa", "pb", "pc", "lag"],
+          "focus": ["timer", "cand"],
+          "flow": [ { "edge": "t-c", "dir": "fwd", "kind": "async" } ],
+          "source": "s4"
+        },
+        {
+          "title": "Candidate asks for votes",
+          "tag": "solution",
+          "text": "The candidate increments the term, votes for itself, and sends `RequestVote` to all peers.",
+          "keyIdea": "The candidate bumps the term, votes for itself, and requests votes from every peer.",
+          "focus": ["cand", "pa", "pb", "pc"],
+          "flow": [
+            { "edge": "c-a", "dir": "fwd", "kind": "request" },
+            { "edge": "c-b", "dir": "fwd", "kind": "request" },
+            { "edge": "c-c", "dir": "fwd", "kind": "request" }
+          ],
+          "source": "s4"
+        },
+        {
+          "title": "Majority wins the election",
+          "tag": "key",
+          "text": "It wins with votes from a **majority** and immediately starts sending heartbeats to assert leadership.",
+          "keyIdea": "Votes from a majority make the candidate leader, which then sends heartbeats.",
+          "focus": ["cand", "pa", "pb"],
+          "flow": [
+            { "edge": "c-a", "dir": "back", "kind": "response", "label": "vote" },
+            { "edge": "c-b", "dir": "back", "kind": "response", "label": "vote" }
+          ],
+          "annotations": [ { "node": "cand", "text": "majority wins" } ],
+          "source": "s4"
+        },
+        {
+          "title": "✗ Split vote, retry",
+          "tag": "trap",
+          "text": "A split vote means no majority; everyone times out again and a different random delay resolves it.",
+          "keyIdea": "A split vote gives no majority; a new random timeout breaks the tie next round.",
+          "focus": ["cand", "pc"],
+          "flow": [ { "edge": "c-c", "dir": "back", "kind": "error", "label": "split vote" } ],
+          "source": "s4"
+        },
+        {
+          "title": "✗ Stale log cannot win",
+          "tag": "trap",
+          "text": "A candidate must have a log at least as up to date as any voter's, so a server missing committed entries cannot win.",
+          "keyIdea": "Voters refuse a candidate whose log is behind, so committed entries survive.",
+          "focus": ["lag", "pc"],
+          "flow": [ { "edge": "lag-c", "dir": "fwd", "kind": "error", "label": "vote denied" } ],
+          "annotations": [ { "node": "lag", "text": "log too old" } ],
+          "source": "s4"
+        },
+        {
+          "title": "Timeout must beat round trips",
+          "tag": "tradeoff",
+          "text": "Election timeouts must be long relative to network round trips, or elections trigger constantly under load.",
+          "keyIdea": "Timeouts shorter than network round trips cause constant elections under load.",
+          "focus": ["timer"],
+          "annotations": [ { "node": "timer", "text": "too short → churn" } ],
+          "source": "s4"
+        }
+      ]
+    },
+    {
+      "id": "partitions-reads",
+      "title": "Partitions and reads",
+      "kind": "flow",
+      "source": "s7",
+      "legend": ["request", "response", "error"],
+      "nodes": [
+        { "id": "client", "label": "Client", "icon": "user", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "old", "label": "Old leader", "icon": "server", "shape": "box", "x": 2, "y": 0, "tier": "app", "rejected": true },
+        { "id": "f1", "label": "Follower A", "icon": "server", "shape": "box", "x": 3, "y": 0, "tier": "app" },
+        { "id": "new", "label": "New leader", "icon": "server", "shape": "box", "x": 4, "y": 3, "tier": "app" },
+        { "id": "f2", "label": "Follower B", "icon": "server", "shape": "box", "x": 5, "y": 2, "tier": "app" },
+        { "id": "f3", "label": "Follower C", "icon": "server", "shape": "box", "x": 5, "y": 4, "tier": "app" }
+      ],
+      "edges": [
+        { "id": "cl-old", "from": "client", "to": "old", "label": "write" },
+        { "id": "cl-new", "from": "client", "to": "new", "label": "write" },
+        { "id": "old-f1", "from": "old", "to": "f1", "label": "AppendEntries", "style": "dashed" },
+        { "id": "new-f2", "from": "new", "to": "f2", "label": "AppendEntries" },
+        { "id": "new-f3", "from": "new", "to": "f3" }
+      ],
+      "steps": [
+        {
+          "title": "Minority leader stalls",
+          "tag": "trap",
+          "text": "A leader isolated in a minority keeps accepting requests but cannot commit them; it must step down or clients must time out.",
+          "keyIdea": "An isolated leader accepts requests but commits nothing; clients time out.",
+          "show": ["client", "old", "f1", "new", "f2", "f3"],
+          "focus": ["old", "client"],
+          "flow": [
+            { "edge": "cl-old", "dir": "fwd", "kind": "request" },
+            { "edge": "cl-old", "dir": "back", "kind": "error", "label": "timeout" }
+          ],
+          "annotations": [ { "node": "old", "text": "accepts, never commits" } ],
+          "source": "s7"
+        },
+        {
+          "title": "Majority side keeps going",
+          "tag": "solution",
+          "text": "The majority side elects a new leader and continues; this is exactly the split-brain scenario quorums are designed to survive.",
+          "keyIdea": "The majority elects a new leader and keeps writing; quorums prevent split-brain.",
+          "focus": ["new", "f2", "f3"],
+          "flow": [
+            { "edge": "cl-new", "dir": "fwd", "kind": "request" },
+            { "edge": "new-f2", "dir": "fwd", "kind": "request" },
+            { "edge": "new-f3", "dir": "fwd", "kind": "request" }
+          ],
+          "source": "s7"
+        },
+        {
+          "title": "✗ Rejoin discards old writes",
+          "tag": "trap",
+          "text": "Uncommitted entries on the isolated leader are discarded when it rejoins, so clients must treat an unacknowledged write as unknown.",
+          "keyIdea": "Unacknowledged writes on the old leader are dropped on rejoin, so the outcome is unknown.",
+          "focus": ["old", "client"],
+          "flow": [ { "edge": "cl-old", "dir": "back", "kind": "error", "label": "unknown" } ],
+          "annotations": [ { "node": "old", "text": "discarded on rejoin" } ],
+          "source": "s7"
+        },
+        {
+          "title": "Ack only after commit",
+          "tag": "key",
+          "text": "A write is only acknowledged as successful after commit, not after the local append.",
+          "keyIdea": "The client gets success only once the entry is committed.",
+          "focus": ["new", "client"],
+          "flow": [ { "edge": "cl-new", "dir": "back", "kind": "response", "label": "ack" } ],
+          "source": "s10"
+        },
+        {
+          "title": "Leases trade clock trust",
+          "tag": "tradeoff",
+          "text": "Leader leases skip the round trip but depend on bounded clock drift between nodes.",
+          "keyIdea": "Leases make reads fast but rely on bounded clock drift between nodes.",
+          "focus": ["new"],
+          "annotations": [ { "node": "new", "text": "lease reads: clock drift" } ],
+          "source": "s10"
+        },
+        {
+          "title": "✗ Deposed leader reads stale",
+          "tag": "trap",
+          "text": "Reading from the leader's state machine directly can return stale data if the leader has been deposed but does not know it.",
+          "keyIdea": "A deposed leader that does not know it can serve stale reads from its own state machine.",
+          "focus": ["old", "client"],
+          "flow": [
+            { "edge": "cl-old", "dir": "fwd", "kind": "request", "label": "read" },
+            { "edge": "cl-old", "dir": "back", "kind": "error", "label": "stale read" }
+          ],
+          "source": "s10"
+        }
+      ]
+    }
+  ]
+}

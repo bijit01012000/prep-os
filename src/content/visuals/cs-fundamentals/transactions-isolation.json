@@ -1,0 +1,259 @@
+{
+  "topicId": "cs-fundamentals/transactions-isolation",
+  "hook": "Structure: anomaly → level that prevents it → how my DB implements it → the concrete fix.",
+  "mentalModel": {
+    "analogy": "Two cashiers reading the same shelf count: either one waits at the shelf (lock), each works from a photo of it (snapshot), or the second one finds the tag changed and starts over (version).",
+    "chunks": [
+      "Lost update: both write 9",
+      "Fix: atomic UPDATE, lock or @Version",
+      "2PL blocks; MVCC keeps row versions",
+      "Long transactions pin snapshots → bloat",
+      "Write skew: different rows, broken invariant",
+      "Serializable aborts → you must retry"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "lost-update",
+      "title": "Lost update and fixes",
+      "kind": "flow",
+      "source": "fixes",
+      "legend": ["request", "response", "error"],
+      "nodes": [
+        { "id": "t1", "label": "Transaction T1", "icon": "server", "shape": "box", "x": 0, "y": 0, "tier": "app" },
+        { "id": "t2", "label": "Transaction T2", "icon": "server", "shape": "box", "x": 0, "y": 4, "tier": "app" },
+        { "id": "row", "label": "stock row", "icon": "db", "shape": "cylinder", "x": 3, "y": 2, "tier": "data" },
+        { "id": "retry", "label": "Retry / conflict", "icon": "clock", "shape": "note", "x": 6, "y": 2, "tier": "ext" }
+      ],
+      "edges": [
+        { "id": "t1-row", "from": "t1", "to": "row", "label": "read, write" },
+        { "id": "t2-row", "from": "t2", "to": "row", "label": "read, write" },
+        { "id": "row-retry", "from": "row", "to": "retry", "label": "0 rows", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "Both read 10, both write 9",
+          "tag": "problem",
+          "text": "Two transactions read the same value, both modify it in application code and both write it back — the second write **overwrites** the first (stock 10 → both write 9).",
+          "keyIdea": "Read-modify-write in application code: two concurrent decrements, one is lost.",
+          "show": ["t1", "t2", "row", "retry"],
+          "focus": ["t1", "t2", "row"],
+          "flow": [
+            { "edge": "t1-row", "dir": "back", "kind": "response", "label": "read 10" },
+            { "edge": "t2-row", "dir": "back", "kind": "response", "label": "read 10" },
+            { "edge": "t1-row", "dir": "fwd", "kind": "request", "label": "write 9" },
+            { "edge": "t2-row", "dir": "fwd", "kind": "error", "label": "write 9" }
+          ],
+          "annotations": [ { "node": "row", "text": "stock drops by 1" } ],
+          "source": "questions"
+        },
+        {
+          "title": "@Transactional alone won't save you",
+          "tag": "trap",
+          "text": "Assuming `@Transactional` alone prevents lost updates — at Read Committed it doesn't.",
+          "keyIdea": "At Read Committed a plain transaction still loses the update; PostgreSQL Repeatable Read aborts it, MySQL Repeatable Read does not.",
+          "focus": ["t1", "t2", "row"],
+          "flow": [ { "edge": "t2-row", "dir": "fwd", "kind": "error", "label": "overwrites T1" } ],
+          "annotations": [ { "node": "row", "text": "MySQL RR: not detected" } ],
+          "source": "fixes"
+        },
+        {
+          "title": "Atomic conditional UPDATE",
+          "tag": "solution",
+          "text": "`UPDATE stock SET qty = qty - 1 WHERE id = ? AND qty > 0` — the DB does read-modify-write under a row lock; check the affected row count.",
+          "keyIdea": "Let the database do read-modify-write under its row lock; the affected row count tells you if it worked.",
+          "focus": ["t1", "t2", "row"],
+          "flow": [
+            { "edge": "t1-row", "dir": "fwd", "kind": "request", "label": "qty - 1" },
+            { "edge": "t2-row", "dir": "fwd", "kind": "request", "label": "qty - 1" }
+          ],
+          "annotations": [ { "node": "row", "text": "best when possible" } ],
+          "source": "fixes"
+        },
+        {
+          "title": "Pessimistic: FOR UPDATE",
+          "tag": "solution",
+          "text": "`SELECT … FOR UPDATE` locks the rows you read until commit; others wait. JPA `@Lock(LockModeType.PESSIMISTIC_WRITE)`. Good for high contention, short transactions.",
+          "keyIdea": "Lock on read so T2 waits until T1 commits — good for hot rows and short transactions, at the cost of blocking.",
+          "focus": ["t1", "t2", "row"],
+          "flow": [
+            { "edge": "t1-row", "dir": "fwd", "kind": "request", "label": "FOR UPDATE" },
+            { "edge": "t2-row", "dir": "fwd", "kind": "error", "label": "waits" }
+          ],
+          "annotations": [ { "node": "t2", "text": "deadlock risk" } ],
+          "source": "fixes"
+        },
+        {
+          "title": "Optimistic: version column",
+          "tag": "tradeoff",
+          "text": "`UPDATE … SET qty = ?, version = version + 1 WHERE id = ? AND version = ?`; 0 rows → someone else won → retry or report a conflict. JPA `@Version`. Good for low contention and long user think-time.",
+          "keyIdea": "No lock held; the loser's UPDATE matches 0 rows and retries — great for low contention, costly retries under contention.",
+          "focus": ["t1", "t2", "row", "retry"],
+          "flow": [
+            { "edge": "t1-row", "dir": "fwd", "kind": "request", "label": "WHERE version = ?" },
+            { "edge": "t2-row", "dir": "fwd", "kind": "error", "label": "stale version" },
+            { "edge": "row-retry", "dir": "fwd", "kind": "error", "label": "0 rows" }
+          ],
+          "source": "fixes"
+        }
+      ]
+    },
+    {
+      "id": "locking-vs-mvcc",
+      "title": "Locking vs MVCC",
+      "kind": "flow",
+      "source": "locking-vs-mvcc",
+      "legend": ["request", "response", "error"],
+      "nodes": [
+        { "id": "writer", "label": "Writer", "icon": "server", "shape": "box", "x": 0, "y": 0, "tier": "app" },
+        { "id": "reader", "label": "Reader", "icon": "user", "shape": "actor", "x": 0, "y": 4, "tier": "edge" },
+        { "id": "locks", "label": "S / X locks", "icon": "lock", "shape": "hex", "x": 3, "y": 2, "tier": "ext", "rejected": true },
+        { "id": "newv", "label": "New version", "icon": "db", "shape": "cylinder", "x": 3, "y": 0, "tier": "data" },
+        { "id": "oldv", "label": "Old version", "icon": "db", "shape": "cylinder", "x": 3, "y": 4, "tier": "data" },
+        { "id": "vacuum", "label": "VACUUM / purge", "icon": "worker", "shape": "box", "x": 6, "y": 4, "tier": "async" }
+      ],
+      "edges": [
+        { "id": "w-locks", "from": "writer", "to": "locks", "label": "X lock" },
+        { "id": "r-locks", "from": "reader", "to": "locks", "label": "S lock" },
+        { "id": "w-newv", "from": "writer", "to": "newv", "label": "write + row lock" },
+        { "id": "r-oldv", "from": "reader", "to": "oldv", "label": "read snapshot" },
+        { "id": "oldv-vacuum", "from": "oldv", "to": "vacuum", "label": "clean old", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "Isolation is the expensive one",
+          "tag": "problem",
+          "text": "Isolation is the expensive one, so databases offer **levels** that trade correctness for concurrency.",
+          "keyIdea": "A reader and a writer touch the same row: either they take turns (locks) or the reader sees an older version (MVCC).",
+          "show": ["writer", "reader", "locks", "newv", "oldv", "vacuum"],
+          "focus": ["writer", "reader"],
+          "source": "overview"
+        },
+        {
+          "title": "2PL: readers and writers block",
+          "tag": "tradeoff",
+          "text": "Readers block writers and vice versa → lower concurrency, **deadlocks** handled by detection + victim abort.",
+          "keyIdea": "Shared to read, exclusive to write, held until commit (strict 2PL): serializable, but blocking and deadlocks.",
+          "focus": ["writer", "reader", "locks"],
+          "flow": [
+            { "edge": "w-locks", "dir": "fwd", "kind": "request", "label": "X lock" },
+            { "edge": "r-locks", "dir": "fwd", "kind": "error", "label": "blocked" }
+          ],
+          "annotations": [ { "node": "locks", "text": "S compatible with S only" } ],
+          "source": "locking-vs-mvcc"
+        },
+        {
+          "title": "MVCC: a new version per write",
+          "tag": "solution",
+          "text": "Each write creates a **new row version** tagged with the writing transaction; a reader sees the versions committed as of its **snapshot**. **Readers never block writers, writers never block readers**; writers still lock the rows they change.",
+          "keyIdea": "The writer adds a version; the reader keeps reading the version from its snapshot — neither waits.",
+          "focus": ["writer", "reader", "newv", "oldv"],
+          "flow": [
+            { "edge": "w-newv", "dir": "fwd", "kind": "request", "label": "new version" },
+            { "edge": "r-oldv", "dir": "fwd", "kind": "request", "label": "read snapshot" },
+            { "edge": "r-oldv", "dir": "back", "kind": "response", "label": "committed version" }
+          ],
+          "source": "locking-vs-mvcc"
+        },
+        {
+          "title": "Snapshot per statement or transaction",
+          "tag": "key",
+          "text": "**Repeatable Read** also prevents non-repeatable reads (one snapshot per transaction); the SQL standard still allows phantoms, but PostgreSQL and MySQL snapshot reads don't show them.",
+          "keyIdea": "Read Committed takes a new snapshot per statement; Repeatable Read keeps one per transaction. Defaults: PostgreSQL RC, MySQL InnoDB RR.",
+          "focus": ["reader", "oldv"],
+          "annotations": [ { "node": "oldv", "text": "RC: per statement" }, { "node": "reader", "text": "RR: per transaction" } ],
+          "source": "isolation-levels"
+        },
+        {
+          "title": "Long transactions cause bloat",
+          "tag": "trap",
+          "text": "An open transaction (or an idle-in-transaction connection) pins its snapshot, so old row versions can't be cleaned → table/undo **bloat**, slower scans, and in PostgreSQL eventually transaction-ID wraparound pressure.",
+          "keyIdea": "Old versions are only cleaned when no snapshot needs them; keep transactions short and never call remote HTTP inside @Transactional.",
+          "focus": ["reader", "oldv", "vacuum"],
+          "flow": [ { "edge": "oldv-vacuum", "dir": "fwd", "kind": "error", "label": "can't clean" } ],
+          "annotations": [ { "node": "oldv", "text": "pinned → bloat" } ],
+          "source": "locking-vs-mvcc"
+        }
+      ]
+    },
+    {
+      "id": "write-skew",
+      "title": "Write skew",
+      "kind": "flow",
+      "source": "anomalies",
+      "legend": ["request", "response", "error"],
+      "nodes": [
+        { "id": "ta", "label": "Txn A", "icon": "user", "shape": "actor", "x": 0, "y": 0, "tier": "edge" },
+        { "id": "tb", "label": "Txn B", "icon": "user", "shape": "actor", "x": 0, "y": 4, "tier": "edge" },
+        { "id": "set", "label": "On-call doctors", "icon": "people", "shape": "cylinder", "x": 3, "y": 2, "tier": "data" },
+        { "id": "rowa", "label": "Doctor A row", "icon": "db", "shape": "cylinder", "x": 3, "y": 0, "tier": "data" },
+        { "id": "rowb", "label": "Doctor B row", "icon": "db", "shape": "cylinder", "x": 3, "y": 4, "tier": "data" },
+        { "id": "inv", "label": "Invariant", "icon": "shield", "shape": "note", "x": 6, "y": 2, "tier": "ext", "rejected": true }
+      ],
+      "edges": [
+        { "id": "ta-set", "from": "ta", "to": "set", "label": "read" },
+        { "id": "tb-set", "from": "tb", "to": "set", "label": "read" },
+        { "id": "ta-rowa", "from": "ta", "to": "rowa", "label": "go off call" },
+        { "id": "tb-rowb", "from": "tb", "to": "rowb", "label": "go off call" },
+        { "id": "set-inv", "from": "set", "to": "inv", "label": "none left", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "Different rows, broken invariant",
+          "tag": "problem",
+          "text": "Two transactions read an **overlapping set** of rows, then each updates a **different row** based on what it read, together violating an invariant — e.g. two doctors each see two on call and both go off call, leaving none.",
+          "keyIdea": "Each transaction sees the other doctor on call and goes off call; no single row conflicts, yet nobody is left.",
+          "show": ["ta", "tb", "set", "rowa", "rowb", "inv"],
+          "focus": ["ta", "tb", "set", "rowa", "rowb", "inv"],
+          "flow": [
+            { "edge": "ta-set", "dir": "back", "kind": "response", "label": "two on call" },
+            { "edge": "tb-set", "dir": "back", "kind": "response", "label": "two on call" },
+            { "edge": "ta-rowa", "dir": "fwd", "kind": "request", "label": "go off call" },
+            { "edge": "tb-rowb", "dir": "fwd", "kind": "request", "label": "go off call" },
+            { "edge": "set-inv", "dir": "fwd", "kind": "error", "label": "none left" }
+          ],
+          "source": "questions"
+        },
+        {
+          "title": "Snapshot isolation misses it",
+          "tag": "trap",
+          "text": "Snapshot isolation only detects conflicts when two transactions **write the same row**, so it misses this.",
+          "keyIdea": "Repeatable Read / snapshot isolation only aborts same-row write conflicts; A and B wrote different rows.",
+          "focus": ["rowa", "rowb", "inv"],
+          "annotations": [ { "node": "inv", "text": "not the same row" } ],
+          "source": "questions"
+        },
+        {
+          "title": "Lock or materialise the conflict",
+          "tag": "solution",
+          "text": "Lock the rows the decision depends on (`FOR UPDATE` on the doctors on call), **materialise the conflict** (a row per slot with a unique constraint), or use Serializable.",
+          "keyIdea": "FOR UPDATE on the rows read makes B wait; a row per slot with a unique constraint makes it a same-row conflict.",
+          "focus": ["ta", "tb", "set"],
+          "flow": [
+            { "edge": "ta-set", "dir": "fwd", "kind": "request", "label": "FOR UPDATE" },
+            { "edge": "tb-set", "dir": "fwd", "kind": "error", "label": "waits" }
+          ],
+          "source": "fixes"
+        },
+        {
+          "title": "Serializable: SSI aborts",
+          "tag": "solution",
+          "text": "**Serializable** guarantees the result equals some serial order; PostgreSQL implements it with **Serializable Snapshot Isolation (SSI)**, which tracks read/write dependencies and aborts transactions with `40001` serialization failures that the application must **retry**.",
+          "keyIdea": "PostgreSQL SSI tracks read/write dependencies and aborts one transaction with 40001; the application retries it.",
+          "focus": ["tb", "rowb", "set"],
+          "flow": [ { "edge": "tb-rowb", "dir": "back", "kind": "error", "label": "40001 → retry" } ],
+          "annotations": [ { "node": "tb", "text": "retry whole transaction" } ],
+          "source": "questions"
+        },
+        {
+          "title": "Forgetting to retry",
+          "tag": "trap",
+          "text": "Not retrying deadlock / serialization failures — they are normal under Serializable and locking.",
+          "keyIdea": "Aborts are expected under Serializable and locking; code without a retry turns them into user errors.",
+          "focus": ["ta", "tb"],
+          "source": "fixes"
+        }
+      ]
+    }
+  ]
+}

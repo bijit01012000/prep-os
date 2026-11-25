@@ -1,0 +1,212 @@
+{
+  "topicId": "hld/long-polling",
+  "hook": "Long polling keeps a normal HTTP request open on the server until an event arrives or a timeout fires, giving near-real-time delivery without leaving the request-response model.",
+  "mentalModel": {
+    "analogy": "A waiter who, instead of asking “anything else?” every few minutes, stands by your table until you actually order — then you call the next waiter over straight away.",
+    "chunks": [
+      "Check storage first, answer if newer",
+      "Nothing new → park a waiter",
+      "Event or hold timeout completes it",
+      "Advance cursor, reconnect immediately",
+      "Broker wakes the server holding the waiter",
+      "hold < proxy idle < client timeout"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "one-request",
+      "title": "One held request",
+      "kind": "flow",
+      "source": "s3",
+      "metrics": [
+        { "id": "short", "label": "Short-poll load", "unit": "req/s" },
+        { "id": "hold", "label": "Hold timeout" },
+        { "id": "open", "label": "Open requests" }
+      ],
+      "legend": ["request", "response", "async", "error"],
+      "nodes": [
+        { "id": "poll", "label": "Short polling", "icon": "clock", "shape": "box", "x": 0, "y": 0, "tier": "edge", "rejected": true },
+        { "id": "client", "label": "Client", "icon": "browser", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "server", "label": "App server", "icon": "server", "shape": "box", "x": 3, "y": 2, "tier": "app" },
+        { "id": "waiter", "label": "Waiter", "icon": "clock", "shape": "hex", "x": 3, "y": 0, "tier": "app" },
+        { "id": "bus", "label": "Event bus", "icon": "queue", "shape": "box", "x": 6, "y": 0, "tier": "async" },
+        { "id": "store", "label": "Event store", "icon": "db", "shape": "cylinder", "x": 6, "y": 2, "tier": "data" }
+      ],
+      "edges": [
+        { "id": "poll-s", "from": "poll", "to": "server", "label": "every 5 seconds", "style": "dashed" },
+        { "id": "c-s", "from": "client", "to": "server", "label": "GET ?after=43" },
+        { "id": "s-store", "from": "server", "to": "store", "label": "read after cursor" },
+        { "id": "s-waiter", "from": "server", "to": "waiter", "label": "park request" },
+        { "id": "bus-waiter", "from": "bus", "to": "waiter", "label": "wake-up", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "Short polling wastes requests",
+          "tag": "problem",
+          "text": "Most requests can be useless: at 100,000 clients polling every 5 seconds you already run about **20,000 requests per second** even when nothing happened.",
+          "keyIdea": "One interval knob trades latency against request volume — you cannot turn both down at once.",
+          "show": ["poll", "client", "server", "waiter", "bus", "store"],
+          "focus": ["poll", "server"],
+          "flow": [
+            { "edge": "poll-s", "dir": "fwd", "kind": "request", "label": "anything new?" },
+            { "edge": "poll-s", "dir": "back", "kind": "error", "label": "empty" }
+          ],
+          "metrics": { "short": "20,000", "hold": "20–60 s", "open": "10,000" },
+          "source": "s1"
+        },
+        {
+          "title": "Check storage first",
+          "tag": "solution",
+          "text": "If newer events already exist, the server answers **immediately** — no waiting.",
+          "keyIdea": "The GET carries the client's cursor; the server reads events after it from reliable storage before considering waiting.",
+          "focus": ["client", "server", "store"],
+          "flow": [
+            { "edge": "c-s", "dir": "fwd", "kind": "request", "label": "GET ?after=43" },
+            { "edge": "s-store", "dir": "fwd", "kind": "request", "label": "after cursor" },
+            { "edge": "s-store", "dir": "back", "kind": "response" },
+            { "edge": "c-s", "dir": "back", "kind": "response", "label": "events now" }
+          ],
+          "source": "s2"
+        },
+        {
+          "title": "Park until event or timeout",
+          "tag": "solution",
+          "text": "If nothing is newer, the server does not answer yet; it keeps the request pending until an event arrives or the timeout fires.",
+          "keyIdea": "Register a waiter keyed by user or topic; an event-bus signal or the 20–60 s hold completes it.",
+          "focus": ["client", "server", "waiter", "bus"],
+          "flow": [
+            { "edge": "c-s", "dir": "fwd", "kind": "request", "label": "GET ?after=43" },
+            { "edge": "s-waiter", "dir": "fwd", "kind": "request", "label": "register waiter" },
+            { "edge": "bus-waiter", "dir": "fwd", "kind": "async", "label": "event arrives" },
+            { "edge": "c-s", "dir": "back", "kind": "response", "label": "events or empty" }
+          ],
+          "annotations": [ { "node": "waiter", "text": "removed on disconnect" } ],
+          "source": "s2"
+        },
+        {
+          "title": "Advance cursor, reconnect",
+          "tag": "key",
+          "text": "On response, the client processes the payload, advances its cursor, and opens the **next** request right away.",
+          "keyIdea": "A chain of normal requests; checking storage first returns events created in the gap between them.",
+          "focus": ["client", "server", "store"],
+          "flow": [
+            { "edge": "c-s", "dir": "fwd", "kind": "request", "label": "next GET" },
+            { "edge": "s-store", "dir": "fwd", "kind": "request", "label": "replay the gap" }
+          ],
+          "annotations": [ { "node": "client", "text": "event ID, not timestamp" } ],
+          "source": "s7"
+        },
+        {
+          "title": "✗ Spin-loop wait",
+          "tag": "trap",
+          "text": "Implementing the wait as a loop that re-queries storage instead of suspending the request until an event arrives.",
+          "keyIdea": "The wait must be event-driven: suspend the request and resume it on a signal.",
+          "focus": ["server", "store"],
+          "flow": [ { "edge": "s-store", "dir": "fwd", "kind": "error", "label": "re-query loop" } ],
+          "source": "traps"
+        },
+        {
+          "title": "Open requests aren't free",
+          "tag": "tradeoff",
+          "text": "Long polling replaces many empty requests with many *open* requests — cheaper, not free.",
+          "keyIdea": "Thread-per-request parks a thread per waiter; async servers avoid that, but each waiter still costs a socket and memory.",
+          "focus": ["server", "waiter"],
+          "annotations": [ { "node": "server", "text": "10,000 open requests" } ],
+          "source": "s5"
+        }
+      ]
+    },
+    {
+      "id": "many-servers",
+      "title": "Many servers, aligned timeouts",
+      "kind": "flow",
+      "source": "s6",
+      "legend": ["request", "response", "async", "error"],
+      "nodes": [
+        { "id": "client", "label": "Client", "icon": "browser", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "lb", "label": "Load balancer", "icon": "lb", "shape": "hex", "x": 1, "y": 2, "tier": "edge" },
+        { "id": "sa", "label": "App server A", "icon": "server", "shape": "box", "x": 3, "y": 1, "tier": "app" },
+        { "id": "sb", "label": "App server B", "icon": "server", "shape": "box", "x": 3, "y": 3, "tier": "app" },
+        { "id": "broker", "label": "Broker", "icon": "queue", "shape": "box", "x": 5, "y": 2, "tier": "async" },
+        { "id": "producer", "label": "Backend service", "icon": "gear", "shape": "box", "x": 6, "y": 0, "tier": "app" },
+        { "id": "store", "label": "Event store", "icon": "db", "shape": "cylinder", "x": 6, "y": 4, "tier": "data" }
+      ],
+      "edges": [
+        { "id": "c-lb", "from": "client", "to": "lb", "label": "GET with cursor" },
+        { "id": "lb-sa", "from": "lb", "to": "sa" },
+        { "id": "lb-sb", "from": "lb", "to": "sb", "label": "held here" },
+        { "id": "prod-broker", "from": "producer", "to": "broker", "label": "publish", "style": "dashed" },
+        { "id": "broker-sa", "from": "broker", "to": "sa", "style": "dashed" },
+        { "id": "broker-sb", "from": "broker", "to": "sb", "label": "fan-out", "style": "dashed" },
+        { "id": "prod-store", "from": "producer", "to": "store", "label": "write event" },
+        { "id": "sb-store", "from": "sb", "to": "store", "label": "replay gap" }
+      ],
+      "steps": [
+        {
+          "title": "Which server holds the waiter?",
+          "tag": "problem",
+          "text": "With several application servers behind a load balancer, the pending request for a user lives on exactly one of them. A backend service that produces a new event has no idea which one.",
+          "keyIdea": "A distributed routing problem, not a capacity problem — more servers make it worse if routing is unsolved.",
+          "show": ["client", "lb", "sa", "sb", "broker", "producer", "store"],
+          "focus": ["lb", "sa", "sb", "producer"],
+          "flow": [
+            { "edge": "c-lb", "dir": "fwd", "kind": "request", "label": "GET with cursor" },
+            { "edge": "lb-sb", "dir": "fwd", "kind": "request", "label": "held here" }
+          ],
+          "source": "s6"
+        },
+        {
+          "title": "Broker fans out wake-ups",
+          "tag": "solution",
+          "text": "Every application server subscribes, and only the server holding that user's pending request answers it.",
+          "keyIdea": "Producers publish to Redis Pub/Sub or Kafka and stay unaware of which server holds the connection.",
+          "focus": ["producer", "broker", "sa", "sb", "lb", "client"],
+          "flow": [
+            { "edge": "prod-broker", "dir": "fwd", "kind": "async", "label": "publish" },
+            { "edge": "broker-sa", "dir": "fwd", "kind": "async" },
+            { "edge": "broker-sb", "dir": "fwd", "kind": "async", "label": "fan-out" },
+            { "edge": "lb-sb", "dir": "back", "kind": "response" },
+            { "edge": "c-lb", "dir": "back", "kind": "response", "label": "events" }
+          ],
+          "source": "s6"
+        },
+        {
+          "title": "Store is truth, broker signals",
+          "tag": "key",
+          "text": "The **event store** is the source of truth for correctness; the **broker** is only a low-latency wake-up signal.",
+          "keyIdea": "A server that wasn't subscribed can miss a pub/sub message, so the next request recovers from storage.",
+          "focus": ["producer", "store", "sb", "broker"],
+          "flow": [
+            { "edge": "prod-store", "dir": "fwd", "kind": "request", "label": "write event" },
+            { "edge": "sb-store", "dir": "fwd", "kind": "request", "label": "replay gap" }
+          ],
+          "annotations": [ { "node": "broker", "text": "messages can be missed" } ],
+          "source": "s6"
+        },
+        {
+          "title": "✗ Hold beyond idle timeout",
+          "tag": "trap",
+          "text": "A client expecting a 30-second hold behind a 20-second idle timeout sees failures while the application is perfectly healthy.",
+          "keyIdea": "Keep server hold < proxy idle timeout < client timeout — e.g. a 30-second hold with a ~35-second client timeout.",
+          "focus": ["client", "lb"],
+          "flow": [ { "edge": "c-lb", "dir": "back", "kind": "error", "label": "cut mid-hold" } ],
+          "annotations": [ { "node": "lb", "text": "hold < idle < client" } ],
+          "source": "s8"
+        },
+        {
+          "title": "✗ Instant retries, reconnect storm",
+          "tag": "trap",
+          "text": "Retrying instantly on failure and triggering a reconnect storm during recovery.",
+          "keyIdea": "Back off from ~1 s, doubling to a ~30 s cap, with jitter. An empty timeout is not a failure — reconnect at once.",
+          "focus": ["client", "lb", "sa", "sb"],
+          "flow": [
+            { "edge": "c-lb", "dir": "fwd", "kind": "error", "label": "everyone retries" },
+            { "edge": "lb-sa", "dir": "fwd", "kind": "error" }
+          ],
+          "annotations": [ { "node": "client", "text": "backoff + jitter" } ],
+          "source": "traps"
+        }
+      ]
+    }
+  ]
+}

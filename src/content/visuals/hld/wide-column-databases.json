@@ -1,0 +1,235 @@
+{
+  "topicId": "hld/wide-column-databases",
+  "hook": "Rows with many sparse columns, grouped by a partition key and sorted by a clustering key.",
+  "mentalModel": {
+    "analogy": "A filing cabinet with one drawer per conversation, where every page in the drawer is already in date order.",
+    "chunks": [
+      "Partition key places the row",
+      "Clustering key sorts inside it",
+      "Writes append: log, memtable, SSTable",
+      "Reads merge replicas, newest wins",
+      "Tombstones and tunable consistency"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "big-picture",
+      "title": "Big picture",
+      "kind": "flow",
+      "source": "s2",
+      "legend": ["request", "response", "error"],
+      "nodes": [
+        { "id": "client", "label": "Client", "icon": "user", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "coord", "label": "Coordinator", "icon": "gear", "shape": "hex", "x": 2, "y": 2, "tier": "app" },
+        { "id": "na", "label": "Node A", "icon": "db", "shape": "cylinder", "x": 4, "y": 0, "tier": "data" },
+        { "id": "nb", "label": "Node B", "icon": "db", "shape": "cylinder", "x": 4, "y": 2, "tier": "data" },
+        { "id": "nc", "label": "Node C", "icon": "db", "shape": "cylinder", "x": 4, "y": 4, "tier": "data" }
+      ],
+      "edges": [
+        { "id": "client-coord", "from": "client", "to": "coord", "label": "write / read" },
+        { "id": "coord-na", "from": "coord", "to": "na", "label": "replica" },
+        { "id": "coord-nb", "from": "coord", "to": "nb", "label": "replica" },
+        { "id": "coord-nc", "from": "coord", "to": "nc", "label": "replica" }
+      ],
+      "steps": [
+        {
+          "title": "Chat messages at scale",
+          "tag": "problem",
+          "text": "A chat system with millions of users writes a continuous stream of messages and reads them one conversation at a time.",
+          "keyIdea": "A continuous message stream read one conversation at a time needs distribution by key.",
+          "show": ["client", "coord", "na", "nb", "nc"],
+          "focus": ["client", "coord"],
+          "flow": [ { "edge": "client-coord", "dir": "fwd", "kind": "request", "label": "write / read" } ],
+          "source": "s1"
+        },
+        {
+          "title": "One partition, one node",
+          "tag": "solution",
+          "text": "All rows with the same partition key live together on one node and are read together efficiently.",
+          "keyIdea": "Rows sharing a partition key live together on one node.",
+          "focus": ["nb"],
+          "flow": [ { "edge": "coord-nb", "dir": "fwd", "kind": "request", "label": "partition key" } ],
+          "source": "s2"
+        },
+        {
+          "title": "Replicated partitions",
+          "tag": "solution",
+          "text": "Each partition is replicated to a **replication factor** of nodes, often across racks or data centers.",
+          "keyIdea": "Each partition is copied to a replication factor of nodes.",
+          "focus": ["na", "nb", "nc"],
+          "flow": [
+            { "edge": "coord-na", "dir": "fwd", "kind": "request", "label": "replica" },
+            { "edge": "coord-nb", "dir": "fwd", "kind": "request", "label": "replica" },
+            { "edge": "coord-nc", "dir": "fwd", "kind": "request", "label": "replica" }
+          ],
+          "source": "s10"
+        },
+        {
+          "title": "ONE is fast, QUORUM is safe",
+          "tag": "tradeoff",
+          "text": "`ONE` is fastest but can be lost if that replica fails; `QUORUM` requires a majority.",
+          "keyIdea": "ONE is fastest but can be lost on failure; QUORUM requires a majority.",
+          "focus": ["coord", "na"],
+          "flow": [ { "edge": "coord-na", "dir": "back", "kind": "response", "label": "ack" } ],
+          "annotations": [ { "node": "coord", "text": "ONE vs QUORUM" } ],
+          "source": "s10"
+        },
+        {
+          "title": "✗ Stale read at ONE",
+          "tag": "trap",
+          "text": "The system is eventually consistent by default: a read at `ONE` may return an older value with no error.",
+          "keyIdea": "By default a read at ONE may return an older value without any error.",
+          "focus": ["coord", "nc"],
+          "flow": [ { "edge": "coord-nc", "dir": "back", "kind": "error", "label": "stale, no error" } ],
+          "source": "s10"
+        }
+      ]
+    },
+    {
+      "id": "write-path",
+      "title": "Write path",
+      "kind": "flow",
+      "source": "s7",
+      "legend": ["request", "async", "error"],
+      "nodes": [
+        { "id": "client", "label": "Client", "icon": "user", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "node", "label": "Replica node", "icon": "server", "shape": "stack", "x": 2, "y": 2, "tier": "app" },
+        { "id": "log", "label": "Commit log", "icon": "file", "shape": "note", "x": 4, "y": 0, "tier": "data" },
+        { "id": "mem", "label": "Memtable", "icon": "db", "shape": "box", "x": 4, "y": 2, "tier": "data" },
+        { "id": "sst", "label": "SSTables", "icon": "db", "shape": "cylinder", "x": 4, "y": 4, "tier": "data" }
+      ],
+      "edges": [
+        { "id": "client-node", "from": "client", "to": "node", "label": "mutation" },
+        { "id": "node-log", "from": "node", "to": "log", "label": "append" },
+        { "id": "node-mem", "from": "node", "to": "mem", "label": "apply" },
+        { "id": "mem-sst", "from": "mem", "to": "sst", "label": "flush", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "Writes never read first",
+          "tag": "problem",
+          "text": "Writes never read before writing; they simply append the new version with a timestamp.",
+          "keyIdea": "A write only appends the new version with a timestamp; it never reads first.",
+          "show": ["client", "node", "log", "mem", "sst"],
+          "focus": ["client", "node"],
+          "flow": [ { "edge": "client-node", "dir": "fwd", "kind": "request", "label": "mutation" } ],
+          "source": "s7"
+        },
+        {
+          "title": "Commit log first",
+          "tag": "solution",
+          "text": "A write is appended to the **commit log** on disk for durability.",
+          "keyIdea": "The write is appended to the commit log on disk for durability.",
+          "focus": ["log"],
+          "flow": [ { "edge": "node-log", "dir": "fwd", "kind": "request", "label": "append" } ],
+          "source": "s7"
+        },
+        {
+          "title": "Memtable in memory",
+          "tag": "solution",
+          "text": "It is then applied to an in-memory structure called a **memtable**, sorted by key.",
+          "keyIdea": "The write is then applied to a sorted in-memory memtable.",
+          "focus": ["mem"],
+          "flow": [ { "edge": "node-mem", "dir": "fwd", "kind": "request", "label": "apply" } ],
+          "source": "s7"
+        },
+        {
+          "title": "Flush to an SSTable",
+          "tag": "key",
+          "text": "When the memtable fills, it is flushed to disk as an immutable sorted file — an SSTable.",
+          "keyIdea": "A full memtable is flushed to disk as an immutable sorted SSTable.",
+          "focus": ["mem", "sst"],
+          "flow": [ { "edge": "mem-sst", "dir": "fwd", "kind": "async", "label": "flush" } ],
+          "source": "s7"
+        },
+        {
+          "title": "Versions pile up",
+          "tag": "tradeoff",
+          "text": "The trade-off is that several versions of the same row may exist until compaction reconciles them.",
+          "keyIdea": "Several versions of a row may exist until compaction reconciles them.",
+          "focus": ["sst"],
+          "annotations": [ { "node": "sst", "text": "versions until compaction" } ],
+          "source": "s7"
+        }
+      ]
+    },
+    {
+      "id": "read-path",
+      "title": "Read path and deletes",
+      "kind": "flow",
+      "source": "s8",
+      "legend": ["request", "response", "error"],
+      "nodes": [
+        { "id": "client", "label": "Client", "icon": "user", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "coord", "label": "Coordinator", "icon": "gear", "shape": "hex", "x": 2, "y": 2, "tier": "app" },
+        { "id": "r1", "label": "Replica 1", "icon": "server", "shape": "stack", "x": 4, "y": 1, "tier": "data" },
+        { "id": "r2", "label": "Replica 2", "icon": "server", "shape": "stack", "x": 4, "y": 3, "tier": "data" },
+        { "id": "bloom", "label": "Bloom filter", "icon": "lock", "shape": "box", "x": 6, "y": 1, "tier": "app" },
+        { "id": "sst", "label": "SSTables", "icon": "db", "shape": "cylinder", "x": 6, "y": 3, "tier": "data" }
+      ],
+      "edges": [
+        { "id": "client-coord", "from": "client", "to": "coord", "label": "read key" },
+        { "id": "coord-r1", "from": "coord", "to": "r1", "label": "read" },
+        { "id": "coord-r2", "from": "coord", "to": "r2", "label": "read" },
+        { "id": "r1-bloom", "from": "r1", "to": "bloom", "label": "skip check", "style": "dashed" },
+        { "id": "r1-sst", "from": "r1", "to": "sst", "label": "newest first" }
+      ],
+      "steps": [
+        {
+          "title": "Coordinator asks replicas",
+          "tag": "problem",
+          "text": "The coordinator picks replicas that should hold the partition and asks the required number of them.",
+          "keyIdea": "The coordinator asks the required number of replicas for the partition.",
+          "show": ["client", "coord", "r1", "r2", "bloom", "sst"],
+          "focus": ["client", "coord", "r1", "r2"],
+          "flow": [
+            { "edge": "client-coord", "dir": "fwd", "kind": "request", "label": "read key" },
+            { "edge": "coord-r1", "dir": "fwd", "kind": "request", "label": "read" },
+            { "edge": "coord-r2", "dir": "fwd", "kind": "request", "label": "read" }
+          ],
+          "source": "s8"
+        },
+        {
+          "title": "Newest version wins",
+          "tag": "solution",
+          "text": "Each replica checks its memtable and its SSTables, newest first.",
+          "keyIdea": "Each replica checks its memtable and SSTables, newest first.",
+          "focus": ["r1", "sst"],
+          "flow": [ { "edge": "r1-sst", "dir": "fwd", "kind": "request", "label": "newest first" } ],
+          "annotations": [ { "node": "r1", "text": "memtable, then SSTables" } ],
+          "source": "s8"
+        },
+        {
+          "title": "Bloom filter skips files",
+          "tag": "key",
+          "text": "**Bloom filters** let it skip SSTables that cannot contain the partition key.",
+          "keyIdea": "Bloom filters skip SSTables that cannot contain the partition key.",
+          "focus": ["bloom", "r1"],
+          "flow": [ { "edge": "r1-bloom", "dir": "fwd", "kind": "request", "label": "skip check" } ],
+          "source": "s8"
+        },
+        {
+          "title": "Read repair fixes stale copy",
+          "tag": "key",
+          "text": "If replicas disagree, a **read repair** writes the newest version back to the stale replicas.",
+          "keyIdea": "Read repair writes the newest version back to stale replicas.",
+          "focus": ["coord", "r2"],
+          "flow": [
+            { "edge": "coord-r2", "dir": "back", "kind": "error", "label": "stale version" },
+            { "edge": "coord-r2", "dir": "fwd", "kind": "request", "label": "repair" }
+          ],
+          "source": "s8"
+        },
+        {
+          "title": "✗ Tombstone purged too early",
+          "tag": "trap",
+          "text": "If it is purged too early, a node that missed the delete can resurrect the data — a well-known Cassandra failure mode.",
+          "keyIdea": "Purging a tombstone too early lets a node that missed the delete resurrect the data.",
+          "focus": ["coord", "r2"],
+          "flow": [ { "edge": "coord-r2", "dir": "back", "kind": "error", "label": "resurrected data" } ],
+          "source": "s9"
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,196 @@
+{
+  "topicId": "hld/monolithic-architecture",
+  "hook": "A monolith builds, deploys, and runs every feature as one unit — the simplest way to start, but its coupling, shared releases, and shared process become the constraints as the system and the team grow.",
+  "mentalModel": {
+    "analogy": "A single family home: every room is a few steps away and one front door locks it all, but a kitchen fire smokes out the bedrooms and any renovation means everyone moves out together.",
+    "chunks": [
+      "One artifact, one process, one DB",
+      "Function calls + one transaction",
+      "Shared release, shared failure",
+      "Scale copies; hot jobs to workers",
+      "Modular monolith: interfaces, owned tables",
+      "Strangler fig, never big-bang rewrite"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "one-process",
+      "title": "One process, one transaction",
+      "kind": "flow",
+      "source": "s3",
+      "legend": ["request", "response", "error"],
+      "nodes": [
+        { "id": "client", "label": "Client", "icon": "browser", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "lb", "label": "Load balancer", "icon": "lb", "shape": "hex", "x": 1, "y": 2, "tier": "edge" },
+        { "id": "recs", "label": "Recs module", "icon": "lightbulb", "shape": "box", "x": 2, "y": 0, "tier": "app" },
+        { "id": "orders", "label": "Order module", "icon": "server", "shape": "box", "x": 3, "y": 2, "tier": "app" },
+        { "id": "inventory", "label": "Inventory", "icon": "counter", "shape": "box", "x": 4, "y": 0, "tier": "app" },
+        { "id": "payments", "label": "Payments", "icon": "money", "shape": "box", "x": 4, "y": 4, "tier": "app" },
+        { "id": "reports", "label": "Reports", "icon": "chart", "shape": "box", "x": 5, "y": 4, "tier": "app" },
+        { "id": "db", "label": "Shared DB", "icon": "db", "shape": "cylinder", "x": 6, "y": 2, "tier": "data" }
+      ],
+      "edges": [
+        { "id": "c-lb", "from": "client", "to": "lb", "label": "Place Order" },
+        { "id": "lb-orders", "from": "lb", "to": "orders" },
+        { "id": "recs-orders", "from": "recs", "to": "orders", "style": "dashed" },
+        { "id": "orders-inv", "from": "orders", "to": "inventory", "label": "reserve stock" },
+        { "id": "orders-pay", "from": "orders", "to": "payments", "label": "charge card" },
+        { "id": "orders-db", "from": "orders", "to": "db", "label": "one transaction" },
+        { "id": "reports-db", "from": "reports", "to": "db", "label": "orders table", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "Place Order: function calls",
+          "tag": "solution",
+          "text": "Every step is a function call in one process: no network hop, no serialization, no partial remote failure.",
+          "keyIdea": "Order calls inventory, then payments, then writes order and stock to the shared database — all in-process.",
+          "show": ["client", "lb", "recs", "orders", "inventory", "payments", "reports", "db"],
+          "focus": ["client", "lb", "orders", "inventory", "payments", "db"],
+          "flow": [
+            { "edge": "c-lb", "dir": "fwd", "kind": "request", "label": "Place Order" },
+            { "edge": "lb-orders", "dir": "fwd", "kind": "request" },
+            { "edge": "orders-inv", "dir": "fwd", "kind": "request", "label": "reserve stock" },
+            { "edge": "orders-pay", "dir": "fwd", "kind": "request", "label": "charge card" },
+            { "edge": "orders-db", "dir": "fwd", "kind": "request", "label": "one transaction" },
+            { "edge": "c-lb", "dir": "back", "kind": "response", "label": "confirmed" }
+          ],
+          "annotations": [ { "node": "orders", "text": "one artifact, one deploy" } ],
+          "source": "s3"
+        },
+        {
+          "title": "Atomicity comes for free",
+          "tag": "key",
+          "text": "If saving the order fails, the stock change rolls back with it — atomicity comes for free.",
+          "keyIdea": "The distributed version of the same workflow needs sagas, compensations and idempotent retries.",
+          "focus": ["orders", "db", "inventory"],
+          "flow": [
+            { "edge": "orders-db", "dir": "fwd", "kind": "error", "label": "save fails" },
+            { "edge": "orders-db", "dir": "back", "kind": "response", "label": "both roll back" }
+          ],
+          "source": "s3"
+        },
+        {
+          "title": "✗ One leak, everything down",
+          "tag": "trap",
+          "text": "The crash also removes login, checkout, and payments, which were healthy the whole time.",
+          "keyIdea": "A memory leak in recommendations or a slow query draining the shared pool hits every module: the blast radius is the whole app.",
+          "focus": ["recs", "orders", "lb", "payments"],
+          "flow": [
+            { "edge": "recs-orders", "dir": "fwd", "kind": "error", "label": "memory leak" },
+            { "edge": "lb-orders", "dir": "fwd", "kind": "error", "label": "process crashed" }
+          ],
+          "source": "s10"
+        },
+        {
+          "title": "✗ Reaching into other tables",
+          "tag": "trap",
+          "text": "Changing the shape of the orders table can then break reporting, shipping, and invoicing at once.",
+          "keyIdea": "Shortcuts like reports querying the orders table directly grow into a big ball of mud.",
+          "focus": ["reports", "db", "orders"],
+          "flow": [ { "edge": "reports-db", "dir": "fwd", "kind": "error", "label": "orders table" } ],
+          "annotations": [ { "node": "db", "text": "any module, any table" } ],
+          "source": "s8"
+        },
+        {
+          "title": "Shared release train",
+          "tag": "tradeoff",
+          "text": "A one-line search fix still requires rebuilding, testing, and redeploying the whole application.",
+          "keyIdea": "Simple to build, test and deploy — but one faulty change can roll back everyone's release.",
+          "focus": ["orders", "inventory", "payments", "recs", "reports"],
+          "source": "s9"
+        }
+      ]
+    },
+    {
+      "id": "grow-and-split",
+      "title": "Scale, modularize, extract",
+      "kind": "flow",
+      "source": "s12",
+      "legend": ["request", "response", "async", "error"],
+      "nodes": [
+        { "id": "client", "label": "Client", "icon": "browser", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "lb", "label": "Load balancer", "icon": "lb", "shape": "hex", "x": 1, "y": 2, "tier": "edge" },
+        { "id": "newsvc", "label": "New service", "icon": "rocket", "shape": "box", "x": 3, "y": 0, "tier": "app" },
+        { "id": "copies", "label": "App copies", "icon": "server", "shape": "stack", "x": 3, "y": 2, "tier": "app" },
+        { "id": "queue", "label": "Job queue", "icon": "queue", "shape": "box", "x": 3, "y": 4, "tier": "async" },
+        { "id": "db", "label": "Shared DB", "icon": "db", "shape": "cylinder", "x": 5, "y": 2, "tier": "data" },
+        { "id": "workers", "label": "Image workers", "icon": "worker", "shape": "stack", "x": 5, "y": 4, "tier": "async" }
+      ],
+      "edges": [
+        { "id": "c-lb", "from": "client", "to": "lb" },
+        { "id": "lb-copies", "from": "lb", "to": "copies", "label": "any copy" },
+        { "id": "lb-new", "from": "lb", "to": "newsvc", "label": "notifications" },
+        { "id": "copies-db", "from": "copies", "to": "db" },
+        { "id": "copies-queue", "from": "copies", "to": "queue", "label": "resize job", "style": "dashed" },
+        { "id": "queue-workers", "from": "queue", "to": "workers", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "Scaling duplicates everything",
+          "tag": "problem",
+          "text": "On the scaling side, a CPU-heavy workload such as image resizing forces you to duplicate the entire app.",
+          "keyIdea": "Stateless identical copies behind a load balancer scale well, but idle catalog and cart are copied too.",
+          "show": ["client", "lb", "newsvc", "copies", "queue", "db", "workers"],
+          "focus": ["client", "lb", "copies"],
+          "flow": [
+            { "edge": "c-lb", "dir": "fwd", "kind": "request" },
+            { "edge": "lb-copies", "dir": "fwd", "kind": "request", "label": "any copy" }
+          ],
+          "annotations": [ { "node": "copies", "text": "every feature in every copy" } ],
+          "source": "s9"
+        },
+        {
+          "title": "Queue plus worker pool",
+          "tag": "solution",
+          "text": "Push heavy jobs onto a queue and run a separate pool of worker processes from the same codebase.",
+          "keyIdea": "Only the workers scale; it stays one deployment, so release coupling and shared failure remain.",
+          "focus": ["copies", "queue", "workers"],
+          "flow": [
+            { "edge": "copies-queue", "dir": "fwd", "kind": "async", "label": "resize job" },
+            { "edge": "queue-workers", "dir": "fwd", "kind": "async" }
+          ],
+          "source": "s9-2"
+        },
+        {
+          "title": "Modular monolith boundaries",
+          "tag": "key",
+          "text": "Each module exposes a **small public interface**; other modules must not import its internals.",
+          "keyIdea": "Organize by business domain, own your tables, and let build rules or ArchUnit/Packwerk fail illegal imports.",
+          "focus": ["copies", "db"],
+          "annotations": [ { "node": "db", "text": "each module owns tables" } ],
+          "source": "s12"
+        },
+        {
+          "title": "Strangler fig, one seam",
+          "tag": "solution",
+          "text": "Extract one capability, such as notifications, as a new service and route those requests to it.",
+          "keyIdea": "Once stable, delete the old code path and repeat; clean module boundaries make extraction cheap.",
+          "focus": ["client", "lb", "newsvc"],
+          "flow": [
+            { "edge": "c-lb", "dir": "fwd", "kind": "request" },
+            { "edge": "lb-new", "dir": "fwd", "kind": "request", "label": "notifications" }
+          ],
+          "annotations": [ { "node": "newsvc", "text": "delete old path, repeat" } ],
+          "source": "s13-2"
+        },
+        {
+          "title": "✗ Big-bang rewrite",
+          "tag": "trap",
+          "text": "Planning a big-bang rewrite instead of incremental extraction.",
+          "keyIdea": "A full rewrite takes years while the business keeps changing the old system.",
+          "focus": ["copies", "newsvc"],
+          "flow": [ { "edge": "lb-new", "dir": "fwd", "kind": "error", "label": "rewrite everything" } ],
+          "source": "traps"
+        },
+        {
+          "title": "Split only on real pain",
+          "tag": "tradeoff",
+          "text": "Split when multiple teams are blocked by shared releases, one part needs very different scaling, or failures keep spreading.",
+          "keyIdea": "Microservices buy independence with network failures, sagas, discovery and tracing; often a modular monolith is enough.",
+          "focus": ["copies", "newsvc", "workers"],
+          "source": "s13"
+        }
+      ]
+    }
+  ]
+}

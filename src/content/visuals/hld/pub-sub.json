@@ -1,0 +1,280 @@
+{
+  "topicId": "hld/pub-sub",
+  "hook": "Pub/sub lets a publisher announce that something happened once, while any number of independent subscribers receive their own copy.",
+  "mentalModel": {
+    "analogy": "A radio station: it broadcasts once and never knows how many radios are tuned in, and each listener hears the whole show.",
+    "chunks": [
+      "Announce a fact, not RPCs",
+      "Every subscription gets its own copy",
+      "Outbox closes the dual-write gap",
+      "At-least-once means idempotent subscribers",
+      "Order per key, not per topic",
+      "Partitions cap consumer-group parallelism"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "fan-out",
+      "title": "One event, many subscribers",
+      "kind": "flow",
+      "source": "s2",
+      "legend": ["request", "async", "error"],
+      "nodes": [
+        { "id": "order", "label": "Order service", "icon": "server", "shape": "box", "x": 0, "y": 2, "tier": "app" },
+        { "id": "topic", "label": "orders topic", "icon": "queue", "shape": "hex", "x": 2, "y": 2, "tier": "async" },
+        { "id": "inv", "label": "Inventory", "icon": "db", "shape": "box", "x": 4, "y": 0, "tier": "app" },
+        { "id": "email", "label": "Email", "icon": "chat", "shape": "box", "x": 6, "y": 1, "tier": "app" },
+        { "id": "recs", "label": "Recommendations", "icon": "star", "shape": "box", "x": 6, "y": 3, "tier": "app" },
+        { "id": "analytics", "label": "Analytics", "icon": "chart", "shape": "box", "x": 4, "y": 4, "tier": "app" },
+        { "id": "fraud", "label": "Fraud", "icon": "shield", "shape": "box", "x": 6, "y": 4, "tier": "app" },
+        { "id": "rpc", "label": "Direct RPC chain", "icon": "bolt", "shape": "note", "x": 0, "y": 4, "tier": "ext", "rejected": true }
+      ],
+      "edges": [
+        { "id": "o-t", "from": "order", "to": "topic", "label": "OrderPlaced" },
+        { "id": "t-inv", "from": "topic", "to": "inv" },
+        { "id": "t-email", "from": "topic", "to": "email" },
+        { "id": "t-recs", "from": "topic", "to": "recs", "style": "dashed" },
+        { "id": "t-an", "from": "topic", "to": "analytics" },
+        { "id": "an-fr", "from": "analytics", "to": "fraud", "style": "dashed" },
+        { "id": "o-rpc", "from": "order", "to": "rpc", "label": "four RPCs", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "Direct calls couple everything",
+          "tag": "trap",
+          "text": "Direct calls create a chain of synchronous dependencies, so one degraded service can stall or fail the whole flow.",
+          "keyIdea": "Calling every downstream service directly means one slow or down service stalls checkout.",
+          "show": ["order", "topic", "inv", "email", "recs", "analytics", "fraud", "rpc"],
+          "focus": ["order", "rpc"],
+          "flow": [
+            { "edge": "o-rpc", "dir": "fwd", "kind": "error", "label": "four RPCs" }
+          ],
+          "source": "s1"
+        },
+        {
+          "title": "Announce a fact instead",
+          "tag": "solution",
+          "text": "Publishing that fact to a broker inverts the dependency: the producer announces, and consumers decide what to do.",
+          "keyIdea": "The publisher says an order was placed and does not know who subscribes.",
+          "focus": ["order", "topic"],
+          "flow": [
+            { "edge": "o-t", "dir": "fwd", "kind": "request", "label": "OrderPlaced" }
+          ],
+          "annotations": [ { "node": "topic", "text": "durable before publish ack" } ],
+          "source": "s1"
+        },
+        {
+          "title": "Fan-out to every subscription",
+          "tag": "key",
+          "text": "One `OrderPlaced` publish becomes four independent deliveries to inventory, email, analytics, and fraud.",
+          "keyIdea": "A queue spreads work to one worker; pub/sub broadcasts a copy to every subscriber.",
+          "focus": ["topic", "inv", "email", "analytics"],
+          "flow": [
+            { "edge": "t-inv", "dir": "fwd", "kind": "async", "label": "copy" },
+            { "edge": "t-email", "dir": "fwd", "kind": "async", "label": "copy" },
+            { "edge": "t-an", "dir": "fwd", "kind": "async", "label": "copy" }
+          ],
+          "source": "s2"
+        },
+        {
+          "title": "Each subscriber at its own pace",
+          "tag": "key",
+          "text": "Each subscription tracks its own progress, so a lagging analytics service does not slow down email delivery.",
+          "keyIdea": "A slow consumer builds its own backlog instead of pushing back on the producer.",
+          "focus": ["analytics", "email"],
+          "annotations": [ { "node": "analytics", "text": "own backlog" } ],
+          "source": "s4"
+        },
+        {
+          "title": "New subscriber, no redeploy",
+          "tag": "solution",
+          "text": "A new recommendation service can subscribe next month with no change and no redeploy of the order service.",
+          "keyIdea": "New teams subscribe without touching the publisher.",
+          "focus": ["topic", "recs"],
+          "flow": [
+            { "edge": "t-recs", "dir": "fwd", "kind": "async", "label": "subscribe" }
+          ],
+          "source": "s2"
+        },
+        {
+          "title": "Fan-out multiplies cost",
+          "tag": "tradeoff",
+          "text": "Fan-out multiplies storage and network cost: N subscriptions mean N copies delivered, even if some subscribers do nothing useful with them.",
+          "keyIdea": "Every subscription is another copy, and another consumer of the same poison message.",
+          "focus": ["topic", "fraud", "analytics"],
+          "annotations": [ { "node": "topic", "text": "N subscriptions, N copies" } ],
+          "source": "s5"
+        }
+      ]
+    },
+    {
+      "id": "outbox",
+      "title": "Publishing reliably",
+      "kind": "flow",
+      "source": "s11",
+      "legend": ["request", "async", "error"],
+      "nodes": [
+        { "id": "order", "label": "Order service", "icon": "server", "shape": "box", "x": 0, "y": 1, "tier": "app" },
+        { "id": "dual", "label": "Dual write", "icon": "bolt", "shape": "note", "x": 2, "y": 1, "tier": "ext", "rejected": true },
+        { "id": "db", "label": "Orders DB", "icon": "db", "shape": "cylinder", "x": 0, "y": 3, "tier": "data" },
+        { "id": "relay", "label": "Outbox relay", "icon": "worker", "shape": "box", "x": 2, "y": 3, "tier": "app" },
+        { "id": "broker", "label": "Broker", "icon": "queue", "shape": "hex", "x": 4, "y": 3, "tier": "async" },
+        { "id": "sub", "label": "Subscriber", "icon": "worker", "shape": "box", "x": 6, "y": 3, "tier": "app" }
+      ],
+      "edges": [
+        { "id": "o-dual", "from": "order", "to": "dual", "label": "commit, publish", "style": "dashed" },
+        { "id": "o-db", "from": "order", "to": "db", "label": "one transaction" },
+        { "id": "db-relay", "from": "db", "to": "relay", "label": "read outbox" },
+        { "id": "relay-b", "from": "relay", "to": "broker", "label": "publish" },
+        { "id": "b-sub", "from": "broker", "to": "sub", "label": "deliver" }
+      ],
+      "steps": [
+        {
+          "title": "Crash between commit and publish",
+          "tag": "problem",
+          "text": "If the order service commits the order and then crashes before publishing, the order exists but no other service ever hears about it.",
+          "keyIdea": "Commit then publish loses events on a crash; publish then commit announces orders that never existed.",
+          "show": ["order", "dual", "db", "relay", "broker", "sub"],
+          "focus": ["order", "dual"],
+          "flow": [
+            { "edge": "o-dual", "dir": "fwd", "kind": "error", "label": "crash" }
+          ],
+          "source": "s11"
+        },
+        {
+          "title": "The dual-write problem",
+          "tag": "trap",
+          "text": "This is the **dual-write problem**: two systems are updated without a transaction that covers both.",
+          "keyIdea": "Database and broker share no transaction, so one can succeed while the other fails.",
+          "focus": ["dual"],
+          "annotations": [ { "node": "dual", "text": "no shared transaction" } ],
+          "source": "s11"
+        },
+        {
+          "title": "Transactional outbox",
+          "tag": "solution",
+          "text": "The **transactional outbox** writes the business row and an event row to the same database in one transaction, so both or neither persist.",
+          "keyIdea": "Order row and event row commit together, or not at all.",
+          "focus": ["order", "db"],
+          "flow": [
+            { "edge": "o-db", "dir": "fwd", "kind": "request", "label": "order + event row" }
+          ],
+          "annotations": [ { "node": "db", "text": "outbox table" } ],
+          "source": "s11"
+        },
+        {
+          "title": "Relay publishes the outbox",
+          "tag": "solution",
+          "text": "A relay process reads new outbox rows and publishes them, resuming safely after a crash.",
+          "keyIdea": "A relay (or change data capture) drains outbox rows to the broker.",
+          "focus": ["db", "relay", "broker"],
+          "flow": [
+            { "edge": "db-relay", "dir": "fwd", "kind": "async", "label": "new rows" },
+            { "edge": "relay-b", "dir": "fwd", "kind": "async", "label": "publish" }
+          ],
+          "source": "s11"
+        },
+        {
+          "title": "Relay can publish twice",
+          "tag": "trap",
+          "text": "The relay can publish the same event twice if it crashes after publishing but before marking the row sent, so consumers still need idempotency.",
+          "keyIdea": "The outbox removes lost events, not duplicate ones.",
+          "focus": ["relay", "broker"],
+          "flow": [
+            { "edge": "relay-b", "dir": "fwd", "kind": "error", "label": "same event again" }
+          ],
+          "source": "s11"
+        },
+        {
+          "title": "Idempotent subscribers",
+          "tag": "key",
+          "text": "Make consumers **idempotent**: record processed event IDs, or write with an upsert keyed by event ID so a repeat is a no-op.",
+          "keyIdea": "At-least-once delivery: dedupe by event ID so a repeat is a no-op.",
+          "focus": ["broker", "sub"],
+          "flow": [
+            { "edge": "b-sub", "dir": "fwd", "kind": "request", "label": "event ID" }
+          ],
+          "annotations": [ { "node": "sub", "text": "upsert by event ID" } ],
+          "source": "s8"
+        }
+      ]
+    },
+    {
+      "id": "ordering",
+      "title": "Ordering and scaling",
+      "kind": "flow",
+      "source": "s9",
+      "legend": ["request", "async", "error"],
+      "nodes": [
+        { "id": "pub", "label": "Publisher", "icon": "server", "shape": "box", "x": 0, "y": 2, "tier": "app" },
+        { "id": "pa", "label": "Partition A", "icon": "queue", "shape": "box", "x": 2, "y": 1, "tier": "async" },
+        { "id": "pb", "label": "Partition B", "icon": "queue", "shape": "box", "x": 2, "y": 3, "tier": "async" },
+        { "id": "ca", "label": "Consumer A", "icon": "worker", "shape": "box", "x": 4, "y": 1, "tier": "app" },
+        { "id": "cb", "label": "Consumer B", "icon": "worker", "shape": "box", "x": 4, "y": 3, "tier": "app" },
+        { "id": "idle", "label": "Extra consumer", "icon": "worker", "shape": "box", "x": 6, "y": 2, "tier": "app", "rejected": true }
+      ],
+      "edges": [
+        { "id": "p-pa", "from": "pub", "to": "pa", "label": "key = order ID" },
+        { "id": "p-pb", "from": "pub", "to": "pb", "label": "other keys" },
+        { "id": "pa-ca", "from": "pa", "to": "ca" },
+        { "id": "pb-cb", "from": "pb", "to": "cb" }
+      ],
+      "steps": [
+        {
+          "title": "No order across a topic",
+          "tag": "problem",
+          "text": "A subscriber can therefore see `OrderCancelled` before the `OrderCreated` that logically preceded it.",
+          "keyIdea": "Partitions and retries reorder messages across a topic.",
+          "show": ["pub", "pa", "pb", "ca", "cb", "idle"],
+          "focus": ["pub", "pa", "pb"],
+          "flow": [
+            { "edge": "p-pb", "dir": "fwd", "kind": "error", "label": "OrderCancelled" },
+            { "edge": "p-pa", "dir": "fwd", "kind": "request", "label": "OrderCreated" }
+          ],
+          "source": "s9"
+        },
+        {
+          "title": "Order per key",
+          "tag": "solution",
+          "text": "The practical guarantee is **ordering per key**: all messages with the same key (for example an order ID) go to one partition and are consumed in order.",
+          "keyIdea": "Same key, same partition, in order; different keys run in parallel.",
+          "focus": ["pub", "pa", "ca"],
+          "flow": [
+            { "edge": "p-pa", "dir": "fwd", "kind": "request", "label": "key = order ID" },
+            { "edge": "pa-ca", "dir": "fwd", "kind": "async", "label": "in order" }
+          ],
+          "source": "s9"
+        },
+        {
+          "title": "Hot key bottleneck",
+          "tag": "tradeoff",
+          "text": "Ordering costs parallelism: a hot key funnels all its traffic through one partition and one consumer, and adding consumers does not help.",
+          "keyIdea": "One hot key is one partition and one consumer, however many you add.",
+          "focus": ["pa", "ca"],
+          "annotations": [ { "node": "pa", "text": "hot key" } ],
+          "source": "s9"
+        },
+        {
+          "title": "Partitions cap parallelism",
+          "tag": "trap",
+          "text": "In Kafka, a partition is assigned to only one consumer in a group at a time, so the partition count caps parallelism — extra consumers sit idle.",
+          "keyIdea": "More consumers than partitions means idle consumers; plan partition count up front.",
+          "focus": ["ca", "cb", "idle"],
+          "annotations": [ { "node": "idle", "text": "sits idle" } ],
+          "source": "s10"
+        },
+        {
+          "title": "Watch consumer lag",
+          "tag": "key",
+          "text": "Watch **consumer lag** per partition; a steadily rising lag is the earliest signal that consumers cannot keep up.",
+          "keyIdea": "Rising lag per partition is the first sign consumers are falling behind.",
+          "focus": ["pb", "cb"],
+          "flow": [
+            { "edge": "pb-cb", "dir": "fwd", "kind": "async", "label": "lag rising" }
+          ],
+          "source": "s10"
+        }
+      ]
+    }
+  ]
+}

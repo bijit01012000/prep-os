@@ -1,0 +1,163 @@
+{
+  "topicId": "hld/kappa-architecture",
+  "hook": "One streaming pipeline over a retained log, where correcting the past means replaying the log through a new job version.",
+  "mentalModel": {
+    "analogy": "Kappa is a river with a dam: the water (events) is kept, so you can always re-run the mill (the job) from upstream.",
+    "chunks": [
+      "Retained, replayable event log",
+      "One streaming job, no batch layer",
+      "Replay into a new versioned output",
+      "Cut over, then keep rollback",
+      "Retention bounds how far back you fix"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "log-first",
+      "title": "One pipeline over the log",
+      "kind": "flow",
+      "source": "s3",
+      "legend": ["request", "response", "async"],
+      "nodes": [
+        { "id": "prod", "label": "Producers", "icon": "user", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "log", "label": "Event log", "icon": "queue", "shape": "cylinder", "x": 2, "y": 2, "tier": "data" },
+        { "id": "ret", "label": "Retention", "icon": "clock", "shape": "note", "x": 2, "y": 0, "tier": "ext" },
+        { "id": "job", "label": "Stream job", "icon": "gear", "shape": "stack", "x": 4, "y": 2, "tier": "app" },
+        { "id": "out", "label": "Derived", "icon": "db", "shape": "cylinder", "x": 6, "y": 2, "tier": "data" }
+      ],
+      "edges": [
+        { "id": "p-l", "from": "prod", "to": "log", "label": "append" },
+        { "id": "l-j", "from": "log", "to": "job", "label": "consume" },
+        { "id": "j-o", "from": "job", "to": "out", "label": "write" },
+        { "id": "r-l", "from": "ret", "to": "log", "label": "bounds", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "Streaming alone cannot fix the past",
+          "tag": "problem",
+          "text": "A streaming pipeline gives fresh results but has no natural way to recompute the past when the logic was wrong.",
+          "keyIdea": "A streaming pipeline has no natural way to recompute the past.",
+          "show": ["prod", "log", "ret", "job", "out"],
+          "focus": ["job"],
+          "source": "s1"
+        },
+        {
+          "title": "Log is the system of record",
+          "tag": "solution",
+          "text": "Events are appended in order within a partition and are immutable once written.",
+          "keyIdea": "Events are appended in order and never change once written.",
+          "focus": ["prod", "log"],
+          "flow": [ { "edge": "p-l", "dir": "fwd", "kind": "request", "label": "append" } ],
+          "source": "s3"
+        },
+        {
+          "title": "One job writes derived output",
+          "tag": "key",
+          "text": "One streaming pipeline consumes the log, maintains state, and writes derived outputs such as tables, indexes, or caches.",
+          "keyIdea": "One streaming job consumes the log and writes disposable derived outputs.",
+          "focus": ["job", "out"],
+          "flow": [
+            { "edge": "l-j", "dir": "fwd", "kind": "request", "label": "consume" },
+            { "edge": "j-o", "dir": "fwd", "kind": "response", "label": "write" }
+          ],
+          "source": "s2"
+        },
+        {
+          "title": "Retention is a budget",
+          "tag": "key",
+          "text": "Treat retention as a budget: it determines how far back you can fix a mistake without restoring from an archive.",
+          "keyIdea": "Retention decides how far back a mistake can be fixed without an archive.",
+          "focus": ["log", "ret"],
+          "flow": [ { "edge": "r-l", "dir": "fwd", "kind": "async", "label": "bounds" } ],
+          "annotations": [ { "node": "log", "text": "retention window" } ],
+          "source": "s3"
+        },
+        {
+          "title": "Compaction keeps only current state",
+          "tag": "tradeoff",
+          "text": "If the log is compacted rather than retained, only the latest record per key survives, so full event history is gone and replay can only rebuild current state.",
+          "keyIdea": "A compacted log keeps the latest record per key, so history cannot be rebuilt.",
+          "focus": ["log"],
+          "annotations": [ { "node": "log", "text": "latest per key only" } ],
+          "source": "s9"
+        }
+      ]
+    },
+    {
+      "id": "replay-cutover",
+      "title": "Replay into a new version",
+      "kind": "flow",
+      "source": "s4",
+      "legend": ["request", "response", "async", "error"],
+      "nodes": [
+        { "id": "log", "label": "Event log", "icon": "queue", "shape": "cylinder", "x": 0, "y": 2, "tier": "data" },
+        { "id": "oldjob", "label": "Old job v1", "icon": "gear", "shape": "box", "x": 2, "y": 1, "tier": "app" },
+        { "id": "newjob", "label": "New job v2", "icon": "gear", "shape": "box", "x": 2, "y": 3, "tier": "app" },
+        { "id": "oldout", "label": "Output v1", "icon": "db", "shape": "cylinder", "x": 4, "y": 1, "tier": "data" },
+        { "id": "newout", "label": "Output v2", "icon": "db", "shape": "cylinder", "x": 4, "y": 3, "tier": "data" },
+        { "id": "readers", "label": "Readers", "icon": "people", "shape": "actor", "x": 6, "y": 2, "tier": "edge" }
+      ],
+      "edges": [
+        { "id": "l-o", "from": "log", "to": "oldjob", "label": "live", "style": "dashed" },
+        { "id": "l-n", "from": "log", "to": "newjob", "label": "replay from start", "style": "dashed" },
+        { "id": "o-o", "from": "oldjob", "to": "oldout", "label": "write" },
+        { "id": "n-o", "from": "newjob", "to": "newout", "label": "write" },
+        { "id": "o-r", "from": "oldout", "to": "readers", "label": "rollback", "style": "dashed" },
+        { "id": "n-r", "from": "newout", "to": "readers", "label": "cutover" }
+      ],
+      "steps": [
+        {
+          "title": "New version, new output",
+          "tag": "solution",
+          "text": "Deploy the corrected job as a new version pointed at a new output location, not in place over the old one.",
+          "keyIdea": "The corrected job runs as a new version writing to a new output location.",
+          "show": ["log", "oldjob", "newjob", "oldout", "newout", "readers"],
+          "focus": ["newjob", "newout"],
+          "source": "s4"
+        },
+        {
+          "title": "Replay from the earliest offset",
+          "tag": "solution",
+          "text": "Start it at the earliest retained offset and let it consume the backlog as fast as the cluster allows.",
+          "keyIdea": "The new job starts at the earliest retained offset and consumes the backlog.",
+          "focus": ["log", "newjob"],
+          "flow": [
+            { "edge": "l-n", "dir": "fwd", "kind": "async", "label": "replay from start" },
+            { "edge": "n-o", "dir": "fwd", "kind": "request", "label": "write" }
+          ],
+          "source": "s4"
+        },
+        {
+          "title": "Old job keeps serving",
+          "tag": "key",
+          "text": "While it catches up, the old job continues serving live traffic and writing the current output.",
+          "keyIdea": "The old job keeps serving live traffic until the new one catches up.",
+          "focus": ["oldjob", "oldout"],
+          "flow": [
+            { "edge": "l-o", "dir": "fwd", "kind": "async", "label": "live" },
+            { "edge": "o-o", "dir": "fwd", "kind": "request", "label": "write" }
+          ],
+          "source": "s4"
+        },
+        {
+          "title": "Validate, then cut over",
+          "tag": "solution",
+          "text": "Compare outputs for a period, then switch readers to the new output and stop the old job.",
+          "keyIdea": "Compare the outputs, then switch readers to the new output.",
+          "focus": ["newout", "readers"],
+          "flow": [ { "edge": "n-r", "dir": "fwd", "kind": "response", "label": "cutover" } ],
+          "source": "s4"
+        },
+        {
+          "title": "✗ Delete old output too early",
+          "tag": "trap",
+          "text": "Cutting over and deleting the old output in the same step, removing the rollback path.",
+          "keyIdea": "Deleting the old output at cutover removes the rollback path.",
+          "focus": ["oldout", "readers"],
+          "flow": [ { "edge": "o-r", "dir": "fwd", "kind": "error", "label": "rollback lost" } ],
+          "source": "traps"
+        }
+      ]
+    }
+  ]
+}

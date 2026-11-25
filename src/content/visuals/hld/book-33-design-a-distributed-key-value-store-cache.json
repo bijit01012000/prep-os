@@ -1,0 +1,178 @@
+{
+  "topicId": "hld/book-33-design-a-distributed-key-value-store-cache",
+  "hook": "What it really tests: assembling partitioning, replication, quorum consistency, failure detection, conflict resolution and a storage engine into one coherent system.",
+  "mentalModel": {
+    "analogy": "A ring of identical lockers where every key is copied to three neighbouring lockers, and any locker can take your request and check with the others.",
+    "chunks": [
+      "Consistent-hash ring with vnodes",
+      "Replicate to next three nodes",
+      "Tunable R and W quorums",
+      "Hinted handoff, read repair, Merkle trees",
+      "Gossip membership, LSM storage"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "big-picture",
+      "title": "Big picture",
+      "kind": "flow",
+      "source": "5-architecture",
+      "metrics": [
+        { "id": "data", "label": "Raw data", "unit": "TB" },
+        { "id": "nodes", "label": "Nodes" },
+        { "id": "ops", "label": "Ops per node", "unit": "/s" }
+      ],
+      "legend": ["request", "async", "error"],
+      "nodes": [
+        { "id": "client", "label": "Client", "icon": "user", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "gossip", "label": "Gossip", "icon": "chat", "shape": "box", "x": 0, "y": 4, "tier": "async" },
+        { "id": "a", "label": "Node A", "icon": "server", "shape": "box", "x": 2, "y": 2, "tier": "app" },
+        { "id": "b", "label": "Replica B", "icon": "db", "shape": "cylinder", "x": 4, "y": 0, "tier": "data" },
+        { "id": "c", "label": "Replica C", "icon": "db", "shape": "cylinder", "x": 4, "y": 2, "tier": "data" },
+        { "id": "d", "label": "Replica D", "icon": "db", "shape": "cylinder", "x": 4, "y": 4, "tier": "data" }
+      ],
+      "edges": [
+        { "id": "c-a", "from": "client", "to": "a", "label": "put(k)" },
+        { "id": "a-b", "from": "a", "to": "b", "label": "write" },
+        { "id": "a-c", "from": "a", "to": "c", "label": "write" },
+        { "id": "a-d", "from": "a", "to": "d", "label": "write" },
+        { "id": "g-a", "from": "gossip", "to": "a", "label": "membership", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "Any node can coordinate",
+          "tag": "problem",
+          "text": "Non-functional: horizontal scalability, high availability (AP by default), low latency (p99 < 10 ms), durability, automatic recovery, tunable consistency.",
+          "keyIdea": "Scales out, stays available by default, and keeps consistency tunable.",
+          "show": ["client", "gossip", "a", "b", "c", "d"],
+          "focus": ["client", "a"],
+          "flow": [{ "edge": "c-a", "dir": "fwd", "kind": "request", "label": "put(k)" }],
+          "metrics": { "data": "300", "nodes": "75–100", "ops": "10K" },
+          "source": "1-requirements"
+        },
+        {
+          "title": "Ring places three replicas",
+          "tag": "solution",
+          "text": "Keys are placed on a consistent-hash ring with virtual nodes and replicated to the next three nodes across zones.",
+          "keyIdea": "Keys sit on a ring with virtual nodes and are copied to the next three nodes.",
+          "focus": ["a", "b", "c", "d"],
+          "flow": [
+            { "edge": "a-b", "dir": "fwd", "kind": "request", "label": "write" },
+            { "edge": "a-c", "dir": "fwd", "kind": "request", "label": "write" },
+            { "edge": "a-d", "dir": "fwd", "kind": "request", "label": "write" }
+          ],
+          "source": "9-wrap-up-say-this"
+        },
+        {
+          "title": "Write waits for quorum",
+          "tag": "key",
+          "text": "Write (W = 2, N = 3): client → any node (or token-aware client straight to a replica) → coordinator hashes key → preference list = next 3 distinct nodes clockwise (in different racks/AZs) → send to all 3 → append commit log + memtable → ack when 2 respond.",
+          "keyIdea": "The coordinator writes to three replicas and acknowledges after two respond.",
+          "focus": ["client", "a"],
+          "flow": [
+            { "edge": "c-a", "dir": "fwd", "kind": "request", "label": "put(k)" },
+            { "edge": "a-c", "dir": "fwd", "kind": "request", "label": "write" }
+          ],
+          "source": "6-flows"
+        },
+        {
+          "title": "Hinted handoff keeps writes up",
+          "tag": "tradeoff",
+          "text": "Sloppy quorum + hinted handoff: if a replica is down, write to the next healthy node with a “hint”, handed back on recovery → always writable.",
+          "keyIdea": "A down replica gets a hint on the next healthy node, so writes stay available.",
+          "focus": ["a", "d"],
+          "flow": [{ "edge": "a-d", "dir": "fwd", "kind": "error", "label": "replica down" }],
+          "annotations": [{ "node": "d", "text": "down: hint elsewhere" }],
+          "source": "7-2-consistency-conflicts-and-repair"
+        },
+        {
+          "title": "Gossip finds failures",
+          "tag": "key",
+          "text": "Gossip: each node periodically exchanges membership/heartbeat state with random peers; failures detected by heartbeat staleness (phi-accrual detector adapts to network jitter).",
+          "keyIdea": "Nodes gossip heartbeats with random peers, and stale heartbeats reveal failures.",
+          "focus": ["gossip", "a"],
+          "flow": [{ "edge": "g-a", "dir": "fwd", "kind": "async", "label": "membership" }],
+          "source": "7-3-membership-and-failure-detection"
+        }
+      ]
+    },
+    {
+      "id": "read-repair",
+      "title": "Read, repair, conflicts",
+      "kind": "flow",
+      "source": "6-flows",
+      "legend": ["request", "response", "async", "error"],
+      "nodes": [
+        { "id": "client", "label": "Client", "icon": "user", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "co", "label": "Coordinator", "icon": "gateway", "shape": "hex", "x": 2, "y": 2, "tier": "app" },
+        { "id": "rb", "label": "Replica B", "icon": "db", "shape": "cylinder", "x": 4, "y": 1, "tier": "data" },
+        { "id": "rc", "label": "Replica C", "icon": "db", "shape": "cylinder", "x": 4, "y": 3, "tier": "data" },
+        { "id": "merge", "label": "Merge versions", "icon": "code", "shape": "note", "x": 6, "y": 2, "tier": "app" },
+        { "id": "hint", "label": "Hint store", "icon": "cloud", "shape": "cylinder", "x": 2, "y": 4, "tier": "async" }
+      ],
+      "edges": [
+        { "id": "c-co", "from": "client", "to": "co", "label": "get(k)" },
+        { "id": "co-rb", "from": "co", "to": "rb", "label": "read" },
+        { "id": "co-rc", "from": "co", "to": "rc", "label": "read" },
+        { "id": "co-merge", "from": "co", "to": "merge", "label": "newest or siblings" },
+        { "id": "rb-rc", "from": "rb", "to": "rc", "label": "Merkle diff", "style": "dashed" },
+        { "id": "co-hint", "from": "co", "to": "hint", "label": "hint", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "Read quorum returns newest",
+          "tag": "key",
+          "text": "Read (R = 2): coordinator asks replicas (often full read from one, digests from others) → if versions differ, return newest (or siblings) and read-repair the stale replica.",
+          "keyIdea": "A read asks replicas and returns the newest version, repairing any stale replica.",
+          "show": ["client", "co", "rb", "rc", "merge", "hint"],
+          "focus": ["client", "co"],
+          "flow": [
+            { "edge": "c-co", "dir": "fwd", "kind": "request", "label": "get(k)" },
+            { "edge": "co-rb", "dir": "fwd", "kind": "request", "label": "read" },
+            { "edge": "co-rc", "dir": "fwd", "kind": "request", "label": "read" }
+          ],
+          "source": "6-flows"
+        },
+        {
+          "title": "Vector clocks keep siblings",
+          "tag": "solution",
+          "text": "Conflicts: last-write-wins by timestamp (simple, may drop concurrent writes) or vector clocks → keep siblings → client merges (e.g. cart union) and writes back.",
+          "keyIdea": "Vector clocks keep concurrent siblings for the client to merge and write back.",
+          "focus": ["co", "merge"],
+          "flow": [
+            { "edge": "co-merge", "dir": "fwd", "kind": "request", "label": "newest or siblings" },
+            { "edge": "co-merge", "dir": "back", "kind": "response", "label": "siblings" }
+          ],
+          "source": "7-2-consistency-conflicts-and-repair"
+        },
+        {
+          "title": "Merkle trees sync only diffs",
+          "tag": "solution",
+          "text": "Anti-entropy: replicas compare Merkle trees per range; only differing subtrees are synced.",
+          "keyIdea": "Replicas compare Merkle trees per range and sync only the differing subtrees.",
+          "focus": ["rb", "rc"],
+          "flow": [{ "edge": "rb-rc", "dir": "fwd", "kind": "async", "label": "Merkle diff" }],
+          "source": "7-2-consistency-conflicts-and-repair"
+        },
+        {
+          "title": "Strong writes fail when down",
+          "tag": "trap",
+          "text": "Strong durability, writes fail if any replica is down",
+          "keyIdea": "Writing with W = 3 fails if any replica is down.",
+          "focus": ["co", "rb", "rc"],
+          "flow": [{ "edge": "co-rb", "dir": "back", "kind": "error", "label": "replica down" }],
+          "source": "7-2-consistency-conflicts-and-repair"
+        },
+        {
+          "title": "Recap: converge and stay writable",
+          "tag": "recap",
+          "text": "Sloppy quorums and hinted handoff keep it writable during failures; read repair and Merkle-tree anti-entropy converge replicas; vector clocks expose concurrent writes for merging.",
+          "keyIdea": "Hinted handoff keeps writes up; repair and Merkle trees converge replicas; clocks expose conflicts.",
+          "focus": ["co", "hint", "merge"],
+          "flow": [{ "edge": "co-hint", "dir": "fwd", "kind": "async", "label": "hint" }],
+          "source": "9-wrap-up-say-this"
+        }
+      ]
+    }
+  ]
+}

@@ -18,18 +18,19 @@ export interface MapSceneT {
   clusters: MapCluster[]; questions: MapQuestion[]; steps: MapStep[];
 }
 
-const CH = 38, GAP = 34, PL = 146;
+const GAP = 34;
 const chipW = (q: MapQuestion) => Math.max(textW(q.label, 13.6) + (q.n ? textW(q.n, 10.5, true) + 18 : 0) + (q.href ? 22 : 0) + 26, 90);
 const hexBase = (r: number): Pt[] => Array.from({ length: 6 }, (_, i) => [r * Math.cos((i * Math.PI) / 3 + Math.PI / 6), r * Math.sin((i * Math.PI) / 3 + Math.PI / 6)] as Pt);
 const rect = (x0: number, x1: number, y0: number, y1: number): Pt[] => [[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
 
 /** Groups = a cluster platform + its question chips hanging off a spine (file-tree style). Rows of groups around
  *  the hub: ≤ 4 clusters → one row under the hub; more → a row above (chips stacked upward) and a row below.
- *  Phones: two masonry columns under the hub. */
-function layout(sc: MapSceneT, narrow: boolean) {
+ *  `ks` scales chips (and the room they take) so they stay ≥ 11 px on screen once the camera fits the map. */
+function layout(sc: MapSceneT, ks: number) {
+  const CH = 38 * ks, PL = 104 + 42 * ks;
   const qs = new Map<string, MapQuestion[]>(sc.clusters.map((c) => [c.id, []]));
   for (const q of sc.questions) qs.get(q.cluster)?.push(q);
-  const gwOf = (c: MapCluster) => Math.max(160, 34 + Math.max(0, ...(qs.get(c.id) ?? []).map(chipW)));
+  const gwOf = (c: MapCluster) => Math.max(160 * ks, 34 + Math.max(0, ...(qs.get(c.id) ?? []).map((q) => chipW(q) * ks)));
   const ghOf = (c: MapCluster) => PL + (qs.get(c.id)?.length ?? 0) * CH;
   const cl = new Map<string, { x: number; y: number; dir: 1 | -1; spineX: number; box: Box; spine: [number, number] }>();
   const chip = new Map<string, { x: number; y: number; w: number }>();
@@ -48,30 +49,75 @@ function layout(sc: MapSceneT, narrow: boolean) {
     let x = -total / 2;
     list.forEach((c, i) => { put(c, x, edge, dir); x += ws[i] + GAP; });
   };
-  if (narrow) {
-    const cols: { h: number; list: MapCluster[] }[] = [{ h: 0, list: [] }, { h: 0, list: [] }];
-    for (const c of sc.clusters) { const col = cols[0].h <= cols[1].h ? cols[0] : cols[1]; col.list.push(c); col.h += ghOf(c) + GAP; }
-    const w0 = Math.max(0, ...cols[0].list.map(gwOf)), w1 = Math.max(0, ...cols[1].list.map(gwOf));
-    const xs = [-(w0 + w1 + GAP) / 2, -(w0 + w1 + GAP) / 2 + w0 + GAP];
-    cols.forEach((col, ci) => { let y = 104; for (const c of col.list) { put(c, xs[ci], y, 1); y += ghOf(c) + GAP; } });
-  } else if (sc.clusters.length <= 4) {
-    row(sc.clusters, 104, 1);
-  } else {
+  if (sc.clusters.length <= 4) row(sc.clusters, 104, 1);
+  else {
     const half = Math.floor(sc.clusters.length / 2);
     row(sc.clusters.slice(0, half), -78, -1);
     row(sc.clusters.slice(half), 104, 1);
   }
-  return { cl, chip, qs };
+  const all = unionBox([...[...cl.values()].map((c) => c.box), [-100, -70, 100, 70] as Box])!;
+  return { cl, chip, qs, all, ks };
+}
+
+/** Phones (< 640 px): the map as real HTML — cluster cards with their question chips as lists (legible, scrollable). */
+function MapList({ sc, st, onC, qLit, qDim, cDim, hrefOf }: { sc: MapSceneT; st?: MapStep; onC: Set<string>; qLit: (q: MapQuestion) => boolean; qDim: (q: MapQuestion) => boolean; cDim: (id: string) => boolean; hrefOf: (h: string) => string }) {
+  const ref = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const el = ref.current; if (!el) return;
+    const first = st ? el.querySelector<HTMLElement>('.vk-mapl-cl.is-on') : null;
+    const top = first ? first.offsetTop - 8 : 0;
+    try { el.scrollTo({ top, behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' }); } catch { el.scrollTop = top; }
+  }, [st]);
+  return (
+    <div class="vk-mapl" ref={ref}>
+      {sc.center?.label && (
+        <p class="vk-mapl-hub">
+          <svg viewBox="-16 -16 32 32" width="30" height="30" aria-hidden="true" focusable="false"><Glyph name={sc.center.icon ?? 'book'} size={26} sticker cls="vk-hub-ic" /></svg>
+          <b>{sc.center.label}</b>
+        </p>
+      )}
+      {sc.clusters.map((c) => (
+        <section key={c.id} class={`vk-mapl-cl vz-tier-${c.tier ?? 'app'}${onC.has(c.id) ? ' is-on' : ''}${cDim(c.id) ? ' is-dim' : ''}`} aria-label={c.label}>
+          <h3 class="vk-mapl-h">
+            <svg viewBox="-16 -16 32 32" width="28" height="28" aria-hidden="true" focusable="false"><Glyph name={c.icon ?? 'puzzle'} size={24} sticker cls="vk-cl-ic" /></svg>
+            {c.label}
+          </h3>
+          <ul class="vk-mapl-qs">
+            {sc.questions.filter((q) => q.cluster === c.id).map((q) => {
+              const inner = <>{q.n && <span class="vk-mapl-n">{q.n}</span>}<span class="vk-mapl-t">{q.label}</span>{q.href && <span class="vk-mapl-go" aria-hidden="true">↗</span>}</>;
+              const cls = `vk-mapl-q${qLit(q) ? ' is-on' : ''}${qDim(q) ? ' is-dim' : ''}`;
+              return (
+                <li key={q.id}>
+                  {q.href ? <a class={cls} href={hrefOf(q.href)} title={q.q ?? q.label}>{inner}</a> : <span class={cls} title={q.q ?? q.label}>{inner}</span>}
+                </li>
+              );
+            })}
+          </ul>
+        </section>
+      ))}
+    </div>
+  );
 }
 
 export default function MapScene({ scene: raw, active, replay, label }: SceneProps<any>) {
   const sc = raw as MapSceneT;
   const wrapRef = useRef<HTMLDivElement>(null);
   const { w, h } = useSize(wrapRef);
-  const narrow = w < 620;
-  const L = useMemo(() => layout(sc, narrow), [sc, narrow]);
+  const narrow = w < 640;
+  // legibility floor: re-lay the map until chips land at ≥ 11 px (12.5 px design size × chip scale × camera)
+  const L = useMemo(() => {
+    let lay = layout(sc, 1);
+    for (let i = 0; i < 4; i++) {
+      const s = camera(w, h, lay.all, null, 0, 1.1).s;
+      const ks = Math.round(Math.min(2.2, Math.max(1, 11 / (12.5 * s))) * 100) / 100;
+      if (Math.abs(ks - lay.ks) < 0.03) break;
+      lay = layout(sc, ks);
+    }
+    return lay;
+  }, [sc, w, h]);
   const [mounted, setMounted] = useState(false);
-  useEffect(() => setMounted(true), []); // hrefs that depend on the page (lesson URL) resolve after hydration
+  useEffect(() => setMounted(true), []); // "#anchor" hrefs need the lesson URL from the page, known after hydration
+  const hrefOf = (hr: string) => (hr.startsWith('#') && !mounted ? hr : appHref(hr)); // app paths are base-prefixed from the first render
 
   const st = active >= 0 ? (sc.steps[active] as MapStep | undefined) : undefined;
   const onC = new Set(st?.clusters ?? []), onQ = new Set(st?.questions ?? []);
@@ -80,24 +126,27 @@ export default function MapScene({ scene: raw, active, replay, label }: ScenePro
   const qDim = (q: MapQuestion) => !!st && !qLit(q);
   const cDim = (id: string) => !!st && !onC.has(id);
 
+  if (narrow) {
+    return (
+      <div class={`vz-canvas-svg vk-map vk-map--list${st ? ' has-focus' : ''}`} ref={wrapRef} role="group" aria-label={label}>
+        <MapList sc={sc} st={st} onC={onC} qLit={qLit} qDim={qDim} cDim={cDim} hrefOf={hrefOf} />
+      </div>
+    );
+  }
+
   const hub = { x: 0, y: 0 };
-  const boxes = [...L.cl.values()].map((c) => c.box);
-  const all = unionBox([...boxes, [-100, -70, 100, 70] as Box])!;
-  const maxS = narrow ? 1 : 1.1;
+  const all = L.all;
+  const maxS = 1.1;
   const overview = camera(w, h, all, null, 0, maxS);
   let cam = overview;
   if (st && onC.size) {
     const sel = unionBox([...onC].map((id) => L.cl.get(id)?.box).filter((b): b is Box => !!b));
-    if (sel) cam = camera(w, h, sel, null, 0, Math.min(maxS, overview.s * (narrow ? 1.8 : 1.3)));
+    if (sel) cam = camera(w, h, sel, null, 0, Math.min(maxS, overview.s * 1.3));
   }
-  const k = Math.round(Math.min(1.3, Math.max(1, 0.78 / cam.s)) * 100) / 100;
+  const ks = L.ks;
+  const scaleAt = (x: number, y: number, s: number) => (s !== 1 ? `translate(${r1(x)} ${r1(y)}) scale(${s}) translate(${r1(-x)} ${r1(-y)})` : undefined);
 
-  // phones stack clusters in columns: route each trunk down the column's left edge so it never crosses chips
-  const trunk = (c: { x: number; y: number; box: Box }) => {
-    if (!narrow) return `M0 0C0 ${r1(c.y * 0.55)} ${c.x} ${r1(c.y * 0.45)} ${c.x} ${c.y}`;
-    const bx = c.box[0] - 4;
-    return `M0 0C0 50 ${bx} 40 ${bx} 96V${c.y - 26}Q${bx} ${c.y} ${c.x - 30} ${c.y}`;
-  };
+  const trunk = (c: { x: number; y: number }) => `M0 0C0 ${r1(c.y * 0.55)} ${c.x} ${r1(c.y * 0.45)} ${c.x} ${c.y}`;
 
   return (
     <div class={`vz-canvas-svg vk-map${st ? ' has-focus' : ''}`} ref={wrapRef}>
@@ -137,14 +186,14 @@ export default function MapScene({ scene: raw, active, replay, label }: ScenePro
             {prism(hexBase(62), 0, 18, '', 'hb')}
             {prism(hexBase(46), 18, 4, 'vz-f--inset', 'hi')}
             <Glyph name={sc.center?.icon ?? 'book'} x={0} y={-34} size={40} sticker cls="vk-hub-ic" />
-            {sc.center?.label && <g transform={k !== 1 ? `translate(0 30) scale(${k}) translate(0 -30)` : undefined}><LabelPill text={sc.center.label} y={30} /></g>}
+            {sc.center?.label && <g transform={scaleAt(0, 30, ks)}><LabelPill text={sc.center.label} y={30} /></g>}
           </g>
 
           {/* cluster platforms */}
           {sc.clusters.map((c, i) => {
             const p = L.cl.get(c.id)!; const on = onC.has(c.id);
             return (
-              <g key={`${sc.id}-${c.id}-${narrow ? 'n' : 'w'}`} transform={`translate(${p.x} ${p.y})`} class={`vz-node vk-cluster vz-tier-${c.tier ?? 'app'}${on ? ' is-focus' : ''}${cDim(c.id) ? ' is-dim' : ''}`}>
+              <g key={`${sc.id}-${c.id}`} transform={`translate(${p.x} ${p.y})`} class={`vz-node vk-cluster vz-tier-${c.tier ?? 'app'}${on ? ' is-focus' : ''}${cDim(c.id) ? ' is-dim' : ''}`}>
                 {on && <ellipse key={`ring-${active}-${replay}`} class="vz-ring" cx="0" cy="8" rx="64" ry="28" />}
                 <g class="vz-node-in is-enter" style={{ animationDelay: `${Math.min(i * 80, 560)}ms` }}>
                   <g class="vz-lift">
@@ -152,7 +201,7 @@ export default function MapScene({ scene: raw, active, replay, label }: ScenePro
                     {prism(rect(-34, 34, -34, 34), 0, 16, '', 'cp')}
                     <Glyph name={c.icon ?? 'puzzle'} x={0} y={-30} size={38} sticker cls="vk-cl-ic" />
                   </g>
-                  <g transform={k !== 1 ? `translate(0 42) scale(${k}) translate(0 -42)` : undefined}><LabelPill text={c.label} y={42} cls={on ? 'is-focus' : ''} /></g>
+                  <g transform={scaleAt(0, 42, ks)}><LabelPill text={c.label} y={42} cls={on ? 'is-focus' : ''} /></g>
                 </g>
               </g>
             );
@@ -165,7 +214,7 @@ export default function MapScene({ scene: raw, active, replay, label }: ScenePro
             const tier = sc.clusters.find((x) => x.id === q.cluster)?.tier ?? 'app';
             const nW = q.n ? textW(q.n, 10.5, true) + 12 : 0;
             const body = (
-              <g class="vk-qchip-in">
+              <g class="vk-qchip-in" transform={scaleAt(x0, p.y, ks)}>
                 <rect class="vk-qchip-sh" x={x0} y={p.y - 13} width={p.w} height="28" rx="14" />
                 <rect class="vk-qchip-bg" x={x0} y={p.y - 15} width={p.w} height="28" rx="14" />
                 {q.n && <><rect class="vk-qn" x={x0 + 5} y={p.y - 10} width={nW} height="18" rx="9" /><text class="vk-qn-t" x={x0 + 5 + nW / 2} y={p.y + 3} text-anchor="middle">{q.n}</text></>}
@@ -176,7 +225,7 @@ export default function MapScene({ scene: raw, active, replay, label }: ScenePro
             const cls = `vk-qchip vz-tier-${tier}${qLit(q) ? ' is-on' : ''}${qDim(q) ? ' is-dim' : ''}${q.href ? ' is-link' : ''}`;
             const title = q.q ?? q.label;
             return q.href ? (
-              <a key={q.id} class={cls} href={mounted ? appHref(q.href) : q.href} aria-label={`${title} — ${q.href.startsWith('/visualize/') ? 'open its visual' : 'open in lesson'}`}>
+              <a key={q.id} class={cls} href={hrefOf(q.href)} aria-label={`${title} — ${q.href.startsWith('/visualize/') ? 'open its visual' : 'open in lesson'}`}>
                 <title>{title}</title>{body}
               </a>
             ) : <g key={q.id} class={cls}><title>{title}</title>{body}</g>;

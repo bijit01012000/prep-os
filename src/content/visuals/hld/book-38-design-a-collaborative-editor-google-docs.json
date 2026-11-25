@@ -1,0 +1,245 @@
+{
+  "topicId": "hld/book-38-design-a-collaborative-editor-google-docs",
+  "hook": "What it really tests: real-time sync of concurrent edits (OT vs CRDT), a per-document ordering point, persistence of operations and snapshots, and presence.",
+  "mentalModel": {
+    "analogy": "A meeting secretary who alone numbers every proposed edit, adjusts late ones so they still fit, writes them into the minutes book and reads them out to everyone.",
+    "chunks": [
+      "Load snapshot + ops after it",
+      "Apply locally, send op + baseVersion",
+      "One owner per doc orders ops",
+      "Transform, version, append, ACK, broadcast",
+      "Owner dies → rebuild from log",
+      "OT needs server; CRDT suits offline"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "big-picture",
+      "title": "Big picture",
+      "kind": "flow",
+      "source": "5-architecture",
+      "metrics": [
+        { "id": "lat", "label": "Remote change visible" },
+        { "id": "ops", "label": "Ops" },
+        { "id": "docs", "label": "Active docs (peak)" },
+        { "id": "editors", "label": "Editors per doc" }
+      ],
+      "legend": ["request", "response", "async", "error"],
+      "nodes": [
+        { "id": "edA", "label": "Editor A", "icon": "browser", "shape": "actor", "x": 0, "y": 1, "tier": "edge" },
+        { "id": "edB", "label": "Editor B", "icon": "browser", "shape": "actor", "x": 0, "y": 3, "tier": "edge" },
+        { "id": "gw", "label": "WS gateways", "icon": "gateway", "shape": "hex", "x": 1, "y": 2, "tier": "edge" },
+        { "id": "router", "label": "Router", "icon": "map", "shape": "hex", "x": 2, "y": 0, "tier": "app" },
+        { "id": "session", "label": "Session server", "icon": "server", "shape": "stack", "x": 3, "y": 2, "tier": "app" },
+        { "id": "standby", "label": "New owner", "icon": "server", "shape": "box", "x": 4, "y": 0, "tier": "app" },
+        { "id": "oplog", "label": "Op log", "icon": "db", "shape": "cylinder", "x": 5, "y": 1, "tier": "data" },
+        { "id": "snaps", "label": "Snapshots", "icon": "cloud", "shape": "cylinder", "x": 5, "y": 3, "tier": "data" },
+        { "id": "presence", "label": "Presence", "icon": "people", "shape": "box", "x": 3, "y": 4, "tier": "async" }
+      ],
+      "edges": [
+        { "id": "a-gw", "from": "edA", "to": "gw", "label": "WebSocket" },
+        { "id": "b-gw", "from": "edB", "to": "gw", "label": "WebSocket" },
+        { "id": "gw-router", "from": "gw", "to": "router", "label": "doc → owner" },
+        { "id": "gw-session", "from": "gw", "to": "session", "label": "ops" },
+        { "id": "router-session", "from": "router", "to": "session", "label": "owner of doc" },
+        { "id": "router-standby", "from": "router", "to": "standby", "label": "lease", "style": "dashed" },
+        { "id": "session-log", "from": "session", "to": "oplog", "label": "append op v+1" },
+        { "id": "session-snaps", "from": "session", "to": "snaps", "label": "periodic snapshot", "style": "dashed" },
+        { "id": "standby-log", "from": "standby", "to": "oplog", "label": "rebuild state", "style": "dashed" },
+        { "id": "session-presence", "from": "session", "to": "presence", "label": "cursors", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "Fast, lossless, convergent",
+          "tag": "problem",
+          "text": "**Non-functional:** remote changes visible in < 200 ms; no lost edits; all editors converge to the same document; 10M documents edited per day, up to ~100 concurrent editors per doc.",
+          "keyIdea": "Remote edits show in < 200 ms, none are lost, and every editor ends on the same document.",
+          "show": ["edA", "edB", "gw", "router", "session", "standby", "oplog", "snaps", "presence"],
+          "focus": ["edA", "edB", "session"],
+          "metrics": { "lat": "< 200 ms", "ops": "~3M ops/s", "docs": "~1M", "editors": "~100" },
+          "annotations": [ { "node": "session", "text": "each op tiny, per-doc" } ],
+          "source": "1-requirements"
+        },
+        {
+          "title": "Every editor reaches one owner",
+          "tag": "solution",
+          "text": "*All editors of one document connect (through gateways) to the single session server that owns it; it orders, transforms, persists and broadcasts ops.*",
+          "keyIdea": "Gateways route by doc_id to the single session server that owns the document — the one ordering point.",
+          "focus": ["edA", "edB", "gw", "router", "session"],
+          "flow": [
+            { "edge": "a-gw", "dir": "fwd", "kind": "request", "label": "WebSocket" },
+            { "edge": "b-gw", "dir": "fwd", "kind": "request", "label": "WebSocket" },
+            { "edge": "gw-router", "dir": "fwd", "kind": "request", "label": "doc_id" },
+            { "edge": "router-session", "dir": "fwd", "kind": "response", "label": "owner of doc" }
+          ],
+          "annotations": [ { "node": "router", "text": "consistent hashing / lease" } ],
+          "source": "7-2-one-owner-per-document"
+        },
+        {
+          "title": "Transform, append, ACK, broadcast",
+          "tag": "solution",
+          "text": "Session server: transform the op against ops applied since `baseVersion` (OT), assign the next version, append to the op log (durable), ACK author, broadcast to other editors.",
+          "keyIdea": "The owner transforms the op, assigns the next version, appends it to the op log, ACKs the author and broadcasts it.",
+          "focus": ["edA", "gw", "session", "oplog", "edB"],
+          "flow": [
+            { "edge": "a-gw", "dir": "fwd", "kind": "request", "label": "op + baseVersion" },
+            { "edge": "gw-session", "dir": "fwd", "kind": "request", "label": "op" },
+            { "edge": "session-log", "dir": "fwd", "kind": "request", "label": "append op v+1" },
+            { "edge": "a-gw", "dir": "back", "kind": "response", "label": "ACK" },
+            { "edge": "b-gw", "dir": "back", "kind": "response", "label": "broadcast op" }
+          ],
+          "annotations": [ { "node": "oplog", "text": "append-only, before ACK" } ],
+          "source": "6-flow"
+        },
+        {
+          "title": "Snapshots plus op log",
+          "tag": "key",
+          "text": "History: snapshots every N ops + the op log → any version can be reconstructed; named versions are pointers.",
+          "keyIdea": "Open = latest snapshot + ops after it. Snapshots plus the op log rebuild any version.",
+          "focus": ["session", "snaps", "oplog"],
+          "flow": [
+            { "edge": "session-snaps", "dir": "fwd", "kind": "async", "label": "periodic snapshot" },
+            { "edge": "session-log", "dir": "fwd", "kind": "request", "label": "ops after it" }
+          ],
+          "annotations": [ { "node": "snaps", "text": "every ~1,000 ops" } ],
+          "source": "7-3-offline-history-scale"
+        },
+        {
+          "title": "Owner server dies",
+          "tag": "trap",
+          "text": "If it dies, another server takes the lease, rebuilds state from snapshot + op log, and clients reconnect and resend unacknowledged ops (deduped by `opId` ).",
+          "keyIdea": "Another server takes the lease and rebuilds from snapshot + op log; clients resend unacknowledged ops, deduped by opId.",
+          "focus": ["router", "session", "standby", "oplog", "edA"],
+          "flow": [
+            { "edge": "router-session", "dir": "fwd", "kind": "error", "label": "owner dies" },
+            { "edge": "router-standby", "dir": "fwd", "kind": "response", "label": "takes the lease" },
+            { "edge": "standby-log", "dir": "fwd", "kind": "request", "label": "rebuild state" },
+            { "edge": "a-gw", "dir": "fwd", "kind": "request", "label": "resend unacked ops" }
+          ],
+          "annotations": [ { "node": "standby", "text": "deduped by opId" } ],
+          "source": "7-2-one-owner-per-document"
+        },
+        {
+          "title": "Presence is ephemeral",
+          "tag": "tradeoff",
+          "text": "Scale: millions of docs spread across session servers; idle docs are unloaded; presence (cursors) is ephemeral, broadcast but not persisted.",
+          "keyIdea": "Cursors are broadcast but never persisted; idle docs are unloaded to spread millions of docs over servers.",
+          "focus": ["session", "presence", "edB"],
+          "flow": [
+            { "edge": "session-presence", "dir": "fwd", "kind": "async", "label": "cursors" },
+            { "edge": "b-gw", "dir": "back", "kind": "async", "label": "presence" }
+          ],
+          "source": "7-3-offline-history-scale"
+        }
+      ]
+    },
+    {
+      "id": "concurrent",
+      "title": "Concurrent edits converge",
+      "kind": "flow",
+      "source": "7-1-ot-vs-crdt",
+      "metrics": [
+        { "id": "base", "label": "Base version" },
+        { "id": "ver", "label": "Server version" }
+      ],
+      "legend": ["request", "response", "async", "error"],
+      "nodes": [
+        { "id": "uA", "label": "User A", "icon": "user", "shape": "actor", "x": 0, "y": 1, "tier": "edge" },
+        { "id": "uB", "label": "User B", "icon": "user", "shape": "actor", "x": 0, "y": 3, "tier": "edge" },
+        { "id": "owner", "label": "Doc owner (OT)", "icon": "server", "shape": "stack", "x": 2, "y": 2, "tier": "app" },
+        { "id": "oplog", "label": "Op log", "icon": "db", "shape": "cylinder", "x": 4, "y": 2, "tier": "data" },
+        { "id": "crdt", "label": "CRDT merge", "icon": "puzzle", "shape": "note", "x": 2, "y": 4, "tier": "ext" }
+      ],
+      "edges": [
+        { "id": "a-o", "from": "uA", "to": "owner", "label": "op" },
+        { "id": "b-o", "from": "uB", "to": "owner", "label": "op" },
+        { "id": "o-log", "from": "owner", "to": "oplog", "label": "append" },
+        { "id": "b-crdt", "from": "uB", "to": "crdt", "label": "peer sync", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "Same position, same moment",
+          "tag": "problem",
+          "text": "Both send an insert at position 57 based on version 1041.",
+          "keyIdea": "Two users insert at position 57, both based on version 1041.",
+          "show": ["uA", "uB", "owner", "oplog", "crdt"],
+          "focus": ["uA", "uB", "owner"],
+          "flow": [
+            { "edge": "a-o", "dir": "fwd", "kind": "request", "label": "insert @57" },
+            { "edge": "b-o", "dir": "fwd", "kind": "request", "label": "insert @57" }
+          ],
+          "metrics": { "base": "1041", "ver": "1041" },
+          "source": "interviewer-follow-ups"
+        },
+        {
+          "title": "First one gets 1042",
+          "tag": "solution",
+          "text": "The server applies the first as version 1042.",
+          "keyIdea": "The owner is the ordering point: the first insert becomes version 1042.",
+          "focus": ["uA", "owner", "oplog"],
+          "flow": [
+            { "edge": "a-o", "dir": "fwd", "kind": "request", "label": "insert @57" },
+            { "edge": "o-log", "dir": "fwd", "kind": "request", "label": "v1042" },
+            { "edge": "a-o", "dir": "back", "kind": "response", "label": "ack 1042" }
+          ],
+          "metrics": { "ver": "1042" },
+          "source": "interviewer-follow-ups"
+        },
+        {
+          "title": "Transform the second insert",
+          "tag": "key",
+          "text": "The second arrives also based on 1041; transformation compares them, and a deterministic tie-break — for example by user id — decides that the second insert lands after the first, so its position becomes 58.",
+          "keyIdea": "The second op is transformed against the first; a deterministic tie-break (e.g. user id) shifts it to position 58.",
+          "focus": ["uB", "owner", "oplog"],
+          "flow": [
+            { "edge": "b-o", "dir": "fwd", "kind": "request", "label": "insert @57" },
+            { "edge": "o-log", "dir": "fwd", "kind": "request", "label": "@58 · v1043" }
+          ],
+          "annotations": [ { "node": "owner", "text": "tie-break by user id" } ],
+          "metrics": { "ver": "1043" },
+          "source": "interviewer-follow-ups"
+        },
+        {
+          "title": "Broadcast, everyone converges",
+          "tag": "solution",
+          "text": "The server broadcasts both in order, each client transforms them against its own pending ops, and all copies end up identical.",
+          "keyIdea": "Both ops go out in order; each client transforms them against its pending ops, so all copies match.",
+          "focus": ["uA", "uB", "owner"],
+          "flow": [
+            { "edge": "a-o", "dir": "back", "kind": "response", "label": "op v1043" },
+            { "edge": "b-o", "dir": "back", "kind": "response", "label": "op v1042" }
+          ],
+          "source": "interviewer-follow-ups"
+        },
+        {
+          "title": "OT or CRDT?",
+          "tag": "tradeoff",
+          "text": "**Choice for this design:** OT with a per-document session server (simple ordering, compact ops) — or a CRDT if offline-first and peer sync are priorities. State the trade-off.",
+          "keyIdea": "OT: central ordering, compact ops (Google Docs). CRDT: no server, offline-first, but ids/tombstones per character.",
+          "focus": ["owner", "crdt", "uB"],
+          "flow": [
+            { "edge": "b-o", "dir": "fwd", "kind": "request", "label": "OT via owner" },
+            { "edge": "b-crdt", "dir": "fwd", "kind": "async", "label": "peer sync" }
+          ],
+          "annotations": [
+            { "node": "owner", "text": "used by Google Docs" },
+            { "node": "crdt", "text": "ids/tombstones per character" }
+          ],
+          "source": "7-1-ot-vs-crdt"
+        },
+        {
+          "title": "Back from a long offline",
+          "tag": "trap",
+          "text": "Offline: client queues ops with its base version; on reconnect, server transforms them against everything that happened (OT) or merges (CRDT); very long offline periods may need a full rebase.",
+          "keyIdea": "Queued offline ops are transformed against everything since their base version; very long gaps may need a full rebase.",
+          "focus": ["uB", "owner", "crdt"],
+          "flow": [
+            { "edge": "b-o", "dir": "fwd", "kind": "request", "label": "queued ops" },
+            { "edge": "b-o", "dir": "back", "kind": "error", "label": "full rebase" }
+          ],
+          "source": "7-3-offline-history-scale"
+        }
+      ]
+    }
+  ]
+}

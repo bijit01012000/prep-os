@@ -1,0 +1,197 @@
+{
+  "topicId": "hld/book-31-design-a-payment-system",
+  "hook": "What it really tests: correctness under retries and partial failures, a payment state machine, PSP webhooks, a double-entry ledger, and reconciliation.",
+  "mentalModel": {
+    "analogy": "A bank teller who writes every movement in two ledgers in pencil-proof ink, and never repeats a transfer just because the phone line went quiet.",
+    "chunks": [
+      "Idempotency key at every hop",
+      "State machine with conditional updates",
+      "Timeout means unknown, never retry blind",
+      "Double-entry ledger, same transaction",
+      "Reconcile nightly against the PSP"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "big-picture",
+      "title": "Big picture",
+      "kind": "flow",
+      "source": "5-architecture",
+      "metrics": [
+        { "id": "pay", "label": "Payments", "unit": "/s" },
+        { "id": "peak", "label": "Peak", "unit": "/s" }
+      ],
+      "legend": ["request", "response", "async", "error"],
+      "nodes": [
+        { "id": "checkout", "label": "Checkout", "icon": "browser", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "pay", "label": "Payment service", "icon": "server", "shape": "box", "x": 2, "y": 2, "tier": "app" },
+        { "id": "adapter", "label": "PSP adapters", "icon": "gear", "shape": "hex", "x": 2, "y": 0, "tier": "app" },
+        { "id": "psp", "label": "PSPs", "icon": "cloud", "shape": "box", "x": 4, "y": 0, "tier": "ext" },
+        { "id": "hook", "label": "Webhook handler", "icon": "bolt", "shape": "box", "x": 6, "y": 0, "tier": "app" },
+        { "id": "db", "label": "Payments DB", "icon": "db", "shape": "cylinder", "x": 4, "y": 2, "tier": "data" },
+        { "id": "relay", "label": "Outbox relay", "icon": "worker", "shape": "box", "x": 4, "y": 4, "tier": "async" },
+        { "id": "kafka", "label": "Kafka", "icon": "queue", "shape": "box", "x": 6, "y": 4, "tier": "async" },
+        { "id": "recon", "label": "Recon job", "icon": "chart", "shape": "box", "x": 2, "y": 4, "tier": "async" }
+      ],
+      "edges": [
+        { "id": "c-pay", "from": "checkout", "to": "pay", "label": "POST /payments" },
+        { "id": "pay-db", "from": "pay", "to": "db", "label": "state + ledger" },
+        { "id": "pay-adapter", "from": "pay", "to": "adapter", "label": "route to PSP" },
+        { "id": "adapter-psp", "from": "adapter", "to": "psp", "label": "charge" },
+        { "id": "psp-hook", "from": "psp", "to": "hook", "label": "webhook (signed)" },
+        { "id": "hook-db", "from": "hook", "to": "db", "label": "conditional update" },
+        { "id": "db-relay", "from": "db", "to": "relay", "label": "outbox", "style": "dashed" },
+        { "id": "relay-kafka", "from": "relay", "to": "kafka", "label": "payment events", "style": "dashed" },
+        { "id": "recon-db", "from": "recon", "to": "db", "label": "compare ledger" }
+      ],
+      "steps": [
+        {
+          "title": "Volume is modest",
+          "tag": "problem",
+          "text": "volume is modest; the hard part is correctness, not throughput — a well-tuned relational database handles this.",
+          "keyIdea": "Volume is modest; correctness, not throughput, is the hard part.",
+          "show": ["checkout", "pay", "adapter", "psp", "hook", "db", "relay", "kafka", "recon"],
+          "focus": ["checkout", "pay"],
+          "flow": [
+            { "edge": "c-pay", "dir": "fwd", "kind": "request", "label": "POST /payments" },
+            { "edge": "pay-db", "dir": "fwd", "kind": "request", "label": "state + ledger" }
+          ],
+          "metrics": { "pay": "120", "peak": "600" },
+          "source": "2-capacity-estimates"
+        },
+        {
+          "title": "One database owns the state",
+          "tag": "key",
+          "text": "The payment service owns state, ledger and outbox in one database; PSP calls go through adapters; reconciliation compares with PSP reports.",
+          "keyIdea": "State, ledger and outbox sit in one database; PSP calls go through adapters.",
+          "focus": ["pay", "db", "adapter", "recon"],
+          "flow": [
+            { "edge": "pay-adapter", "dir": "fwd", "kind": "request", "label": "route to PSP" },
+            { "edge": "adapter-psp", "dir": "fwd", "kind": "request", "label": "charge" },
+            { "edge": "recon-db", "dir": "fwd", "kind": "async", "label": "compare ledger" }
+          ],
+          "source": "5-architecture"
+        },
+        {
+          "title": "Adapters with failover",
+          "tag": "solution",
+          "text": "PSP adapters behind one interface; routing by method, cost and current success rate; circuit breaker + failover to a secondary PSP for new payments (not retries of an in-flight one).",
+          "keyIdea": "One adapter interface routes by method, cost and success rate, with a circuit breaker.",
+          "focus": ["adapter", "psp"],
+          "flow": [{ "edge": "adapter-psp", "dir": "back", "kind": "response", "label": "charge" }],
+          "source": "7-5-routing-resilience-compliance"
+        },
+        {
+          "title": "Timeouts are not retried blindly",
+          "tag": "trap",
+          "text": "Never retry with a new reference (risk of double charge).",
+          "keyIdea": "A timeout is unknown; a retry with a new reference risks a double charge.",
+          "focus": ["adapter", "psp", "pay"],
+          "flow": [{ "edge": "adapter-psp", "dir": "back", "kind": "error", "label": "timeout" }],
+          "source": "7-2-state-machine-and-unknown-outcomes"
+        },
+        {
+          "title": "Ledger and outbox in one txn",
+          "tag": "recap",
+          "text": "Every state change writes balanced double-entry ledger rows and an outbox event in the same transaction.",
+          "keyIdea": "Each state change writes balanced ledger rows and an outbox event in one transaction.",
+          "focus": ["db", "relay", "kafka"],
+          "flow": [
+            { "edge": "db-relay", "dir": "fwd", "kind": "async", "label": "outbox" },
+            { "edge": "relay-kafka", "dir": "fwd", "kind": "async", "label": "payment events" }
+          ],
+          "source": "9-wrap-up-say-this"
+        }
+      ]
+    },
+    {
+      "id": "card-payment",
+      "title": "Card payment flow",
+      "kind": "flow",
+      "source": "6-flow",
+      "legend": ["request", "response", "async", "error"],
+      "nodes": [
+        { "id": "checkout", "label": "Checkout", "icon": "browser", "shape": "actor", "x": 0, "y": 1, "tier": "edge" },
+        { "id": "pay", "label": "Payment service", "icon": "server", "shape": "box", "x": 2, "y": 1, "tier": "app" },
+        { "id": "db", "label": "Payments DB", "icon": "db", "shape": "cylinder", "x": 4, "y": 0, "tier": "data" },
+        { "id": "kafka", "label": "Kafka", "icon": "queue", "shape": "box", "x": 6, "y": 0, "tier": "async" },
+        { "id": "psp", "label": "PSP", "icon": "cloud", "shape": "box", "x": 4, "y": 2, "tier": "ext" },
+        { "id": "hook", "label": "Webhook handler", "icon": "bolt", "shape": "box", "x": 2, "y": 3, "tier": "app" }
+      ],
+      "edges": [
+        { "id": "c-pay", "from": "checkout", "to": "pay", "label": "POST /payments" },
+        { "id": "pay-db", "from": "pay", "to": "db", "label": "insert payment" },
+        { "id": "pay-psp", "from": "pay", "to": "psp", "label": "charge" },
+        { "id": "psp-hook", "from": "psp", "to": "hook", "label": "webhook (signed)" },
+        { "id": "hook-db", "from": "hook", "to": "db", "label": "status update" },
+        { "id": "db-kafka", "from": "db", "to": "kafka", "label": "outbox event", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "Correctness over latency",
+          "tag": "problem",
+          "text": "Non-functional: never double-charge, never lose a payment (correctness > latency); strong consistency for payment state; auditability; high availability; PCI-DSS compliance by design.",
+          "keyIdea": "Never double-charge and never lose a payment, even at the cost of latency.",
+          "show": ["checkout", "pay", "db", "kafka", "psp", "hook"],
+          "focus": ["checkout", "pay"],
+          "flow": [{ "edge": "c-pay", "dir": "fwd", "kind": "request", "label": "POST /payments" }],
+          "source": "1-requirements"
+        },
+        {
+          "title": "Timeout means unknown",
+          "tag": "key",
+          "text": "Timeout ≠ failure. If the PSP call times out, the payment stays PROCESSING / UNKNOWN .",
+          "keyIdea": "A timed-out PSP call leaves the payment unknown, not failed.",
+          "focus": ["pay", "psp"],
+          "flow": [
+            { "edge": "pay-psp", "dir": "fwd", "kind": "request", "label": "charge" },
+            { "edge": "pay-psp", "dir": "back", "kind": "error", "label": "timeout" }
+          ],
+          "source": "7-2-state-machine-and-unknown-outcomes"
+        },
+        {
+          "title": "Webhooks cannot move state back",
+          "tag": "solution",
+          "text": "Transitions are conditional updates ( `WHERE status = 'PROCESSING'` ), so duplicate or out-of-order webhooks can’t move state backwards.",
+          "keyIdea": "Conditional updates stop duplicate or out-of-order webhooks from moving state backwards.",
+          "focus": ["hook", "db"],
+          "flow": [
+            { "edge": "psp-hook", "dir": "fwd", "kind": "async", "label": "webhook (signed)" },
+            { "edge": "hook-db", "dir": "fwd", "kind": "async", "label": "status update" }
+          ],
+          "source": "7-2-state-machine-and-unknown-outcomes"
+        },
+        {
+          "title": "Resolve unknowns by query",
+          "tag": "solution",
+          "text": "Resolve by: webhook arrival, an active status query to the PSP by our reference after a delay, and finally reconciliation.",
+          "keyIdea": "Unknown payments resolve by webhook, a status query, or reconciliation.",
+          "focus": ["pay", "psp", "hook"],
+          "flow": [
+            { "edge": "pay-psp", "dir": "fwd", "kind": "request", "label": "status query" },
+            { "edge": "pay-psp", "dir": "back", "kind": "response", "label": "SUCCEEDED" }
+          ],
+          "source": "7-2-state-machine-and-unknown-outcomes"
+        },
+        {
+          "title": "Never retry with a new reference",
+          "tag": "trap",
+          "text": "Never retry with a new reference (risk of double charge).",
+          "keyIdea": "Retrying with a new reference risks a double charge.",
+          "focus": ["pay", "psp"],
+          "flow": [{ "edge": "pay-psp", "dir": "fwd", "kind": "error", "label": "double charge" }],
+          "source": "7-2-state-machine-and-unknown-outcomes"
+        },
+        {
+          "title": "Ledger and outbox together",
+          "tag": "recap",
+          "text": "Every state change writes balanced double-entry ledger rows and an outbox event in the same transaction.",
+          "keyIdea": "Each state change writes ledger rows and an outbox event in one transaction.",
+          "focus": ["db", "kafka"],
+          "flow": [{ "edge": "db-kafka", "dir": "fwd", "kind": "async", "label": "outbox event" }],
+          "source": "9-wrap-up-say-this"
+        }
+      ]
+    }
+  ]
+}

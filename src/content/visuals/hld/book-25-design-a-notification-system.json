@@ -1,0 +1,236 @@
+{
+  "topicId": "hld/book-25-design-a-notification-system",
+  "hook": "What it really tests: an ingestion API that never blocks callers, priority isolation, user preferences and rate limits, reliable delivery through flaky vendors, deduplication, and tracking.",
+  "mentalModel": {
+    "analogy": "A mailroom signs for every parcel at the door, sorts it once by the recipient's wishes, then puts urgent mail and bulk flyers on separate vans — and if one courier is down, another one takes the run.",
+    "chunks": [
+      "Idempotent accept → 202",
+      "Decide once: prefs, caps, template",
+      "Priority × channel topics",
+      "Workers + vendor adapters",
+      "Retry, failover, DLQ",
+      "Webhooks track delivery"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "big-picture",
+      "title": "Big picture",
+      "kind": "flow",
+      "source": "5-architecture",
+      "metrics": [
+        { "id": "avg", "label": "Average", "unit": "/s" },
+        { "id": "burst", "label": "Campaign burst", "unit": "/s" },
+        { "id": "caller", "label": "Caller latency" },
+        { "id": "otp", "label": "OTP end to end" }
+      ],
+      "legend": ["request", "response", "async"],
+      "nodes": [
+        { "id": "caller", "label": "Callers", "icon": "server", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "api", "label": "Notification API", "icon": "gateway", "shape": "hex", "x": 1, "y": 2, "tier": "edge" },
+        { "id": "db", "label": "Notifications DB", "icon": "db", "shape": "cylinder", "x": 1, "y": 0, "tier": "data" },
+        { "id": "proc", "label": "Processor", "icon": "gear", "shape": "box", "x": 3, "y": 2, "tier": "app" },
+        { "id": "prefs", "label": "Prefs cache", "icon": "cache", "shape": "cylinder", "x": 3, "y": 0, "tier": "data" },
+        { "id": "sched", "label": "Scheduler", "icon": "calendar", "shape": "box", "x": 3, "y": 4, "tier": "app" },
+        { "id": "khigh", "label": "Kafka high", "icon": "queue", "shape": "box", "x": 4, "y": 1, "tier": "async" },
+        { "id": "kbulk", "label": "Kafka bulk", "icon": "queue", "shape": "box", "x": 4, "y": 3, "tier": "async" },
+        { "id": "workers", "label": "Channel workers", "icon": "worker", "shape": "stack", "x": 5, "y": 2, "tier": "async" },
+        { "id": "vendors", "label": "Vendors", "icon": "cloud", "shape": "box", "x": 6, "y": 2, "tier": "ext" }
+      ],
+      "edges": [
+        { "id": "c-api", "from": "caller", "to": "api", "label": "POST + key" },
+        { "id": "api-db", "from": "api", "to": "db", "label": "insert if new" },
+        { "id": "api-proc", "from": "api", "to": "proc", "label": "intake", "style": "dashed" },
+        { "id": "proc-prefs", "from": "proc", "to": "prefs", "label": "prefs, caps" },
+        { "id": "proc-sched", "from": "proc", "to": "sched", "label": "deferred", "style": "dashed" },
+        { "id": "proc-high", "from": "proc", "to": "khigh" },
+        { "id": "proc-bulk", "from": "proc", "to": "kbulk" },
+        { "id": "sched-bulk", "from": "sched", "to": "kbulk", "label": "re-enqueue", "style": "dashed" },
+        { "id": "high-w", "from": "khigh", "to": "workers" },
+        { "id": "bulk-w", "from": "kbulk", "to": "workers" },
+        { "id": "w-vendors", "from": "workers", "to": "vendors", "label": "send" }
+      ],
+      "steps": [
+        {
+          "title": "Never block, never lose",
+          "tag": "problem",
+          "text": "**Non-functional:** caller latency < 50 ms (async); **no loss** of transactional messages; **no duplicates**; isolate priorities; survive vendor outages; horizontally scalable.",
+          "keyIdea": "~600/s on average, ~5.5K/s during a 20M campaign; an OTP must still arrive in under 5 s.",
+          "show": ["caller", "api", "db", "proc", "prefs", "sched", "khigh", "kbulk", "workers", "vendors"],
+          "focus": ["caller", "api"],
+          "metrics": { "avg": "~600", "burst": "~5.5K", "caller": "< 50 ms", "otp": "< 5 s" },
+          "annotations": [ { "node": "db", "text": "~30 GB/day status log" } ],
+          "source": "1-requirements"
+        },
+        {
+          "title": "Accept fast: insert, 202",
+          "tag": "solution",
+          "text": "Callers get a 202 in milliseconds after an idempotent insert.",
+          "keyIdea": "The API writes one row (unique idempotency key) plus one intake event, then returns 202.",
+          "focus": ["caller", "api", "db"],
+          "flow": [
+            { "edge": "c-api", "dir": "fwd", "kind": "request", "label": "POST + key" },
+            { "edge": "api-db", "dir": "fwd", "kind": "request", "label": "insert if new" },
+            { "edge": "c-api", "dir": "back", "kind": "response", "label": "202 notificationId" },
+            { "edge": "api-proc", "dir": "fwd", "kind": "async", "label": "intake" }
+          ],
+          "source": "9-wrap-up-say-this"
+        },
+        {
+          "title": "Decide once",
+          "tag": "key",
+          "text": "Preferences cached in Redis; evaluated once in the processor (opt-out per type/channel, legal unsubscribes).",
+          "keyIdea": "The processor applies opt-outs, frequency caps and templates once, then routes per channel.",
+          "focus": ["proc", "prefs"],
+          "flow": [
+            { "edge": "api-proc", "dir": "fwd", "kind": "async", "label": "intake" },
+            { "edge": "proc-prefs", "dir": "fwd", "kind": "request", "label": "prefs, caps" }
+          ],
+          "annotations": [ { "node": "prefs", "text": "≤ 3 marketing/day" } ],
+          "source": "7-3-preferences-limits-scheduling"
+        },
+        {
+          "title": "Campaign delays the OTP",
+          "tag": "trap",
+          "text": "Separate topics per **channel × priority** (`push.high` , `push.bulk` , `sms.high` …), each with its own consumer group and worker pool → a 20M campaign never delays OTPs.",
+          "keyIdea": "OTPs and campaigns never share a queue or workers; partition by user_id for ordering and caps.",
+          "focus": ["proc", "khigh", "kbulk", "workers"],
+          "flow": [
+            { "edge": "proc-high", "dir": "fwd", "kind": "async", "label": "OTP" },
+            { "edge": "high-w", "dir": "fwd", "kind": "async" },
+            { "edge": "proc-bulk", "dir": "fwd", "kind": "async", "label": "campaign" },
+            { "edge": "bulk-w", "dir": "fwd", "kind": "async", "label": "controlled rate" }
+          ],
+          "annotations": [ { "node": "khigh", "text": "own consumer group" } ],
+          "source": "7-1-queue-topology-and-priority-isolation"
+        },
+        {
+          "title": "Quiet hours → scheduler",
+          "tag": "tradeoff",
+          "text": "**Quiet hours/timezone:** defer to the scheduler, which stores due items and re-enqueues at the right local time (time-bucketed table or delayed queue).",
+          "keyIdea": "Due items wait in a per-minute bucket table; the scheduler scans each minute and publishes to bulk.",
+          "focus": ["proc", "sched", "kbulk"],
+          "flow": [
+            { "edge": "proc-sched", "dir": "fwd", "kind": "async", "label": "deferred" },
+            { "edge": "sched-bulk", "dir": "fwd", "kind": "async", "label": "re-enqueue" }
+          ],
+          "source": "7-3-preferences-limits-scheduling"
+        },
+        {
+          "title": "Respect vendor rate limits",
+          "tag": "key",
+          "text": "Workers respect **vendor rate limits** (token bucket per vendor account) and scale independently per channel.",
+          "keyIdea": "A token bucket per vendor account; OTPs can use a separate SMS account the campaign can't exhaust.",
+          "focus": ["workers", "vendors"],
+          "flow": [ { "edge": "w-vendors", "dir": "fwd", "kind": "request", "label": "send" } ],
+          "annotations": [ { "node": "vendors", "text": "SMS ~60/s avg" } ],
+          "source": "7-1-queue-topology-and-priority-isolation"
+        }
+      ]
+    },
+    {
+      "id": "reliability",
+      "title": "Reliable, no duplicates",
+      "kind": "flow",
+      "source": "7-2-reliability",
+      "legend": ["request", "response", "async", "error"],
+      "nodes": [
+        { "id": "caller", "label": "Caller", "icon": "server", "shape": "actor", "x": 0, "y": 0, "tier": "edge" },
+        { "id": "api", "label": "Notification API", "icon": "gateway", "shape": "hex", "x": 2, "y": 0, "tier": "edge" },
+        { "id": "db", "label": "Status DB", "icon": "db", "shape": "cylinder", "x": 4, "y": 0, "tier": "data" },
+        { "id": "kafka", "label": "Kafka topic", "icon": "queue", "shape": "box", "x": 0, "y": 2, "tier": "async" },
+        { "id": "worker", "label": "Push worker", "icon": "worker", "shape": "stack", "x": 2, "y": 2, "tier": "async" },
+        { "id": "vendora", "label": "Vendor A", "icon": "cloud", "shape": "box", "x": 5, "y": 2, "tier": "ext" },
+        { "id": "vendorb", "label": "Vendor B", "icon": "cloud", "shape": "box", "x": 5, "y": 4, "tier": "ext" },
+        { "id": "events", "label": "Delivery events", "icon": "chart", "shape": "cylinder", "x": 6, "y": 0, "tier": "data" },
+        { "id": "retry", "label": "Retry topics", "icon": "clock", "shape": "box", "x": 2, "y": 4, "tier": "async" },
+        { "id": "dlq", "label": "DLQ", "icon": "warning", "shape": "box", "x": 0, "y": 4, "tier": "async" }
+      ],
+      "edges": [
+        { "id": "c-api", "from": "caller", "to": "api", "label": "POST + key" },
+        { "id": "api-db", "from": "api", "to": "db", "label": "unique key" },
+        { "id": "k-w", "from": "kafka", "to": "worker" },
+        { "id": "w-db", "from": "worker", "to": "db", "label": "already SENT?" },
+        { "id": "w-a", "from": "worker", "to": "vendora", "label": "send + our id" },
+        { "id": "w-b", "from": "worker", "to": "vendorb", "label": "failover", "style": "dashed" },
+        { "id": "w-retry", "from": "worker", "to": "retry", "style": "dashed" },
+        { "id": "retry-dlq", "from": "retry", "to": "dlq", "style": "dashed" },
+        { "id": "a-events", "from": "vendora", "to": "events", "label": "webhooks", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "Caller retries",
+          "tag": "trap",
+          "text": "Idempotency key unique in Notifications DB → 202 with the same id, no second send",
+          "keyIdea": "A repeated Idempotency-Key returns the original notification id; nothing is sent twice.",
+          "show": ["caller", "api", "db", "kafka", "worker", "vendora", "vendorb", "events", "retry", "dlq"],
+          "focus": ["caller", "api", "db"],
+          "flow": [
+            { "edge": "c-api", "dir": "fwd", "kind": "request", "label": "retry, same key" },
+            { "edge": "api-db", "dir": "fwd", "kind": "request", "label": "unique key" },
+            { "edge": "c-api", "dir": "back", "kind": "response", "label": "202 same id" }
+          ],
+          "source": "7-2-reliability"
+        },
+        {
+          "title": "Kafka redelivers after crash",
+          "tag": "trap",
+          "text": "Worker checks `(notification_id, channel)` already SENT before calling vendor",
+          "keyIdea": "Workers check the per-channel status first, so a redelivery after a crash doesn't resend.",
+          "focus": ["kafka", "worker", "db"],
+          "flow": [
+            { "edge": "k-w", "dir": "fwd", "kind": "async", "label": "redelivery" },
+            { "edge": "w-db", "dir": "fwd", "kind": "request", "label": "already SENT?" },
+            { "edge": "w-db", "dir": "back", "kind": "response", "label": "yes → skip" }
+          ],
+          "source": "7-2-reliability"
+        },
+        {
+          "title": "Vendor 5xx: back off, fail over",
+          "tag": "solution",
+          "text": "Retry with exponential backoff via retry topics (1 min, 10 min, 1 h); **failover to a secondary SMS/email vendor**; circuit breaker per vendor",
+          "keyIdea": "Retry topics at 1 min, 10 min, 1 h; a breaker per vendor opens and traffic fails over.",
+          "focus": ["worker", "vendora", "vendorb", "retry"],
+          "flow": [
+            { "edge": "w-a", "dir": "fwd", "kind": "error", "label": "5xx / timeout" },
+            { "edge": "w-retry", "dir": "fwd", "kind": "async", "label": "backoff" },
+            { "edge": "w-b", "dir": "fwd", "kind": "request", "label": "failover" }
+          ],
+          "annotations": [ { "node": "vendora", "text": "breaker open" } ],
+          "source": "7-2-reliability"
+        },
+        {
+          "title": "Retries exhausted",
+          "tag": "key",
+          "text": "DLQ + alert; replay tool",
+          "keyIdea": "Permanent failures (invalid token) are not retried; exhausted retries land in a DLQ with an alert.",
+          "focus": ["retry", "dlq"],
+          "flow": [ { "edge": "retry-dlq", "dir": "fwd", "kind": "error", "label": "exhausted" } ],
+          "annotations": [ { "node": "dlq", "text": "replay tool" } ],
+          "source": "7-2-reliability"
+        },
+        {
+          "title": "Ack lost after vendor accepted",
+          "tag": "tradeoff",
+          "text": "The remaining gap — a vendor accepted the message but our ack was lost — can produce a rare duplicate, which is acceptable for non-financial messages.",
+          "keyIdea": "Pass a stable collapse/reference id to the vendor; accept a rare duplicate for non-critical types.",
+          "focus": ["worker", "vendora"],
+          "flow": [
+            { "edge": "w-a", "dir": "fwd", "kind": "request", "label": "send + our id" },
+            { "edge": "w-a", "dir": "back", "kind": "error", "label": "ack lost" }
+          ],
+          "source": "interviewer-follow-ups"
+        },
+        {
+          "title": "Webhooks track delivery",
+          "tag": "solution",
+          "text": "Tracking: vendor webhooks (delivered, bounced, opened, clicked) → delivery events → analytics; unsubscribes update preferences.",
+          "keyIdea": "Vendors call back with delivered / bounced / opened / clicked; those become delivery events.",
+          "focus": ["vendora", "events"],
+          "flow": [ { "edge": "a-events", "dir": "fwd", "kind": "async", "label": "webhooks" } ],
+          "source": "7-4-in-app-and-tracking"
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,262 @@
+{
+  "topicId": "hld/schema-migrations",
+  "hook": "The hard part of a schema migration is not changing the schema — it is changing it while old and new application versions both run against the same database.",
+  "mentalModel": {
+    "analogy": "Like rebuilding a bridge lane by lane: open the new lane, let traffic use both, and close the old lane only after the last car has left it.",
+    "chunks": [
+      "Old and new code coexist",
+      "Expand, dual write, backfill",
+      "Switch reads, then contract later",
+      "Throttle backfills, watch replicas",
+      "Exclusive locks can queue everything"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "rename-breaks",
+      "title": "A rename breaks the fleet",
+      "kind": "flow",
+      "source": "s1",
+      "legend": ["request", "error"],
+      "nodes": [
+        { "id": "deploy", "label": "Rolling deploy", "icon": "rocket", "shape": "hex", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "v1", "label": "Old servers", "icon": "server", "shape": "stack", "x": 2, "y": 1, "tier": "app" },
+        { "id": "v2", "label": "New servers", "icon": "server", "shape": "stack", "x": 2, "y": 3, "tier": "app" },
+        { "id": "db", "label": "Shared database", "icon": "db", "shape": "cylinder", "x": 4, "y": 2, "tier": "data" }
+      ],
+      "edges": [
+        { "id": "d-v1", "from": "deploy", "to": "v1", "label": "still v1" },
+        { "id": "d-v2", "from": "deploy", "to": "v2", "label": "upgraded" },
+        { "id": "v1-db", "from": "v1", "to": "db", "label": "reads name" },
+        { "id": "v2-db", "from": "v2", "to": "db", "label": "reads full_name" }
+      ],
+      "steps": [
+        {
+          "title": "Many servers, one database",
+          "tag": "problem",
+          "text": "In production the application runs on many servers that share one database and are upgraded gradually.",
+          "keyIdea": "In production many servers share one database and upgrade gradually, so a rename is not trivial.",
+          "show": ["deploy", "v1", "v2", "db"],
+          "focus": ["deploy", "v1", "v2", "db"],
+          "flow": [
+            { "edge": "d-v1", "dir": "fwd", "kind": "request", "label": "still v1" },
+            { "edge": "d-v2", "dir": "fwd", "kind": "request", "label": "upgraded" }
+          ],
+          "annotations": [ { "node": "db", "text": "name → full_name" } ],
+          "source": "s1"
+        },
+        {
+          "title": "✗ Rename first",
+          "tag": "trap",
+          "text": "Rename the column first and old servers fail, because the column they query no longer exists.",
+          "keyIdea": "Renaming first breaks the old servers: their column is gone.",
+          "focus": ["v1", "db"],
+          "flow": [ { "edge": "v1-db", "dir": "fwd", "kind": "error", "label": "no column" } ],
+          "source": "s1"
+        },
+        {
+          "title": "✗ Deploy code first",
+          "tag": "trap",
+          "text": "Deploy the new code first and new servers fail, because the column they expect does not exist yet.",
+          "keyIdea": "Deploying first breaks the new servers: their column does not exist yet.",
+          "focus": ["v2", "db"],
+          "flow": [ { "edge": "v2-db", "dir": "fwd", "kind": "error", "label": "not yet" } ],
+          "source": "s1"
+        },
+        {
+          "title": "Mixed versions are the problem",
+          "tag": "key",
+          "text": "The real problem is **mixed-version compatibility**, not the DDL statement itself.",
+          "keyIdea": "Neither ordering works, because both versions overlap; the problem is compatibility, not the DDL.",
+          "focus": ["v1", "v2", "db"],
+          "flow": [
+            { "edge": "v1-db", "dir": "fwd", "kind": "request", "label": "reads name" },
+            { "edge": "v2-db", "dir": "fwd", "kind": "request", "label": "reads full_name" }
+          ],
+          "source": "s1"
+        },
+        {
+          "title": "Safe for the version mix",
+          "tag": "recap",
+          "text": "Every migration must therefore be safe for the version mix that exists while it is being applied.",
+          "keyIdea": "Check each migration against every version that runs while it is applied.",
+          "focus": ["db"],
+          "source": "s1"
+        }
+      ]
+    },
+    {
+      "id": "expand-contract",
+      "title": "Expand and contract",
+      "kind": "flow",
+      "source": "s2",
+      "legend": ["request", "async", "error"],
+      "nodes": [
+        { "id": "expand", "label": "Expand", "icon": "gear", "shape": "hex", "x": 0, "y": 1, "tier": "app" },
+        { "id": "dual", "label": "Dual write", "icon": "server", "shape": "box", "x": 1, "y": 1, "tier": "app" },
+        { "id": "bf", "label": "Backfill", "icon": "worker", "shape": "box", "x": 2, "y": 1, "tier": "async" },
+        { "id": "reads", "label": "Read new", "icon": "server", "shape": "box", "x": 3, "y": 1, "tier": "app" },
+        { "id": "all", "label": "Deploy all", "icon": "rocket", "shape": "box", "x": 4, "y": 1, "tier": "app" },
+        { "id": "contract", "label": "Contract", "icon": "wrench", "shape": "hex", "x": 5, "y": 1, "tier": "app" },
+        { "id": "oldc", "label": "Old column", "icon": "db", "shape": "cylinder", "x": 1, "y": 3, "tier": "data" },
+        { "id": "newc", "label": "New column", "icon": "db", "shape": "cylinder", "x": 2, "y": 3, "tier": "data" }
+      ],
+      "edges": [
+        { "id": "e-d", "from": "expand", "to": "dual" },
+        { "id": "d-b", "from": "dual", "to": "bf" },
+        { "id": "b-r", "from": "bf", "to": "reads" },
+        { "id": "r-a", "from": "reads", "to": "all" },
+        { "id": "a-c", "from": "all", "to": "contract", "label": "later release" },
+        { "id": "dual-old", "from": "dual", "to": "oldc", "label": "write old" },
+        { "id": "dual-new", "from": "dual", "to": "newc", "label": "write new" },
+        { "id": "bf-new", "from": "bf", "to": "newc", "label": "batches", "style": "dashed" },
+        { "id": "reads-new", "from": "reads", "to": "newc", "label": "read + fallback" }
+      ],
+      "steps": [
+        {
+          "title": "Expand, then write both",
+          "tag": "solution",
+          "text": "A migration pattern in phases: add the new structure, keep both versions working, backfill, switch reads and writes, then remove the old structure in a later release.",
+          "keyIdea": "Add the new structure, write both, backfill, switch reads, and remove the old one in a later release.",
+          "show": ["expand", "dual", "bf", "reads", "all", "contract", "oldc", "newc"],
+          "focus": ["expand", "dual", "oldc", "newc"],
+          "flow": [
+            { "edge": "e-d", "dir": "fwd", "kind": "request" },
+            { "edge": "dual-old", "dir": "fwd", "kind": "request", "label": "write old" },
+            { "edge": "dual-new", "dir": "fwd", "kind": "request", "label": "write new" }
+          ],
+          "source": "s2"
+        },
+        {
+          "title": "✗ Dual writes diverge",
+          "tag": "trap",
+          "text": "**Silent divergence:** dual writes partially fail, and the new structure is missing rows with no error visible.",
+          "keyIdea": "A partial dual-write failure leaves the new structure missing rows, silently.",
+          "focus": ["dual", "newc"],
+          "flow": [ { "edge": "dual-new", "dir": "fwd", "kind": "error", "label": "partial fail" } ],
+          "annotations": [ { "node": "dual", "text": "log mismatches" } ],
+          "source": "s10"
+        },
+        {
+          "title": "Backfill in throttled batches",
+          "tag": "solution",
+          "text": "Phase 3 — backfill: copy existing rows into the new structure in small, throttled batches.",
+          "keyIdea": "Existing rows are copied into the new structure in small, throttled batches.",
+          "focus": ["bf", "newc"],
+          "flow": [ { "edge": "bf-new", "dir": "fwd", "kind": "async", "label": "batches" } ],
+          "annotations": [ { "node": "bf", "text": "idempotent, resumable" } ],
+          "source": "s2"
+        },
+        {
+          "title": "Switch reads with fallback",
+          "tag": "solution",
+          "text": "Phase 4 — switch reads: new code reads the new structure, with a fallback while data catches up.",
+          "keyIdea": "New code reads the new structure and falls back while the backfill catches up.",
+          "focus": ["reads", "newc"],
+          "flow": [
+            { "edge": "b-r", "dir": "fwd", "kind": "request" },
+            { "edge": "reads-new", "dir": "fwd", "kind": "request", "label": "read + fallback" }
+          ],
+          "source": "s2"
+        },
+        {
+          "title": "✗ Contracting too early",
+          "tag": "trap",
+          "text": "The contract phase is the dangerous one: it breaks old code, so it must be strictly after the last old instance is gone.",
+          "keyIdea": "Dropping the old structure breaks old code, so it waits until the last old instance is gone.",
+          "focus": ["all", "contract", "oldc"],
+          "flow": [
+            { "edge": "r-a", "dir": "fwd", "kind": "request" },
+            { "edge": "a-c", "dir": "fwd", "kind": "error", "label": "later release" }
+          ],
+          "source": "s3"
+        },
+        {
+          "title": "Never add and remove together",
+          "tag": "key",
+          "text": "Never let one release both add and remove the same structure. Addition must be proven in production with all versions running before removal is even scheduled.",
+          "keyIdea": "One release never both adds and removes a structure; prove the addition first.",
+          "focus": ["expand", "contract"],
+          "source": "questions-2"
+        }
+      ]
+    },
+    {
+      "id": "locks-backfill",
+      "title": "Locks and backfill load",
+      "kind": "flow",
+      "source": "s7",
+      "legend": ["request", "async", "error"],
+      "nodes": [
+        { "id": "queue", "label": "Live queries", "icon": "user", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "tx", "label": "Long txn", "icon": "clock", "shape": "box", "x": 2, "y": 0, "tier": "app" },
+        { "id": "ddl", "label": "ALTER TABLE", "icon": "lock", "shape": "hex", "x": 2, "y": 2, "tier": "app" },
+        { "id": "job", "label": "Backfill job", "icon": "worker", "shape": "box", "x": 2, "y": 4, "tier": "async" },
+        { "id": "table", "label": "Table", "icon": "db", "shape": "cylinder", "x": 4, "y": 2, "tier": "data" },
+        { "id": "replica", "label": "Replica", "icon": "db", "shape": "cylinder", "x": 6, "y": 2, "tier": "data" }
+      ],
+      "edges": [
+        { "id": "queue-ddl", "from": "queue", "to": "ddl", "label": "queued behind" },
+        { "id": "tx-table", "from": "tx", "to": "table", "label": "shared lock" },
+        { "id": "ddl-table", "from": "ddl", "to": "table", "label": "exclusive lock" },
+        { "id": "job-table", "from": "job", "to": "table", "label": "bounded batches", "style": "dashed" },
+        { "id": "table-replica", "from": "table", "to": "replica", "label": "replication" }
+      ],
+      "steps": [
+        {
+          "title": "DDL takes an exclusive lock",
+          "tag": "problem",
+          "text": "Many schema changes take an exclusive lock, which blocks writes and can queue reads behind it.",
+          "keyIdea": "An exclusive DDL lock blocks writes and can queue reads behind it.",
+          "show": ["queue", "tx", "ddl", "job", "table", "replica"],
+          "focus": ["ddl", "table"],
+          "flow": [ { "edge": "ddl-table", "dir": "fwd", "kind": "request", "label": "exclusive lock" } ],
+          "source": "s7"
+        },
+        {
+          "title": "✗ Lock storm",
+          "tag": "trap",
+          "text": "A schema change requests an exclusive lock while long-running transactions hold shared locks. The DDL waits, and every subsequent query queues behind it, so a short lock becomes a full outage.",
+          "keyIdea": "DDL waits on a long transaction and every later query queues behind it: a full outage.",
+          "focus": ["tx", "ddl", "queue", "table"],
+          "flow": [
+            { "edge": "tx-table", "dir": "fwd", "kind": "request", "label": "shared lock" },
+            { "edge": "ddl-table", "dir": "fwd", "kind": "error", "label": "waits" },
+            { "edge": "queue-ddl", "dir": "fwd", "kind": "error", "label": "queued behind" }
+          ],
+          "source": "questions-2"
+        },
+        {
+          "title": "Fail fast, go online",
+          "tag": "solution",
+          "text": "Setting a lock timeout and choosing online DDL modes prevents the pile-up.",
+          "keyIdea": "A lock timeout makes the DDL fail fast; online DDL avoids the blocking lock.",
+          "focus": ["ddl"],
+          "annotations": [ { "node": "ddl", "text": "lock timeout · online" } ],
+          "source": "questions-2"
+        },
+        {
+          "title": "Backfill as a separate job",
+          "tag": "solution",
+          "text": "As a separate, throttled, resumable job in bounded batches, outside the migration transaction. Each batch should be idempotent so retries are safe, and progress should be tracked with a watermark.",
+          "keyIdea": "A throttled, resumable job outside the migration transaction, idempotent batches, tracked by a watermark.",
+          "focus": ["job", "table"],
+          "flow": [ { "edge": "job-table", "dir": "fwd", "kind": "async", "label": "bounded batches" } ],
+          "source": "questions-2"
+        },
+        {
+          "title": "✗ Heavy backfill lags replicas",
+          "tag": "trap",
+          "text": "Watch replication lag: heavy backfills slow replicas and make read paths stale.",
+          "keyIdea": "Heavy backfills slow replicas and make read paths stale.",
+          "focus": ["job", "table", "replica"],
+          "flow": [
+            { "edge": "job-table", "dir": "fwd", "kind": "async", "label": "bounded batches" },
+            { "edge": "table-replica", "dir": "fwd", "kind": "error", "label": "replication lag" }
+          ],
+          "source": "s5"
+        }
+      ]
+    }
+  ]
+}

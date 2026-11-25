@@ -1,0 +1,159 @@
+{
+  "topicId": "hld/lsm-trees",
+  "hook": "In one line: an LSM tree turns random writes into sequential ones by buffering changes in memory and flushing sorted immutable files, then merging those files in the background.",
+  "mentalModel": {
+    "analogy": "An LSM tree is a stack of sorted receipts that a clerk merges in the background so the newest answer is always on top.",
+    "chunks": [
+      "Buffer writes in memory",
+      "Flush sorted, immutable files",
+      "Reads check newest files first",
+      "Compaction merges and drops garbage",
+      "Fast writes, costs in reads and space"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "write-and-compact",
+      "title": "Write path and compaction",
+      "kind": "flow",
+      "source": "s2",
+      "legend": ["request", "async", "error"],
+      "nodes": [
+        { "id": "client", "label": "Client", "icon": "user", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "wal", "label": "Write-ahead log", "icon": "file", "shape": "cylinder", "x": 0, "y": 0, "tier": "data" },
+        { "id": "mem", "label": "Memtable", "icon": "cache", "shape": "cylinder", "x": 2, "y": 2, "tier": "app" },
+        { "id": "l0", "label": "Level-0 SSTable", "icon": "db", "shape": "cylinder", "x": 4, "y": 2, "tier": "data" },
+        { "id": "lower", "label": "Lower levels", "icon": "db", "shape": "cylinder", "x": 6, "y": 2, "tier": "data" },
+        { "id": "comp", "label": "Compaction", "icon": "gear", "shape": "box", "x": 4, "y": 4, "tier": "async" }
+      ],
+      "edges": [
+        { "id": "c-wal", "from": "client", "to": "wal", "label": "append" },
+        { "id": "wal-mem", "from": "wal", "to": "mem", "label": "insert" },
+        { "id": "mem-l0", "from": "mem", "to": "l0", "label": "flush" },
+        { "id": "l0-lower", "from": "l0", "to": "lower", "label": "merge down", "style": "dashed" },
+        { "id": "comp-l0", "from": "comp", "to": "l0", "label": "merge files", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "Random page writes are costly",
+          "tag": "problem",
+          "text": "Each write dirties a page somewhere in the file, so writes arrive as random I/O rather than sequential.",
+          "keyIdea": "A B-tree write dirties a page somewhere in the file, so writes arrive as random I/O.",
+          "show": ["client", "wal", "mem", "l0", "lower", "comp"],
+          "focus": ["client"],
+          "source": "s1"
+        },
+        {
+          "title": "Buffer in memory, log first",
+          "tag": "solution",
+          "text": "Writes land in an in-memory sorted buffer and are also appended to a log for durability.",
+          "keyIdea": "Each write is appended to a log and lands in an in-memory sorted buffer.",
+          "focus": ["client", "wal", "mem"],
+          "flow": [
+            { "edge": "c-wal", "dir": "fwd", "kind": "request", "label": "append" },
+            { "edge": "wal-mem", "dir": "fwd", "kind": "request", "label": "insert" }
+          ],
+          "source": "s2"
+        },
+        {
+          "title": "Flush is one sequential write",
+          "tag": "key",
+          "text": "The flush is a sequential write of already-sorted data, which is the cheapest kind of disk write.",
+          "keyIdea": "A flush writes already-sorted data sequentially, the cheapest disk write.",
+          "focus": ["mem", "l0"],
+          "flow": [ { "edge": "mem-l0", "dir": "fwd", "kind": "async", "label": "flush" } ],
+          "source": "s3"
+        },
+        {
+          "title": "Compaction merges sorted files",
+          "tag": "solution",
+          "text": "Compaction reads several sorted files, merges them in key order, and writes the result back out.",
+          "keyIdea": "Compaction merges sorted files in key order and writes the result back out.",
+          "focus": ["comp", "l0", "lower"],
+          "flow": [
+            { "edge": "comp-l0", "dir": "fwd", "kind": "async", "label": "merge files" },
+            { "edge": "l0-lower", "dir": "fwd", "kind": "async", "label": "merged" }
+          ],
+          "source": "s7"
+        },
+        {
+          "title": "✗ Compaction is not free",
+          "tag": "trap",
+          "text": "Treating compaction as free background work instead of IO and CPU that competes with foreground traffic.",
+          "keyIdea": "Compaction uses disk and CPU that compete with foreground traffic.",
+          "focus": ["comp", "l0"],
+          "flow": [ { "edge": "comp-l0", "dir": "fwd", "kind": "error", "label": "steals IO" } ],
+          "source": "traps"
+        }
+      ]
+    },
+    {
+      "id": "read-delete",
+      "title": "Reads, deletes, and filters",
+      "kind": "flow",
+      "source": "s5",
+      "legend": ["request", "response", "error"],
+      "nodes": [
+        { "id": "reader", "label": "Read key", "icon": "user", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "mem", "label": "Memtable", "icon": "cache", "shape": "cylinder", "x": 2, "y": 2, "tier": "app" },
+        { "id": "l0", "label": "Level-0 files", "icon": "db", "shape": "cylinder", "x": 2, "y": 0, "tier": "data" },
+        { "id": "bloom", "label": "Bloom filter", "icon": "magnifier", "shape": "note", "x": 4, "y": 0, "tier": "app" },
+        { "id": "lower", "label": "Lower levels", "icon": "db", "shape": "cylinder", "x": 4, "y": 2, "tier": "data" }
+      ],
+      "edges": [
+        { "id": "r-mem", "from": "reader", "to": "mem", "label": "newest first" },
+        { "id": "mem-l0", "from": "mem", "to": "l0", "label": "miss" },
+        { "id": "l0-lower", "from": "l0", "to": "lower", "label": "miss" },
+        { "id": "bloom-l0", "from": "bloom", "to": "l0", "label": "skip file", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "Newest version wins",
+          "tag": "problem",
+          "text": "The first version found wins, because newer data always lives in newer files.",
+          "keyIdea": "The newest version is found first, because newer data lives in newer files.",
+          "show": ["reader", "mem", "l0", "bloom", "lower"],
+          "focus": ["reader", "mem"],
+          "flow": [ { "edge": "r-mem", "dir": "fwd", "kind": "request", "label": "newest first" } ],
+          "source": "s5"
+        },
+        {
+          "title": "Bloom filter skips files",
+          "tag": "key",
+          "text": "Use a Bloom filter per file to skip files that certainly do not contain the key.",
+          "keyIdea": "A Bloom filter per file skips files that certainly lack the key.",
+          "focus": ["bloom", "l0"],
+          "flow": [ { "edge": "bloom-l0", "dir": "fwd", "kind": "request", "label": "skip file" } ],
+          "source": "s5"
+        },
+        {
+          "title": "Deletes write a tombstone",
+          "tag": "solution",
+          "text": "Instead the engine writes a tombstone for the key in the newest file.",
+          "keyIdea": "A delete is a tombstone in the newest file, not an in-place removal.",
+          "focus": ["mem", "l0"],
+          "flow": [ { "edge": "mem-l0", "dir": "fwd", "kind": "request", "label": "tombstone" } ],
+          "source": "s6"
+        },
+        {
+          "title": "✗ Older value still on disk",
+          "tag": "trap",
+          "text": "A read stops at the tombstone and reports the key as missing, even though older values still exist on disk.",
+          "keyIdea": "A tombstone hides older values, which stay on disk until compaction removes them.",
+          "focus": ["l0", "lower"],
+          "flow": [ { "edge": "l0-lower", "dir": "fwd", "kind": "error", "label": "older value on disk" } ],
+          "source": "s6"
+        },
+        {
+          "title": "Filters cannot help ranges",
+          "tag": "tradeoff",
+          "text": "Bloom filters do not help range scans, which must read a span of keys rather than test membership.",
+          "keyIdea": "Bloom filters prove absence of one key, so they cannot skip a range scan.",
+          "focus": ["bloom"],
+          "annotations": [ { "node": "bloom", "text": "no help for ranges" } ],
+          "source": "s10"
+        }
+      ]
+    }
+  ]
+}

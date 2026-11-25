@@ -1,0 +1,186 @@
+{
+  "topicId": "spring/spring-29-hibernate-internals",
+  "hook": "Hibernate manages entity state inside a persistence context and synchronizes it with the database within a transaction boundary.",
+  "mentalModel": {
+    "analogy": "A shopping cart at the checkout: items sit in the cart (persistence context), you can change them freely, and only flush-and-commit at the till makes the purchase real.",
+    "chunks": [
+      "Factory is heavy, manager is short-lived",
+      "Spring sits, JPA says, Hibernate does",
+      "Transactional runs through an AOP proxy",
+      "Transient, Managed, Detached, Removed",
+      "Setters change objects, flush writes SQL",
+      "Flush is not commit"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "transaction-flow",
+      "title": "Transaction and context flow",
+      "kind": "flow",
+      "source": "7-complete-transaction-and-persistence-context-flow",
+      "legend": ["request", "response", "error"],
+      "nodes": [
+        { "id": "self", "label": "Self-call", "icon": "warning", "shape": "note", "x": 2, "y": 0, "tier": "ext", "rejected": true },
+        { "id": "ctrl", "label": "Controller", "icon": "browser", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "proxy", "label": "Service proxy", "icon": "shield", "shape": "hex", "x": 2, "y": 2, "tier": "app" },
+        { "id": "em", "label": "EM proxy", "icon": "gear", "shape": "box", "x": 4, "y": 0, "tier": "app" },
+        { "id": "ctx", "label": "Context", "icon": "magnifier", "shape": "stack", "x": 4, "y": 2, "tier": "data" },
+        { "id": "shared", "label": "Shared EM", "icon": "warning", "shape": "note", "x": 6, "y": 0, "tier": "ext", "rejected": true },
+        { "id": "db", "label": "Database", "icon": "db", "shape": "cylinder", "x": 6, "y": 2, "tier": "data" }
+      ],
+      "edges": [
+        { "id": "c-p", "from": "ctrl", "to": "proxy", "label": "updateStudent()" },
+        { "id": "p-ctx", "from": "proxy", "to": "ctx", "label": "begin, find" },
+        { "id": "ctx-db", "from": "ctx", "to": "db", "label": "flush, commit" },
+        { "id": "em-ctx", "from": "em", "to": "ctx", "label": "routes to" },
+        { "id": "s-p", "from": "self", "to": "proxy", "label": "skips proxy", "style": "dashed" },
+        { "id": "sh-em", "from": "shared", "to": "em", "label": "not thread-safe", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "Proxy owns the transaction",
+          "tag": "key",
+          "text": "Spring applies `@Transactional` through an AOP proxy.",
+          "keyIdea": "Proxy begins, runs the method, flushes, then commits or rolls back.",
+          "show": ["self", "ctrl", "proxy", "em", "ctx", "shared", "db"],
+          "focus": ["ctrl", "proxy", "ctx", "db"],
+          "flow": [
+            { "edge": "c-p", "dir": "fwd", "kind": "request", "label": "updateStudent()" },
+            { "edge": "p-ctx", "dir": "fwd", "kind": "request", "label": "begin, find" },
+            { "edge": "ctx-db", "dir": "fwd", "kind": "request", "label": "flush, commit" }
+          ],
+          "source": "6-how-transactional-works"
+        },
+        {
+          "title": "✗ Self-invocation is covered",
+          "tag": "trap",
+          "text": "`@Transactional` is proxy-based. Self-invocation (`this.otherMethod()`) skips the proxy, so the annotation on the inner method does nothing.",
+          "keyIdea": "A same-class call never passes through the interceptor.",
+          "focus": ["self", "proxy"],
+          "flow": [ { "edge": "s-p", "dir": "fwd", "kind": "error", "label": "skips proxy" } ],
+          "source": "6-how-transactional-works"
+        },
+        {
+          "title": "✗ One shared EntityManager",
+          "tag": "trap",
+          "text": "Spring injects a shared proxy routing each call to the `EntityManager` bound to the current transaction, so concurrent requests use different persistence contexts.",
+          "keyIdea": "Singleton repositories, non-thread-safe manager: proxy, not one instance.",
+          "focus": ["shared", "em", "ctx"],
+          "flow": [
+            { "edge": "sh-em", "dir": "fwd", "kind": "error", "label": "not thread-safe" },
+            { "edge": "em-ctx", "dir": "fwd", "kind": "request", "label": "routes to" }
+          ],
+          "source": "16-common-trap-questions"
+        },
+        {
+          "title": "Setter, then flush",
+          "tag": "key",
+          "text": "In step 5 there is no `update()` call and no SQL. The `UPDATE` appears only at flush in step 6.",
+          "keyIdea": "Dirty checking plus write-behind: setters change objects, flush generates SQL.",
+          "focus": ["ctx", "db"],
+          "flow": [ { "edge": "ctx-db", "dir": "fwd", "kind": "request", "label": "flush, commit" } ],
+          "annotations": [ { "node": "ctx", "text": "snapshot vs current state" } ],
+          "source": "7-complete-transaction-and-persistence-context-flow"
+        },
+        {
+          "title": "✗ Flush equals commit",
+          "tag": "trap",
+          "text": "Flush executes pending SQL inside the transaction and can still be rolled back; commit ends the transaction and makes the changes durable.",
+          "keyIdea": "Flush talks to the database; commit makes the outcome final.",
+          "focus": ["ctx", "db"],
+          "flow": [ { "edge": "ctx-db", "dir": "fwd", "kind": "error", "label": "flush can roll back" } ],
+          "source": "16-common-trap-questions"
+        }
+      ]
+    },
+    {
+      "id": "entity-lifecycle",
+      "title": "Entity lifecycle states",
+      "kind": "flow",
+      "source": "9-entity-lifecycle-states",
+      "legend": ["request", "response", "error"],
+      "nodes": [
+        { "id": "cache", "label": "Global cache", "icon": "warning", "shape": "note", "x": 0, "y": 0, "tier": "ext", "rejected": true },
+        { "id": "trans", "label": "Transient", "icon": "file", "shape": "box", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "man", "label": "Managed", "icon": "check", "shape": "hex", "x": 3, "y": 2, "tier": "app" },
+        { "id": "dirty", "label": "Edit detached", "icon": "warning", "shape": "note", "x": 6, "y": 0, "tier": "ext", "rejected": true },
+        { "id": "det", "label": "Detached", "icon": "lock", "shape": "box", "x": 6, "y": 2, "tier": "app" },
+        { "id": "db", "label": "Database", "icon": "db", "shape": "cylinder", "x": 0, "y": 4, "tier": "data" },
+        { "id": "rem", "label": "Removed", "icon": "fire", "shape": "box", "x": 3, "y": 4, "tier": "app" }
+      ],
+      "edges": [
+        { "id": "t-m", "from": "trans", "to": "man", "label": "persist()" },
+        { "id": "m-d", "from": "man", "to": "det", "label": "detach(), clear()" },
+        { "id": "m-r", "from": "man", "to": "rem", "label": "remove()" },
+        { "id": "m-db", "from": "man", "to": "db", "label": "flush" },
+        { "id": "r-db", "from": "rem", "to": "db", "label": "row deleted" },
+        { "id": "c-m", "from": "cache", "to": "man", "label": "per context only", "style": "dashed" },
+        { "id": "dy-d", "from": "dirty", "to": "det", "label": "not saved", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "Four lifecycle states",
+          "tag": "key",
+          "text": "An entity instance moves through four main lifecycle states:",
+          "keyIdea": "Managed is central: dirty checking, caching and flushing all depend on it.",
+          "show": ["cache", "trans", "man", "dirty", "det", "db", "rem"],
+          "focus": ["trans", "man", "det", "rem"],
+          "flow": [
+            { "edge": "t-m", "dir": "fwd", "kind": "request", "label": "persist()" },
+            { "edge": "m-d", "dir": "fwd", "kind": "request", "label": "detach(), clear()" },
+            { "edge": "m-r", "dir": "fwd", "kind": "request", "label": "remove()" }
+          ],
+          "source": "9-entity-lifecycle-states"
+        },
+        {
+          "title": "✗ persist writes the row",
+          "tag": "trap",
+          "text": "`persist()` makes the entity managed and schedules the insertion. The `INSERT` may be delayed until a flush, and it only becomes durable at commit.",
+          "keyIdea": "Managed describes the context relationship, not whether SQL has run.",
+          "focus": ["trans", "man", "db"],
+          "flow": [
+            { "edge": "t-m", "dir": "fwd", "kind": "request", "label": "persist()" },
+            { "edge": "m-db", "dir": "fwd", "kind": "request", "label": "flush" }
+          ],
+          "source": "16-common-trap-questions"
+        },
+        {
+          "title": "✗ merge reattaches it",
+          "tag": "trap",
+          "text": "`merge()` copies state into a managed instance and returns it. The detached object you passed in stays detached, so keep and use the return value.",
+          "keyIdea": "Detached in, managed copy out.",
+          "focus": ["det", "man"],
+          "flow": [ { "edge": "m-d", "dir": "back", "kind": "error", "label": "merge() copy" } ],
+          "source": "16-common-trap-questions"
+        },
+        {
+          "title": "✗ Detached edits are saved",
+          "tag": "trap",
+          "text": "Dirty checking only applies to managed entities. After `detach()`, `clear()`, or the transaction ending, changes are not automatically detected.",
+          "keyIdea": "detach() stops tracking; it does not delete the row.",
+          "focus": ["dirty", "det"],
+          "flow": [ { "edge": "dy-d", "dir": "fwd", "kind": "error", "label": "not saved" } ],
+          "source": "16-common-trap-questions"
+        },
+        {
+          "title": "✗ Cache is application-wide",
+          "tag": "trap",
+          "text": "It is the persistence context itself, local to one context, normally one transaction. A later transaction issues a fresh `SELECT`.",
+          "keyIdea": "Repeated find() in one transaction hits the context; no second SELECT.",
+          "focus": ["cache", "man"],
+          "flow": [ { "edge": "c-m", "dir": "fwd", "kind": "error", "label": "per context only" } ],
+          "source": "16-common-trap-questions"
+        },
+        {
+          "title": "Batch needs flush and clear",
+          "tag": "tradeoff",
+          "text": "`flush()` alone does not free memory because entities stay managed; `clear()` frees them but does not write SQL. You need both, in that order, for a memory-safe batch.",
+          "keyIdea": "Flush every 100 inserts, then clear, to keep the context small.",
+          "focus": ["man", "db", "det"],
+          "annotations": [ { "node": "man", "text": "flush then clear" } ],
+          "source": "13-transactional-write-behind-and-batch-processing"
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,203 @@
+{
+  "topicId": "hld/websockets",
+  "hook": "A WebSocket is one persistent, full-duplex TCP connection upgraded from HTTP, so either side can send a message the moment it has one instead of the client repeatedly asking.",
+  "mentalModel": {
+    "analogy": "Instead of mailing letters and waiting for replies, you make one phone call and keep the line open — but now the exchange has to remember who is on which line.",
+    "chunks": [
+      "HTTP GET + Upgrade → 101",
+      "Same TCP connection carries small frames",
+      "Either side sends any time",
+      "Socket pinned to one server",
+      "Pub/sub channel per user reaches it",
+      "Heartbeats, draining, backoff with jitter"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "upgrade-duplex",
+      "title": "Upgrade, then full duplex",
+      "kind": "flow",
+      "source": "s3",
+      "legend": ["request", "response", "async", "error"],
+      "nodes": [
+        { "id": "alice", "label": "Alice", "icon": "browser", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "proxy", "label": "Proxy / LB", "icon": "lb", "shape": "hex", "x": 2, "y": 2, "tier": "edge" },
+        { "id": "ws", "label": "WS server", "icon": "server", "shape": "box", "x": 4, "y": 2, "tier": "app" },
+        { "id": "bob", "label": "Bob", "icon": "phone", "shape": "actor", "x": 6, "y": 2, "tier": "edge" },
+        { "id": "db", "label": "Message DB", "icon": "db", "shape": "cylinder", "x": 4, "y": 4, "tier": "data" }
+      ],
+      "edges": [
+        { "id": "a-proxy", "from": "alice", "to": "proxy", "label": "Upgrade: websocket" },
+        { "id": "proxy-ws", "from": "proxy", "to": "ws" },
+        { "id": "ws-bob", "from": "ws", "to": "bob", "label": "push frame" },
+        { "id": "ws-db", "from": "ws", "to": "db", "label": "history", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "HTTP must keep asking",
+          "tag": "problem",
+          "text": "With plain HTTP the client must keep asking, so requests are spent on asking rather than on data.",
+          "keyIdea": "Short polls mostly come back empty; long polls lower delay but still end the request after every update.",
+          "show": ["alice", "proxy", "ws", "bob", "db"],
+          "focus": ["alice", "proxy"],
+          "flow": [
+            { "edge": "a-proxy", "dir": "fwd", "kind": "request", "label": "anything new?" },
+            { "edge": "a-proxy", "dir": "back", "kind": "error", "label": "empty" }
+          ],
+          "source": "s1"
+        },
+        {
+          "title": "101 Switching Protocols",
+          "tag": "solution",
+          "text": "No new connection is created: the same underlying TCP connection is now used for WebSocket frames.",
+          "keyIdea": "GET with Upgrade: websocket and Sec-WebSocket-Key; the server returns 101 with Sec-WebSocket-Accept. Use wss:// in production.",
+          "focus": ["alice", "proxy", "ws"],
+          "flow": [
+            { "edge": "a-proxy", "dir": "fwd", "kind": "request", "label": "Upgrade: websocket" },
+            { "edge": "proxy-ws", "dir": "fwd", "kind": "request" },
+            { "edge": "proxy-ws", "dir": "back", "kind": "response" },
+            { "edge": "a-proxy", "dir": "back", "kind": "response", "label": "101 Switching Protocols" }
+          ],
+          "source": "s3"
+        },
+        {
+          "title": "Either side sends any time",
+          "tag": "key",
+          "text": "Once connected, either side can send independently; this is full-duplex communication.",
+          "keyIdea": "Alice's frame hits the server, is stored, then pushed to Bob via an in-memory user → connection map.",
+          "focus": ["alice", "proxy", "ws", "bob", "db"],
+          "flow": [
+            { "edge": "a-proxy", "dir": "fwd", "kind": "request", "label": "text frame" },
+            { "edge": "proxy-ws", "dir": "fwd", "kind": "request" },
+            { "edge": "ws-db", "dir": "fwd", "kind": "async", "label": "store" },
+            { "edge": "ws-bob", "dir": "fwd", "kind": "response", "label": "push frame" }
+          ],
+          "annotations": [ { "node": "ws", "text": "2–14 byte frame header" } ],
+          "source": "s2"
+        },
+        {
+          "title": "✗ Proxy drops Upgrade",
+          "tag": "trap",
+          "text": "Forgetting to configure the reverse proxy or load balancer to forward the Upgrade header.",
+          "keyIdea": "Every CDN, proxy and load balancer must forward Upgrade and allow long-lived connections, or the handshake never reaches the app.",
+          "focus": ["alice", "proxy"],
+          "flow": [ { "edge": "a-proxy", "dir": "fwd", "kind": "error", "label": "Upgrade stripped" } ],
+          "source": "traps"
+        },
+        {
+          "title": "✗ Heartbeat slower than idle",
+          "tag": "trap",
+          "text": "Setting the heartbeat interval longer than the proxy idle timeout, so connections die silently.",
+          "keyIdea": "Proxies often close quiet connections after around 60 seconds; Ping/Pong must be more frequent and also exposes dead peers.",
+          "focus": ["proxy", "ws"],
+          "flow": [ { "edge": "proxy-ws", "dir": "fwd", "kind": "error", "label": "idle close" } ],
+          "annotations": [ { "node": "proxy", "text": "idle timeout ~60 s" } ],
+          "source": "traps"
+        },
+        {
+          "title": "Server now owns state",
+          "tag": "tradeoff",
+          "text": "The trade is that the server now owns connection state, which is exactly what stateless HTTP avoided.",
+          "keyIdea": "Each connection costs memory, a file descriptor and heartbeat CPU, and one server is a single point of failure.",
+          "focus": ["ws", "db"],
+          "annotations": [ { "node": "db", "text": "history survives restarts" } ],
+          "source": "s2"
+        }
+      ]
+    },
+    {
+      "id": "cross-server",
+      "title": "Route across servers",
+      "kind": "flow",
+      "source": "s9",
+      "legend": ["request", "response", "async", "error"],
+      "nodes": [
+        { "id": "alice", "label": "Alice", "icon": "browser", "shape": "actor", "x": 0, "y": 1, "tier": "edge" },
+        { "id": "bob", "label": "Bob", "icon": "phone", "shape": "actor", "x": 0, "y": 3, "tier": "edge" },
+        { "id": "lb", "label": "Load balancer", "icon": "lb", "shape": "hex", "x": 1, "y": 2, "tier": "edge" },
+        { "id": "s1", "label": "Server 1", "icon": "server", "shape": "box", "x": 3, "y": 1, "tier": "app" },
+        { "id": "s3", "label": "Server 3", "icon": "server", "shape": "box", "x": 3, "y": 3, "tier": "app" },
+        { "id": "registry", "label": "Registry", "icon": "key", "shape": "cylinder", "x": 5, "y": 0, "tier": "data", "rejected": true },
+        { "id": "ps", "label": "Pub/sub", "icon": "queue", "shape": "box", "x": 5, "y": 2, "tier": "async" },
+        { "id": "store", "label": "History store", "icon": "db", "shape": "cylinder", "x": 5, "y": 4, "tier": "data" }
+      ],
+      "edges": [
+        { "id": "a-lb", "from": "alice", "to": "lb", "label": "message" },
+        { "id": "b-lb", "from": "bob", "to": "lb" },
+        { "id": "lb-s1", "from": "lb", "to": "s1" },
+        { "id": "lb-s3", "from": "lb", "to": "s3" },
+        { "id": "s1-reg", "from": "s1", "to": "registry", "label": "where is Bob?", "style": "dashed" },
+        { "id": "s1-ps", "from": "s1", "to": "ps", "label": "publish", "style": "dashed" },
+        { "id": "ps-s3", "from": "ps", "to": "s3", "label": "Bob's channel", "style": "dashed" },
+        { "id": "s3-store", "from": "s3", "to": "store", "label": "resume" }
+      ],
+      "steps": [
+        {
+          "title": "Bob is on another server",
+          "tag": "problem",
+          "text": "If Alice is on server 1 and Bob on server 3, server 1's local map has no entry for Bob.",
+          "keyIdea": "A socket stays on the server that accepted it; adding servers adds capacity, not routing.",
+          "show": ["alice", "bob", "lb", "s1", "s3", "registry", "ps", "store"],
+          "focus": ["alice", "lb", "s1", "s3", "bob"],
+          "flow": [
+            { "edge": "a-lb", "dir": "fwd", "kind": "request", "label": "message" },
+            { "edge": "lb-s1", "dir": "fwd", "kind": "request" }
+          ],
+          "annotations": [ { "node": "s1", "text": "no entry for Bob" } ],
+          "source": "s7"
+        },
+        {
+          "title": "Registry goes stale",
+          "tag": "tradeoff",
+          "text": "The registry is hard to keep correct: users connect, disconnect, open multiple tabs, switch networks, and reconnect elsewhere.",
+          "keyIdea": "Every change is a write, stale entries misroute messages, and servers need a direct path to each other.",
+          "focus": ["s1", "registry"],
+          "flow": [ { "edge": "s1-reg", "dir": "fwd", "kind": "error", "label": "stale entry" } ],
+          "source": "s8"
+        },
+        {
+          "title": "Publish to Bob's channel",
+          "tag": "solution",
+          "text": "Alice sends to server 1, which processes the message and publishes an event to Bob's channel.",
+          "keyIdea": "Server 3 subscribed to Bob's channel when he connected; WebSocket servers never talk to each other.",
+          "focus": ["alice", "lb", "s1", "ps", "s3", "bob"],
+          "flow": [
+            { "edge": "a-lb", "dir": "fwd", "kind": "request", "label": "message" },
+            { "edge": "lb-s1", "dir": "fwd", "kind": "request" },
+            { "edge": "s1-ps", "dir": "fwd", "kind": "async", "label": "publish" },
+            { "edge": "ps-s3", "dir": "fwd", "kind": "async", "label": "Bob's channel" },
+            { "edge": "lb-s3", "dir": "back", "kind": "response" },
+            { "edge": "b-lb", "dir": "back", "kind": "response", "label": "push" }
+          ],
+          "source": "s9"
+        },
+        {
+          "title": "✗ Redis Pub/Sub as durable",
+          "tag": "trap",
+          "text": "Assuming Redis Pub/Sub is durable and then losing events when a server is momentarily unsubscribed.",
+          "keyIdea": "Redis Pub/Sub is transient; Kafka or a store gives replay. Keep history and subscriptions out of local memory.",
+          "focus": ["ps", "s3", "store"],
+          "flow": [
+            { "edge": "ps-s3", "dir": "fwd", "kind": "error", "label": "missed event" },
+            { "edge": "s3-store", "dir": "fwd", "kind": "request", "label": "from last event ID" }
+          ],
+          "source": "traps"
+        },
+        {
+          "title": "Drain, back off with jitter",
+          "tag": "solution",
+          "text": "Instead, drain: stop new connections, give clients time to leave, send Close frames a few at a time, then shut down after a deadline.",
+          "keyIdea": "Killing a busy server causes a reconnect storm; clients double their delay up to a cap, add randomness, re-auth and re-subscribe.",
+          "focus": ["lb", "s1", "s3", "bob"],
+          "flow": [
+            { "edge": "lb-s1", "dir": "fwd", "kind": "error", "label": "draining" },
+            { "edge": "b-lb", "dir": "fwd", "kind": "request", "label": "reconnect + jitter" },
+            { "edge": "lb-s3", "dir": "fwd", "kind": "request" }
+          ],
+          "annotations": [ { "node": "lb", "text": "least connections, not round robin" } ],
+          "source": "s10"
+        }
+      ]
+    }
+  ]
+}

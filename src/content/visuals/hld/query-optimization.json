@@ -1,0 +1,166 @@
+{
+  "topicId": "hld/query-optimization",
+  "hook": "The query did not change, the data did: fix the rows read before adding hardware.",
+  "mentalModel": {
+    "analogy": "A librarian who walks every shelf for one book versus one who checks the index card and walks straight to the shelf.",
+    "chunks": [
+      "Optimize rows and pages touched",
+      "Planner picks the plan from statistics",
+      "Sargable predicates use the index",
+      "Find the N+1 and deep OFFSET",
+      "Re-measure, then add hardware"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "rows-touched",
+      "title": "Rows touched",
+      "kind": "flow",
+      "source": "s1",
+      "metrics": [
+        { "id": "rows", "label": "Rows read" },
+        { "id": "time", "label": "Latency" }
+      ],
+      "legend": ["request", "response", "error"],
+      "nodes": [
+        { "id": "app", "label": "Query", "icon": "code", "shape": "box", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "planner", "label": "Planner", "icon": "gear", "shape": "hex", "x": 2, "y": 2, "tier": "app" },
+        { "id": "scan", "label": "Seq scan", "icon": "warning", "shape": "box", "x": 4, "y": 0, "tier": "ext", "rejected": true },
+        { "id": "idx", "label": "Index seek", "icon": "key", "shape": "cylinder", "x": 4, "y": 2, "tier": "data" },
+        { "id": "rows", "label": "Matching rows", "icon": "file", "shape": "box", "x": 4, "y": 4, "tier": "data" },
+        { "id": "result", "label": "Result", "icon": "chart", "shape": "box", "x": 6, "y": 2, "tier": "app" }
+      ],
+      "edges": [
+        { "id": "q-pl", "from": "app", "to": "planner", "label": "SELECT" },
+        { "id": "pl-scan", "from": "planner", "to": "scan", "label": "50 million rows", "style": "dashed" },
+        { "id": "pl-idx", "from": "planner", "to": "idx", "label": "seek" },
+        { "id": "idx-rows", "from": "idx", "to": "rows", "label": "row refs" },
+        { "id": "rows-res", "from": "rows", "to": "result", "label": "20 rows" }
+      ],
+      "steps": [
+        {
+          "title": "Same query, more data",
+          "tag": "problem",
+          "text": "An orders page loaded instantly with a few thousand rows. Two years later the table holds 50 million rows and the same query takes seconds, even though no application code changed.",
+          "keyIdea": "The same query gets slow as the table grows to 50 million rows.",
+          "show": ["app", "planner", "scan", "idx", "rows", "result"],
+          "focus": ["app", "planner"],
+          "flow": [ { "edge": "q-pl", "dir": "fwd", "kind": "request", "label": "SELECT" } ],
+          "metrics": { "time": "seconds" },
+          "source": "s1"
+        },
+        {
+          "title": "✗ Scan 50M to return 20",
+          "tag": "trap",
+          "text": "A query that reads 50 million rows to return 20 will be slow on almost any hardware.",
+          "keyIdea": "Reading 50 million rows to return 20 is slow on any hardware.",
+          "focus": ["planner", "scan"],
+          "flow": [ { "edge": "pl-scan", "dir": "fwd", "kind": "error", "label": "50 million rows" } ],
+          "metrics": { "rows": "50 million" },
+          "source": "s1"
+        },
+        {
+          "title": "Seek, read only matches",
+          "tag": "solution",
+          "text": "If the query reads only the rows it needs, one well-sized primary can often absorb much more traffic.",
+          "keyIdea": "Reading only needed rows lets one primary absorb much more traffic.",
+          "focus": ["planner", "idx", "rows", "result"],
+          "flow": [
+            { "edge": "pl-idx", "dir": "fwd", "kind": "request", "label": "seek" },
+            { "edge": "idx-rows", "dir": "fwd", "kind": "response", "label": "row refs" },
+            { "edge": "rows-res", "dir": "fwd", "kind": "response", "label": "20 rows" }
+          ],
+          "metrics": { "rows": "only matches", "time": "lower" },
+          "source": "s1"
+        },
+        {
+          "title": "✗ Scale up masks it",
+          "tag": "trap",
+          "text": "The instinct is to scale up, add a replica, or add a cache — all of which mask the symptom.",
+          "keyIdea": "Scaling up, replicas and caches can hide a bad access path.",
+          "focus": ["planner", "app"],
+          "annotations": [ { "node": "planner", "text": "masks the symptom" } ],
+          "source": "s1"
+        },
+        {
+          "title": "Fix the work first",
+          "tag": "recap",
+          "text": "Fix the work first; add hardware only when the work is already minimal.",
+          "keyIdea": "Reduce the work first; add hardware only when it is minimal.",
+          "focus": ["planner"],
+          "source": "s1"
+        }
+      ]
+    },
+    {
+      "id": "n-plus-one",
+      "title": "N+1 and batching",
+      "kind": "flow",
+      "source": "s11",
+      "metrics": [
+        { "id": "trips", "label": "Round trips" }
+      ],
+      "legend": ["request", "response", "error"],
+      "nodes": [
+        { "id": "app", "label": "App", "icon": "code", "shape": "box", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "db", "label": "Orders DB", "icon": "db", "shape": "cylinder", "x": 2, "y": 2, "tier": "data" },
+        { "id": "batch", "label": "One IN query", "icon": "bolt", "shape": "box", "x": 2, "y": 0, "tier": "app" },
+        { "id": "plus", "label": "Per item x N", "icon": "warning", "shape": "box", "x": 2, "y": 4, "tier": "ext", "rejected": true }
+      ],
+      "edges": [
+        { "id": "a-db", "from": "app", "to": "db", "label": "list" },
+        { "id": "a-batch", "from": "app", "to": "batch", "label": "IN (ids)" },
+        { "id": "a-plus", "from": "app", "to": "plus", "label": "per item", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "One list, then one per item",
+          "tag": "problem",
+          "text": "The N+1 pattern issues one query for a list and then one per item, multiplying round-trip latency and database load.",
+          "keyIdea": "One list query plus one query per item multiplies round trips.",
+          "show": ["app", "db", "batch", "plus"],
+          "focus": ["app", "db"],
+          "flow": [ { "edge": "a-db", "dir": "fwd", "kind": "request", "label": "list" } ],
+          "metrics": { "trips": "one per item" },
+          "source": "s11"
+        },
+        {
+          "title": "✗ Per-item queries",
+          "tag": "trap",
+          "text": "Check the query count per request in a trace; latency that scales with result size is the signature.",
+          "keyIdea": "Latency that grows with result size is the N+1 signature.",
+          "focus": ["app", "plus"],
+          "flow": [ { "edge": "a-plus", "dir": "fwd", "kind": "error", "label": "per item" } ],
+          "source": "s11"
+        },
+        {
+          "title": "Batch with one IN",
+          "tag": "solution",
+          "text": "Fix it by batch loading the related rows with a single `IN` query and joining in memory, or by using a join.",
+          "keyIdea": "Batch-load related rows with one IN query, or use a join.",
+          "focus": ["app", "batch"],
+          "flow": [ { "edge": "a-batch", "dir": "fwd", "kind": "request", "label": "IN (ids)" } ],
+          "metrics": { "trips": "one" },
+          "source": "s11"
+        },
+        {
+          "title": "✗ Unbounded IN lists",
+          "tag": "trap",
+          "text": "Avoid unbounded `IN` lists and `SELECT *` in batch queries; chunk very large id sets.",
+          "keyIdea": "Avoid unbounded IN lists; chunk very large id sets.",
+          "focus": ["batch"],
+          "annotations": [ { "node": "batch", "text": "chunk large id sets" } ],
+          "source": "s11"
+        },
+        {
+          "title": "Caching hides staleness",
+          "tag": "tradeoff",
+          "text": "Caching a query result is valid only when the invalidation story is clear; otherwise it hides staleness.",
+          "keyIdea": "A cached result is valid only with a clear invalidation story.",
+          "focus": ["app", "db"],
+          "source": "s11"
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,221 @@
+{
+  "topicId": "hld/p-absorbing-traffic-spikes",
+  "hook": "The design goal: absorb or reject excess traffic without letting it cascade.",
+  "mentalModel": {
+    "analogy": "A nightclub bouncer: the crowd waits in line, the bots get turned away, and the VIP room stays open.",
+    "chunks": [
+      "Provision headroom and pre-warm first",
+      "Limit demand at the edge",
+      "Queue bursts, bound the backlog",
+      "Shed low-value traffic early",
+      "Degrade optional features, keep checkout"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "spike-path",
+      "title": "Spike through the front door",
+      "kind": "flow",
+      "source": "s1",
+      "legend": ["request", "response", "async", "error"],
+      "nodes": [
+        { "id": "users", "label": "Users", "icon": "user", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "cdn", "label": "CDN", "icon": "cdn", "shape": "hex", "x": 1, "y": 0, "tier": "edge" },
+        { "id": "lb", "label": "Load balancer", "icon": "lb", "shape": "hex", "x": 1, "y": 2, "tier": "edge" },
+        { "id": "limiter", "label": "Rate limiter", "icon": "shield", "shape": "hex", "x": 2, "y": 2, "tier": "edge" },
+        { "id": "queue", "label": "Work queue", "icon": "queue", "shape": "box", "x": 3, "y": 1, "tier": "async" },
+        { "id": "workers", "label": "Workers", "icon": "worker", "shape": "box", "x": 4, "y": 1, "tier": "async" },
+        { "id": "app", "label": "App servers", "icon": "server", "shape": "stack", "x": 3, "y": 3, "tier": "app" },
+        { "id": "scaler", "label": "Autoscaler", "icon": "gear", "shape": "hex", "x": 3, "y": 4, "tier": "app" },
+        { "id": "db", "label": "Database", "icon": "db", "shape": "cylinder", "x": 5, "y": 3, "tier": "data" }
+      ],
+      "edges": [
+        { "id": "u-cdn", "from": "users", "to": "cdn", "label": "static reads" },
+        { "id": "cdn-lb", "from": "cdn", "to": "lb", "label": "misses", "style": "dashed" },
+        { "id": "u-lb", "from": "users", "to": "lb", "label": "requests" },
+        { "id": "lb-lim", "from": "lb", "to": "limiter" },
+        { "id": "lim-app", "from": "limiter", "to": "app", "label": "allowed" },
+        { "id": "lim-q", "from": "limiter", "to": "queue", "label": "burst", "style": "dashed" },
+        { "id": "q-w", "from": "queue", "to": "workers", "label": "drain", "style": "dashed" },
+        { "id": "w-db", "from": "workers", "to": "db", "label": "safe rate" },
+        { "id": "app-db", "from": "app", "to": "db", "label": "queries" },
+        { "id": "scaler-app", "from": "scaler", "to": "app", "label": "add pods", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "Spike hits the front door",
+          "tag": "problem",
+          "text": "A spike is a sudden jump to many times the normal level, caused by an event rather than gradual growth.",
+          "keyIdea": "A spike is a sudden jump far above normal, caused by an event.",
+          "show": ["users", "cdn", "lb", "limiter", "queue", "workers", "app", "scaler", "db"],
+          "focus": ["users", "lb"],
+          "flow": [ { "edge": "u-lb", "dir": "fwd", "kind": "request", "label": "spike" } ],
+          "source": "s1"
+        },
+        {
+          "title": "Cap demand at the edge",
+          "tag": "solution",
+          "text": "Rate limiting protects the system by capping demand before it reaches shared resources.",
+          "keyIdea": "Limit per key, tenant or endpoint; excess gets a fast rejection, not a timeout.",
+          "focus": ["limiter"],
+          "flow": [
+            { "edge": "lb-lim", "dir": "fwd", "kind": "request" },
+            { "edge": "lim-app", "dir": "fwd", "kind": "request", "label": "allowed" },
+            { "edge": "u-lb", "dir": "back", "kind": "error", "label": "429 + retry hint" }
+          ],
+          "annotations": [ { "node": "limiter", "text": "per key or tenant" } ],
+          "source": "s6"
+        },
+        {
+          "title": "Queue the burst",
+          "tag": "key",
+          "text": "A buffer converts a sudden burst into a backlog that can be drained later.",
+          "keyIdea": "A bounded queue absorbs the burst; workers drain it at a safe rate.",
+          "focus": ["queue", "workers"],
+          "flow": [
+            { "edge": "lim-q", "dir": "fwd", "kind": "async", "label": "burst" },
+            { "edge": "q-w", "dir": "fwd", "kind": "async", "label": "drain" },
+            { "edge": "w-db", "dir": "fwd", "kind": "request", "label": "safe rate" }
+          ],
+          "annotations": [ { "node": "queue", "text": "bound the backlog" } ],
+          "source": "s7"
+        },
+        {
+          "title": "Retries add load",
+          "tag": "trap",
+          "text": "Timeouts trigger retries, and retries add load to a system that is already saturated.",
+          "keyIdea": "Timeouts trigger retries, which pile more load onto an already saturated system.",
+          "focus": ["app"],
+          "flow": [
+            { "edge": "u-lb", "dir": "fwd", "kind": "request", "label": "retry" },
+            { "edge": "lb-lim", "dir": "fwd", "kind": "request" },
+            { "edge": "lim-app", "dir": "fwd", "kind": "request" },
+            { "edge": "lim-app", "dir": "back", "kind": "error", "label": "timeout" }
+          ],
+          "source": "s2"
+        },
+        {
+          "title": "New instances start cold",
+          "tag": "trap",
+          "text": "Autoscaling reacts after a delay, and new instances start cold with empty caches and no warm connections.",
+          "keyIdea": "Autoscaling reacts late, and new instances start with empty caches and no warm connections.",
+          "focus": ["scaler", "app"],
+          "flow": [
+            { "edge": "scaler-app", "dir": "fwd", "kind": "async", "label": "add pods" },
+            { "edge": "app-db", "dir": "fwd", "kind": "request", "label": "cold reads" }
+          ],
+          "annotations": [ { "node": "app", "text": "starts cold" } ],
+          "source": "s2"
+        },
+        {
+          "title": "One slow tier cascades",
+          "tag": "trap",
+          "text": "The failure is rarely isolated: one slow tier propagates latency and errors to every caller.",
+          "keyIdea": "One slow tier spreads latency and errors to every caller.",
+          "focus": ["db", "app"],
+          "flow": [
+            { "edge": "app-db", "dir": "fwd", "kind": "request", "label": "queries" },
+            { "edge": "app-db", "dir": "back", "kind": "error", "label": "slow" }
+          ],
+          "source": "s2"
+        }
+      ]
+    },
+    {
+      "id": "shed-and-degrade",
+      "title": "Shed, degrade, wait",
+      "kind": "flow",
+      "source": "s8",
+      "legend": ["request", "response", "error"],
+      "nodes": [
+        { "id": "users", "label": "Users", "icon": "user", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "waitroom", "label": "Waiting room", "icon": "people", "shape": "box", "x": 1, "y": 2, "tier": "edge" },
+        { "id": "admit", "label": "Admission control", "icon": "shield", "shape": "hex", "x": 2, "y": 2, "tier": "edge" },
+        { "id": "bots", "label": "Bot traffic", "icon": "warning", "shape": "box", "x": 2, "y": 4, "tier": "ext", "rejected": true },
+        { "id": "checkout", "label": "Checkout", "icon": "money", "shape": "box", "x": 4, "y": 1, "tier": "app" },
+        { "id": "browse", "label": "Recommendations", "icon": "star", "shape": "box", "x": 5, "y": 4, "tier": "app" },
+        { "id": "cache", "label": "Stale cache", "icon": "cache", "shape": "cylinder", "x": 6, "y": 4, "tier": "data" }
+      ],
+      "edges": [
+        { "id": "u-w", "from": "users", "to": "waitroom", "label": "arrive" },
+        { "id": "w-a", "from": "waitroom", "to": "admit", "label": "admit at rate" },
+        { "id": "bots-a", "from": "bots", "to": "admit", "label": "shed", "style": "dashed" },
+        { "id": "a-c", "from": "admit", "to": "checkout", "label": "critical" },
+        { "id": "a-b", "from": "admit", "to": "browse", "label": "optional" },
+        { "id": "b-cache", "from": "browse", "to": "cache", "label": "stale copy", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "Degrade the optional work",
+          "tag": "problem",
+          "text": "Some features are essential and some are nice to have. Under extreme load, turn off the expensive optional work so the core flow survives.",
+          "keyIdea": "Under extreme load, turn off expensive optional work so the core flow survives.",
+          "show": ["users", "waitroom", "admit", "bots", "checkout", "browse", "cache"],
+          "focus": ["users", "browse"],
+          "flow": [ { "edge": "u-w", "dir": "fwd", "kind": "request", "label": "arrive" } ],
+          "source": "s10"
+        },
+        {
+          "title": "Waiting room for known events",
+          "tag": "solution",
+          "text": "A waiting room is admission control for a known event: hold users in a queue and let them in at a rate the system can serve.",
+          "keyIdea": "A waiting room holds users in a queue and admits them at a rate the system can serve.",
+          "focus": ["waitroom", "admit"],
+          "flow": [
+            { "edge": "u-w", "dir": "fwd", "kind": "request", "label": "arrive" },
+            { "edge": "w-a", "dir": "fwd", "kind": "request", "label": "admit at rate" }
+          ],
+          "annotations": [ { "node": "waitroom", "text": "hold users in queue" } ],
+          "source": "s8"
+        },
+        {
+          "title": "Reject early, shed bots",
+          "tag": "solution",
+          "text": "Reject requests early when the system is near saturation, before they consume threads and connections.",
+          "keyIdea": "Reject early and shed low-value traffic first; return a fast error, not a timeout.",
+          "focus": ["admit", "bots"],
+          "flow": [
+            { "edge": "bots-a", "dir": "fwd", "kind": "error", "label": "shed" },
+            { "edge": "u-w", "dir": "back", "kind": "error", "label": "fast error" }
+          ],
+          "annotations": [ { "node": "bots", "text": "shed first" } ],
+          "source": "s8"
+        },
+        {
+          "title": "Protect checkout",
+          "tag": "key",
+          "text": "Protect critical flows such as checkout, login, and payments from the same limits as browsing.",
+          "keyIdea": "Critical flows like checkout get protection rather than the browsing limits.",
+          "focus": ["checkout"],
+          "flow": [ { "edge": "a-c", "dir": "fwd", "kind": "request", "label": "critical" } ],
+          "annotations": [ { "node": "checkout", "text": "protected path" } ],
+          "source": "s8"
+        },
+        {
+          "title": "Same limits for payments",
+          "tag": "trap",
+          "text": "Rate limiting critical payment or login traffic with the same policy as browsing.",
+          "keyIdea": "Using the browsing policy for payment or login traffic is the mistake to avoid.",
+          "focus": ["checkout", "browse"],
+          "flow": [
+            { "edge": "a-c", "dir": "fwd", "kind": "error", "label": "same limit" },
+            { "edge": "a-b", "dir": "fwd", "kind": "request", "label": "optional" }
+          ],
+          "source": "traps"
+        },
+        {
+          "title": "Stale data, core kept",
+          "tag": "tradeoff",
+          "text": "Graceful degradation preserves the core flow but gives users an incomplete or stale experience.",
+          "keyIdea": "Degradation keeps the core flow alive at the cost of stale or incomplete features.",
+          "focus": ["browse", "cache"],
+          "flow": [
+            { "edge": "b-cache", "dir": "fwd", "kind": "request", "label": "get" },
+            { "edge": "b-cache", "dir": "back", "kind": "response", "label": "stale copy" }
+          ],
+          "source": "tradeoffs"
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,164 @@
+{
+  "topicId": "hld/denormalization",
+  "hook": "Denormalization removes joins from the read path and moves the cost to every write.",
+  "mentalModel": {
+    "analogy": "A school roster that prints each student's parent phone on their own card: reads are instant, and a changed number means reprinting every card.",
+    "chunks": [
+      "Normalized: each fact stored once",
+      "Joins cost on every read",
+      "Copy the hot field, keep it in sync",
+      "Keep the normalized source of truth",
+      "Repair drift with a rebuild"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "read-path",
+      "title": "Join vs stored copy",
+      "kind": "flow",
+      "source": "s3",
+      "metrics": [
+        { "id": "joins", "label": "Joins per read" },
+        { "id": "writes", "label": "Writes per change" }
+      ],
+      "legend": ["request", "response", "error"],
+      "nodes": [
+        { "id": "page", "label": "Order page", "icon": "browser", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "api", "label": "Order API", "icon": "server", "shape": "box", "x": 2, "y": 2, "tier": "app" },
+        { "id": "orders", "label": "Orders table", "icon": "db", "shape": "cylinder", "x": 4, "y": 1, "tier": "data" },
+        { "id": "users", "label": "Users table", "icon": "db", "shape": "cylinder", "x": 4, "y": 3, "tier": "data" }
+      ],
+      "edges": [
+        { "id": "p-api", "from": "page", "to": "api", "label": "GET orders" },
+        { "id": "api-orders", "from": "api", "to": "orders", "label": "read" },
+        { "id": "api-users", "from": "api", "to": "users", "label": "JOIN", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "Joins on every page load",
+          "tag": "problem",
+          "text": "An order history page shows order date, total, customer name, and product names — data spread across four tables.",
+          "keyIdea": "One order page needs data from four tables.",
+          "show": ["page", "api", "orders", "users"],
+          "focus": ["page", "api", "users"],
+          "flow": [ { "edge": "p-api", "dir": "fwd", "kind": "request", "label": "GET orders" } ],
+          "source": "s3"
+        },
+        {
+          "title": "✗ Join on every request",
+          "tag": "trap",
+          "text": "On a small dataset that is fast; on a table with hundreds of millions of rows it is repeated work on every request.",
+          "keyIdea": "At large row counts, the same join repeats on every request.",
+          "focus": ["api", "users"],
+          "flow": [ { "edge": "api-users", "dir": "fwd", "kind": "error", "label": "JOIN" } ],
+          "source": "s3"
+        },
+        {
+          "title": "Copy the name onto orders",
+          "tag": "solution",
+          "text": "It stores a copy of a fact — such as `customer_name` on `orders` — so a read avoids joining `users`.",
+          "keyIdea": "Store customer_name on orders so the read skips the users join.",
+          "focus": ["api", "orders"],
+          "flow": [
+            { "edge": "api-orders", "dir": "fwd", "kind": "request", "label": "read" },
+            { "edge": "p-api", "dir": "back", "kind": "response", "label": "order" }
+          ],
+          "metrics": { "joins": "none" },
+          "source": "s5"
+        },
+        {
+          "title": "Writes pay for the copy",
+          "tag": "tradeoff",
+          "text": "The trade is explicit: fewer joins and less read work in exchange for duplicated data and a harder write path.",
+          "keyIdea": "Fewer joins on reads cost duplicated data and a harder write path.",
+          "focus": ["orders", "users"],
+          "annotations": [ { "node": "orders", "text": "copy must stay in sync" } ],
+          "source": "s5"
+        },
+        {
+          "title": "Source of truth stays",
+          "tag": "recap",
+          "text": "It does not remove the normalized source of truth; it adds derived copies beside it.",
+          "keyIdea": "The normalized table stays the source of truth; copies sit beside it.",
+          "focus": ["users", "orders"],
+          "source": "s5"
+        }
+      ]
+    },
+    {
+      "id": "keep-in-sync",
+      "title": "Keep copies in sync",
+      "kind": "flow",
+      "source": "s8",
+      "metrics": [
+        { "id": "lag", "label": "Copy lag" }
+      ],
+      "legend": ["request", "error", "async"],
+      "nodes": [
+        { "id": "writer", "label": "Update name", "icon": "code", "shape": "box", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "src", "label": "Users table", "icon": "db", "shape": "cylinder", "x": 2, "y": 2, "tier": "data" },
+        { "id": "copy", "label": "Orders copy", "icon": "file", "shape": "cylinder", "x": 4, "y": 0, "tier": "data" },
+        { "id": "cdc", "label": "CDC stream", "icon": "queue", "shape": "box", "x": 4, "y": 4, "tier": "async" }
+      ],
+      "edges": [
+        { "id": "w-src", "from": "writer", "to": "src", "label": "UPDATE" },
+        { "id": "src-copy", "from": "src", "to": "copy", "label": "same tx" },
+        { "id": "src-cdc", "from": "src", "to": "cdc", "label": "change log", "style": "dashed" },
+        { "id": "cdc-copy", "from": "cdc", "to": "copy", "label": "apply", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "One fact, two copies",
+          "tag": "problem",
+          "text": "Once a fact exists twice, every write must update both copies correctly.",
+          "keyIdea": "Every write must update both copies correctly.",
+          "show": ["writer", "src", "copy", "cdc"],
+          "focus": ["writer", "src"],
+          "flow": [ { "edge": "w-src", "dir": "fwd", "kind": "request", "label": "UPDATE" } ],
+          "source": "s8"
+        },
+        {
+          "title": "Same transaction when possible",
+          "tag": "solution",
+          "text": "Same transaction: update the source row and the duplicate in one database transaction, which keeps them atomic when both live in the same database.",
+          "keyIdea": "One transaction keeps both copies atomic in the same database.",
+          "focus": ["writer", "src", "copy"],
+          "flow": [ { "edge": "src-copy", "dir": "fwd", "kind": "request", "label": "same tx" } ],
+          "source": "s8"
+        },
+        {
+          "title": "✗ Missed write path",
+          "tag": "trap",
+          "text": "Updating the source table but forgetting one of the duplicated copies in a less common write path.",
+          "keyIdea": "A less common write path can update the source and miss the copy.",
+          "focus": ["src", "copy"],
+          "flow": [ { "edge": "src-copy", "dir": "fwd", "kind": "error", "label": "skipped" } ],
+          "annotations": [ { "node": "copy", "text": "silent drift" } ],
+          "source": "traps"
+        },
+        {
+          "title": "CDC decouples, adds lag",
+          "tag": "key",
+          "text": "Change data capture: stream committed changes to derived stores, which decouples the write path but introduces lag.",
+          "keyIdea": "CDC keeps derived copies updated from commits, with some lag.",
+          "focus": ["src", "cdc", "copy"],
+          "flow": [
+            { "edge": "src-cdc", "dir": "fwd", "kind": "async", "label": "change log" },
+            { "edge": "cdc-copy", "dir": "fwd", "kind": "async", "label": "apply" }
+          ],
+          "metrics": { "lag": "small" },
+          "source": "s8"
+        },
+        {
+          "title": "Reconcile the copies",
+          "tag": "key",
+          "text": "Run reconciliation jobs that compare copies and report or fix mismatches.",
+          "keyIdea": "Reconciliation jobs detect and fix copy mismatches.",
+          "focus": ["copy", "src"],
+          "annotations": [ { "node": "copy", "text": "detect and fix drift" } ],
+          "source": "s9"
+        }
+      ]
+    }
+  ]
+}

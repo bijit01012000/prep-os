@@ -1,0 +1,202 @@
+{
+  "topicId": "hld/book-29-design-ride-hailing-uber-ola",
+  "hook": "What it really tests: ingesting high-frequency location updates, geospatial indexing for nearby search, matching with no double-assignment, a trip state machine, and real-time tracking.",
+  "mentalModel": {
+    "analogy": "A taxi dispatcher's wall map: drivers keep moving their pins, and each ride goes to exactly one free car.",
+    "chunks": [
+      "Pings → in-memory geo index",
+      "Ring search → rank by ETA",
+      "Atomic claim, offer timeout",
+      "Trip state machine in SQL",
+      "Tracking over the socket layer"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "big-picture",
+      "title": "Big picture",
+      "kind": "flow",
+      "source": "5-architecture",
+      "metrics": [
+        { "id": "writes", "label": "Location writes", "unit": "/s" },
+        { "id": "reads", "label": "Geo reads", "unit": "/s" },
+        { "id": "drivers", "label": "Drivers online" }
+      ],
+      "legend": ["request", "response", "async"],
+      "nodes": [
+        { "id": "rider", "label": "Rider app", "icon": "user", "shape": "actor", "x": 0, "y": 0, "tier": "edge" },
+        { "id": "driver", "label": "Driver app", "icon": "phone", "shape": "box", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "gw", "label": "WS gateway", "icon": "gateway", "shape": "hex", "x": 1, "y": 2, "tier": "edge" },
+        { "id": "loc", "label": "Location service", "icon": "server", "shape": "box", "x": 2, "y": 2, "tier": "app" },
+        { "id": "trip", "label": "Trip service", "icon": "server", "shape": "box", "x": 2, "y": 0, "tier": "app" },
+        { "id": "match", "label": "Matching service", "icon": "target", "shape": "box", "x": 4, "y": 1, "tier": "app" },
+        { "id": "geo", "label": "Geo index", "icon": "map", "shape": "cylinder", "x": 3, "y": 2, "tier": "data" },
+        { "id": "kafka", "label": "Kafka", "icon": "queue", "shape": "box", "x": 3, "y": 4, "tier": "async" },
+        { "id": "eta", "label": "Routing + ETA", "icon": "clock", "shape": "box", "x": 4, "y": 3, "tier": "app" },
+        { "id": "tripdb", "label": "Trips DB", "icon": "db", "shape": "cylinder", "x": 5, "y": 0, "tier": "data" }
+      ],
+      "edges": [
+        { "id": "e-rt", "from": "rider", "to": "trip", "label": "request trip" },
+        { "id": "e-dg", "from": "driver", "to": "gw", "label": "stream location" },
+        { "id": "e-gl", "from": "gw", "to": "loc", "label": "location ping" },
+        { "id": "e-lg", "from": "loc", "to": "geo", "label": "update cell" },
+        { "id": "e-lk", "from": "loc", "to": "kafka", "label": "all pings", "style": "dashed" },
+        { "id": "e-tm", "from": "trip", "to": "match", "label": "find driver" },
+        { "id": "e-mg", "from": "match", "to": "geo", "label": "ring search" },
+        { "id": "e-me", "from": "match", "to": "eta", "label": "rank by ETA" },
+        { "id": "e-tt", "from": "trip", "to": "tripdb", "label": "state machine" }
+      ],
+      "steps": [
+        {
+          "title": "Location writes dominate",
+          "tag": "problem",
+          "text": "Implication: location writes are far too frequent for a disk-indexed DB; keep current positions in memory, history in a stream.",
+          "keyIdea": "Pings are too frequent for disk; keep latest positions in memory, history in a stream.",
+          "show": ["rider", "driver", "gw", "loc", "trip", "match", "geo", "kafka", "eta", "tripdb"],
+          "focus": ["driver", "loc", "geo"],
+          "flow": [
+            { "edge": "e-dg", "dir": "fwd", "kind": "request", "label": "stream location" },
+            { "edge": "e-lk", "dir": "fwd", "kind": "async", "label": "all pings" }
+          ],
+          "metrics": { "writes": "250K", "reads": "400K", "drivers": "1M" },
+          "annotations": [ { "node": "geo", "text": "latest position only" } ],
+          "source": "5-architecture"
+        },
+        {
+          "title": "Pings reach one city shard",
+          "tag": "solution",
+          "text": "Drivers keep a WebSocket; pings go to the location service of their city shard.",
+          "keyIdea": "Each driver holds a WebSocket; pings land on its city's location service.",
+          "focus": ["driver", "gw", "loc"],
+          "flow": [
+            { "edge": "e-dg", "dir": "fwd", "kind": "request", "label": "stream location" },
+            { "edge": "e-gl", "dir": "fwd", "kind": "request", "label": "location ping" }
+          ],
+          "source": "7-1-location-ingestion-and-geo-index"
+        },
+        {
+          "title": "Geo index: H3 cells in memory",
+          "tag": "solution",
+          "text": "Index: H3 hexagon cells (or geohash) at a resolution of ~1 km; on each ping move the driver between cell sets only if the cell changed; store latest point.",
+          "keyIdea": "Hex cells in memory; a driver moves between cells only when its cell changes.",
+          "focus": ["loc", "geo"],
+          "flow": [ { "edge": "e-lg", "dir": "fwd", "kind": "request", "label": "update cell" } ],
+          "annotations": [ { "node": "geo", "text": "~1 km hexagon cells" } ],
+          "source": "7-1-location-ingestion-and-geo-index"
+        },
+        {
+          "title": "✗ PostGIS for a firehose",
+          "tag": "tradeoff",
+          "text": "At 250,000 updates a second, each update rewriting a row and its spatial index would overwhelm a disk-based database, and we only care about the latest position anyway.",
+          "keyIdea": "Rewriting a database row per ping overwhelms disk at this rate.",
+          "focus": ["loc", "geo"],
+          "flow": [ { "edge": "e-lg", "dir": "fwd", "kind": "error", "label": "row rewrite" } ],
+          "annotations": [ { "node": "geo", "text": "no PostGIS row rewrites" } ],
+          "source": "interviewer-follow-ups"
+        },
+        {
+          "title": "Trip state lives in SQL",
+          "tag": "solution",
+          "text": "Transitions are conditional updates in the Trips DB (idempotent; each carries the expected current state).",
+          "keyIdea": "Trip state moves through conditional, idempotent updates in SQL.",
+          "focus": ["trip", "tripdb"],
+          "flow": [ { "edge": "e-tt", "dir": "fwd", "kind": "request", "label": "state machine" } ],
+          "source": "7-3-trip-state-machine"
+        }
+      ]
+    },
+    {
+      "id": "match-ride",
+      "title": "Match one driver",
+      "kind": "flow",
+      "source": "7-2-nearby-search-and-matching",
+      "legend": ["request", "response", "error"],
+      "nodes": [
+        { "id": "rider", "label": "Rider app", "icon": "user", "shape": "actor", "x": 0, "y": 1, "tier": "edge" },
+        { "id": "trip", "label": "Trip service", "icon": "server", "shape": "box", "x": 2, "y": 1, "tier": "app" },
+        { "id": "tripdb", "label": "Trips DB", "icon": "db", "shape": "cylinder", "x": 2, "y": 3, "tier": "data" },
+        { "id": "match", "label": "Matching", "icon": "target", "shape": "box", "x": 3, "y": 1, "tier": "app" },
+        { "id": "geo", "label": "Geo index", "icon": "map", "shape": "cylinder", "x": 4, "y": 0, "tier": "data" },
+        { "id": "eta", "label": "Routing + ETA", "icon": "clock", "shape": "box", "x": 4, "y": 2, "tier": "app" },
+        { "id": "state", "label": "Driver state", "icon": "key", "shape": "cylinder", "x": 3, "y": 3, "tier": "data" },
+        { "id": "gw", "label": "WS gateway", "icon": "gateway", "shape": "hex", "x": 5, "y": 1, "tier": "edge" },
+        { "id": "driver", "label": "Driver app", "icon": "phone", "shape": "box", "x": 6, "y": 1, "tier": "edge" }
+      ],
+      "edges": [
+        { "id": "e-rt", "from": "rider", "to": "trip", "label": "request trip" },
+        { "id": "e-ts", "from": "trip", "to": "tripdb", "label": "save trip" },
+        { "id": "e-tm", "from": "trip", "to": "match", "label": "find driver" },
+        { "id": "e-mg", "from": "match", "to": "geo", "label": "ring search" },
+        { "id": "e-me", "from": "match", "to": "eta", "label": "rank by ETA" },
+        { "id": "e-ms", "from": "match", "to": "state", "label": "claim (CAS)" },
+        { "id": "e-mo", "from": "match", "to": "gw", "label": "offer" },
+        { "id": "e-gd", "from": "gw", "to": "driver", "label": "offer, 15 s" }
+      ],
+      "steps": [
+        {
+          "title": "Ring search, then rank by ETA",
+          "tag": "key",
+          "text": "Query the pickup cell, then expanding k-ring neighbours until ≥ N candidates; filter by vehicle type and status; rank by road-network ETA (routing service with traffic), not straight-line distance.",
+          "keyIdea": "Search expanding rings around the pickup, then rank candidates by road ETA.",
+          "show": ["rider", "trip", "tripdb", "match", "geo", "eta", "state", "gw", "driver"],
+          "focus": ["match", "geo", "eta"],
+          "flow": [
+            { "edge": "e-rt", "dir": "fwd", "kind": "request", "label": "request trip" },
+            { "edge": "e-mg", "dir": "fwd", "kind": "request", "label": "ring search" },
+            { "edge": "e-mg", "dir": "back", "kind": "response", "label": "candidates" },
+            { "edge": "e-me", "dir": "fwd", "kind": "request", "label": "rank by ETA" }
+          ],
+          "source": "7-2-nearby-search-and-matching"
+        },
+        {
+          "title": "Atomic claim: AVAILABLE → OFFERED",
+          "tag": "solution",
+          "text": "Atomic claim: driver state transition AVAILABLE → OFFERED via compare-and-set (Redis Lua / UPDATE … WHERE status = 'AVAILABLE' ).",
+          "keyIdea": "A compare-and-set moves the driver to OFFERED only if it is still AVAILABLE.",
+          "focus": ["match", "state"],
+          "flow": [
+            { "edge": "e-ms", "dir": "fwd", "kind": "request", "label": "claim (CAS)" },
+            { "edge": "e-ms", "dir": "back", "kind": "response", "label": "claimed" }
+          ],
+          "source": "7-2-nearby-search-and-matching"
+        },
+        {
+          "title": "✗ Two matchers, one driver",
+          "tag": "trap",
+          "text": "Concurrent matchers can’t both claim one driver.",
+          "keyIdea": "The second matcher's compare-and-set fails, so the driver is never double-assigned.",
+          "focus": ["match", "state"],
+          "flow": [ { "edge": "e-ms", "dir": "fwd", "kind": "error", "label": "already OFFERED" } ],
+          "source": "7-2-nearby-search-and-matching"
+        },
+        {
+          "title": "Offer with a TTL",
+          "tag": "solution",
+          "text": "Offer has a TTL; acceptance does OFFERED(tripId) → ON_TRIP . Expired offers revert automatically.",
+          "keyIdea": "Accepting moves the driver to ON_TRIP; expired offers revert on their own.",
+          "focus": ["gw", "driver", "state"],
+          "flow": [
+            { "edge": "e-mo", "dir": "fwd", "kind": "request", "label": "offer" },
+            { "edge": "e-gd", "dir": "fwd", "kind": "request", "label": "offer, 15 s" },
+            { "edge": "e-gd", "dir": "back", "kind": "response", "label": "accept" }
+          ],
+          "annotations": [ { "node": "driver", "text": "offer expires in 15 s" } ],
+          "source": "7-2-nearby-search-and-matching"
+        },
+        {
+          "title": "Decline or timeout frees the driver",
+          "tag": "trap",
+          "text": "Decline/timeout → release claim (OFFERED → AVAILABLE) → next candidate; widen radius after N attempts; give up after ~60 s with “no drivers”.",
+          "keyIdea": "A declined or expired offer frees the driver and tries the next candidate.",
+          "focus": ["driver", "state", "match"],
+          "flow": [
+            { "edge": "e-gd", "dir": "back", "kind": "error", "label": "declined" },
+            { "edge": "e-ms", "dir": "fwd", "kind": "request", "label": "release" }
+          ],
+          "annotations": [ { "node": "state", "text": "back to AVAILABLE" } ],
+          "source": "7-2-nearby-search-and-matching"
+        }
+      ]
+    }
+  ]
+}

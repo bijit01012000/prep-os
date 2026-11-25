@@ -1,0 +1,177 @@
+{
+  "topicId": "hld/serverless-architecture",
+  "hook": "Serverless hands server provisioning, patching, and capacity planning to a cloud provider: you deploy code and managed services, and the platform runs, scales, and bills them per use.",
+  "mentalModel": {
+    "analogy": "A hotel room you check into: the room is ready or made up on arrival, you use it for the stay, and housekeeping resets it afterwards, so you never leave anything behind.",
+    "chunks": [
+      "Event in, short-lived function runs",
+      "Cold start or warm reuse, never guaranteed",
+      "State goes to a database, not local disk",
+      "Bursts need queues and concurrency caps",
+      "At-least-once: make handlers idempotent"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "invocation-lifecycle",
+      "title": "Invocation lifecycle",
+      "kind": "flow",
+      "source": "s3",
+      "legend": ["request", "response", "error"],
+      "nodes": [
+        { "id": "trig", "label": "Trigger", "icon": "bolt", "shape": "box", "x": 0, "y": 2, "tier": "ext" },
+        { "id": "plat", "label": "Platform", "icon": "cloud", "shape": "hex", "x": 1, "y": 2, "tier": "edge" },
+        { "id": "cold", "label": "Cold start", "icon": "fire", "shape": "box", "x": 2, "y": 0, "tier": "async" },
+        { "id": "warm", "label": "Warm env", "icon": "gear", "shape": "box", "x": 2, "y": 2, "tier": "app" },
+        { "id": "handler", "label": "Handler", "icon": "code", "shape": "box", "x": 3, "y": 2, "tier": "app" },
+        { "id": "db", "label": "Managed DB", "icon": "db", "shape": "cylinder", "x": 5, "y": 2, "tier": "data" },
+        { "id": "local", "label": "Local disk", "icon": "file", "shape": "note", "x": 3, "y": 4, "tier": "ext", "rejected": true }
+      ],
+      "edges": [
+        { "id": "trig-plat", "from": "trig", "to": "plat", "label": "HTTP event" },
+        { "id": "plat-cold", "from": "plat", "to": "cold", "label": "no warm env", "style": "dashed" },
+        { "id": "plat-warm", "from": "plat", "to": "warm", "label": "warm env" },
+        { "id": "cold-handler", "from": "cold", "to": "handler", "label": "init code", "style": "dashed" },
+        { "id": "warm-handler", "from": "warm", "to": "handler", "label": "run code" },
+        { "id": "handler-db", "from": "handler", "to": "db", "label": "read/write state" },
+        { "id": "handler-local", "from": "handler", "to": "local", "label": "lost on freeze", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "No servers to run",
+          "tag": "problem",
+          "text": "There are still servers; you just do not provision, patch, or see them.",
+          "keyIdea": "The provider owns the servers; you deploy functions and managed services that run on demand.",
+          "show": ["trig", "plat", "cold", "warm", "handler", "db", "local"],
+          "focus": ["trig", "plat"],
+          "flow": [ { "edge": "trig-plat", "dir": "fwd", "kind": "request", "label": "HTTP event" } ],
+          "source": "s2"
+        },
+        {
+          "title": "Cold start path",
+          "tag": "solution",
+          "text": "If no warm environment exists, the platform creates one — this is the cold start path.",
+          "keyIdea": "A new environment is created and initialized before the handler runs; this is the slow path.",
+          "focus": ["plat", "cold", "handler"],
+          "flow": [
+            { "edge": "plat-cold", "dir": "fwd", "kind": "request", "label": "no warm env" },
+            { "edge": "cold-handler", "dir": "fwd", "kind": "request", "label": "init code" }
+          ],
+          "source": "s3"
+        },
+        {
+          "title": "Warm reuse, never guaranteed",
+          "tag": "solution",
+          "text": "The platform may reuse the same environment for later invocations, which is why a global variable can act as a cache — but it is never guaranteed.",
+          "keyIdea": "Warm reuse is an optimization the platform may skip, so code must not depend on it.",
+          "focus": ["warm", "handler"],
+          "flow": [
+            { "edge": "plat-warm", "dir": "fwd", "kind": "request", "label": "warm env" },
+            { "edge": "warm-handler", "dir": "fwd", "kind": "request", "label": "run code" },
+            { "edge": "trig-plat", "dir": "back", "kind": "response", "label": "result" }
+          ],
+          "source": "s3"
+        },
+        {
+          "title": "State belongs in a database",
+          "tag": "key",
+          "text": "State belongs in a database, cache, or object store, with the event carrying only identifiers and small payloads.",
+          "keyIdea": "Concurrent environments cannot see each other's memory, so shared state goes to an external store.",
+          "focus": ["handler", "db"],
+          "flow": [ { "edge": "handler-db", "dir": "fwd", "kind": "request", "label": "read/write state" } ],
+          "source": "s7"
+        },
+        {
+          "title": "✗ Assuming reuse",
+          "tag": "trap",
+          "text": "Assuming function instances are reused, so in-memory caches or state appear to work in testing.",
+          "keyIdea": "Local disk and memory are lost when the environment is frozen or destroyed.",
+          "focus": ["handler", "local"],
+          "flow": [ { "edge": "handler-local", "dir": "fwd", "kind": "error", "label": "lost on freeze" } ],
+          "source": "traps"
+        }
+      ]
+    },
+    {
+      "id": "scale-and-retry",
+      "title": "Scale, buffer, and retry",
+      "kind": "flow",
+      "source": "s5",
+      "legend": ["request", "async", "error"],
+      "nodes": [
+        { "id": "burst", "label": "Traffic burst", "icon": "bolt", "shape": "box", "x": 0, "y": 2, "tier": "ext" },
+        { "id": "queue", "label": "Event queue", "icon": "queue", "shape": "box", "x": 1, "y": 0, "tier": "async" },
+        { "id": "fn", "label": "Function", "icon": "worker", "shape": "box", "x": 1, "y": 2, "tier": "app" },
+        { "id": "db", "label": "Database", "icon": "db", "shape": "cylinder", "x": 3, "y": 2, "tier": "data" },
+        { "id": "pool", "label": "Connection pool", "icon": "counter", "shape": "hex", "x": 3, "y": 4, "tier": "data" },
+        { "id": "dlq", "label": "Dead letters", "icon": "warning", "shape": "box", "x": 3, "y": 0, "tier": "async" }
+      ],
+      "edges": [
+        { "id": "burst-fn", "from": "burst", "to": "fn", "label": "direct call" },
+        { "id": "fn-db", "from": "fn", "to": "db", "label": "many connections" },
+        { "id": "fn-pool", "from": "fn", "to": "pool", "style": "dashed" },
+        { "id": "burst-queue", "from": "burst", "to": "queue", "label": "buffer", "style": "dashed" },
+        { "id": "queue-fn", "from": "queue", "to": "fn", "label": "batch" },
+        { "id": "queue-dlq", "from": "queue", "to": "dlq", "label": "retries exhausted", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "Bursts overwhelm downstream",
+          "tag": "problem",
+          "text": "A sudden burst can open hundreds of connections to a database or third-party API and overwhelm it.",
+          "keyIdea": "Elastic scale-out moves the bottleneck to the database or API behind the function.",
+          "show": ["burst", "queue", "fn", "db", "pool", "dlq"],
+          "focus": ["burst", "fn", "db"],
+          "flow": [
+            { "edge": "burst-fn", "dir": "fwd", "kind": "request", "label": "direct call" },
+            { "edge": "fn-db", "dir": "fwd", "kind": "request", "label": "many connections" }
+          ],
+          "source": "s5"
+        },
+        {
+          "title": "Queue buffers the burst",
+          "tag": "solution",
+          "text": "Managed queues and pub/sub provide the buffering that makes bursty serverless systems reliable.",
+          "keyIdea": "A queue absorbs the burst, and consumers drain it at a rate the database can take.",
+          "focus": ["burst", "queue", "fn"],
+          "flow": [
+            { "edge": "burst-queue", "dir": "fwd", "kind": "request", "label": "buffer" },
+            { "edge": "queue-fn", "dir": "fwd", "kind": "async", "label": "batch" }
+          ],
+          "source": "s8"
+        },
+        {
+          "title": "Retries mean duplicates",
+          "tag": "key",
+          "text": "Asynchronous triggers usually retry on failure, so the same event may invoke your function more than once.",
+          "keyIdea": "A failed invocation returns to the queue, so the same event can run again.",
+          "focus": ["queue", "fn", "dlq"],
+          "flow": [
+            { "edge": "queue-fn", "dir": "fwd", "kind": "async", "label": "batch" },
+            { "edge": "queue-fn", "dir": "back", "kind": "error", "label": "fails" },
+            { "edge": "queue-dlq", "dir": "fwd", "kind": "async", "label": "retries exhausted" }
+          ],
+          "source": "s10"
+        },
+        {
+          "title": "Idempotency is mandatory",
+          "tag": "solution",
+          "text": "Idempotency is mandatory: use a natural key, a deduplication table, or conditional writes so repeats are harmless.",
+          "keyIdea": "A repeated event must reach the same end state, so the handler checks a key before writing.",
+          "focus": ["fn", "db"],
+          "flow": [ { "edge": "fn-db", "dir": "fwd", "kind": "request", "label": "many connections" } ],
+          "source": "s10"
+        },
+        {
+          "title": "✗ Non-idempotent handler",
+          "tag": "trap",
+          "text": "Writing non-idempotent handlers on at-least-once triggers.",
+          "keyIdea": "A retried non-idempotent write repeats its side effect every time the event is delivered.",
+          "focus": ["fn", "db"],
+          "flow": [ { "edge": "fn-db", "dir": "back", "kind": "error", "label": "duplicate write" } ],
+          "source": "traps"
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,218 @@
+{
+  "topicId": "hld/q-location-based-search",
+  "hook": "Map latitude and longitude to hierarchical cells, query the cell plus its neighbours, then filter by exact distance; keep live positions in a TTL cache and places in a spatial store.",
+  "mentalModel": {
+    "analogy": "Looking for a café on a paper map: open the grid square you are standing in and the eight squares around it, measure the real distance to each café there, and wipe the whiteboard of food trucks every half minute.",
+    "chunks": [
+      "Lat/lng → geohash cell prefix",
+      "Cell plus eight neighbours",
+      "Box prefilter, then haversine",
+      "Candidates first, hydrate the top",
+      "Live positions: memory, 30 s TTL",
+      "Shard by city, plan hot cells"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "big-picture",
+      "title": "Big picture",
+      "kind": "flow",
+      "source": "architecture",
+      "metrics": [
+        { "id": "places", "label": "Static places" },
+        { "id": "drivers", "label": "Active drivers" },
+        { "id": "writes", "label": "Location writes", "unit": "/s" },
+        { "id": "reads", "label": "Nearby reads peak", "unit": "/s" }
+      ],
+      "legend": ["request", "response", "async", "error"],
+      "nodes": [
+        { "id": "rider", "label": "Rider app", "icon": "phone", "shape": "actor", "x": 0, "y": 1, "tier": "edge" },
+        { "id": "gw", "label": "API gateway", "icon": "gateway", "shape": "hex", "x": 1, "y": 1, "tier": "edge" },
+        { "id": "nearby", "label": "Nearby service", "icon": "magnifier", "shape": "stack", "x": 3, "y": 1, "tier": "app" },
+        { "id": "index", "label": "Cell index", "icon": "map", "shape": "cylinder", "x": 5, "y": 0, "tier": "data" },
+        { "id": "places", "label": "Places store", "icon": "db", "shape": "cylinder", "x": 5, "y": 2, "tier": "data" },
+        { "id": "driver", "label": "Driver app", "icon": "phone", "shape": "actor", "x": 0, "y": 3, "tier": "edge" },
+        { "id": "ingest", "label": "Ingest", "icon": "server", "shape": "box", "x": 1, "y": 3, "tier": "app" },
+        { "id": "live", "label": "Live cache", "icon": "cache", "shape": "cylinder", "x": 3, "y": 3, "tier": "data" },
+        { "id": "stream", "label": "Ping stream", "icon": "queue", "shape": "box", "x": 1, "y": 4, "tier": "async" },
+        { "id": "history", "label": "History store", "icon": "db", "shape": "cylinder", "x": 3, "y": 4, "tier": "data" }
+      ],
+      "edges": [
+        { "id": "r-gw", "from": "rider", "to": "gw", "label": "GET nearby" },
+        { "id": "gw-nearby", "from": "gw", "to": "nearby" },
+        { "id": "nearby-index", "from": "nearby", "to": "index", "label": "cell + neighbours" },
+        { "id": "nearby-places", "from": "nearby", "to": "places", "label": "hydrate top" },
+        { "id": "live-nearby", "from": "live", "to": "nearby", "label": "available drivers" },
+        { "id": "d-ingest", "from": "driver", "to": "ingest", "label": "PUT location" },
+        { "id": "ingest-live", "from": "ingest", "to": "live", "label": "overwrite" },
+        { "id": "ingest-stream", "from": "ingest", "to": "stream", "style": "dashed" },
+        { "id": "stream-history", "from": "stream", "to": "history", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "Heavy writes and heavy reads",
+          "tag": "problem",
+          "text": "Assume 50M static places and 300k active drivers pinging every 5 s, about 60k location writes/s at peak.",
+          "keyIdea": "60k pings/s in, up to 90k nearby reads/s out; nearby p99 under about 150 ms.",
+          "show": ["rider", "gw", "nearby", "index", "places", "driver", "ingest", "live", "stream", "history"],
+          "focus": ["driver", "ingest", "rider", "nearby"],
+          "metrics": { "places": "50M", "drivers": "300k", "writes": "~60k", "reads": "90k" },
+          "annotations": [ { "node": "places", "text": "~25 GB raw" } ],
+          "source": "requirements"
+        },
+        {
+          "title": "Two kinds of data, two stores",
+          "tag": "key",
+          "text": "Static places are read-mostly and live positions are write-heavy and ephemeral, so they get different stores.",
+          "keyIdea": "Places in a spatial store; live positions in an in-memory geo store; history in a stream.",
+          "focus": ["places", "index", "live", "history"],
+          "annotations": [ { "node": "live", "text": "under 200 B each" } ],
+          "source": "architecture"
+        },
+        {
+          "title": "The nearby funnel",
+          "tag": "solution",
+          "text": "The nearby path is a funnel: resolve the cell, fetch candidates, filter by exact distance, apply availability, rank, then limit.",
+          "keyIdea": "Candidate IDs first from the cell index, hydrate only the top results.",
+          "focus": ["rider", "gw", "nearby", "index", "places", "live"],
+          "flow": [
+            { "edge": "r-gw", "dir": "fwd", "kind": "request", "label": "GET nearby" },
+            { "edge": "gw-nearby", "dir": "fwd", "kind": "request" },
+            { "edge": "nearby-index", "dir": "fwd", "kind": "request", "label": "cell + neighbours" },
+            { "edge": "live-nearby", "dir": "fwd", "kind": "response", "label": "available drivers" },
+            { "edge": "nearby-places", "dir": "fwd", "kind": "request", "label": "hydrate top" },
+            { "edge": "r-gw", "dir": "back", "kind": "response", "label": "ranked + distance" }
+          ],
+          "source": "architecture"
+        },
+        {
+          "title": "Pings overwrite, TTL expires",
+          "tag": "solution",
+          "text": "One small record per driver, low latency, and silent drivers disappear automatically.",
+          "keyIdea": "Each ping overwrites the driver's record; a 30 s TTL tolerates a few missed 5 s pings.",
+          "focus": ["driver", "ingest", "live", "stream", "history"],
+          "flow": [
+            { "edge": "d-ingest", "dir": "fwd", "kind": "request", "label": "PUT location" },
+            { "edge": "ingest-live", "dir": "fwd", "kind": "request", "label": "overwrite" },
+            { "edge": "ingest-stream", "dir": "fwd", "kind": "async", "label": "append" },
+            { "edge": "stream-history", "dir": "fwd", "kind": "async" }
+          ],
+          "annotations": [ { "node": "live", "text": "30 s TTL" } ],
+          "source": "model"
+        },
+        {
+          "title": "Ghost drivers on the map",
+          "tag": "trap",
+          "text": "Leaving stale drivers visible because there is no TTL or disconnect cleanup.",
+          "keyIdea": "Expire by TTL, delete on disconnect, check last heartbeat at read time and return freshness.",
+          "focus": ["live", "nearby", "rider"],
+          "flow": [ { "edge": "live-nearby", "dir": "fwd", "kind": "error", "label": "stale driver" } ],
+          "source": "traps"
+        },
+        {
+          "title": "Shard by geography",
+          "tag": "tradeoff",
+          "text": "Shard by geography, and handle borders by duplicating edge cells or merging results from adjacent shards.",
+          "keyIdea": "Nearby queries stay on one partition, but hot cities and borders need special handling.",
+          "focus": ["nearby", "index"],
+          "annotations": [ { "node": "index", "text": "shard by city or prefix" } ],
+          "source": "architecture"
+        }
+      ]
+    },
+    {
+      "id": "cells",
+      "title": "Cells, neighbours, exact distance",
+      "kind": "flow",
+      "source": "model",
+      "legend": ["request", "response", "error"],
+      "nodes": [
+        { "id": "query", "label": "Nearby query", "icon": "map", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "cell", "label": "User cell", "icon": "target", "shape": "hex", "x": 2, "y": 2, "tier": "app" },
+        { "id": "nbrs", "label": "Neighbour cells", "icon": "map", "shape": "hex", "x": 2, "y": 0, "tier": "app" },
+        { "id": "bbox", "label": "Bounding box", "icon": "magnifier", "shape": "box", "x": 4, "y": 2, "tier": "app" },
+        { "id": "hav", "label": "Haversine", "icon": "globe", "shape": "box", "x": 5, "y": 2, "tier": "app" },
+        { "id": "rank", "label": "Rank + limit", "icon": "star", "shape": "box", "x": 6, "y": 2, "tier": "app" },
+        { "id": "scan", "label": "Scan every row", "icon": "db", "shape": "box", "x": 2, "y": 4, "tier": "ext", "rejected": true },
+        { "id": "prefix", "label": "Prefix only", "icon": "key", "shape": "box", "x": 0, "y": 4, "tier": "ext", "rejected": true },
+        { "id": "flat", "label": "Flat degrees", "icon": "warning", "shape": "box", "x": 5, "y": 4, "tier": "ext", "rejected": true }
+      ],
+      "edges": [
+        { "id": "q-cell", "from": "query", "to": "cell", "label": "geohash prefix" },
+        { "id": "q-nbrs", "from": "query", "to": "nbrs", "label": "eight neighbours" },
+        { "id": "cell-bbox", "from": "cell", "to": "bbox", "label": "candidate IDs" },
+        { "id": "nbrs-bbox", "from": "nbrs", "to": "bbox", "label": "candidate IDs" },
+        { "id": "bbox-hav", "from": "bbox", "to": "hav" },
+        { "id": "hav-rank", "from": "hav", "to": "rank" },
+        { "id": "scan-cell", "from": "scan", "to": "cell", "style": "dashed" },
+        { "id": "prefix-cell", "from": "prefix", "to": "cell", "style": "dashed" },
+        { "id": "flat-hav", "from": "flat", "to": "hav", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "A B-tree is one-dimensional",
+          "tag": "problem",
+          "text": "A B-tree orders one dimension, so a radius predicate on both latitude and longitude scatters matches across the index; a spatial index maps both dimensions into cells so most data is pruned first.",
+          "keyIdea": "Distance to every row only works while the dataset is small; cells prune the world first.",
+          "show": ["query", "cell", "nbrs", "bbox", "hav", "rank", "scan", "prefix", "flat"],
+          "focus": ["scan", "cell"],
+          "flow": [ { "edge": "scan-cell", "dir": "fwd", "kind": "error", "label": "full scan" } ],
+          "source": "followups"
+        },
+        {
+          "title": "Geohash: prefix means cell",
+          "tag": "solution",
+          "text": "It interleaves longitude and latitude bits and encodes them in base32, so a shared prefix identifies one rectangular cell and proximity becomes a prefix range scan.",
+          "keyIdea": "Store two or three precisions at write time; a nearby query becomes a few range scans.",
+          "focus": ["query", "cell"],
+          "flow": [ { "edge": "q-cell", "dir": "fwd", "kind": "request", "label": "geohash prefix" } ],
+          "source": "followups"
+        },
+        {
+          "title": "✗ Prefix without neighbours",
+          "tag": "trap",
+          "text": "The radius is a circle while the cell is a rectangle, so nearby points can sit just outside the user's cell and must be fetched before the exact distance filter.",
+          "keyIdea": "Always fetch the eight neighbouring cells, or the closest place may be missed.",
+          "focus": ["prefix", "cell", "query", "nbrs"],
+          "flow": [
+            { "edge": "prefix-cell", "dir": "fwd", "kind": "error", "label": "misses edge points" },
+            { "edge": "q-nbrs", "dir": "fwd", "kind": "request", "label": "eight neighbours" }
+          ],
+          "source": "followups"
+        },
+        {
+          "title": "Box first, then haversine",
+          "tag": "solution",
+          "text": "Cell membership is not the same as being inside the radius, and degrees are not a flat grid.",
+          "keyIdea": "Bounding-box prefilter, haversine on the shortlist, then rank and cap the candidates.",
+          "focus": ["cell", "nbrs", "bbox", "hav", "rank"],
+          "flow": [
+            { "edge": "cell-bbox", "dir": "fwd", "kind": "request", "label": "candidate IDs" },
+            { "edge": "nbrs-bbox", "dir": "fwd", "kind": "request", "label": "candidate IDs" },
+            { "edge": "bbox-hav", "dir": "fwd", "kind": "request", "label": "shortlist" },
+            { "edge": "hav-rank", "dir": "fwd", "kind": "request", "label": "inside radius" }
+          ],
+          "annotations": [ { "node": "rank", "text": "cap candidate set" } ],
+          "source": "model"
+        },
+        {
+          "title": "✗ Flat degree arithmetic",
+          "tag": "trap",
+          "text": "Treating latitude and longitude as a flat Cartesian grid everywhere.",
+          "keyIdea": "Degrees are not a flat grid; use haversine, and handle the antimeridian and poles.",
+          "focus": ["flat", "hav"],
+          "flow": [ { "edge": "flat-hav", "dir": "fwd", "kind": "error", "label": "wrong distance" } ],
+          "source": "traps"
+        },
+        {
+          "title": "Precision: coarse or fine",
+          "tag": "tradeoff",
+          "text": "Match cell size to the requested radius and local density: too coarse returns too many candidates, too fine needs many cell lookups.",
+          "keyIdea": "Coarse cells for rural areas, finer cells for dense cities; split hot cells further.",
+          "focus": ["query", "cell", "nbrs"],
+          "source": "followups"
+        }
+      ]
+    }
+  ]
+}

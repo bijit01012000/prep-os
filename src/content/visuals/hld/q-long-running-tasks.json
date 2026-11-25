@@ -1,0 +1,960 @@
+{
+  "topicId": "hld/q-long-running-tasks",
+  "hook": "Accept the work synchronously into a durable job record, return 202 with a job ID, and let leased workers plus a scheduler execute it idempotently with retries, progress, and dead-lettering.",
+  "mentalModel": {
+    "analogy": "A dry cleaner writes your ticket into the ledger before handing you the stub, a dispatcher assigns each ticket to a presser who checks in every few minutes, and an unclaimed ticket goes back on the rail.",
+    "chunks": [
+      "Persist the job, then 202",
+      "Queue carries only the job ID",
+      "Scheduler decides, workers do",
+      "Lease + heartbeat, idempotent steps",
+      "Chunk, checkpoint, dead-letter",
+      "Explicit missed-run and overlap policy"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "big-picture",
+      "title": "Big picture",
+      "kind": "flow",
+      "source": "architecture",
+      "metrics": [
+        {
+          "id": "day",
+          "label": "Jobs",
+          "unit": "/day"
+        },
+        {
+          "id": "avg",
+          "label": "Average",
+          "unit": "/s"
+        },
+        {
+          "id": "peak",
+          "label": "5x peak",
+          "unit": "/s"
+        },
+        {
+          "id": "ack",
+          "label": "202 p99"
+        }
+      ],
+      "legend": [
+        "request",
+        "response",
+        "async",
+        "error"
+      ],
+      "nodes": [
+        {
+          "id": "client",
+          "label": "Client",
+          "icon": "phone",
+          "shape": "actor",
+          "x": 0,
+          "y": 2,
+          "tier": "edge"
+        },
+        {
+          "id": "api",
+          "label": "API",
+          "icon": "gateway",
+          "shape": "hex",
+          "x": 1,
+          "y": 2,
+          "tier": "edge"
+        },
+        {
+          "id": "jobs",
+          "label": "Job store",
+          "icon": "db",
+          "shape": "cylinder",
+          "x": 2,
+          "y": 2,
+          "tier": "data"
+        },
+        {
+          "id": "sched",
+          "label": "Scheduler",
+          "icon": "clock",
+          "shape": "hex",
+          "x": 2,
+          "y": 0,
+          "tier": "app"
+        },
+        {
+          "id": "queue",
+          "label": "Queue",
+          "icon": "queue",
+          "shape": "box",
+          "x": 4,
+          "y": 0,
+          "tier": "async"
+        },
+        {
+          "id": "workers",
+          "label": "Worker pool",
+          "icon": "worker",
+          "shape": "stack",
+          "x": 4,
+          "y": 2,
+          "tier": "async"
+        },
+        {
+          "id": "obj",
+          "label": "Object storage",
+          "icon": "file",
+          "shape": "cylinder",
+          "x": 6,
+          "y": 2,
+          "tier": "data"
+        },
+        {
+          "id": "dlq",
+          "label": "Dead letters",
+          "icon": "warning",
+          "shape": "box",
+          "x": 6,
+          "y": 0,
+          "tier": "async"
+        },
+        {
+          "id": "notif",
+          "label": "Notifier",
+          "icon": "megaphone",
+          "shape": "box",
+          "x": 1,
+          "y": 4,
+          "tier": "app"
+        }
+      ],
+      "edges": [
+        {
+          "id": "c-api",
+          "from": "client",
+          "to": "api",
+          "label": "POST /jobs"
+        },
+        {
+          "id": "api-jobs",
+          "from": "api",
+          "to": "jobs",
+          "label": "row + outbox"
+        },
+        {
+          "id": "jobs-sched",
+          "from": "jobs",
+          "to": "sched",
+          "label": "due rows"
+        },
+        {
+          "id": "sched-queue",
+          "from": "sched",
+          "to": "queue",
+          "label": "job ID only"
+        },
+        {
+          "id": "queue-workers",
+          "from": "queue",
+          "to": "workers"
+        },
+        {
+          "id": "workers-jobs",
+          "from": "workers",
+          "to": "jobs",
+          "label": "heartbeat",
+          "style": "dashed"
+        },
+        {
+          "id": "workers-obj",
+          "from": "workers",
+          "to": "obj",
+          "label": "large output"
+        },
+        {
+          "id": "workers-dlq",
+          "from": "workers",
+          "to": "dlq",
+          "label": "retries exhausted",
+          "style": "dashed"
+        },
+        {
+          "id": "jobs-notif",
+          "from": "jobs",
+          "to": "notif",
+          "style": "dashed"
+        },
+        {
+          "id": "notif-client",
+          "from": "notif",
+          "to": "client",
+          "label": "webhook or SSE",
+          "style": "dashed"
+        }
+      ],
+      "steps": [
+        {
+          "title": "Never do the work inline",
+          "tag": "problem",
+          "text": "Clients, proxies, and load balancers time out, the connection holds capacity for the whole job, and a crash or deploy loses the work with no way to report progress.",
+          "keyIdea": "Only validation, auth, quota, and the durable write are synchronous; everything else is a job.",
+          "show": [
+            "client",
+            "api",
+            "jobs",
+            "sched",
+            "queue",
+            "workers",
+            "obj",
+            "dlq",
+            "notif"
+          ],
+          "focus": [
+            "client",
+            "api"
+          ],
+          "metrics": {
+            "day": "10M",
+            "avg": "~116",
+            "peak": "~600",
+            "ack": "~200 ms"
+          },
+          "source": "followups"
+        },
+        {
+          "title": "Persist first, then 202",
+          "tag": "solution",
+          "text": "202 Accepted with a job ID and status URL, returned only after the job record is durable.",
+          "keyIdea": "Job row and outbox row commit in one transaction; then the client gets 202 + job ID.",
+          "focus": [
+            "client",
+            "api",
+            "jobs"
+          ],
+          "flow": [
+            {
+              "edge": "c-api",
+              "dir": "fwd",
+              "kind": "request",
+              "label": "POST /jobs"
+            },
+            {
+              "edge": "api-jobs",
+              "dir": "fwd",
+              "kind": "request",
+              "label": "row + outbox"
+            },
+            {
+              "edge": "c-api",
+              "dir": "back",
+              "kind": "response",
+              "label": "202 + job ID"
+            }
+          ],
+          "annotations": [
+            {
+              "node": "jobs",
+              "text": "source of truth"
+            }
+          ],
+          "source": "followups"
+        },
+        {
+          "title": "Scheduler decides, workers do",
+          "tag": "key",
+          "text": "The scheduler decides and workers do. The scheduler claims due rows atomically and dispatches without running the work.",
+          "keyIdea": "The queue message carries only the job ID; stateless workers read the record.",
+          "focus": [
+            "jobs",
+            "sched",
+            "queue",
+            "workers",
+            "obj"
+          ],
+          "flow": [
+            {
+              "edge": "jobs-sched",
+              "dir": "fwd",
+              "kind": "async",
+              "label": "due rows"
+            },
+            {
+              "edge": "sched-queue",
+              "dir": "fwd",
+              "kind": "async",
+              "label": "job ID only"
+            },
+            {
+              "edge": "queue-workers",
+              "dir": "fwd",
+              "kind": "async"
+            },
+            {
+              "edge": "workers-obj",
+              "dir": "fwd",
+              "kind": "request",
+              "label": "large output"
+            }
+          ],
+          "source": "architecture"
+        },
+        {
+          "title": "Lease, heartbeat, reclaim",
+          "tag": "solution",
+          "text": "Heartbeats stop, the lease expires, and another worker claims the job; that is why steps must be idempotent and long jobs must checkpoint.",
+          "keyIdea": "Workers renew a lease every 10 to 15 s; a sweeper requeues expired leases.",
+          "focus": [
+            "workers",
+            "jobs",
+            "queue"
+          ],
+          "flow": [
+            {
+              "edge": "workers-jobs",
+              "dir": "fwd",
+              "kind": "async",
+              "label": "heartbeat"
+            },
+            {
+              "edge": "queue-workers",
+              "dir": "fwd",
+              "kind": "async",
+              "label": "reclaimed"
+            }
+          ],
+          "annotations": [
+            {
+              "node": "jobs",
+              "text": "lease_expires_at"
+            }
+          ],
+          "source": "followups"
+        },
+        {
+          "title": "Lease shorter than the job",
+          "tag": "trap",
+          "text": "Setting the lease or visibility timeout shorter than the job, causing two workers to run it at once.",
+          "keyIdea": "A short lease hands a still-running job to a second worker; conditional updates let only one completion win.",
+          "focus": [
+            "workers",
+            "jobs",
+            "dlq"
+          ],
+          "flow": [
+            {
+              "edge": "workers-jobs",
+              "dir": "fwd",
+              "kind": "error",
+              "label": "two workers"
+            },
+            {
+              "edge": "workers-dlq",
+              "dir": "fwd",
+              "kind": "error",
+              "label": "retries exhausted"
+            }
+          ],
+          "source": "traps"
+        },
+        {
+          "title": "Tell the client it is done",
+          "tag": "key",
+          "text": "Poll the status endpoint, receive a signed webhook, or subscribe over SSE or WebSocket; the status record remains authoritative.",
+          "keyIdea": "Polling, webhook, or SSE all read the same stored status; never return 200 while still queued.",
+          "focus": [
+            "jobs",
+            "notif",
+            "client"
+          ],
+          "flow": [
+            {
+              "edge": "jobs-notif",
+              "dir": "fwd",
+              "kind": "async"
+            },
+            {
+              "edge": "notif-client",
+              "dir": "fwd",
+              "kind": "async",
+              "label": "webhook or SSE"
+            }
+          ],
+          "source": "followups"
+        }
+      ]
+    },
+    {
+      "id": "chunks",
+      "title": "Hours-long jobs and failures",
+      "kind": "flow",
+      "source": "architecture",
+      "metrics": [
+        {
+          "id": "fast",
+          "label": "Finish under 30 s"
+        },
+        {
+          "id": "slow",
+          "label": "Need chunking"
+        }
+      ],
+      "legend": [
+        "request",
+        "response",
+        "async",
+        "error"
+      ],
+      "nodes": [
+        {
+          "id": "cancel",
+          "label": "Cancel flag",
+          "icon": "flag",
+          "shape": "note",
+          "x": 0,
+          "y": 0,
+          "tier": "app"
+        },
+        {
+          "id": "parent",
+          "label": "Parent job",
+          "icon": "worker",
+          "shape": "box",
+          "x": 0,
+          "y": 2,
+          "tier": "async"
+        },
+        {
+          "id": "ca",
+          "label": "Chunk A",
+          "icon": "gear",
+          "shape": "box",
+          "x": 2,
+          "y": 0,
+          "tier": "async"
+        },
+        {
+          "id": "cb",
+          "label": "Chunk B",
+          "icon": "gear",
+          "shape": "box",
+          "x": 2,
+          "y": 2,
+          "tier": "async"
+        },
+        {
+          "id": "cc",
+          "label": "Chunk C",
+          "icon": "gear",
+          "shape": "box",
+          "x": 2,
+          "y": 4,
+          "tier": "async"
+        },
+        {
+          "id": "ckpt",
+          "label": "Checkpoints",
+          "icon": "flag",
+          "shape": "cylinder",
+          "x": 4,
+          "y": 2,
+          "tier": "data"
+        },
+        {
+          "id": "retry",
+          "label": "Retry queue",
+          "icon": "queue",
+          "shape": "box",
+          "x": 4,
+          "y": 4,
+          "tier": "async"
+        },
+        {
+          "id": "dlq",
+          "label": "Dead letters",
+          "icon": "warning",
+          "shape": "box",
+          "x": 6,
+          "y": 4,
+          "tier": "async"
+        },
+        {
+          "id": "replay",
+          "label": "Replay tool",
+          "icon": "wrench",
+          "shape": "box",
+          "x": 6,
+          "y": 2,
+          "tier": "app"
+        }
+      ],
+      "edges": [
+        {
+          "id": "p-a",
+          "from": "parent",
+          "to": "ca"
+        },
+        {
+          "id": "p-b",
+          "from": "parent",
+          "to": "cb"
+        },
+        {
+          "id": "p-c",
+          "from": "parent",
+          "to": "cc"
+        },
+        {
+          "id": "cancel-a",
+          "from": "cancel",
+          "to": "ca",
+          "label": "between chunks",
+          "style": "dashed"
+        },
+        {
+          "id": "a-ckpt",
+          "from": "ca",
+          "to": "ckpt",
+          "style": "dashed"
+        },
+        {
+          "id": "b-ckpt",
+          "from": "cb",
+          "to": "ckpt",
+          "label": "checkpoint"
+        },
+        {
+          "id": "c-retry",
+          "from": "cc",
+          "to": "retry",
+          "label": "transient failure"
+        },
+        {
+          "id": "retry-dlq",
+          "from": "retry",
+          "to": "dlq",
+          "label": "attempts exhausted"
+        },
+        {
+          "id": "dlq-replay",
+          "from": "dlq",
+          "to": "replay",
+          "style": "dashed"
+        }
+      ],
+      "steps": [
+        {
+          "title": "Some jobs run for hours",
+          "tag": "problem",
+          "text": "About 90% finish under 30 s; the remaining 10% need chunking and checkpoints.",
+          "keyIdea": "One giant job means one giant lease and a restart from zero on failure.",
+          "show": [
+            "cancel",
+            "parent",
+            "ca",
+            "cb",
+            "cc",
+            "ckpt",
+            "retry",
+            "dlq",
+            "replay"
+          ],
+          "focus": [
+            "parent"
+          ],
+          "metrics": {
+            "fast": "~90%",
+            "slow": "10%"
+          },
+          "source": "requirements"
+        },
+        {
+          "title": "Fan out deterministic chunks",
+          "tag": "solution",
+          "text": "A parent job fans out deterministic chunks, children are idempotent, and the parent counts completions before declaring success.",
+          "keyIdea": "Each lease covers one chunk, not the whole job; the parent counts completions.",
+          "focus": [
+            "parent",
+            "ca",
+            "cb",
+            "cc"
+          ],
+          "flow": [
+            {
+              "edge": "p-a",
+              "dir": "fwd",
+              "kind": "async"
+            },
+            {
+              "edge": "p-b",
+              "dir": "fwd",
+              "kind": "async"
+            },
+            {
+              "edge": "p-c",
+              "dir": "fwd",
+              "kind": "async"
+            },
+            {
+              "edge": "p-b",
+              "dir": "back",
+              "kind": "response",
+              "label": "done"
+            }
+          ],
+          "source": "architecture"
+        },
+        {
+          "title": "Checkpoint, resume near failure",
+          "tag": "key",
+          "text": "Checkpoint chunked jobs so a retry resumes near the failure point instead of restarting.",
+          "keyIdea": "Progress is written as a coarse stage and percent, at most once per second.",
+          "focus": [
+            "ca",
+            "cb",
+            "ckpt"
+          ],
+          "flow": [
+            {
+              "edge": "a-ckpt",
+              "dir": "fwd",
+              "kind": "request"
+            },
+            {
+              "edge": "b-ckpt",
+              "dir": "fwd",
+              "kind": "request",
+              "label": "checkpoint"
+            }
+          ],
+          "source": "tradeoffs"
+        },
+        {
+          "title": "Retry queue, then dead letter",
+          "tag": "solution",
+          "text": "Route retries to a separate queue so poison jobs do not delay fresh work.",
+          "keyIdea": "Every failure ends in a retry, a dead letter, or a visible failed state, never silence.",
+          "focus": [
+            "cc",
+            "retry",
+            "dlq",
+            "replay"
+          ],
+          "flow": [
+            {
+              "edge": "c-retry",
+              "dir": "fwd",
+              "kind": "error",
+              "label": "transient failure"
+            },
+            {
+              "edge": "retry-dlq",
+              "dir": "fwd",
+              "kind": "error",
+              "label": "attempts exhausted"
+            },
+            {
+              "edge": "dlq-replay",
+              "dir": "fwd",
+              "kind": "async",
+              "label": "replay after fix"
+            }
+          ],
+          "source": "tradeoffs"
+        },
+        {
+          "title": "Cancel is best effort",
+          "tag": "trap",
+          "text": "Set a cancel flag that the worker checks at safe points between chunks; committed side effects are compensated because cancellation is best effort.",
+          "keyIdea": "A chunk already committed is compensated, not pretended away.",
+          "focus": [
+            "cancel",
+            "ca"
+          ],
+          "flow": [
+            {
+              "edge": "cancel-a",
+              "dir": "fwd",
+              "kind": "error",
+              "label": "stop at next chunk"
+            }
+          ],
+          "source": "followups"
+        }
+      ]
+    },
+    {
+      "id": "schedules",
+      "title": "Recurring schedules",
+      "kind": "flow",
+      "source": "model",
+      "metrics": [
+        {
+          "id": "due",
+          "label": "Due schedules",
+          "unit": "/min"
+        },
+        {
+          "id": "batch",
+          "label": "Claim batch"
+        },
+        {
+          "id": "lag",
+          "label": "Scheduler lag"
+        }
+      ],
+      "legend": [
+        "request",
+        "response",
+        "async",
+        "error"
+      ],
+      "nodes": [
+        {
+          "id": "table",
+          "label": "Schedules",
+          "icon": "calendar",
+          "shape": "cylinder",
+          "x": 0,
+          "y": 2,
+          "tier": "data"
+        },
+        {
+          "id": "sa",
+          "label": "Scheduler A",
+          "icon": "clock",
+          "shape": "hex",
+          "x": 2,
+          "y": 1,
+          "tier": "app"
+        },
+        {
+          "id": "sb",
+          "label": "Scheduler B",
+          "icon": "clock",
+          "shape": "hex",
+          "x": 2,
+          "y": 3,
+          "tier": "app"
+        },
+        {
+          "id": "jobs",
+          "label": "Job store",
+          "icon": "db",
+          "shape": "cylinder",
+          "x": 4,
+          "y": 2,
+          "tier": "data"
+        },
+        {
+          "id": "queue",
+          "label": "Queue",
+          "icon": "queue",
+          "shape": "box",
+          "x": 6,
+          "y": 2,
+          "tier": "async"
+        },
+        {
+          "id": "cron",
+          "label": "Cron per server",
+          "icon": "server",
+          "shape": "box",
+          "x": 4,
+          "y": 0,
+          "tier": "ext",
+          "rejected": true
+        },
+        {
+          "id": "local",
+          "label": "Local-time cron",
+          "icon": "globe",
+          "shape": "box",
+          "x": 4,
+          "y": 4,
+          "tier": "ext",
+          "rejected": true
+        }
+      ],
+      "edges": [
+        {
+          "id": "t-sa",
+          "from": "table",
+          "to": "sa",
+          "label": "next_run_at"
+        },
+        {
+          "id": "t-sb",
+          "from": "table",
+          "to": "sb",
+          "label": "next_run_at"
+        },
+        {
+          "id": "sa-jobs",
+          "from": "sa",
+          "to": "jobs",
+          "label": "SKIP LOCKED claim"
+        },
+        {
+          "id": "sb-jobs",
+          "from": "sb",
+          "to": "jobs",
+          "label": "SKIP LOCKED claim"
+        },
+        {
+          "id": "jobs-q",
+          "from": "jobs",
+          "to": "queue",
+          "label": "dispatch"
+        },
+        {
+          "id": "cron-jobs",
+          "from": "cron",
+          "to": "jobs",
+          "style": "dashed"
+        },
+        {
+          "id": "local-jobs",
+          "from": "local",
+          "to": "jobs",
+          "style": "dashed"
+        }
+      ],
+      "steps": [
+        {
+          "title": "Cheap polling at scale",
+          "tag": "problem",
+          "text": "At 10k due schedules per minute, claim in batches of 100 to 500 to keep polling cheap.",
+          "keyIdea": "Store the schedule and next_run_at, not a precomputed list; keep lag under about 30 s.",
+          "show": [
+            "table",
+            "sa",
+            "sb",
+            "jobs",
+            "queue",
+            "cron",
+            "local"
+          ],
+          "focus": [
+            "table",
+            "sa",
+            "sb"
+          ],
+          "metrics": {
+            "due": "10k",
+            "batch": "100 to 500",
+            "lag": "< 30 s"
+          },
+          "source": "requirements"
+        },
+        {
+          "title": "Atomic claim, one winner",
+          "tag": "solution",
+          "text": "Polling stays cheap and two schedulers cannot dispatch the same occurrence.",
+          "keyIdea": "A conditional update with SKIP LOCKED: each due row goes to exactly one scheduler.",
+          "focus": [
+            "sa",
+            "sb",
+            "jobs",
+            "queue"
+          ],
+          "flow": [
+            {
+              "edge": "sa-jobs",
+              "dir": "fwd",
+              "kind": "request",
+              "label": "SKIP LOCKED claim"
+            },
+            {
+              "edge": "sb-jobs",
+              "dir": "fwd",
+              "kind": "request",
+              "label": "skips locked rows"
+            },
+            {
+              "edge": "jobs-q",
+              "dir": "fwd",
+              "kind": "async",
+              "label": "dispatch"
+            }
+          ],
+          "source": "model"
+        },
+        {
+          "title": "Key each run by time",
+          "tag": "key",
+          "text": "Restarts recompute the next occurrence and a duplicate dispatch becomes a no-op.",
+          "keyIdea": "Run key = jobId plus scheduledTime; add jitter so midnight crons do not spike.",
+          "focus": [
+            "table",
+            "jobs"
+          ],
+          "annotations": [
+            {
+              "node": "jobs",
+              "text": "jobId + scheduledTime"
+            }
+          ],
+          "source": "model"
+        },
+        {
+          "title": "Missed runs: skip or replay",
+          "tag": "tradeoff",
+          "text": "Apply an explicit per-schedule policy: skip for cleanup, run once now for reports, or replay every missed occurrence for billing, with a bounded replay rate.",
+          "keyIdea": "Skipping protects capacity but loses work; replaying keeps semantics but can flood downstream.",
+          "focus": [
+            "sa",
+            "jobs",
+            "queue"
+          ],
+          "flow": [
+            {
+              "edge": "jobs-q",
+              "dir": "fwd",
+              "kind": "async",
+              "label": "capped catch-up"
+            }
+          ],
+          "source": "followups"
+        },
+        {
+          "title": "✗ Cron on every server",
+          "tag": "trap",
+          "text": "Running cron on every app server, or on one server with no failover and no visibility into missed runs.",
+          "keyIdea": "Every server fires the same job, or one server dies and runs are silently missed.",
+          "focus": [
+            "cron",
+            "jobs"
+          ],
+          "flow": [
+            {
+              "edge": "cron-jobs",
+              "dir": "fwd",
+              "kind": "error",
+              "label": "duplicate runs"
+            }
+          ],
+          "source": "traps"
+        },
+        {
+          "title": "✗ Local time, no DST rule",
+          "tag": "trap",
+          "text": "Scheduling in local time with no rule for daylight-saving gaps and duplicated hours.",
+          "keyIdea": "A daylight-saving gap skips a run; a duplicated hour runs it twice.",
+          "focus": [
+            "local",
+            "jobs"
+          ],
+          "flow": [
+            {
+              "edge": "local-jobs",
+              "dir": "fwd",
+              "kind": "error",
+              "label": "skipped or doubled"
+            }
+          ],
+          "source": "traps"
+        }
+      ]
+    }
+  ]
+}

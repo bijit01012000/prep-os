@@ -1,0 +1,189 @@
+{
+  "topicId": "hld/book-34-design-e-commerce-checkout-and-a-flash",
+  "hook": "What it really tests: separating read-heavy browsing from consistent checkout, inventory without overselling, the order saga, and surviving a flash-sale spike.",
+  "mentalModel": {
+    "analogy": "A shop with a window display that anyone can look at, a single till that only sells what is physically on the shelf, and a velvet rope with a counter when a sale opens.",
+    "chunks": [
+      "Browse from CDN and cache",
+      "Checkout saga: reserve, pay, confirm",
+      "Conditional decrement, never oversell",
+      "Flash sale: waiting room, atomic counter",
+      "Reconcile Redis with the database"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "big-picture",
+      "title": "Big picture",
+      "kind": "flow",
+      "source": "5-architecture",
+      "metrics": [
+        { "id": "pv", "label": "Page views", "unit": "/s" },
+        { "id": "orders", "label": "Orders", "unit": "/s" },
+        { "id": "buy", "label": "Buy attempts", "unit": "/s" }
+      ],
+      "legend": ["request", "response", "async", "error"],
+      "nodes": [
+        { "id": "shop", "label": "Shoppers", "icon": "user", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "cdn", "label": "CDN", "icon": "cdn", "shape": "hex", "x": 1, "y": 0, "tier": "edge" },
+        { "id": "gw", "label": "API gateway", "icon": "gateway", "shape": "hex", "x": 1, "y": 2, "tier": "edge" },
+        { "id": "wait", "label": "Waiting room", "icon": "clock", "shape": "box", "x": 1, "y": 4, "tier": "async" },
+        { "id": "cart", "label": "Cart service", "icon": "server", "shape": "box", "x": 3, "y": 0, "tier": "app" },
+        { "id": "checkout", "label": "Checkout saga", "icon": "gear", "shape": "box", "x": 3, "y": 2, "tier": "app" },
+        { "id": "inv", "label": "Inventory", "icon": "db", "shape": "cylinder", "x": 5, "y": 1, "tier": "data" },
+        { "id": "orders", "label": "Orders DB", "icon": "db", "shape": "cylinder", "x": 5, "y": 3, "tier": "data" },
+        { "id": "flash", "label": "Flash counter", "icon": "cache", "shape": "cylinder", "x": 3, "y": 4, "tier": "data" },
+        { "id": "kafka", "label": "Order queue", "icon": "queue", "shape": "box", "x": 5, "y": 4, "tier": "async" }
+      ],
+      "edges": [
+        { "id": "shop-cdn", "from": "shop", "to": "cdn", "label": "pages" },
+        { "id": "shop-gw", "from": "shop", "to": "gw", "label": "browse, buy" },
+        { "id": "gw-cart", "from": "gw", "to": "cart", "label": "cart API" },
+        { "id": "gw-checkout", "from": "gw", "to": "checkout", "label": "POST /checkout" },
+        { "id": "gw-wait", "from": "gw", "to": "wait", "label": "hot sale" },
+        { "id": "checkout-inv", "from": "checkout", "to": "inv", "label": "reserve" },
+        { "id": "checkout-orders", "from": "checkout", "to": "orders", "label": "order" },
+        { "id": "wait-flash", "from": "wait", "to": "flash", "label": "admit" },
+        { "id": "flash-kafka", "from": "flash", "to": "kafka", "label": "queue orders" }
+      ],
+      "steps": [
+        {
+          "title": "Browse fast, checkout strict",
+          "tag": "problem",
+          "text": "Non-functional: browse p99 < 200 ms, highly available, eventual OK; checkout never oversells, no double charge; flash sale fair and survivable; orders durable.",
+          "keyIdea": "Browsing is fast and eventual; checkout never oversells or double charges.",
+          "show": ["shop", "cdn", "gw", "wait", "cart", "checkout", "inv", "orders", "flash", "kafka"],
+          "focus": ["shop", "gw", "checkout"],
+          "flow": [
+            { "edge": "shop-gw", "dir": "fwd", "kind": "request", "label": "browse, buy" },
+            { "edge": "gw-checkout", "dir": "fwd", "kind": "request", "label": "POST /checkout" }
+          ],
+          "metrics": { "pv": "35K", "orders": "60", "buy": "33K" },
+          "source": "1-requirements"
+        },
+        {
+          "title": "Cache browse, saga checkout",
+          "tag": "key",
+          "text": "Browsing is cached; checkout runs an orchestrated saga; flash sales pass through a waiting room and an atomic Redis counter.",
+          "keyIdea": "Browsing is cached, checkout is an orchestrated saga, and flash sales use a waiting room and a counter.",
+          "focus": ["cdn", "checkout", "orders"],
+          "flow": [
+            { "edge": "shop-cdn", "dir": "fwd", "kind": "request", "label": "pages" },
+            { "edge": "checkout-orders", "dir": "fwd", "kind": "request", "label": "order" }
+          ],
+          "source": "5-architecture"
+        },
+        {
+          "title": "Cart is AP, checked at checkout",
+          "tag": "solution",
+          "text": "AP key-value store; validate price/stock at checkout",
+          "keyIdea": "The cart is an always-writable store; price and stock are checked at checkout.",
+          "focus": ["cart", "checkout"],
+          "flow": [{ "edge": "gw-cart", "dir": "fwd", "kind": "request", "label": "cart API" }],
+          "source": "8-scaling-and-failures"
+        },
+        {
+          "title": "Hot row would serialise",
+          "tag": "trap",
+          "text": "Flash sale: one SKU row receiving 33K updates/s would serialise on its row lock.",
+          "keyIdea": "One SKU row taking 33K updates a second would queue every buyer on its row lock.",
+          "focus": ["checkout", "inv"],
+          "flow": [{ "edge": "checkout-inv", "dir": "fwd", "kind": "error", "label": "row lock" }],
+          "source": "7-1-inventory-without-overselling"
+        },
+        {
+          "title": "Recap: conditional reserve, saga",
+          "tag": "recap",
+          "text": "Browsing is cached and eventually consistent; checkout is a saga — create order, reserve stock with an atomic conditional decrement, charge with the order id as idempotency key, commit or compensate.",
+          "keyIdea": "Checkout is a saga: order, conditional reserve, charge keyed by order id, then commit or compensate.",
+          "focus": ["checkout", "inv", "orders"],
+          "flow": [
+            { "edge": "checkout-inv", "dir": "back", "kind": "response", "label": "reserved" },
+            { "edge": "checkout-orders", "dir": "fwd", "kind": "request", "label": "order" }
+          ],
+          "source": "9-wrap-up-say-this"
+        }
+      ]
+    },
+    {
+      "id": "flash-sale",
+      "title": "Flash sale path",
+      "kind": "flow",
+      "source": "7-1-inventory-without-overselling",
+      "legend": ["request", "response", "async", "error"],
+      "nodes": [
+        { "id": "fan", "label": "Buyers", "icon": "user", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "wait", "label": "Waiting room", "icon": "clock", "shape": "box", "x": 2, "y": 2, "tier": "async" },
+        { "id": "redis", "label": "Redis counter", "icon": "cache", "shape": "cylinder", "x": 4, "y": 1, "tier": "data" },
+        { "id": "soldout", "label": "Sold out", "icon": "warning", "shape": "box", "x": 4, "y": 0, "tier": "ext", "rejected": true },
+        { "id": "queue", "label": "Order queue", "icon": "queue", "shape": "box", "x": 6, "y": 1, "tier": "async" },
+        { "id": "orders", "label": "Orders DB", "icon": "db", "shape": "cylinder", "x": 6, "y": 3, "tier": "data" },
+        { "id": "recon", "label": "Reconcile", "icon": "gear", "shape": "box", "x": 4, "y": 4, "tier": "async" }
+      ],
+      "edges": [
+        { "id": "fan-wait", "from": "fan", "to": "wait", "label": "queue" },
+        { "id": "wait-redis", "from": "wait", "to": "redis", "label": "reserve" },
+        { "id": "redis-soldout", "from": "redis", "to": "soldout", "label": "sold out", "style": "dashed" },
+        { "id": "redis-queue", "from": "redis", "to": "queue", "label": "reserved" },
+        { "id": "queue-orders", "from": "queue", "to": "orders", "label": "create order" },
+        { "id": "recon-orders", "from": "recon", "to": "orders", "label": "reconcile", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "Waiting room admits buyers",
+          "tag": "solution",
+          "text": "Waiting room issues admission tokens at a controlled rate; static sale page from CDN; countdown handled client-side with server time.",
+          "keyIdea": "Admission tokens enter buyers at a controlled rate, so the backend is not flooded.",
+          "show": ["fan", "wait", "redis", "soldout", "queue", "orders", "recon"],
+          "focus": ["fan", "wait"],
+          "flow": [{ "edge": "fan-wait", "dir": "fwd", "kind": "request", "label": "queue" }],
+          "source": "7-3-surviving-the-spike"
+        },
+        {
+          "title": "Lua script decrements stock",
+          "tag": "key",
+          "text": "Pre-load `stock = 10000` into Redis; a **Lua script** atomically checks `stock > 0` and the buyer isn’t already in `buyers` , then `DECR` and `SADD` → reservation created; else sold out.",
+          "keyIdea": "A Lua script checks stock and the buyer atomically, then decrements; otherwise it is sold out.",
+          "focus": ["wait", "redis", "soldout"],
+          "flow": [
+            { "edge": "wait-redis", "dir": "fwd", "kind": "request", "label": "reserve" },
+            { "edge": "redis-soldout", "dir": "fwd", "kind": "error", "label": "sold out" }
+          ],
+          "annotations": [{ "node": "redis", "text": "one atomic script" }],
+          "source": "7-1-inventory-without-overselling"
+        },
+        {
+          "title": "Reservations feed the queue",
+          "tag": "solution",
+          "text": "Successful reservations enqueue an order-creation message; the order service writes the DB reservation and order asynchronously.",
+          "keyIdea": "Successful reservations go to a queue; the order service writes them to the database.",
+          "focus": ["redis", "queue", "orders"],
+          "flow": [
+            { "edge": "redis-queue", "dir": "fwd", "kind": "async", "label": "reserved" },
+            { "edge": "queue-orders", "dir": "fwd", "kind": "async", "label": "create order" }
+          ],
+          "source": "7-1-inventory-without-overselling"
+        },
+        {
+          "title": "Redis is not the final truth",
+          "tag": "trap",
+          "text": "Redis is not the final truth: reconcile Redis reservations with DB, and if Redis fails over and loses recent decrements, sell slightly under capacity or freeze and reconcile.",
+          "keyIdea": "Redis can drift after a failover, so reconciliation with the database decides the truth.",
+          "focus": ["recon", "redis", "orders"],
+          "flow": [{ "edge": "recon-orders", "dir": "fwd", "kind": "async", "label": "reconcile" }],
+          "annotations": [{ "node": "redis", "text": "not the final truth" }],
+          "source": "7-1-inventory-without-overselling"
+        },
+        {
+          "title": "One key, ~100K ops/s",
+          "tag": "key",
+          "text": "Redis handles ~100K ops/s on one key.",
+          "keyIdea": "A single Redis key can absorb about 100K operations a second.",
+          "focus": ["redis"],
+          "flow": [{ "edge": "wait-redis", "dir": "fwd", "kind": "request", "label": "DECR" }],
+          "source": "7-1-inventory-without-overselling"
+        }
+      ]
+    }
+  ]
+}

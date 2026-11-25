@@ -1,0 +1,139 @@
+{
+  "topicId": "hld/outbox-pattern",
+  "hook": "The transactional outbox writes the business row and the event to publish in one local transaction.",
+  "mentalModel": {
+    "analogy": "The order slip and the packing note are written in one pen stroke, and a courier carries the note out later.",
+    "chunks": [
+      "One local transaction, two rows",
+      "Relay publishes unsent rows",
+      "At-least-once: consumers deduplicate",
+      "Per-key order via aggregate ID",
+      "Poison events go to a dead-letter queue"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "write-path",
+      "title": "Write once, relay later",
+      "kind": "flow",
+      "source": "s3",
+      "legend": ["request", "response", "error"],
+      "nodes": [
+        { "id": "client", "label": "Client", "icon": "user", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "svc", "label": "Order svc", "icon": "server", "shape": "box", "x": 2, "y": 2, "tier": "app" },
+        { "id": "odb", "label": "Orders DB", "icon": "db", "shape": "cylinder", "x": 4, "y": 2, "tier": "data" },
+        { "id": "dual", "label": "Two writes", "icon": "warning", "shape": "box", "x": 4, "y": 0, "tier": "ext", "rejected": true },
+        { "id": "relay", "label": "Relay", "icon": "worker", "shape": "box", "x": 4, "y": 4, "tier": "async" },
+        { "id": "broker", "label": "Broker", "icon": "queue", "shape": "box", "x": 6, "y": 4, "tier": "async" }
+      ],
+      "edges": [
+        { "id": "c-s", "from": "client", "to": "svc", "label": "place order" },
+        { "id": "s-o", "from": "svc", "to": "odb", "label": "one txn" },
+        { "id": "o-r", "from": "odb", "to": "relay", "label": "unsent rows", "style": "dashed" },
+        { "id": "r-b", "from": "relay", "to": "broker", "label": "publish", "style": "dashed" },
+        { "id": "s-d", "from": "svc", "to": "dual", "label": "publish direct", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "Order row and event",
+          "tag": "problem",
+          "text": "Placing an order writes a row to the orders database and publishes an `OrderCreated` event to a broker.",
+          "keyIdea": "An order writes a row and publishes an event; two systems must both succeed.",
+          "show": ["client", "svc", "odb", "dual", "relay", "broker"],
+          "focus": ["client", "svc"],
+          "flow": [ { "edge": "c-s", "dir": "fwd", "kind": "request", "label": "place order" } ],
+          "source": "s1"
+        },
+        {
+          "title": "✗ Commit ok, publish fails",
+          "tag": "trap",
+          "text": "If the commit succeeds and the publish fails, the order exists but inventory never reserves — a silent inconsistency.",
+          "keyIdea": "A commit that succeeds with a failed publish leaves a silent inconsistency.",
+          "focus": ["svc", "dual"],
+          "flow": [ { "edge": "s-d", "dir": "fwd", "kind": "error", "label": "publish fails" } ],
+          "source": "s1"
+        },
+        {
+          "title": "One transaction covers both",
+          "tag": "solution",
+          "text": "The business insert and the outbox insert happen in one local ACID transaction, so both commit or neither does.",
+          "keyIdea": "The business insert and the outbox insert commit together, or not at all.",
+          "focus": ["svc", "odb"],
+          "flow": [ { "edge": "s-o", "dir": "fwd", "kind": "request", "label": "one txn" } ],
+          "source": "s3"
+        },
+        {
+          "title": "Relay publishes unsent rows",
+          "tag": "key",
+          "text": "It publishes each row to the broker, waits for acknowledgement, then marks the row as sent or deletes it.",
+          "keyIdea": "The relay publishes each row, waits for the broker, then marks or deletes it.",
+          "focus": ["relay", "broker"],
+          "flow": [
+            { "edge": "o-r", "dir": "fwd", "kind": "request", "label": "unsent rows" },
+            { "edge": "r-b", "dir": "fwd", "kind": "async", "label": "publish" }
+          ],
+          "source": "s4"
+        }
+      ]
+    },
+    {
+      "id": "delivery",
+      "title": "Delivery, duplicates, poison",
+      "kind": "flow",
+      "source": "s6",
+      "legend": ["request", "async", "error"],
+      "nodes": [
+        { "id": "relay", "label": "Relay", "icon": "worker", "shape": "box", "x": 0, "y": 2, "tier": "async" },
+        { "id": "broker", "label": "Broker", "icon": "queue", "shape": "box", "x": 2, "y": 2, "tier": "async" },
+        { "id": "cons", "label": "Consumer", "icon": "gear", "shape": "box", "x": 4, "y": 2, "tier": "app" },
+        { "id": "seen", "label": "Processed IDs", "icon": "db", "shape": "cylinder", "x": 4, "y": 0, "tier": "data" },
+        { "id": "dlq", "label": "Dead letter", "icon": "warning", "shape": "box", "x": 2, "y": 4, "tier": "ext" }
+      ],
+      "edges": [
+        { "id": "r-b", "from": "relay", "to": "broker", "label": "publish" },
+        { "id": "b-c", "from": "broker", "to": "cons", "label": "deliver", "style": "dashed" },
+        { "id": "c-p", "from": "cons", "to": "seen", "label": "check event ID" },
+        { "id": "r-d", "from": "relay", "to": "dlq", "label": "bounded retries", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "At-least-once, never silent loss",
+          "tag": "key",
+          "text": "The outbox gives **at-least-once** delivery: an event is published one or more times, never silently dropped.",
+          "keyIdea": "At-least-once: an event is published one or more times, never silently dropped.",
+          "show": ["relay", "broker", "cons", "seen", "dlq"],
+          "focus": ["relay", "broker"],
+          "flow": [ { "edge": "r-b", "dir": "fwd", "kind": "request", "label": "publish" } ],
+          "source": "s6"
+        },
+        {
+          "title": "✗ Crash makes a duplicate",
+          "tag": "trap",
+          "text": "A crash between publish and mark-sent causes a duplicate, which is the normal case rather than a bug.",
+          "keyIdea": "A crash between publish and mark-sent produces a duplicate, which is normal.",
+          "focus": ["relay", "cons"],
+          "flow": [ { "edge": "b-c", "dir": "fwd", "kind": "error", "label": "duplicate" } ],
+          "source": "s6"
+        },
+        {
+          "title": "Consumer deduplicates by ID",
+          "tag": "solution",
+          "text": "Consumers deduplicate on the event ID, often with a unique constraint in a processed-events table.",
+          "keyIdea": "Consumers deduplicate on the event ID, often with a unique constraint.",
+          "focus": ["cons", "seen"],
+          "flow": [ { "edge": "c-p", "dir": "fwd", "kind": "request", "label": "check event ID" } ],
+          "source": "s6"
+        },
+        {
+          "title": "✗ Poison event blocks nothing",
+          "tag": "trap",
+          "text": "A permanently failing event must not block the entire outbox behind it.",
+          "keyIdea": "A permanently failing event is moved aside so the outbox keeps flowing.",
+          "focus": ["relay", "dlq"],
+          "flow": [ { "edge": "r-d", "dir": "fwd", "kind": "error", "label": "bounded retries" } ],
+          "source": "s8"
+        }
+      ]
+    }
+  ]
+}

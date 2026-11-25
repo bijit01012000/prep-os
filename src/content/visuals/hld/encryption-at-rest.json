@@ -1,0 +1,180 @@
+{
+  "topicId": "hld/encryption-at-rest",
+  "hook": "Encryption at rest assumes the storage itself will be stolen.",
+  "mentalModel": {
+    "analogy": "A locked filing cabinet whose drawer keys sit in a different building: stolen cabinet, useless paper.",
+    "chunks": [
+      "Envelope: data key wrapped by KEK",
+      "Layers: disk, TDE, object, field, client",
+      "KMS down means reads stop",
+      "Rotate by rewrapping, not rewriting",
+      "Delete the wrapped DEK to shred"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "envelope",
+      "title": "Envelope encryption",
+      "kind": "flow",
+      "source": "s5",
+      "legend": ["request", "response", "error"],
+      "nodes": [
+        { "id": "app", "label": "App service", "icon": "server", "shape": "box", "x": 0, "y": 2, "tier": "app" },
+        { "id": "kms", "label": "KMS (holds KEK)", "icon": "key", "shape": "hex", "x": 2, "y": 0, "tier": "ext" },
+        { "id": "store", "label": "Encrypted DB", "icon": "db", "shape": "cylinder", "x": 4, "y": 2, "tier": "data" }
+      ],
+      "edges": [
+        { "id": "app-kms", "from": "app", "to": "kms", "label": "data key" },
+        { "id": "app-store", "from": "app", "to": "store", "label": "put ciphertext" }
+      ],
+      "steps": [
+        {
+          "title": "Envelope decouples the keys",
+          "tag": "problem",
+          "text": "Encrypting data directly with a long-lived master key is inflexible: rotating it means rewriting everything. Envelope encryption decouples the two.",
+          "keyIdea": "Envelope encryption separates the data key from the master key, so rotation stays cheap.",
+          "show": ["app", "kms", "store"],
+          "focus": ["app"],
+          "source": "s5"
+        },
+        {
+          "title": "Generate a data key",
+          "tag": "solution",
+          "text": "Generate a DEK per object, per tenant, or per time period, and encrypt the data with it.",
+          "keyIdea": "A DEK per object, tenant, or period limits the blast radius.",
+          "focus": ["app", "kms"],
+          "flow": [
+            { "edge": "app-kms", "dir": "fwd", "kind": "request", "label": "new DEK" },
+            { "edge": "app-kms", "dir": "back", "kind": "response", "label": "plaintext + wrapped" }
+          ],
+          "source": "s5"
+        },
+        {
+          "title": "Store ciphertext with wrapped DEK",
+          "tag": "solution",
+          "text": "Store the encrypted data alongside the wrapped DEK — the DEK encrypted under a KEK held in a KMS or HSM.",
+          "focus": ["app", "store"],
+          "flow": [
+            { "edge": "app-store", "dir": "fwd", "kind": "request", "label": "put ciphertext" }
+          ],
+          "annotations": [{ "node": "store", "text": "ciphertext + wrapped DEK" }],
+          "source": "s5"
+        },
+        {
+          "title": "Read: unwrap, decrypt, clear",
+          "tag": "key",
+          "text": "On read, ask the KMS to unwrap the DEK, decrypt the data, and discard the plaintext key from memory.",
+          "keyIdea": "Only the KMS unwraps keys; the plaintext DEK lives briefly in app memory.",
+          "focus": ["app", "kms", "store"],
+          "flow": [
+            { "edge": "app-store", "dir": "back", "kind": "response", "label": "ciphertext" },
+            { "edge": "app-kms", "dir": "fwd", "kind": "request", "label": "unwrap DEK" },
+            { "edge": "app-kms", "dir": "back", "kind": "response", "label": "plaintext DEK" }
+          ],
+          "source": "s5"
+        },
+        {
+          "title": "KMS outage stops every read",
+          "tag": "trap",
+          "text": "KMS unavailability becomes a full outage: no key, no decryption, no reads.",
+          "keyIdea": "Encryption adds a hard dependency on the key service.",
+          "focus": ["app", "kms"],
+          "flow": [
+            { "edge": "app-kms", "dir": "fwd", "kind": "error", "label": "KMS down" }
+          ],
+          "source": "s11"
+        },
+        {
+          "title": "Rotate the KEK by rewrapping",
+          "tag": "key",
+          "text": "Rotation of the KEK only requires rewrapping DEKs, not re-encrypting the data.",
+          "focus": ["kms"],
+          "annotations": [{ "node": "kms", "text": "rewrap, not re-encrypt" }],
+          "source": "s7"
+        }
+      ]
+    },
+    {
+      "id": "layers",
+      "title": "Layers where encryption applies",
+      "kind": "flow",
+      "source": "s4",
+      "legend": ["request", "error"],
+      "nodes": [
+        { "id": "client", "label": "Client device", "icon": "phone", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "app", "label": "App service", "icon": "server", "shape": "box", "x": 2, "y": 2, "tier": "app" },
+        { "id": "db", "label": "Database", "icon": "db", "shape": "cylinder", "x": 4, "y": 2, "tier": "data" },
+        { "id": "obj", "label": "Object store", "icon": "cloud", "shape": "cylinder", "x": 4, "y": 0, "tier": "data" },
+        { "id": "disk", "label": "Volume", "icon": "lock", "shape": "cylinder", "x": 4, "y": 4, "tier": "data" }
+      ],
+      "edges": [
+        { "id": "client-app", "from": "client", "to": "app", "label": "encrypted fields" },
+        { "id": "app-db", "from": "app", "to": "db", "label": "ciphertext" },
+        { "id": "db-disk", "from": "db", "to": "disk", "label": "pages" },
+        { "id": "app-obj", "from": "app", "to": "obj", "label": "provider keys", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "Pick layer, key, and granularity",
+          "tag": "key",
+          "text": "The design question is not whether to encrypt but at which layer, under whose key control, and with what granularity.",
+          "keyIdea": "The real questions: which layer, whose key, and what granularity.",
+          "show": ["client", "app", "db", "obj", "disk"],
+          "focus": ["client", "app"],
+          "source": "s2"
+        },
+        {
+          "title": "Client-side: server sees no plaintext",
+          "tag": "solution",
+          "text": "Client-side: the end user's device encrypts before upload; the server cannot read the data at all.",
+          "focus": ["client"],
+          "flow": [
+            { "edge": "client-app", "dir": "fwd", "kind": "request", "label": "encrypted upload" }
+          ],
+          "source": "s4"
+        },
+        {
+          "title": "Application field-level encryption",
+          "tag": "solution",
+          "text": "Application-level: the service encrypts specific fields before writing; the database only ever stores ciphertext.",
+          "focus": ["app", "db"],
+          "flow": [
+            { "edge": "app-db", "dir": "fwd", "kind": "request", "label": "ciphertext" }
+          ],
+          "source": "s4"
+        },
+        {
+          "title": "TDE hides files from the disk",
+          "tag": "tradeoff",
+          "text": "Database or filesystem (TDE): the engine encrypts pages and files; queries are unchanged, but anyone with database credentials sees plaintext.",
+          "focus": ["db", "disk"],
+          "flow": [
+            { "edge": "db-disk", "dir": "fwd", "kind": "request", "label": "encrypted pages" }
+          ],
+          "annotations": [{ "node": "db", "text": "plaintext to DB users" }],
+          "source": "s4"
+        },
+        {
+          "title": "Compliance trap: TDE alone",
+          "tag": "trap",
+          "text": "Claiming compliance from TDE alone while anyone with database credentials can read every row in plaintext.",
+          "focus": ["db"],
+          "flow": [
+            { "edge": "app-db", "dir": "back", "kind": "error", "label": "rows in plain" }
+          ],
+          "source": "traps"
+        },
+        {
+          "title": "Object storage: whose key",
+          "tag": "solution",
+          "text": "Object storage: server-side encryption where the provider holds the key, holds a key you supply per request, or uses a key from your KMS.",
+          "focus": ["obj"],
+          "flow": [
+            { "edge": "app-obj", "dir": "fwd", "kind": "request", "label": "SSE write" }
+          ],
+          "source": "s4"
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,291 @@
+{
+  "topicId": "ai/m-18-cost-latency-serving",
+  "hook": "Compute cost and latency, find the dominant term, choose the cheapest effective lever, and explain batching, quantization and serving trade-offs.",
+  "mentalModel": {
+    "analogy": "Running a taxi fleet: price every trip before you optimise, send short hops to small cars, keep the meter running only as long as needed, and pack each van with as many riders as its seats allow.",
+    "chunks": [
+      "Cost = input + output + extras",
+      "Find the dominant term first",
+      "Fewer output tokens: biggest latency lever",
+      "Streaming helps perceived latency only",
+      "Route easy to small, unsure to large",
+      "GPU memory ≈ weights + KV × sequences"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "latency-budget",
+      "title": "The latency budget",
+      "kind": "flow",
+      "source": "2-the-latency-budget",
+      "metrics": [
+        { "id": "ttft", "label": "TTFT" },
+        { "id": "decode", "label": "Decode" },
+        { "id": "target", "label": "p95 target" }
+      ],
+      "legend": ["request", "response", "error"],
+      "nodes": [
+        { "id": "user", "label": "User", "icon": "user", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "app", "label": "Orchestrator", "icon": "gear", "shape": "hex", "x": 2, "y": 2, "tier": "app" },
+        { "id": "guard", "label": "Guardrails", "icon": "shield", "shape": "hex", "x": 2, "y": 0, "tier": "edge" },
+        { "id": "rewrite", "label": "Query rewrite", "icon": "wrench", "shape": "box", "x": 2, "y": 4, "tier": "app" },
+        { "id": "retr", "label": "Search + rerank", "icon": "magnifier", "shape": "cylinder", "x": 4, "y": 0, "tier": "data" },
+        { "id": "model", "label": "Model", "icon": "bolt", "shape": "box", "x": 4, "y": 2, "tier": "ext" },
+        { "id": "post", "label": "Post-checks", "icon": "check", "shape": "box", "x": 4, "y": 4, "tier": "app" }
+      ],
+      "edges": [
+        { "id": "u-a", "from": "user", "to": "app", "label": "request" },
+        { "id": "a-g", "from": "app", "to": "guard", "label": "10–100 ms" },
+        { "id": "a-rw", "from": "app", "to": "rewrite", "label": "150–400 ms" },
+        { "id": "a-r", "from": "app", "to": "retr", "label": "100–500 ms" },
+        { "id": "a-m", "from": "app", "to": "model", "label": "TTFT 300–800 ms" },
+        { "id": "m-p", "from": "model", "to": "post", "label": "20–200 ms" }
+      ],
+      "steps": [
+        {
+          "title": "Find the dominant stage",
+          "tag": "problem",
+          "text": "Profile the trace first. If TTFT dominates, shorten/cache the prompt and reduce retrieval. If decode dominates, cap output and use a faster model.",
+          "keyIdea": "Every stage has a typical range and a lever — optimise the stage that dominates the trace.",
+          "show": ["user", "app", "guard", "rewrite", "retr", "model", "post"],
+          "focus": ["app", "guard", "rewrite", "retr", "model", "post"],
+          "flow": [
+            { "edge": "u-a", "dir": "fwd", "kind": "request", "label": "request" },
+            { "edge": "a-m", "dir": "fwd", "kind": "request", "label": "TTFT 300–800 ms" }
+          ],
+          "annotations": [
+            { "node": "model", "text": "decode 1.5–4 s" }
+          ],
+          "metrics": { "ttft": "300–800 ms", "decode": "1.5–4 s", "target": "7s → 3s" },
+          "source": "2-the-latency-budget"
+        },
+        {
+          "title": "Output length is the lever",
+          "tag": "key",
+          "text": "Fewer output tokens is the biggest lever.",
+          "keyIdea": "Decode is sequential — 1.5–4 s for 200 tokens — so capping output beats almost any other fix.",
+          "focus": ["model"],
+          "flow": [
+            { "edge": "a-m", "dir": "back", "kind": "response", "label": "200 tokens" }
+          ],
+          "source": "2-the-latency-budget"
+        },
+        {
+          "title": "Streaming makes it faster",
+          "tag": "trap",
+          "text": "**Streaming** improves perceived latency, not total generation time. If the product feels slow, measure TTFT and the time before the stream starts.",
+          "keyIdea": "Streaming changes when the user sees the first token, not how long decode takes.",
+          "focus": ["model", "user", "app"],
+          "flow": [
+            { "edge": "a-m", "dir": "back", "kind": "response", "label": "stream" },
+            { "edge": "u-a", "dir": "back", "kind": "response", "label": "first token" }
+          ],
+          "source": "2-the-latency-budget"
+        },
+        {
+          "title": "Parallelise and skip",
+          "tag": "solution",
+          "text": "Parallelise retrieval and guardrails, skip the rewrite when there is no history, and stream.",
+          "keyIdea": "Run cheap checks in parallel, skip the rewrite with no history, rerank fewer, sample expensive post-checks.",
+          "focus": ["app", "guard", "retr", "rewrite"],
+          "flow": [
+            { "edge": "a-g", "dir": "fwd", "kind": "request", "label": "parallel" },
+            { "edge": "a-r", "dir": "fwd", "kind": "request", "label": "parallel" },
+            { "edge": "a-rw", "dir": "fwd", "kind": "error", "label": "skip: no history" }
+          ],
+          "source": "7-interview-drills"
+        }
+      ]
+    },
+    {
+      "id": "cost-levers",
+      "title": "Cost: cache and route",
+      "kind": "flow",
+      "source": "1-the-cost-formula",
+      "metrics": [
+        { "id": "req", "label": "Per request" },
+        { "id": "day", "label": "Per day" },
+        { "id": "month", "label": "Per month" }
+      ],
+      "legend": ["request", "response", "error"],
+      "nodes": [
+        { "id": "user", "label": "1M queries/day", "icon": "people", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "router", "label": "Router", "icon": "lb", "shape": "hex", "x": 2, "y": 2, "tier": "app" },
+        { "id": "semcache", "label": "Semantic cache", "icon": "cache", "shape": "cylinder", "x": 2, "y": 4, "tier": "data" },
+        { "id": "small", "label": "Small model", "icon": "bolt", "shape": "box", "x": 4, "y": 1, "tier": "ext" },
+        { "id": "large", "label": "Large model", "icon": "cloud", "shape": "box", "x": 4, "y": 3, "tier": "ext" },
+        { "id": "prefix", "label": "Prefix cache", "icon": "cache", "shape": "cylinder", "x": 6, "y": 2, "tier": "data" }
+      ],
+      "edges": [
+        { "id": "u-r", "from": "user", "to": "router", "label": "query" },
+        { "id": "u-c", "from": "user", "to": "semcache", "label": "lookup" },
+        { "id": "r-s", "from": "router", "to": "small", "label": "easy" },
+        { "id": "r-l", "from": "router", "to": "large", "label": "hard / unsure" },
+        { "id": "p-s", "from": "prefix", "to": "small", "label": "static prefix", "style": "dashed" },
+        { "id": "p-l", "from": "prefix", "to": "large", "label": "static prefix", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "Compute it every time",
+          "tag": "problem",
+          "text": "Per request: 3,000 × $3/1M = $0.009; 300 × $15/1M = $0.0045; total $0.0135. At 1M/day, $13,500/day ≈ $405k/month.",
+          "keyIdea": "Input is cheaper per token but often much larger — at 1M requests/day, every $0.001 is $30k/month.",
+          "show": ["user", "router", "semcache", "small", "large", "prefix"],
+          "focus": ["user", "router", "small", "large"],
+          "flow": [
+            { "edge": "u-r", "dir": "fwd", "kind": "request", "label": "3k in, 300 out" }
+          ],
+          "metrics": { "req": "$0.0135", "day": "$13,500", "month": "≈ $405k" },
+          "source": "7-interview-drills"
+        },
+        {
+          "title": "Cache the static prefix",
+          "tag": "solution",
+          "text": "Reductions: cache the static prefix (cuts input), route easy queries to a cheaper model, and cut output tokens by 30%. Each must be gated by quality evals.",
+          "keyIdea": "Prefix caching reuses the KV of a shared prompt — low risk, but requires stable ordering.",
+          "focus": ["prefix", "small", "large"],
+          "flow": [
+            { "edge": "p-s", "dir": "fwd", "kind": "response", "label": "static prefix" },
+            { "edge": "p-l", "dir": "fwd", "kind": "response", "label": "static prefix" }
+          ],
+          "source": "7-interview-drills"
+        },
+        {
+          "title": "Route by difficulty",
+          "tag": "solution",
+          "text": "Start with the smallest model that passes the eval on the easy slice, then route hard cases to a larger model.",
+          "keyIdea": "Fall back to the larger model when uncertain; compare quality, cost per successful task and p95.",
+          "focus": ["router", "small", "large"],
+          "flow": [
+            { "edge": "r-s", "dir": "fwd", "kind": "request", "label": "easy" },
+            { "edge": "r-l", "dir": "fwd", "kind": "request", "label": "hard / unsure" }
+          ],
+          "source": "7-interview-drills"
+        },
+        {
+          "title": "Router saves 60%",
+          "tag": "trap",
+          "text": "A router that saves 60% cost but silently sends refunds to a weak model is not a win.",
+          "keyIdea": "Evaluate the router itself: accuracy, cost and quality per route.",
+          "focus": ["router", "small"],
+          "flow": [
+            { "edge": "r-s", "dir": "fwd", "kind": "error", "label": "refund → weak model" }
+          ],
+          "source": "6-routing-fallbacks-and-outages"
+        },
+        {
+          "title": "Semantic cache false hit",
+          "tag": "trap",
+          "text": "**Semantic caching** is the risky one. “Cancel my subscription” and “cancel my order” can be close in vector space but require different answers.",
+          "keyIdea": "High threshold, verifier, tenant/permission scoping, TTL — and skip it if false hits are expensive.",
+          "focus": ["user", "semcache"],
+          "flow": [
+            { "edge": "u-c", "dir": "fwd", "kind": "request", "label": "“cancel my order”" },
+            { "edge": "u-c", "dir": "back", "kind": "error", "label": "false hit" }
+          ],
+          "source": "5-cache-layers-and-risks"
+        }
+      ]
+    },
+    {
+      "id": "serving",
+      "title": "Serving on GPUs",
+      "kind": "flow",
+      "source": "4-serving",
+      "metrics": [
+        { "id": "weights", "label": "Weights" },
+        { "id": "kv", "label": "KV cache" },
+        { "id": "total", "label": "Total" }
+      ],
+      "legend": ["request", "response"],
+      "nodes": [
+        { "id": "reqs", "label": "32 sequences", "icon": "people", "shape": "stack", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "batcher", "label": "Batcher", "icon": "queue", "shape": "hex", "x": 2, "y": 2, "tier": "app" },
+        { "id": "draft", "label": "Draft model", "icon": "bolt", "shape": "box", "x": 2, "y": 0, "tier": "ext" },
+        { "id": "weights", "label": "Weights ~14 GB", "icon": "file", "shape": "box", "x": 4, "y": 0, "tier": "data" },
+        { "id": "gpu", "label": "GPU · 80 GB", "icon": "server", "shape": "stack", "x": 4, "y": 2, "tier": "app" },
+        { "id": "kv", "label": "KV blocks", "icon": "cache", "shape": "cylinder", "x": 4, "y": 4, "tier": "data" }
+      ],
+      "edges": [
+        { "id": "r-b", "from": "reqs", "to": "batcher", "label": "join when free" },
+        { "id": "b-g", "from": "batcher", "to": "gpu", "label": "running batch" },
+        { "id": "d-g", "from": "draft", "to": "gpu", "label": "draft tokens" },
+        { "id": "w-g", "from": "weights", "to": "gpu", "label": "fp16" },
+        { "id": "k-g", "from": "kv", "to": "gpu", "label": "~2 GB / seq" }
+      ],
+      "steps": [
+        {
+          "title": "GPU memory math",
+          "tag": "key",
+          "text": "A 7B model at 4k context needs ~2 GB of KV per sequence. With 32 concurrent sequences, that is 14 + 64 ≈ 78 GB — two 80 GB GPUs with headroom, or one with quantization and lower concurrency.",
+          "keyIdea": "memory ≈ weights + KV cache × concurrent sequences + overhead.",
+          "show": ["reqs", "batcher", "draft", "weights", "gpu", "kv"],
+          "focus": ["weights", "gpu", "kv"],
+          "flow": [
+            { "edge": "w-g", "dir": "fwd", "kind": "request", "label": "fp16" },
+            { "edge": "k-g", "dir": "fwd", "kind": "request", "label": "~2 GB / seq" }
+          ],
+          "metrics": { "weights": "~14 GB", "kv": "64 GB", "total": "≈ 78 GB" },
+          "source": "4-serving"
+        },
+        {
+          "title": "Continuous batching",
+          "tag": "solution",
+          "text": "Continuous batching lets the server add new requests as soon as a sequence finishes, instead of waiting for the slowest in a static batch; it improves GPU utilisation.",
+          "keyIdea": "No waiting for the slowest sequence: free slots are refilled immediately.",
+          "focus": ["reqs", "batcher", "gpu"],
+          "flow": [
+            { "edge": "r-b", "dir": "fwd", "kind": "request", "label": "join when free" },
+            { "edge": "b-g", "dir": "fwd", "kind": "request", "label": "running batch" }
+          ],
+          "source": "7-interview-drills"
+        },
+        {
+          "title": "PagedAttention",
+          "tag": "solution",
+          "text": "PagedAttention stores the KV cache in fixed-size blocks that do not need to be contiguous, reducing fragmentation and allowing more concurrent sequences.",
+          "keyIdea": "KV in non-contiguous blocks → less fragmentation → more sequences fit on one GPU.",
+          "focus": ["kv", "gpu"],
+          "flow": [
+            { "edge": "k-g", "dir": "fwd", "kind": "request", "label": "paged blocks" }
+          ],
+          "source": "7-interview-drills"
+        },
+        {
+          "title": "Speculative decoding",
+          "tag": "tradeoff",
+          "text": "**Speculative decoding**: a small draft model proposes tokens; the large model verifies. Lower latency when the draft is accurate, at extra compute.",
+          "keyIdea": "Draft proposes, large model verifies — faster only when the draft is usually right.",
+          "focus": ["draft", "gpu"],
+          "flow": [
+            { "edge": "d-g", "dir": "fwd", "kind": "request", "label": "draft tokens" },
+            { "edge": "d-g", "dir": "back", "kind": "response", "label": "verified" }
+          ],
+          "source": "4-serving"
+        },
+        {
+          "title": "Quantize to fit",
+          "tag": "tradeoff",
+          "text": "**Quantization**: lower precision (FP8, 4-bit) saves memory and can speed up inference, but quality loss varies by task and kernel.",
+          "keyIdea": "FP8 ≈ 50% memory, 4-bit ≈ 25% — 4-bit can hurt reasoning and the long tail; test on your task.",
+          "focus": ["weights", "gpu"],
+          "annotations": [
+            { "node": "weights", "text": "FP8 ~50%, 4-bit ~25%" }
+          ],
+          "source": "7-quantization-trade-offs"
+        },
+        {
+          "title": "Memory math is the SLA",
+          "tag": "trap",
+          "text": "Benchmark p95 at the target concurrency; memory math is the floor, not the SLA.",
+          "keyIdea": "Self-hosting pays only at high, steady utilisation — include idle GPU time, ops and the quality gap.",
+          "focus": ["gpu", "reqs"],
+          "annotations": [
+            { "node": "gpu", "text": "benchmark p95 at concurrency" }
+          ],
+          "source": "4-serving"
+        }
+      ]
+    }
+  ]
+}

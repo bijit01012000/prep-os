@@ -1,0 +1,202 @@
+{
+  "topicId": "hld/server-sent-events",
+  "hook": "SSE keeps one long-lived HTTP response open and lets the server push a stream of events to the browser, one direction only, with automatic reconnection and resumable event IDs.",
+  "mentalModel": {
+    "analogy": "A radio broadcast with numbered bulletins: you tune in once, the station talks whenever it has news, and if the signal drops your radio retunes itself and asks for every bulletin after the last number it heard.",
+    "chunks": [
+      "One GET, response never completes",
+      "text/event-stream: event, id, data lines",
+      "Browser reconnects with Last-Event-ID",
+      "Replay needs a durable store",
+      "Pub/sub finds the server holding stream",
+      "Flush, heartbeat, drain on deploy"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "one-stream",
+      "title": "One open stream",
+      "kind": "flow",
+      "source": "s3",
+      "legend": ["request", "response", "error"],
+      "nodes": [
+        { "id": "poll", "label": "Polling", "icon": "clock", "shape": "box", "x": 0, "y": 0, "tier": "edge", "rejected": true },
+        { "id": "client", "label": "Browser", "icon": "browser", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "proxy", "label": "Proxy / LB", "icon": "lb", "shape": "hex", "x": 2, "y": 2, "tier": "edge" },
+        { "id": "sse", "label": "SSE server", "icon": "server", "shape": "box", "x": 4, "y": 2, "tier": "app" },
+        { "id": "store", "label": "Event store", "icon": "db", "shape": "cylinder", "x": 6, "y": 2, "tier": "data" }
+      ],
+      "edges": [
+        { "id": "poll-proxy", "from": "poll", "to": "proxy", "label": "ask repeatedly", "style": "dashed" },
+        { "id": "c-proxy", "from": "client", "to": "proxy", "label": "GET /stream" },
+        { "id": "proxy-sse", "from": "proxy", "to": "sse" },
+        { "id": "sse-store", "from": "sse", "to": "store", "label": "replay after ID" }
+      ],
+      "steps": [
+        {
+          "title": "Polling: wasted or late",
+          "tag": "problem",
+          "text": "Polling makes the browser ask repeatedly, so frequent polling wastes requests that return nothing.",
+          "keyIdea": "Frequent polls waste requests, rare polls add delay, and long polling still closes every response.",
+          "show": ["poll", "client", "proxy", "sse", "store"],
+          "focus": ["poll", "proxy"],
+          "flow": [
+            { "edge": "poll-proxy", "dir": "fwd", "kind": "request", "label": "anything new?" },
+            { "edge": "poll-proxy", "dir": "back", "kind": "error", "label": "nothing" }
+          ],
+          "source": "s1"
+        },
+        {
+          "title": "A response that never completes",
+          "tag": "solution",
+          "text": "The client sends a normal HTTP request; the server replies with a response that **never completes** while the stream is open.",
+          "keyIdea": "Content-Type: text/event-stream; each event is field lines plus a blank line, flushed as soon as it is written.",
+          "focus": ["client", "proxy", "sse"],
+          "flow": [
+            { "edge": "c-proxy", "dir": "fwd", "kind": "request", "label": "GET /stream" },
+            { "edge": "proxy-sse", "dir": "fwd", "kind": "request" },
+            { "edge": "proxy-sse", "dir": "back", "kind": "response", "label": "text/event-stream" },
+            { "edge": "c-proxy", "dir": "back", "kind": "response", "label": "event, id, data" }
+          ],
+          "annotations": [ { "node": "sse", "text": "flush after each event" } ],
+          "source": "s2"
+        },
+        {
+          "title": "Resume with Last-Event-ID",
+          "tag": "key",
+          "text": "On reconnect the browser sends `Last-Event-ID`, and the server resumes from there — for example replaying everything after event 100.",
+          "keyIdea": "EventSource reconnects by itself after a few seconds; the server can tune it with the retry field.",
+          "focus": ["client", "proxy", "sse", "store"],
+          "flow": [
+            { "edge": "c-proxy", "dir": "fwd", "kind": "request", "label": "Last-Event-ID: 100" },
+            { "edge": "proxy-sse", "dir": "fwd", "kind": "request" },
+            { "edge": "sse-store", "dir": "fwd", "kind": "request", "label": "after event 100" },
+            { "edge": "c-proxy", "dir": "back", "kind": "response", "label": "missed events" }
+          ],
+          "source": "s6"
+        },
+        {
+          "title": "✗ Resume without a store",
+          "tag": "trap",
+          "text": "Without a durable backing store, `Last-Event-ID` gives the illusion of resume while events are still lost.",
+          "keyIdea": "SSE only carries the marker; replay needs a database, log or broker with enough retention.",
+          "focus": ["sse", "store"],
+          "flow": [ { "edge": "sse-store", "dir": "fwd", "kind": "error", "label": "events not kept" } ],
+          "annotations": [ { "node": "store", "text": "resync if gap too large" } ],
+          "source": "s6"
+        },
+        {
+          "title": "✗ Buffering proxy, idle cut",
+          "tag": "trap",
+          "text": "Response buffering is the other silent killer: proxies, CDNs, and middleware may hold written bytes before forwarding.",
+          "keyIdea": "Disable buffering end to end and send : comment heartbeats more often than the shortest idle timeout.",
+          "focus": ["client", "proxy"],
+          "flow": [ { "edge": "c-proxy", "dir": "back", "kind": "error", "label": "held in buffer" } ],
+          "annotations": [ { "node": "proxy", "text": "X-Accel-Buffering: no" } ],
+          "source": "s10"
+        },
+        {
+          "title": "One-way by design",
+          "tag": "tradeoff",
+          "text": "SSE is strictly **one-way**: server to client. The client cannot send messages back over the stream.",
+          "keyIdea": "Client input goes in a separate POST; frequent two-way messages on one connection call for WebSockets.",
+          "focus": ["client", "sse"],
+          "source": "s2"
+        }
+      ]
+    },
+    {
+      "id": "fan-out",
+      "title": "Fan-out across servers",
+      "kind": "flow",
+      "source": "s7",
+      "legend": ["request", "response", "async", "error"],
+      "nodes": [
+        { "id": "client", "label": "Browser", "icon": "browser", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "lb", "label": "Load balancer", "icon": "lb", "shape": "hex", "x": 1, "y": 2, "tier": "edge" },
+        { "id": "sa", "label": "SSE server A", "icon": "server", "shape": "box", "x": 3, "y": 1, "tier": "app" },
+        { "id": "sb", "label": "SSE server B", "icon": "server", "shape": "box", "x": 3, "y": 3, "tier": "app" },
+        { "id": "bus", "label": "Pub/sub", "icon": "queue", "shape": "box", "x": 5, "y": 2, "tier": "async" },
+        { "id": "producer", "label": "Backend service", "icon": "gear", "shape": "box", "x": 6, "y": 0, "tier": "app" },
+        { "id": "log", "label": "Event log", "icon": "db", "shape": "cylinder", "x": 6, "y": 4, "tier": "data" }
+      ],
+      "edges": [
+        { "id": "c-lb", "from": "client", "to": "lb", "label": "open stream" },
+        { "id": "lb-sa", "from": "lb", "to": "sa" },
+        { "id": "lb-sb", "from": "lb", "to": "sb", "label": "pinned here" },
+        { "id": "prod-bus", "from": "producer", "to": "bus", "label": "publish", "style": "dashed" },
+        { "id": "bus-sa", "from": "bus", "to": "sa", "style": "dashed" },
+        { "id": "bus-sb", "from": "bus", "to": "sb", "label": "fan-out", "style": "dashed" },
+        { "id": "prod-log", "from": "producer", "to": "log", "label": "append" },
+        { "id": "sb-log", "from": "sb", "to": "log", "label": "replay gap" }
+      ],
+      "steps": [
+        {
+          "title": "Who holds the connection?",
+          "tag": "problem",
+          "text": "A backend service that produces an event for a user has no idea which SSE server holds that user's connection.",
+          "keyIdea": "Behind a load balancer each connection is pinned to one server for its whole lifetime.",
+          "show": ["client", "lb", "sa", "sb", "bus", "producer", "log"],
+          "focus": ["lb", "sa", "sb", "producer"],
+          "flow": [
+            { "edge": "c-lb", "dir": "fwd", "kind": "request", "label": "open stream" },
+            { "edge": "lb-sb", "dir": "fwd", "kind": "request", "label": "pinned here" }
+          ],
+          "source": "s7"
+        },
+        {
+          "title": "Every SSE server subscribes",
+          "tag": "solution",
+          "text": "The fix is a shared messaging layer: publishers emit events, every SSE server subscribes, and the server with the matching connection pushes it.",
+          "keyIdea": "Producers stay decoupled from connections; SSE servers scale by connection count.",
+          "focus": ["producer", "bus", "sa", "sb", "lb", "client"],
+          "flow": [
+            { "edge": "prod-bus", "dir": "fwd", "kind": "async", "label": "publish" },
+            { "edge": "bus-sa", "dir": "fwd", "kind": "async" },
+            { "edge": "bus-sb", "dir": "fwd", "kind": "async", "label": "fan-out" },
+            { "edge": "lb-sb", "dir": "back", "kind": "response" },
+            { "edge": "c-lb", "dir": "back", "kind": "response", "label": "event" }
+          ],
+          "source": "s7"
+        },
+        {
+          "title": "Redis Pub/Sub or Kafka",
+          "tag": "tradeoff",
+          "text": "**Kafka** suits durability, replay, and large-scale processing; retention lets a reconnecting client's `Last-Event-ID` be served from the log.",
+          "keyIdea": "Redis Pub/Sub for transient live fan-out, a log or table for replay — a durability choice, not a protocol one.",
+          "focus": ["producer", "bus", "log", "sb"],
+          "flow": [
+            { "edge": "prod-log", "dir": "fwd", "kind": "request", "label": "append" },
+            { "edge": "sb-log", "dir": "fwd", "kind": "request", "label": "replay gap" }
+          ],
+          "annotations": [ { "node": "bus", "text": "missed if not subscribed" } ],
+          "source": "s8"
+        },
+        {
+          "title": "✗ Slow client eats memory",
+          "tag": "trap",
+          "text": "Ignoring per-connection buffering, letting a few slow clients exhaust server memory.",
+          "keyIdea": "Choose per stream: bounded buffer, drop oldest, latest state only, or disconnect and resume from the cursor.",
+          "focus": ["sb", "lb", "client"],
+          "flow": [ { "edge": "lb-sb", "dir": "back", "kind": "error", "label": "buffer grows" } ],
+          "annotations": [ { "node": "sb", "text": "latest state for prices" } ],
+          "source": "traps"
+        },
+        {
+          "title": "Drain before shutdown",
+          "tag": "solution",
+          "text": "Drain instead: the load balancer stops sending new connections to the retiring server.",
+          "keyIdea": "Abrupt shutdown causes a reconnect stampede; drained clients move servers and resume with Last-Event-ID.",
+          "focus": ["lb", "sa", "sb", "client"],
+          "flow": [
+            { "edge": "lb-sa", "dir": "fwd", "kind": "error", "label": "no new streams" },
+            { "edge": "c-lb", "dir": "fwd", "kind": "request", "label": "reconnect" },
+            { "edge": "lb-sb", "dir": "fwd", "kind": "request", "label": "moves here" }
+          ],
+          "annotations": [ { "node": "sa", "text": "draining → zero, then stop" } ],
+          "source": "s11"
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,180 @@
+{
+  "topicId": "lld/30-task-scheduler",
+  "hook": "Jobs as Command objects, a priority queue ordered by next run time, and a worker thread that waits efficiently.",
+  "mentalModel": {
+    "analogy": "A kitchen timer rack: always look at the timer that rings first, nap until it rings, and get woken if someone sets an earlier one.",
+    "chunks": [
+      "Job = Command + next run time",
+      "Min-heap: earliest job first",
+      "Dispatcher hands due jobs to workers",
+      "Sleep until due, notify on add",
+      "Cancel lazily, repeat at fixed rate"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "schedule-and-dispatch",
+      "title": "Schedule, then dispatch",
+      "kind": "sequence",
+      "source": "3-code",
+      "legend": ["request", "response", "async", "error"],
+      "actors": [
+        { "id": "client", "label": "Client", "icon": "user", "shape": "actor", "tier": "edge" },
+        { "id": "sched", "label": "Scheduler", "icon": "clock", "tier": "app" },
+        { "id": "queue", "label": "PriorityQueue", "icon": "queue", "tier": "data" },
+        { "id": "loop", "label": "Dispatcher thread", "icon": "worker", "tier": "async" },
+        { "id": "exec", "label": "Executor", "icon": "gear", "tier": "ext" }
+      ],
+      "messages": [
+        { "id": "add", "from": "client", "to": "sched", "label": "schedule(task)" },
+        { "id": "q-add", "from": "sched", "to": "queue", "label": "add(job)" },
+        { "id": "notify", "from": "sched", "to": "loop", "label": "notifyAll()", "async": true },
+        { "id": "add-r", "from": "sched", "to": "client", "label": "job id", "reply": true },
+        { "id": "run", "from": "loop", "to": "sched", "label": "runDueJobs()" },
+        { "id": "poll", "from": "sched", "to": "queue", "label": "poll()" },
+        { "id": "poll-r", "from": "queue", "to": "sched", "label": "earliest due job", "reply": true },
+        { "id": "execute", "from": "sched", "to": "exec", "label": "execute(task)", "async": true },
+        { "id": "run-r", "from": "sched", "to": "loop", "label": "started", "reply": true },
+        { "id": "wait", "from": "loop", "to": "loop", "label": "wait(until next)" },
+        { "id": "busy", "from": "loop", "to": "sched", "label": "poll every ms", "rejected": true, "kind": "error" }
+      ],
+      "frames": [
+        { "from": "poll", "to": "execute", "kind": "loop", "label": "while due" }
+      ],
+      "activations": [
+        { "actor": "sched", "from": "add", "to": "add-r" },
+        { "actor": "sched", "from": "run", "to": "run-r" },
+        { "actor": "queue", "from": "poll", "to": "poll-r" }
+      ],
+      "steps": [
+        {
+          "title": "Earliest job first",
+          "tag": "key",
+          "text": "The dispatcher only ever needs the earliest job: a min-heap gives it in O(1) peek and O(log n) insert/remove.",
+          "keyIdea": "`schedule()` wraps the task as a `ScheduledJob` (Command) and adds it to a heap ordered by next run time.",
+          "msgs": ["add", "q-add", "add-r"],
+          "annotations": [ { "node": "queue", "text": "ordered by nextRunMs" } ],
+          "source": "2-entities-and-patterns"
+        },
+        {
+          "title": "Hand due jobs to workers",
+          "tag": "solution",
+          "text": "Due jobs handed to a worker pool; a slow job must not delay others",
+          "keyIdea": "`runDueJobs()` polls every job whose `nextRunMs <= now` and gives its task to the injected `Executor`.",
+          "msgs": ["run", "poll", "poll-r", "execute", "run-r"],
+          "annotations": [ { "msg": "execute", "text": "slow job runs elsewhere" } ],
+          "source": "1-clarify"
+        },
+        {
+          "title": "Sleep until the next job",
+          "tag": "key",
+          "text": "The loop sleeps exactly until the next due time instead of polling every millisecond; scheduling an earlier job calls `notifyAll()` so the loop wakes and recomputes.",
+          "keyIdea": "`wait(millisUntilNext())` parks the thread; `add()` calls `notifyAll()` because a new earlier job may need the loop.",
+          "msgs": ["wait", "notify"],
+          "focus": ["loop"],
+          "source": "questions"
+        },
+        {
+          "title": "✗ Polling every millisecond",
+          "tag": "trap",
+          "text": "Checks the two key choices: the right data structure and not wasting CPU while waiting.",
+          "keyIdea": "A loop that re-checks the queue every millisecond wastes CPU; wait/notify sleeps exactly as long as needed.",
+          "msgs": ["busy"],
+          "annotations": [ { "msg": "busy", "text": "wastes CPU" } ],
+          "source": "questions"
+        },
+        {
+          "title": "Say it out loud",
+          "tag": "recap",
+          "text": "**Min-heap gives the next job; sleep until it’s due, wake early on new jobs.**",
+          "keyIdea": "Heap for the next job, wait until due, notify on add — `java.util.concurrent.DelayQueue` packages the same idea.",
+          "msgs": ["q-add", "poll", "wait", "notify"],
+          "source": "questions"
+        }
+      ]
+    },
+    {
+      "id": "cancel-repeat-fail",
+      "title": "Cancel, repeat, survive failures",
+      "kind": "sequence",
+      "source": "3-code",
+      "legend": ["request", "response", "async", "error"],
+      "actors": [
+        { "id": "client2", "label": "Client", "icon": "user", "shape": "actor", "tier": "edge" },
+        { "id": "sched2", "label": "Scheduler", "icon": "clock", "tier": "app" },
+        { "id": "jobs", "label": "jobs map", "icon": "db", "shape": "cylinder", "tier": "data" },
+        { "id": "queue2", "label": "PriorityQueue", "icon": "queue", "tier": "data" },
+        { "id": "pool", "label": "Worker pool", "icon": "worker", "tier": "ext" }
+      ],
+      "messages": [
+        { "id": "cancel", "from": "client2", "to": "sched2", "label": "cancel(id)" },
+        { "id": "remove", "from": "sched2", "to": "jobs", "label": "jobs.remove(id)" },
+        { "id": "remove-r", "from": "jobs", "to": "sched2", "label": "job", "reply": true },
+        { "id": "flag", "from": "sched2", "to": "sched2", "label": "cancelled = true" },
+        { "id": "cancel-r", "from": "sched2", "to": "client2", "label": "true", "reply": true },
+        { "id": "poll-c", "from": "sched2", "to": "queue2", "label": "poll()" },
+        { "id": "poll-c-r", "from": "queue2", "to": "sched2", "label": "cancelled job", "reply": true },
+        { "id": "skip", "from": "sched2", "to": "sched2", "label": "skip: continue" },
+        { "id": "poll-p", "from": "sched2", "to": "queue2", "label": "poll()" },
+        { "id": "poll-p-r", "from": "queue2", "to": "sched2", "label": "repeating job", "reply": true },
+        { "id": "exec2", "from": "sched2", "to": "pool", "label": "execute(task)", "async": true },
+        { "id": "readd", "from": "sched2", "to": "queue2", "label": "add(next+period)" },
+        { "id": "throw", "from": "pool", "to": "pool", "label": "throw kills worker", "rejected": true, "kind": "error" }
+      ],
+      "activations": [
+        { "actor": "sched2", "from": "cancel", "to": "cancel-r" },
+        { "actor": "jobs", "from": "remove", "to": "remove-r" },
+        { "actor": "queue2", "from": "poll-c", "to": "poll-c-r" },
+        { "actor": "queue2", "from": "poll-p", "to": "poll-p-r" }
+      ],
+      "steps": [
+        {
+          "title": "Cancel is lazy",
+          "tag": "solution",
+          "text": "lazily skipped when it reaches the head",
+          "keyIdea": "`cancel()` removes the job from the map and flags it; the heap is untouched, and `runDueJobs()` skips it when polled.",
+          "msgs": ["cancel", "remove", "remove-r", "flag", "cancel-r", "poll-c", "poll-c-r", "skip"],
+          "annotations": [ { "msg": "skip", "text": "never runs" } ],
+          "source": "3-code"
+        },
+        {
+          "title": "Repeat at a fixed rate",
+          "tag": "tradeoff",
+          "text": "Fixed rate schedules the next run at `previousStart + period` (stays on a grid; may bunch up after a delay); fixed delay schedules at `end + delay` (never overlaps).",
+          "keyIdea": "`nextRunMs += periodMs` re-adds the same job object: fixed rate, not fixed delay.",
+          "msgs": ["poll-p", "poll-p-r", "exec2", "readd"],
+          "annotations": [ { "msg": "readd", "text": "rate = start + period" } ],
+          "source": "questions"
+        },
+        {
+          "title": "Slow jobs stay off dispatch",
+          "tag": "key",
+          "text": "Jobs run on a worker pool so a slow job doesn’t block dispatch; wrap tasks to catch exceptions so one failure doesn’t kill the worker, and apply a retry policy (Strategy) with backoff for failed one-off jobs.",
+          "keyIdea": "Dispatch only hands the task over; the pool runs it, and a retry Strategy with backoff handles failed one-off jobs.",
+          "msgs": ["exec2"],
+          "focus": ["pool"],
+          "source": "questions"
+        },
+        {
+          "title": "✗ An uncaught throw",
+          "tag": "trap",
+          "text": "Run on a pool; catch per job.",
+          "keyIdea": "Without a per-job catch, one failing task kills the worker thread; wrap every task.",
+          "msgs": ["throw"],
+          "annotations": [ { "msg": "throw", "text": "catch per job" } ],
+          "source": "questions"
+        },
+        {
+          "title": "Restarts and many machines",
+          "tag": "tradeoff",
+          "text": "Leases with timeouts let another node pick up jobs from a crashed worker; jobs should be idempotent because at-least-once is the realistic guarantee.",
+          "keyIdea": "Follow-up: persist jobs in a DB, claim each due job with a conditional update, and make jobs idempotent.",
+          "msgs": ["remove"],
+          "focus": ["jobs"],
+          "annotations": [ { "node": "jobs", "text": "→ DB with leases" } ],
+          "source": "questions"
+        }
+      ]
+    }
+  ]
+}

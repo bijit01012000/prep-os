@@ -1,0 +1,192 @@
+{
+  "topicId": "hld/rollbacks-and-immutable-infrastructure",
+  "hook": "Rollback is only fast if the last good version still exists and can be deployed without rebuilding it — which is exactly what immutable infrastructure makes possible.",
+  "mentalModel": {
+    "analogy": "Like keeping every printed edition of a book on the shelf: if the new edition has a typo, you hand out the previous one instead of reprinting under pressure.",
+    "chunks": [
+      "Never modify, always replace",
+      "Every instance traces to a digest",
+      "Rollback = redeploy a known image",
+      "Cheapest rollback layer first",
+      "Schema and side effects don't revert"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "immutable-pipeline",
+      "title": "Build once, replace always",
+      "kind": "flow",
+      "source": "s3",
+      "legend": ["request", "async", "error"],
+      "nodes": [
+        { "id": "commit", "label": "Commit", "icon": "code", "shape": "box", "x": 0, "y": 1, "tier": "edge" },
+        { "id": "build", "label": "Build image", "icon": "gear", "shape": "box", "x": 1, "y": 1, "tier": "app" },
+        { "id": "test", "label": "Test image", "icon": "check", "shape": "box", "x": 2, "y": 1, "tier": "app" },
+        { "id": "reg", "label": "Registry", "icon": "db", "shape": "cylinder", "x": 3, "y": 1, "tier": "data" },
+        { "id": "cfg", "label": "Config + secrets", "icon": "key", "shape": "box", "x": 5, "y": 0, "tier": "ext" },
+        { "id": "fleet", "label": "Instances", "icon": "server", "shape": "stack", "x": 5, "y": 1, "tier": "app" },
+        { "id": "tag", "label": "Mutable tag", "icon": "warning", "shape": "box", "x": 3, "y": 3, "tier": "data", "rejected": true },
+        { "id": "ssh", "label": "SSH patching", "icon": "wrench", "shape": "box", "x": 5, "y": 3, "tier": "ext", "rejected": true }
+      ],
+      "edges": [
+        { "id": "c-b", "from": "commit", "to": "build" },
+        { "id": "b-t", "from": "build", "to": "test" },
+        { "id": "t-r", "from": "test", "to": "reg", "label": "publish" },
+        { "id": "r-f", "from": "reg", "to": "fleet", "label": "launch new" },
+        { "id": "cfg-f", "from": "cfg", "to": "fleet", "label": "fry at boot", "style": "dashed" },
+        { "id": "tag-r", "from": "tag", "to": "reg", "label": "overwritten", "style": "dashed" },
+        { "id": "ssh-f", "from": "ssh", "to": "fleet", "label": "drift", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "Never modified after launch",
+          "tag": "key",
+          "text": "Servers and containers are created from a versioned image and are never modified after launch.",
+          "keyIdea": "Instances come from a versioned image and are replaced, never patched.",
+          "show": ["commit", "build", "test", "reg", "cfg", "fleet", "tag", "ssh"],
+          "focus": ["commit", "build", "test", "reg", "fleet"],
+          "flow": [
+            { "edge": "c-b", "dir": "fwd", "kind": "request" },
+            { "edge": "b-t", "dir": "fwd", "kind": "request" },
+            { "edge": "t-r", "dir": "fwd", "kind": "request", "label": "publish" },
+            { "edge": "r-f", "dir": "fwd", "kind": "request", "label": "launch new" }
+          ],
+          "source": "s3"
+        },
+        {
+          "title": "Traceable to a digest",
+          "tag": "solution",
+          "text": "Every running instance is traceable to an image digest, which is traceable to a commit and build.",
+          "keyIdea": "Instance → image digest → commit and build: always know what is running.",
+          "focus": ["fleet", "reg", "commit"],
+          "annotations": [ { "node": "reg", "text": "tag by digest" } ],
+          "source": "s3"
+        },
+        {
+          "title": "Rollback is a redeploy",
+          "tag": "solution",
+          "text": "Rollback becomes a redeploy of a known image, which uses the same tested path as a normal deploy.",
+          "keyIdea": "Rolling back redeploys a known image through the same tested path as any deploy.",
+          "focus": ["reg", "fleet"],
+          "flow": [ { "edge": "r-f", "dir": "fwd", "kind": "request", "label": "previous image" } ],
+          "source": "s3"
+        },
+        {
+          "title": "Bake runtime, fry config",
+          "tag": "tradeoff",
+          "text": "A common compromise bakes the application and runtime, and fries only environment-specific settings and secrets.",
+          "keyIdea": "Bake the app and runtime into the image; inject only environment settings and secrets at boot.",
+          "focus": ["cfg", "fleet", "build"],
+          "flow": [ { "edge": "cfg-f", "dir": "fwd", "kind": "async", "label": "fry at boot" } ],
+          "source": "s4"
+        },
+        {
+          "title": "✗ Overwritten image tag",
+          "tag": "trap",
+          "text": "**Missing artifact:** the previous image was overwritten or garbage-collected, so there is nothing to redeploy.",
+          "keyIdea": "Overwrite or garbage-collect the previous image and there is nothing to roll back to.",
+          "focus": ["tag", "reg"],
+          "flow": [ { "edge": "tag-r", "dir": "fwd", "kind": "error", "label": "overwritten" } ],
+          "source": "s11"
+        },
+        {
+          "title": "✗ Patching in place",
+          "tag": "trap",
+          "text": "If servers are patched in place, there is no clean previous state to return to.",
+          "keyIdea": "Hand-patched servers drift and leave no clean previous state.",
+          "focus": ["ssh", "fleet"],
+          "flow": [ { "edge": "ssh-f", "dir": "fwd", "kind": "error", "label": "drift" } ],
+          "source": "s1"
+        }
+      ]
+    },
+    {
+      "id": "rollback-layers",
+      "title": "Layers of rollback",
+      "kind": "flow",
+      "source": "s6",
+      "legend": ["request", "error"],
+      "nodes": [
+        { "id": "bad", "label": "Bad release", "icon": "fire", "shape": "actor", "x": 0, "y": 1, "tier": "edge" },
+        { "id": "flag", "label": "Feature flag", "icon": "flag", "shape": "hex", "x": 1, "y": 1, "tier": "app" },
+        { "id": "traffic", "label": "Traffic switch", "icon": "lb", "shape": "hex", "x": 2, "y": 1, "tier": "edge" },
+        { "id": "redeploy", "label": "Redeploy", "icon": "rocket", "shape": "box", "x": 3, "y": 1, "tier": "app" },
+        { "id": "cfgrev", "label": "Config revert", "icon": "gear", "shape": "box", "x": 4, "y": 1, "tier": "app" },
+        { "id": "restore", "label": "Data restore", "icon": "db", "shape": "cylinder", "x": 5, "y": 1, "tier": "data" },
+        { "id": "schema", "label": "New schema", "icon": "db", "shape": "cylinder", "x": 3, "y": 3, "tier": "data", "rejected": true },
+        { "id": "fwd", "label": "Roll forward", "icon": "bolt", "shape": "box", "x": 5, "y": 3, "tier": "app" }
+      ],
+      "edges": [
+        { "id": "bad-flag", "from": "bad", "to": "flag", "label": "cheapest first" },
+        { "id": "flag-traffic", "from": "flag", "to": "traffic" },
+        { "id": "traffic-redeploy", "from": "traffic", "to": "redeploy" },
+        { "id": "redeploy-cfg", "from": "redeploy", "to": "cfgrev" },
+        { "id": "cfg-restore", "from": "cfgrev", "to": "restore", "label": "last resort" },
+        { "id": "redeploy-schema", "from": "redeploy", "to": "schema", "label": "old code", "style": "dashed" },
+        { "id": "schema-fwd", "from": "schema", "to": "fwd", "label": "fix instead" }
+      ],
+      "steps": [
+        {
+          "title": "Cheapest to most expensive",
+          "tag": "key",
+          "text": "From cheapest to most expensive: disable a feature flag, switch traffic back to the previous environment, redeploy the previous artifact, revert configuration, and finally restore data from a backup.",
+          "keyIdea": "Flag → traffic switch → redeploy → config revert → data restore, cheapest first.",
+          "show": ["bad", "flag", "traffic", "redeploy", "cfgrev", "restore", "schema", "fwd"],
+          "focus": ["flag", "traffic", "redeploy", "cfgrev", "restore"],
+          "flow": [
+            { "edge": "bad-flag", "dir": "fwd", "kind": "request", "label": "cheapest first" },
+            { "edge": "flag-traffic", "dir": "fwd", "kind": "request" },
+            { "edge": "traffic-redeploy", "dir": "fwd", "kind": "request" },
+            { "edge": "redeploy-cfg", "dir": "fwd", "kind": "request" },
+            { "edge": "cfg-restore", "dir": "fwd", "kind": "request", "label": "last resort" }
+          ],
+          "source": "questions-2"
+        },
+        {
+          "title": "Flag off in seconds",
+          "tag": "solution",
+          "text": "**Feature flag:** turn off the behavior in seconds without touching infrastructure; fastest and least invasive.",
+          "keyIdea": "A feature flag turns the behavior off in seconds without touching infrastructure.",
+          "focus": ["bad", "flag"],
+          "flow": [ { "edge": "bad-flag", "dir": "fwd", "kind": "request", "label": "cheapest first" } ],
+          "source": "s6"
+        },
+        {
+          "title": "Cheapest layer that works",
+          "tag": "recap",
+          "text": "Use the cheapest layer that actually removes the harm; escalating to a redeploy for a flag-gated bug wastes the outage window.",
+          "keyIdea": "Escalating to a redeploy for a flag-gated bug wastes the outage window.",
+          "focus": ["flag", "redeploy"],
+          "source": "s6"
+        },
+        {
+          "title": "✗ Old code, new schema",
+          "tag": "trap",
+          "text": "Because the schema may have moved forward irreversibly, or the new version may have written data in a format the old code cannot read.",
+          "keyIdea": "Old code redeployed against a migrated schema or new-format data fails.",
+          "focus": ["redeploy", "schema"],
+          "flow": [ { "edge": "redeploy-schema", "dir": "fwd", "kind": "error", "label": "old code" } ],
+          "source": "questions-2"
+        },
+        {
+          "title": "✗ Restore loses writes",
+          "tag": "trap",
+          "text": "**Data restore:** the last resort, because it loses writes made after the snapshot.",
+          "keyIdea": "Restoring data loses every write made after the snapshot.",
+          "focus": ["restore"],
+          "flow": [ { "edge": "cfg-restore", "dir": "fwd", "kind": "error", "label": "last resort" } ],
+          "source": "s6"
+        },
+        {
+          "title": "Back or forward?",
+          "tag": "tradeoff",
+          "text": "If the fix is small and the rollback is expensive, roll forward; if the rollback is cheap, revert first and fix calmly.",
+          "keyIdea": "Small fix, expensive rollback → roll forward; cheap rollback → revert, then fix calmly.",
+          "focus": ["schema", "fwd"],
+          "flow": [ { "edge": "schema-fwd", "dir": "fwd", "kind": "request", "label": "fix instead" } ],
+          "source": "s9"
+        }
+      ]
+    }
+  ]
+}

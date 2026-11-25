@@ -1,0 +1,265 @@
+{
+  "topicId": "hld/p-search-and-typeahead",
+  "hook": "Full-text search turns documents into an inverted index; typeahead is a second, much hotter path.",
+  "mentalModel": {
+    "analogy": "A book's back-of-index: look up a word, get its pages, and never read the whole book.",
+    "chunks": [
+      "Database stays the source of truth",
+      "Index built by workers, versioned",
+      "Shards fan out, then rerank",
+      "Typeahead: prefix to top-k",
+      "Typeahead never blocks the search box"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "index-pipeline",
+      "title": "Index pipeline",
+      "kind": "flow",
+      "source": "s5",
+      "legend": ["request", "async", "error"],
+      "nodes": [
+        { "id": "db", "label": "Source database", "icon": "db", "shape": "cylinder", "x": 0, "y": 2, "tier": "data" },
+        { "id": "outbox", "label": "Outbox", "icon": "queue", "shape": "box", "x": 1, "y": 2, "tier": "async" },
+        { "id": "worker", "label": "Indexer", "icon": "worker", "shape": "box", "x": 2, "y": 2, "tier": "app" },
+        { "id": "analyzer", "label": "Analyzer", "icon": "code", "shape": "note", "x": 2, "y": 0, "tier": "app" },
+        { "id": "seg", "label": "Search index", "icon": "db", "shape": "stack", "x": 4, "y": 2, "tier": "data" },
+        { "id": "alias", "label": "Alias swap", "icon": "gear", "shape": "hex", "x": 4, "y": 0, "tier": "app" },
+        { "id": "readers", "label": "Search readers", "icon": "browser", "shape": "actor", "x": 6, "y": 1, "tier": "edge" }
+      ],
+      "edges": [
+        { "id": "db-outbox", "from": "db", "to": "outbox", "label": "change event" },
+        { "id": "outbox-worker", "from": "outbox", "to": "worker", "label": "consume" },
+        { "id": "worker-analyzer", "from": "worker", "to": "analyzer", "label": "transform" },
+        { "id": "analyzer-seg", "from": "analyzer", "to": "seg", "label": "bulk write" },
+        { "id": "seg-readers", "from": "seg", "to": "readers", "label": "query" },
+        { "id": "alias-readers", "from": "alias", "to": "readers", "label": "swap", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "Database stays the truth",
+          "tag": "problem",
+          "text": "The transactional database remains the source of truth; a change stream or outbox publishes inserts, updates, and deletes.",
+          "keyIdea": "The index is a derived view; the database stays the truth.",
+          "show": ["db", "outbox", "worker", "analyzer", "seg", "alias", "readers"],
+          "focus": ["db", "outbox"],
+          "flow": [ { "edge": "db-outbox", "dir": "fwd", "kind": "async", "label": "change event" } ],
+          "source": "s5"
+        },
+        {
+          "title": "Workers build search documents",
+          "tag": "solution",
+          "text": "Indexing workers transform records into search documents, enrich them with denormalized fields, and write them to the index.",
+          "keyIdea": "Workers consume changes, transform them, and write search documents.",
+          "focus": ["worker", "analyzer", "seg"],
+          "flow": [
+            { "edge": "outbox-worker", "dir": "fwd", "kind": "async", "label": "consume" },
+            { "edge": "worker-analyzer", "dir": "fwd", "kind": "request", "label": "transform" },
+            { "edge": "analyzer-seg", "dir": "fwd", "kind": "request", "label": "bulk write" }
+          ],
+          "source": "s5"
+        },
+        {
+          "title": "Versioned, idempotent writes",
+          "tag": "key",
+          "text": "Each document carries a stable ID and a version so out-of-order updates can be rejected or overwritten safely.",
+          "keyIdea": "A stable ID and a version let out-of-order updates be rejected or overwritten safely.",
+          "focus": ["seg"],
+          "annotations": [ { "node": "seg", "text": "stable ID + version" } ],
+          "source": "s5"
+        },
+        {
+          "title": "Deletes leave tombstones",
+          "tag": "key",
+          "text": "Deletes are represented as tombstones or versioned updates, then physically removed during segment merges.",
+          "keyIdea": "Deletes become tombstones or versioned updates, removed later by segment merges.",
+          "focus": ["seg"],
+          "annotations": [ { "node": "seg", "text": "tombstones until merge" } ],
+          "source": "s5"
+        },
+        {
+          "title": "Full reindex, then alias swap",
+          "tag": "solution",
+          "text": "A full reindex builds a new index in parallel, then swaps an alias so readers never see a half-built index.",
+          "keyIdea": "Build the new index in parallel, then switch the alias so readers never see a half-built one.",
+          "focus": ["alias", "readers"],
+          "flow": [ { "edge": "alias-readers", "dir": "fwd", "kind": "request", "label": "swap" } ],
+          "annotations": [ { "node": "alias", "text": "build new, then switch" } ],
+          "source": "s5"
+        },
+        {
+          "title": "Bulk writes delay visibility",
+          "tag": "tradeoff",
+          "text": "Bulk indexing is far more efficient than one document per request, but it increases the visibility delay.",
+          "keyIdea": "Bulk indexing is efficient but makes new documents visible later.",
+          "focus": ["analyzer", "seg"],
+          "annotations": [ { "node": "seg", "text": "visibility delay" } ],
+          "source": "s5"
+        }
+      ]
+    },
+    {
+      "id": "query-path",
+      "title": "Query fan-out and rerank",
+      "kind": "flow",
+      "source": "s9",
+      "legend": ["request", "response", "error"],
+      "nodes": [
+        { "id": "client", "label": "Client", "icon": "user", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "search", "label": "Search service", "icon": "server", "shape": "box", "x": 2, "y": 2, "tier": "app" },
+        { "id": "cache", "label": "Query cache", "icon": "cache", "shape": "cylinder", "x": 2, "y": 0, "tier": "data" },
+        { "id": "shards", "label": "Index shards", "icon": "db", "shape": "stack", "x": 4, "y": 2, "tier": "data" },
+        { "id": "rerank", "label": "Rerank", "icon": "chart", "shape": "box", "x": 4, "y": 4, "tier": "app" }
+      ],
+      "edges": [
+        { "id": "c-s", "from": "client", "to": "search", "label": "GET /search" },
+        { "id": "s-cache", "from": "search", "to": "cache", "label": "hot queries", "style": "dashed" },
+        { "id": "s-sh", "from": "search", "to": "shards", "label": "fan out" },
+        { "id": "sh-rr", "from": "shards", "to": "rerank", "label": "candidates" }
+      ],
+      "steps": [
+        {
+          "title": "Query fans out to every shard",
+          "tag": "problem",
+          "text": "Document-partitioned shards each hold a subset of the corpus; a query fans out to every shard and merges the top results.",
+          "keyIdea": "Each shard holds part of the corpus; a query fans out and merges the top results.",
+          "show": ["client", "search", "cache", "shards", "rerank"],
+          "focus": ["client", "search", "shards"],
+          "flow": [
+            { "edge": "c-s", "dir": "fwd", "kind": "request", "label": "GET /search" },
+            { "edge": "s-sh", "dir": "fwd", "kind": "request", "label": "fan out" },
+            { "edge": "s-sh", "dir": "back", "kind": "response", "label": "top-k" },
+            { "edge": "c-s", "dir": "back", "kind": "response", "label": "results" }
+          ],
+          "source": "s9"
+        },
+        {
+          "title": "Retrieve cheaply, then rerank",
+          "tag": "solution",
+          "text": "Retrieve a candidate set cheaply with the inverted index, then rerank the top candidates with more expensive signals.",
+          "keyIdea": "Cheap retrieval produces candidates; expensive signals rerank only the top ones.",
+          "focus": ["shards", "rerank"],
+          "flow": [ { "edge": "sh-rr", "dir": "fwd", "kind": "request", "label": "candidates" } ],
+          "source": "s6"
+        },
+        {
+          "title": "One slow shard sets the latency",
+          "tag": "trap",
+          "text": "The scatter-gather tail is the limiting factor: one slow shard delays the whole response, so hedge or time out slow shards.",
+          "keyIdea": "The slowest shard sets the response time; hedge or time out slow shards.",
+          "focus": ["search", "shards"],
+          "flow": [ { "edge": "s-sh", "dir": "fwd", "kind": "error", "label": "slow shard" } ],
+          "annotations": [ { "node": "shards", "text": "hedge or time out" } ],
+          "source": "s9"
+        },
+        {
+          "title": "Shard down: partial results",
+          "tag": "trap",
+          "text": "If a shard is unavailable, return partial results with a clear signal rather than failing the entire query.",
+          "keyIdea": "A down shard yields flagged partial results, not a failed query.",
+          "focus": ["search", "shards"],
+          "flow": [ { "edge": "s-sh", "dir": "back", "kind": "error", "label": "shard down" } ],
+          "source": "s12"
+        },
+        {
+          "title": "Cache the hot query head",
+          "tag": "key",
+          "text": "Cache popular query results and top prefixes at the edge or in a shared cache; the head of the query distribution is extremely repetitive.",
+          "keyIdea": "Popular queries repeat heavily, so cache their results at the edge or in a shared cache.",
+          "focus": ["cache"],
+          "flow": [
+            { "edge": "s-cache", "dir": "fwd", "kind": "request", "label": "hot queries" },
+            { "edge": "s-cache", "dir": "back", "kind": "response", "label": "cached results" }
+          ],
+          "source": "s11"
+        }
+      ]
+    },
+    {
+      "id": "typeahead",
+      "title": "Typeahead path",
+      "kind": "flow",
+      "source": "s8",
+      "legend": ["request", "response", "error"],
+      "nodes": [
+        { "id": "user", "label": "Client", "icon": "user", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "debounce", "label": "Debounce", "icon": "clock", "shape": "box", "x": 1, "y": 2, "tier": "edge" },
+        { "id": "cache", "label": "Prefix cache", "icon": "cache", "shape": "cylinder", "x": 1, "y": 0, "tier": "data" },
+        { "id": "prefix", "label": "Prefix index", "icon": "map", "shape": "cylinder", "x": 3, "y": 2, "tier": "data" },
+        { "id": "rank", "label": "Rank top-k", "icon": "chart", "shape": "box", "x": 5, "y": 2, "tier": "app" },
+        { "id": "fallback", "label": "Doc index", "icon": "db", "shape": "cylinder", "x": 3, "y": 4, "tier": "data" }
+      ],
+      "edges": [
+        { "id": "u-d", "from": "user", "to": "debounce", "label": "keystroke" },
+        { "id": "d-c", "from": "debounce", "to": "cache", "label": "prefix" },
+        { "id": "d-p", "from": "debounce", "to": "prefix", "label": "prefix" },
+        { "id": "p-r", "from": "prefix", "to": "rank", "label": "candidates" },
+        { "id": "p-f", "from": "prefix", "to": "fallback", "label": "no history", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "Prefix in, suggestions out",
+          "tag": "problem",
+          "text": "Typeahead answers a different question from search: not 'which documents match' but 'which queries are other people likely to complete this prefix with'.",
+          "keyIdea": "Typeahead predicts likely queries from a prefix, not matching documents.",
+          "show": ["user", "debounce", "cache", "prefix", "rank", "fallback"],
+          "focus": ["user", "debounce"],
+          "flow": [
+            { "edge": "u-d", "dir": "fwd", "kind": "request", "label": "keystroke" },
+            { "edge": "u-d", "dir": "back", "kind": "response", "label": "top-k" }
+          ],
+          "source": "s8"
+        },
+        {
+          "title": "Debounce and cancel stale",
+          "tag": "solution",
+          "text": "The client should debounce keystrokes, require a minimum prefix length, and cancel stale in-flight requests.",
+          "keyIdea": "Debounce keystrokes, require a minimum prefix, and cancel stale requests.",
+          "focus": ["user", "debounce"],
+          "flow": [ { "edge": "u-d", "dir": "fwd", "kind": "request", "label": "keystroke" } ],
+          "source": "s8"
+        },
+        {
+          "title": "Precomputed top-k per prefix",
+          "tag": "key",
+          "text": "A prefix index, trie, or finite-state transducer enumerates completions; precomputed top-k lists per prefix avoid traversal at request time.",
+          "keyIdea": "Precomputed top-k lists per prefix avoid traversal at request time.",
+          "focus": ["debounce", "cache", "prefix"],
+          "flow": [
+            { "edge": "d-c", "dir": "fwd", "kind": "request", "label": "prefix" },
+            { "edge": "d-p", "dir": "fwd", "kind": "request", "label": "prefix" }
+          ],
+          "annotations": [ { "node": "prefix", "text": "top-k per prefix" } ],
+          "source": "s8"
+        },
+        {
+          "title": "Rank and filter suggestions",
+          "tag": "solution",
+          "text": "Suggestions are ranked by popularity, recency, trending signals, and personalization, with unsafe or low-quality terms filtered out.",
+          "keyIdea": "Suggestions are ranked by popularity, recency, trends, and personalization, with unsafe terms filtered.",
+          "focus": ["prefix", "rank"],
+          "flow": [ { "edge": "p-r", "dir": "fwd", "kind": "request", "label": "candidates" } ],
+          "source": "s8"
+        },
+        {
+          "title": "No history: lexical fallback",
+          "tag": "tradeoff",
+          "text": "New or rare queries may have no history, so fall back to lexical completions from the document index.",
+          "keyIdea": "Rare queries with no history fall back to lexical completions from the document index.",
+          "focus": ["prefix", "fallback"],
+          "flow": [ { "edge": "p-f", "dir": "fwd", "kind": "request", "label": "no history" } ],
+          "source": "s8"
+        },
+        {
+          "title": "Full search path for typeahead",
+          "tag": "trap",
+          "text": "Building typeahead on the full search path without caching, debouncing, or a separate latency budget.",
+          "keyIdea": "Typeahead on the full search path, with no cache or debounce, drowns the search cluster.",
+          "focus": ["debounce", "prefix"],
+          "flow": [ { "edge": "d-p", "dir": "fwd", "kind": "error", "label": "no cache" } ],
+          "source": "traps"
+        }
+      ]
+    }
+  ]
+}

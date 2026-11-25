@@ -1,0 +1,214 @@
+{
+  "topicId": "hld/geohash",
+  "hook": "A geohash turns a latitude and longitude into a short sortable string, so an ordinary B-tree index can answer \"what is near this point?\"",
+  "mentalModel": {
+    "analogy": "Like street-address prefixes: each extra character narrows the area, and nearby places share their leading characters.",
+    "chunks": [
+      "Lat/lon → one sortable string",
+      "Shared prefix = same cell",
+      "Scan 3×3 cells, then filter",
+      "Boundaries need neighbour cells",
+      "Exact distance last"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "encode-and-index",
+      "title": "Encode and index",
+      "kind": "flow",
+      "source": "s1",
+      "metrics": [
+        { "id": "bits", "label": "Bits per char", "unit": "bits" }
+      ],
+      "legend": ["request", "error"],
+      "nodes": [
+        { "id": "point", "label": "Lat / lon", "icon": "globe", "shape": "box", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "latidx", "label": "Two indexes", "icon": "chart", "shape": "box", "x": 0, "y": 0, "tier": "ext", "rejected": true },
+        { "id": "enc", "label": "Geohash encoder", "icon": "code", "shape": "hex", "x": 1, "y": 2, "tier": "app" },
+        { "id": "hash", "label": "9q8yyk8", "icon": "key", "shape": "box", "x": 2, "y": 2, "tier": "app" },
+        { "id": "btree", "label": "B-tree index", "icon": "db", "shape": "cylinder", "x": 3, "y": 2, "tier": "data" },
+        { "id": "rows", "label": "Restaurant rows", "icon": "file", "shape": "cylinder", "x": 4, "y": 2, "tier": "data" }
+      ],
+      "edges": [
+        { "id": "point-enc", "from": "point", "to": "enc", "label": "lat, lon" },
+        { "id": "enc-hash", "from": "enc", "to": "hash", "label": "Base32" },
+        { "id": "hash-btree", "from": "hash", "to": "btree", "label": "index key" },
+        { "id": "btree-rows", "from": "btree", "to": "rows", "label": "row lookup" },
+        { "id": "point-latidx", "from": "point", "to": "latidx", "label": "two ranges", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "Two numbers, one index",
+          "tag": "problem",
+          "text": "A food-delivery app wants every restaurant within 500 meters of the user. Restaurants already have a latitude and a longitude, so it looks like a solved problem.",
+          "keyIdea": "Restaurants within 500 m need a 2D lookup, not two separate range lookups.",
+          "show": ["point", "latidx", "enc", "hash", "btree", "rows"],
+          "focus": ["point"],
+          "source": "s1"
+        },
+        {
+          "title": "✗ Lat and lon indexes",
+          "tag": "trap",
+          "text": "A separate index on `latitude` and on `longitude` still leaves the database to combine two independent ranges.",
+          "keyIdea": "A B-tree orders one dimension; two indexes still leave the database to combine ranges.",
+          "focus": ["latidx", "point"],
+          "flow": [
+            { "edge": "point-latidx", "dir": "fwd", "kind": "error", "label": "strip + filter" }
+          ],
+          "source": "s1"
+        },
+        {
+          "title": "One string per point",
+          "tag": "solution",
+          "text": "A geohash converts a coordinate pair into a short string of letters and digits, for example `9q8yyk8`.",
+          "keyIdea": "A geohash is one short string that stands for a rectangle, not a single point.",
+          "focus": ["point", "enc", "hash"],
+          "flow": [
+            { "edge": "point-enc", "dir": "fwd", "kind": "request", "label": "lat, lon" },
+            { "edge": "enc-hash", "dir": "fwd", "kind": "response", "label": "Base32" }
+          ],
+          "metrics": { "bits": "5" },
+          "source": "s2"
+        },
+        {
+          "title": "Bits merged, then Base32",
+          "tag": "solution",
+          "text": "The two bit sequences are merged by taking longitude first, then latitude, then the next longitude bit, and so on.",
+          "keyIdea": "Longitude and latitude bits are interleaved, then cut into five-bit Base32 characters.",
+          "focus": ["enc"],
+          "annotations": [ { "node": "enc", "text": "5 bits per char" } ],
+          "source": "s4"
+        },
+        {
+          "title": "Plain B-tree index",
+          "tag": "key",
+          "text": "Create a normal B-tree index on the geohash column; no spatial extension is required.",
+          "keyIdea": "Store the geohash in a string column with a normal B-tree; keep raw lat/lon too.",
+          "focus": ["hash", "btree"],
+          "flow": [
+            { "edge": "hash-btree", "dir": "fwd", "kind": "request", "label": "index key" }
+          ],
+          "annotations": [
+            { "node": "rows", "text": "keep raw lat/lon" },
+            { "node": "btree", "text": "no spatial extension" }
+          ],
+          "source": "s6"
+        },
+        {
+          "title": "✗ Single cell drops neighbors",
+          "tag": "trap",
+          "text": "Searching a single cell therefore silently drops true neighbors, which is the classic geohash bug: flawless in a demo, lossy near cell edges in production.",
+          "keyIdea": "Searching only the user's own cell silently loses true neighbors near cell edges.",
+          "focus": ["hash", "btree"],
+          "flow": [
+            { "edge": "hash-btree", "dir": "back", "kind": "error", "label": "neighbors dropped" }
+          ],
+          "source": "s7"
+        }
+      ]
+    },
+    {
+      "id": "nearby-search",
+      "title": "Nearby search",
+      "kind": "flow",
+      "source": "s10",
+      "metrics": [
+        { "id": "scans", "label": "Prefix scans" }
+      ],
+      "legend": ["request", "response", "error"],
+      "nodes": [
+        { "id": "user", "label": "User", "icon": "user", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "enc", "label": "Encode position", "icon": "code", "shape": "hex", "x": 1, "y": 2, "tier": "app" },
+        { "id": "cells", "label": "Neighbors", "icon": "globe", "shape": "stack", "x": 2, "y": 1, "tier": "app" },
+        { "id": "bad", "label": "Own cell only", "icon": "bolt", "shape": "box", "x": 1, "y": 0, "tier": "ext", "rejected": true },
+        { "id": "idx", "label": "Prefix scans", "icon": "db", "shape": "cylinder", "x": 3, "y": 1, "tier": "data" },
+        { "id": "cand", "label": "Candidate rows", "icon": "file", "shape": "box", "x": 4, "y": 1, "tier": "data" },
+        { "id": "hav", "label": "Haversine", "icon": "gear", "shape": "box", "x": 5, "y": 1, "tier": "app" },
+        { "id": "res", "label": "Sorted results", "icon": "chart", "shape": "note", "x": 6, "y": 1, "tier": "edge" }
+      ],
+      "edges": [
+        { "id": "user-enc", "from": "user", "to": "enc", "label": "lat, lon" },
+        { "id": "enc-cells", "from": "enc", "to": "cells", "label": "cell code" },
+        { "id": "enc-bad", "from": "enc", "to": "bad", "label": "own cell only", "style": "dashed" },
+        { "id": "cells-idx", "from": "cells", "to": "idx", "label": "scan each cell" },
+        { "id": "idx-cand", "from": "idx", "to": "cand", "label": "candidates" },
+        { "id": "cand-hav", "from": "cand", "to": "hav", "label": "exact distance" },
+        { "id": "hav-res", "from": "hav", "to": "res", "label": "within radius" }
+      ],
+      "steps": [
+        {
+          "title": "Nearby search, end to end",
+          "tag": "solution",
+          "text": "On read, encode the user's position, compute the eight neighbors, run nine prefix scans, distance-filter, and sort.",
+          "keyIdea": "Encode the user, read the neighbor cells, scan the index, filter by distance, sort.",
+          "show": ["user", "enc", "cells", "bad", "idx", "cand", "hav", "res"],
+          "focus": ["user", "enc"],
+          "flow": [
+            { "edge": "user-enc", "dir": "fwd", "kind": "request", "label": "lat, lon" }
+          ],
+          "metrics": { "scans": "9" },
+          "source": "s10"
+        },
+        {
+          "title": "Eight neighbors form 3×3",
+          "tag": "solution",
+          "text": "Every cell has eight neighbors — north, south, east, west, and four diagonals — forming a 3×3 block with the user's cell.",
+          "keyIdea": "The user's cell plus its eight neighbors form a 3×3 block of cells.",
+          "focus": ["enc", "cells"],
+          "flow": [
+            { "edge": "enc-cells", "dir": "fwd", "kind": "request", "label": "cell code" }
+          ],
+          "annotations": [ { "node": "cells", "text": "eight neighbors" } ],
+          "source": "s8"
+        },
+        {
+          "title": "Small index seeks",
+          "tag": "solution",
+          "text": "The nine prefix scans can be issued as one `IN` query or nine range scans; either way they are small index seeks.",
+          "keyIdea": "Nine prefix scans, each a small index seek, instead of one strip across the globe.",
+          "focus": ["cells", "idx", "cand"],
+          "flow": [
+            { "edge": "cells-idx", "dir": "fwd", "kind": "request", "label": "scan each cell" },
+            { "edge": "idx-cand", "dir": "fwd", "kind": "response", "label": "candidates" }
+          ],
+          "metrics": { "scans": "9" },
+          "annotations": [ { "node": "idx", "text": "small index seeks" } ],
+          "source": "s8"
+        },
+        {
+          "title": "Exact distance on candidates",
+          "tag": "solution",
+          "text": "Run an exact distance calculation on each candidate, typically the Haversine formula or the database's distance function.",
+          "keyIdea": "Each candidate gets an exact distance check; the rest are dropped and sorted.",
+          "focus": ["cand", "hav", "res"],
+          "flow": [
+            { "edge": "cand-hav", "dir": "fwd", "kind": "request", "label": "exact distance" },
+            { "edge": "hav-res", "dir": "fwd", "kind": "response", "label": "within radius" }
+          ],
+          "annotations": [ { "node": "res", "text": "sorted by distance" } ],
+          "source": "s9"
+        },
+        {
+          "title": "✗ Own cell only",
+          "tag": "trap",
+          "text": "A user standing just inside one cell can be meters away from a restaurant just inside the next cell.",
+          "keyIdea": "Points on either side of a cell edge can be meters apart yet in different cells.",
+          "focus": ["enc", "bad"],
+          "flow": [
+            { "edge": "enc-bad", "dir": "fwd", "kind": "error", "label": "misses neighbors" }
+          ],
+          "source": "s7"
+        },
+        {
+          "title": "Cell must reach the radius",
+          "tag": "trap",
+          "text": "For the 3×3 rule to be correct, the cell must be at least as wide and tall as the search radius.",
+          "keyIdea": "The 3×3 block only covers the radius if each cell is at least as large as the radius.",
+          "focus": ["cells"],
+          "annotations": [ { "node": "cells", "text": "cell ≥ radius" } ],
+          "source": "s8"
+        }
+      ]
+    }
+  ]
+}

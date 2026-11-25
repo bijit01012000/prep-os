@@ -1,0 +1,191 @@
+{
+  "topicId": "hld/graphql",
+  "hook": "GraphQL lets the client describe the response shape against a typed schema, which removes over-fetching and multiple round trips but moves cost, caching, and abuse control onto the server.",
+  "mentalModel": {
+    "analogy": "A buffet order slip: you tick exactly the dishes you want, the waiter checks the slip against the menu, then each cook fills one item — unless every cook walks to the pantry separately for each plate.",
+    "chunks": [
+      "Client picks fields; one typed graph",
+      "Validate against schema, then resolve per field",
+      "Partial data with field-level errors",
+      "N+1 → per-request DataLoader batching",
+      "Limit depth and cost, not request count",
+      "One URL: CDN caching mostly gone"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "execution",
+      "title": "One query, many resolvers",
+      "kind": "flow",
+      "source": "s2",
+      "legend": ["request", "response", "error"],
+      "nodes": [
+        { "id": "client", "label": "Mobile / web", "icon": "phone", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "schema", "label": "Schema", "icon": "book", "shape": "note", "x": 2, "y": 0, "tier": "app" },
+        { "id": "gql", "label": "/graphql", "icon": "gateway", "shape": "hex", "x": 2, "y": 2, "tier": "app" },
+        { "id": "orders", "label": "Orders", "icon": "server", "shape": "box", "x": 5, "y": 0, "tier": "app" },
+        { "id": "customers", "label": "Customers", "icon": "server", "shape": "box", "x": 5, "y": 2, "tier": "app" },
+        { "id": "items", "label": "Line items", "icon": "db", "shape": "cylinder", "x": 5, "y": 4, "tier": "data" }
+      ],
+      "edges": [
+        { "id": "c-gql", "from": "client", "to": "gql", "label": "POST /graphql" },
+        { "id": "gql-schema", "from": "gql", "to": "schema", "label": "validate", "style": "dashed" },
+        { "id": "gql-orders", "from": "gql", "to": "orders", "label": "order" },
+        { "id": "gql-customers", "from": "gql", "to": "customers", "label": "customer" },
+        { "id": "gql-items", "from": "gql", "to": "items", "label": "items" }
+      ],
+      "steps": [
+        {
+          "title": "Fixed shapes don't fit screens",
+          "tag": "problem",
+          "text": "In a REST API the server decides the response shape for each endpoint, so the client must fit its needs to that shape.",
+          "keyIdea": "Name + avatar but the full profile arrives (over-fetching); order + customer + items needs several calls (under-fetching).",
+          "show": ["client", "schema", "gql", "orders", "customers", "items"],
+          "focus": ["client", "gql"],
+          "source": "s1"
+        },
+        {
+          "title": "Validate before executing",
+          "tag": "solution",
+          "text": "The server validates the document against the **schema** before executing anything.",
+          "keyIdea": "One endpoint receives the whole document; the typed schema rejects invalid fields before any resolver runs.",
+          "focus": ["client", "gql", "schema"],
+          "flow": [
+            { "edge": "c-gql", "dir": "fwd", "kind": "request", "label": "query OrderSummary" },
+            { "edge": "gql-schema", "dir": "fwd", "kind": "request", "label": "validate" }
+          ],
+          "annotations": [ { "node": "schema", "text": "String! = non-null promise" } ],
+          "source": "s2"
+        },
+        {
+          "title": "A resolver per field",
+          "tag": "solution",
+          "text": "Execution walks the selection set and calls a resolver for each field, assembling the response shape.",
+          "keyIdea": "order, customer and items each have a resolver; the response mirrors the query's shape exactly.",
+          "focus": ["gql", "orders", "customers", "items", "client"],
+          "flow": [
+            { "edge": "gql-orders", "dir": "fwd", "kind": "request", "label": "order" },
+            { "edge": "gql-customers", "dir": "fwd", "kind": "request", "label": "customer" },
+            { "edge": "gql-items", "dir": "fwd", "kind": "request", "label": "items" },
+            { "edge": "c-gql", "dir": "back", "kind": "response", "label": "same shape" }
+          ],
+          "source": "s2"
+        },
+        {
+          "title": "Partial data, field errors",
+          "tag": "key",
+          "text": "Errors can appear per field alongside partial data, so one failed field does not necessarily fail the request.",
+          "keyIdea": "A resolver error surfaces on its field; the rest of the tree still returns data.",
+          "focus": ["gql", "customers", "client"],
+          "flow": [
+            { "edge": "gql-customers", "dir": "back", "kind": "error", "label": "field error" },
+            { "edge": "c-gql", "dir": "back", "kind": "response", "label": "data + errors" }
+          ],
+          "source": "s2"
+        },
+        {
+          "title": "✗ Hiding fields in the UI",
+          "tag": "trap",
+          "text": "Authorise at the field level: hiding a field in the UI is not access control.",
+          "keyIdea": "The client chooses the fields, so authorisation belongs in each resolver, not at the query level.",
+          "focus": ["client", "gql", "customers"],
+          "flow": [ { "edge": "c-gql", "dir": "fwd", "kind": "error", "label": "asks hidden field" } ],
+          "source": "s9"
+        },
+        {
+          "title": "✗ Mutations retried blindly",
+          "tag": "trap",
+          "text": "Mutations are not automatically idempotent; a retried create behaves like a retried POST.",
+          "keyIdea": "Mutation fields run serially, but a retried create still duplicates — use idempotency keys or deduplication.",
+          "focus": ["client", "gql", "orders"],
+          "flow": [
+            { "edge": "c-gql", "dir": "fwd", "kind": "request", "label": "mutation retry" },
+            { "edge": "gql-orders", "dir": "fwd", "kind": "error", "label": "duplicate order" }
+          ],
+          "source": "s6"
+        }
+      ]
+    },
+    {
+      "id": "cost-and-caching",
+      "title": "N+1, cost and caching",
+      "kind": "flow",
+      "source": "s7",
+      "legend": ["request", "response", "error"],
+      "nodes": [
+        { "id": "client", "label": "Client", "icon": "phone", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "cdn", "label": "CDN", "icon": "cdn", "shape": "hex", "x": 2, "y": 0, "tier": "edge", "rejected": true },
+        { "id": "gql", "label": "/graphql", "icon": "gateway", "shape": "hex", "x": 2, "y": 2, "tier": "app" },
+        { "id": "resolver", "label": "Customer resolver", "icon": "code", "shape": "box", "x": 4, "y": 2, "tier": "app" },
+        { "id": "loader", "label": "DataLoader", "icon": "gear", "shape": "box", "x": 4, "y": 4, "tier": "app" },
+        { "id": "db", "label": "Customers DB", "icon": "db", "shape": "cylinder", "x": 6, "y": 2, "tier": "data" }
+      ],
+      "edges": [
+        { "id": "c-cdn", "from": "client", "to": "cdn", "style": "dashed" },
+        { "id": "c-gql", "from": "client", "to": "gql", "label": "one request" },
+        { "id": "gql-res", "from": "gql", "to": "resolver", "label": "50 orders" },
+        { "id": "res-db", "from": "resolver", "to": "db", "label": "per customer" },
+        { "id": "res-loader", "from": "resolver", "to": "loader", "label": "queue keys", "style": "dashed" },
+        { "id": "loader-db", "from": "loader", "to": "db", "label": "one batch" }
+      ],
+      "steps": [
+        {
+          "title": "One request, 50 lookups",
+          "tag": "problem",
+          "text": "A query for 50 orders, each with a customer, can trigger 50 separate customer lookups after the initial list query.",
+          "keyIdea": "The client sees one HTTP request; the server issues dozens of backend calls that HTTP metrics hide.",
+          "show": ["client", "cdn", "gql", "resolver", "loader", "db"],
+          "focus": ["client", "gql", "resolver", "db"],
+          "flow": [
+            { "edge": "c-gql", "dir": "fwd", "kind": "request", "label": "one request" },
+            { "edge": "gql-res", "dir": "fwd", "kind": "request", "label": "50 orders" },
+            { "edge": "res-db", "dir": "fwd", "kind": "error", "label": "50 lookups" }
+          ],
+          "source": "s7"
+        },
+        {
+          "title": "Batch keys within a tick",
+          "tag": "solution",
+          "text": "The fix is batching: collect the keys needed within one execution tick and fetch them in a single call.",
+          "keyIdea": "Each child resolver queues its key; DataLoader issues one batched lookup and maps results back per parent.",
+          "focus": ["resolver", "loader", "db"],
+          "flow": [
+            { "edge": "res-loader", "dir": "fwd", "kind": "request", "label": "queue key 7" },
+            { "edge": "loader-db", "dir": "fwd", "kind": "request", "label": "one batch" },
+            { "edge": "loader-db", "dir": "back", "kind": "response", "label": "mapped per parent" }
+          ],
+          "source": "s7"
+        },
+        {
+          "title": "✗ A global DataLoader",
+          "tag": "trap",
+          "text": "Batch loaders must be per request, not global, or users can see each other's cached data.",
+          "keyIdea": "The loader's cache is per request; sharing it leaks one user's data into another's response.",
+          "focus": ["loader", "client"],
+          "annotations": [ { "node": "loader", "text": "per request only" } ],
+          "source": "s7"
+        },
+        {
+          "title": "✗ Rate limiting by request count",
+          "tag": "trap",
+          "text": "A client can request a very expensive graph traversal in a single legal query, so rate limiting by request count is not enough.",
+          "keyIdea": "Use depth limits, complexity budgets, required pagination, timeouts, and allowlisted persisted queries; aliases multiply cost too.",
+          "focus": ["client", "gql"],
+          "flow": [ { "edge": "c-gql", "dir": "fwd", "kind": "error", "label": "deeply nested query" } ],
+          "annotations": [ { "node": "gql", "text": "depth + complexity limits" } ],
+          "source": "s9"
+        },
+        {
+          "title": "CDN caching mostly disappears",
+          "tag": "tradeoff",
+          "text": "HTTP caching assumes one URL per resource; GraphQL uses one URL for everything, so CDN caching mostly disappears.",
+          "keyIdea": "Persisted queries restore some CDN-ability; clients rely on normalised caches by type and ID.",
+          "focus": ["client", "cdn", "gql"],
+          "flow": [ { "edge": "c-cdn", "dir": "fwd", "kind": "error", "label": "one URL" } ],
+          "annotations": [ { "node": "cdn", "text": "persisted queries help" } ],
+          "source": "s8"
+        }
+      ]
+    }
+  ]
+}

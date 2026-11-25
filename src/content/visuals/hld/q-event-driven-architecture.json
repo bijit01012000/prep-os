@@ -1,0 +1,303 @@
+{
+  "topicId": "hld/q-event-driven-architecture",
+  "hook": "Producers publish immutable past-tense facts to a partitioned broker, and consumers subscribe and react idempotently, trading immediate consistency and simple debugging for temporal decoupling, buffering, and independent evolution.",
+  "mentalModel": {
+    "analogy": "A town notice board: the baker pins up \"bread is ready\" once, anyone who cares reads it whenever they pass, and nobody waits by the board for the baker to answer.",
+    "chunks": [
+      "Events: past-tense facts, many consumers",
+      "Outbox, then relay publishes",
+      "Order only within a partition",
+      "At-least-once: dedupe by event_id",
+      "DLQ needs an owner and replay",
+      "Additive schemas in a registry"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "big-picture",
+      "title": "Big picture",
+      "kind": "flow",
+      "source": "architecture",
+      "metrics": [
+        { "id": "day", "label": "Events", "unit": "/day" },
+        { "id": "avg", "label": "Average", "unit": "/s" },
+        { "id": "peak", "label": "20x peak", "unit": "/s" },
+        { "id": "parts", "label": "Partitions" }
+      ],
+      "legend": ["request", "async", "error"],
+      "nodes": [
+        { "id": "svc", "label": "Order service", "icon": "server", "shape": "box", "x": 0, "y": 2, "tier": "app" },
+        { "id": "outbox", "label": "Outbox", "icon": "file", "shape": "cylinder", "x": 1, "y": 2, "tier": "data" },
+        { "id": "broker", "label": "Event broker", "icon": "queue", "shape": "stack", "x": 2, "y": 2, "tier": "async" },
+        { "id": "pay", "label": "Payment", "icon": "worker", "shape": "box", "x": 4, "y": 0, "tier": "async" },
+        { "id": "inv", "label": "Inventory", "icon": "worker", "shape": "box", "x": 4, "y": 2, "tier": "async" },
+        { "id": "notif", "label": "Notifier", "icon": "worker", "shape": "box", "x": 4, "y": 4, "tier": "async" },
+        { "id": "paydb", "label": "Payment DB", "icon": "db", "shape": "cylinder", "x": 6, "y": 0, "tier": "data" },
+        { "id": "proj", "label": "Read projection", "icon": "chart", "shape": "cylinder", "x": 6, "y": 1, "tier": "data" },
+        { "id": "dlq", "label": "Dead-letter queue", "icon": "warning", "shape": "box", "x": 6, "y": 3, "tier": "async" },
+        { "id": "email", "label": "Email", "icon": "globe", "shape": "box", "x": 6, "y": 4, "tier": "ext" }
+      ],
+      "edges": [
+        { "id": "svc-outbox", "from": "svc", "to": "outbox", "label": "same transaction" },
+        { "id": "outbox-broker", "from": "outbox", "to": "broker", "label": "relay" },
+        { "id": "b-pay", "from": "broker", "to": "pay", "style": "dashed" },
+        { "id": "b-inv", "from": "broker", "to": "inv", "style": "dashed" },
+        { "id": "b-notif", "from": "broker", "to": "notif", "style": "dashed" },
+        { "id": "pay-paydb", "from": "pay", "to": "paydb" },
+        { "id": "pay-proj", "from": "pay", "to": "proj", "label": "projection" },
+        { "id": "inv-dlq", "from": "inv", "to": "dlq", "label": "retries exhausted", "style": "dashed" },
+        { "id": "notif-email", "from": "notif", "to": "email" }
+      ],
+      "steps": [
+        {
+          "title": "Size for peak, not average",
+          "tag": "problem",
+          "text": "Assume 1M events per day, about 12/s average; a 20x peak reaches roughly 240/s, so partition count is sized for peak consumer parallelism rather than average traffic.",
+          "keyIdea": "~12/s on average but ~240/s at peak; 12 partitions set the consumer parallelism.",
+          "show": ["svc", "outbox", "broker", "pay", "inv", "notif", "paydb", "proj", "dlq", "email"],
+          "focus": ["svc", "broker"],
+          "metrics": { "day": "1M", "avg": "~12", "peak": "~240", "parts": "12" },
+          "annotations": [ { "node": "broker", "text": "7 days retention" } ],
+          "source": "requirements"
+        },
+        {
+          "title": "Outbox, then relay",
+          "tag": "solution",
+          "text": "It writes the state change and the event record in one local transaction, then a relay publishes the event, avoiding the dual-write inconsistency.",
+          "keyIdea": "State change and event row commit together; the relay publishes only what committed.",
+          "focus": ["svc", "outbox", "broker"],
+          "flow": [
+            { "edge": "svc-outbox", "dir": "fwd", "kind": "request", "label": "same transaction" },
+            { "edge": "outbox-broker", "dir": "fwd", "kind": "async", "label": "relay" }
+          ],
+          "source": "followups"
+        },
+        {
+          "title": "Fan out, no producer change",
+          "tag": "key",
+          "text": "Producers and consumers do not need to be available at the same time, and new consumers subscribe without producer changes",
+          "keyIdea": "Each consumer group reads the same fact and reacts independently.",
+          "focus": ["broker", "pay", "inv", "notif", "paydb", "email"],
+          "flow": [
+            { "edge": "b-pay", "dir": "fwd", "kind": "async", "label": "OrderPlaced" },
+            { "edge": "b-inv", "dir": "fwd", "kind": "async", "label": "OrderPlaced" },
+            { "edge": "b-notif", "dir": "fwd", "kind": "async", "label": "OrderPlaced" },
+            { "edge": "pay-paydb", "dir": "fwd", "kind": "request" },
+            { "edge": "notif-email", "dir": "fwd", "kind": "request" }
+          ],
+          "source": "tradeoffs"
+        },
+        {
+          "title": "Read models lag",
+          "tag": "tradeoff",
+          "text": "Read models lag, so the UI must show pending states and some reads need the source of truth",
+          "keyIdea": "Target projection lag under a minute; reads that must see the latest write go to the source.",
+          "focus": ["pay", "proj"],
+          "flow": [ { "edge": "pay-proj", "dir": "fwd", "kind": "async", "label": "projection" } ],
+          "annotations": [ { "node": "proj", "text": "lag under a minute" } ],
+          "source": "tradeoffs"
+        },
+        {
+          "title": "Events are not RPC",
+          "tag": "trap",
+          "text": "Using events as remote procedure calls and expecting an immediate reply from a consumer.",
+          "keyIdea": "An event is a fact with many readers; a command has one recipient and can be refused.",
+          "focus": ["broker", "notif"],
+          "flow": [ { "edge": "b-notif", "dir": "back", "kind": "error", "label": "waiting for reply" } ],
+          "source": "traps"
+        },
+        {
+          "title": "DLQ without an owner",
+          "tag": "trap",
+          "text": "Keep DLQ depth at zero; alert on any growth, because a DLQ without an owner becomes a graveyard.",
+          "keyIdea": "Store the event, error, attempts, and consumer version so replay is deterministic.",
+          "focus": ["inv", "dlq"],
+          "flow": [ { "edge": "inv-dlq", "dir": "fwd", "kind": "error", "label": "retries exhausted" } ],
+          "source": "requirements"
+        }
+      ]
+    },
+    {
+      "id": "ordering",
+      "title": "Ordering and duplicates",
+      "kind": "flow",
+      "source": "model",
+      "legend": ["request", "async", "error"],
+      "nodes": [
+        { "id": "prod", "label": "Producer", "icon": "server", "shape": "box", "x": 0, "y": 2, "tier": "app" },
+        { "id": "pa", "label": "Partition A", "icon": "queue", "shape": "box", "x": 2, "y": 0, "tier": "async" },
+        { "id": "pb", "label": "Partition B", "icon": "queue", "shape": "box", "x": 2, "y": 2, "tier": "async" },
+        { "id": "pc", "label": "Partition C", "icon": "queue", "shape": "box", "x": 2, "y": 4, "tier": "async" },
+        { "id": "ca", "label": "Consumer A", "icon": "worker", "shape": "box", "x": 4, "y": 0, "tier": "async" },
+        { "id": "cb", "label": "Consumer B", "icon": "worker", "shape": "box", "x": 4, "y": 2, "tier": "async" },
+        { "id": "cc", "label": "Consumer C", "icon": "worker", "shape": "box", "x": 4, "y": 4, "tier": "async" },
+        { "id": "dedupe", "label": "Dedupe table", "icon": "key", "shape": "cylinder", "x": 6, "y": 2, "tier": "data" },
+        { "id": "global", "label": "Global order", "icon": "clock", "shape": "box", "x": 6, "y": 0, "tier": "ext", "rejected": true },
+        { "id": "threads", "label": "Parallel threads", "icon": "gear", "shape": "box", "x": 6, "y": 4, "tier": "ext", "rejected": true }
+      ],
+      "edges": [
+        { "id": "p-a", "from": "prod", "to": "pa" },
+        { "id": "p-b", "from": "prod", "to": "pb", "label": "key = order_id" },
+        { "id": "p-c", "from": "prod", "to": "pc" },
+        { "id": "a-ca", "from": "pa", "to": "ca", "style": "dashed" },
+        { "id": "b-cb", "from": "pb", "to": "cb", "style": "dashed" },
+        { "id": "c-cc", "from": "pc", "to": "cc", "style": "dashed" },
+        { "id": "cb-dedupe", "from": "cb", "to": "dedupe", "label": "event_id" },
+        { "id": "global-ca", "from": "global", "to": "ca", "style": "dashed" },
+        { "id": "threads-cc", "from": "threads", "to": "cc", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "Order lives in a partition",
+          "tag": "problem",
+          "text": "Ordering is guaranteed only within a partition, so the key must match the business entity, while a coarse key concentrates load.",
+          "keyIdea": "Pick the key from the entity whose order matters, such as order_id.",
+          "show": ["prod", "pa", "pb", "pc", "ca", "cb", "cc", "dedupe", "global", "threads"],
+          "focus": ["prod", "pb"],
+          "flow": [ { "edge": "p-b", "dir": "fwd", "kind": "request", "label": "key = order_id" } ],
+          "source": "model"
+        },
+        {
+          "title": "One consumer per partition",
+          "tag": "solution",
+          "text": "With 12 partitions and a key such as order_id, events for one order stay ordered while twelve consumers can process in parallel.",
+          "keyIdea": "Parallel across partitions, sequential inside each one.",
+          "focus": ["pa", "pb", "pc", "ca", "cb", "cc"],
+          "flow": [
+            { "edge": "a-ca", "dir": "fwd", "kind": "async" },
+            { "edge": "b-cb", "dir": "fwd", "kind": "async" },
+            { "edge": "c-cc", "dir": "fwd", "kind": "async" }
+          ],
+          "annotations": [ { "node": "cb", "text": "scale on lag, not CPU" } ],
+          "source": "requirements"
+        },
+        {
+          "title": "Dedupe by event_id",
+          "tag": "solution",
+          "text": "At-least-once delivery and offset-commit crashes both produce duplicates, and unbounded dedupe history is itself a storage problem.",
+          "keyIdea": "Dedupe table keyed by event_id and consumer group, with a bounded TTL; commit offsets after the effect.",
+          "focus": ["cb", "dedupe"],
+          "flow": [ { "edge": "cb-dedupe", "dir": "fwd", "kind": "request", "label": "event_id" } ],
+          "source": "model"
+        },
+        {
+          "title": "✗ Assuming global order",
+          "tag": "trap",
+          "text": "Assuming ordering across a whole topic instead of only within a partition.",
+          "keyIdea": "There is no order across partitions; global ordering is expensive and rarely needed.",
+          "focus": ["global", "ca"],
+          "flow": [ { "edge": "global-ca", "dir": "fwd", "kind": "error", "label": "no cross-partition order" } ],
+          "source": "traps"
+        },
+        {
+          "title": "✗ Threads inside a partition",
+          "tag": "trap",
+          "text": "Process a partition sequentially inside a consumer; parallel threads or unordered batches break the ordering the broker preserved.",
+          "keyIdea": "The broker kept the order; parallel processing inside the consumer throws it away.",
+          "focus": ["threads", "cc"],
+          "flow": [ { "edge": "threads-cc", "dir": "fwd", "kind": "error", "label": "order broken" } ],
+          "source": "architecture"
+        },
+        {
+          "title": "Hot key caps parallelism",
+          "tag": "tradeoff",
+          "text": "No global order, and one hot key can limit parallelism for that partition",
+          "keyIdea": "A coarse or hot key piles one partition up while others sit idle.",
+          "focus": ["prod", "pb", "cb"],
+          "flow": [
+            { "edge": "p-b", "dir": "fwd", "kind": "error", "label": "hot key" },
+            { "edge": "b-cb", "dir": "fwd", "kind": "async", "label": "lagging" }
+          ],
+          "source": "tradeoffs"
+        }
+      ]
+    },
+    {
+      "id": "schema-replay",
+      "title": "Schemas and replay",
+      "kind": "flow",
+      "source": "followups",
+      "metrics": [ { "id": "hot", "label": "Broker retention" } ],
+      "legend": ["request", "async", "error"],
+      "nodes": [
+        { "id": "prod", "label": "Producer", "icon": "server", "shape": "box", "x": 0, "y": 2, "tier": "app" },
+        { "id": "reg", "label": "Schema registry", "icon": "book", "shape": "cylinder", "x": 0, "y": 0, "tier": "data" },
+        { "id": "broker", "label": "Event broker", "icon": "queue", "shape": "stack", "x": 2, "y": 2, "tier": "async" },
+        { "id": "old", "label": "Old consumer", "icon": "worker", "shape": "box", "x": 4, "y": 1, "tier": "async" },
+        { "id": "new", "label": "New consumer", "icon": "worker", "shape": "box", "x": 4, "y": 3, "tier": "async" },
+        { "id": "archive", "label": "Object storage", "icon": "cloud", "shape": "cylinder", "x": 6, "y": 2, "tier": "data" },
+        { "id": "meaning", "label": "Meaning changed", "icon": "warning", "shape": "box", "x": 2, "y": 4, "tier": "ext", "rejected": true }
+      ],
+      "edges": [
+        { "id": "p-reg", "from": "prod", "to": "reg", "label": "compat check" },
+        { "id": "p-b", "from": "prod", "to": "broker" },
+        { "id": "b-old", "from": "broker", "to": "old", "style": "dashed" },
+        { "id": "b-new", "from": "broker", "to": "new", "label": "replay from offset", "style": "dashed" },
+        { "id": "b-arch", "from": "broker", "to": "archive", "label": "older history", "style": "dashed" },
+        { "id": "meaning-b", "from": "meaning", "to": "broker", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "Contracts outlive deploys",
+          "tag": "problem",
+          "text": "Schema changes must not break existing consumers during a rolling migration.",
+          "keyIdea": "Old and new consumers read the same topic at the same time.",
+          "show": ["prod", "reg", "broker", "old", "new", "archive", "meaning"],
+          "focus": ["broker", "old", "new"],
+          "metrics": { "hot": "7 days" },
+          "source": "requirements"
+        },
+        {
+          "title": "Additive, registered schemas",
+          "tag": "solution",
+          "text": "Add optional fields, avoid renames and removals, register versions in a schema registry with compatibility checks, and support two versions during migration.",
+          "keyIdea": "The registry rejects breaking versions before they are published.",
+          "focus": ["prod", "reg", "broker", "old", "new"],
+          "flow": [
+            { "edge": "p-reg", "dir": "fwd", "kind": "request", "label": "compat check" },
+            { "edge": "p-b", "dir": "fwd", "kind": "async" },
+            { "edge": "b-old", "dir": "fwd", "kind": "async" },
+            { "edge": "b-new", "dir": "fwd", "kind": "async" }
+          ],
+          "source": "followups"
+        },
+        {
+          "title": "✗ Changing a field's meaning",
+          "tag": "trap",
+          "text": "Changing a field's meaning without versioning the schema, silently corrupting replays and historical data.",
+          "keyIdea": "Same name, new meaning: every replay of old events is now wrong.",
+          "focus": ["meaning", "broker"],
+          "flow": [ { "edge": "meaning-b", "dir": "fwd", "kind": "error", "label": "corrupts replays" } ],
+          "source": "traps"
+        },
+        {
+          "title": "Rebuild projections by replay",
+          "tag": "key",
+          "text": "The event log is history, not a query surface; projections give fast current-state reads and can be rebuilt by replay.",
+          "keyIdea": "A new consumer starts at an old offset and rebuilds its read model.",
+          "focus": ["broker", "new"],
+          "flow": [ { "edge": "b-new", "dir": "fwd", "kind": "async", "label": "replay from offset" } ],
+          "source": "model"
+        },
+        {
+          "title": "Replay re-fires side effects",
+          "tag": "tradeoff",
+          "text": "Re-triggers side effects unless consumers are idempotent and replay is scoped",
+          "keyIdea": "Replay recovers state but can send the email twice unless consumers dedupe.",
+          "focus": ["broker", "new", "old"],
+          "flow": [ { "edge": "b-old", "dir": "fwd", "kind": "error", "label": "duplicate side effect" } ],
+          "source": "tradeoffs"
+        },
+        {
+          "title": "Hot retention, cold archive",
+          "tag": "key",
+          "text": "Retain events on the broker for 7 days for replay and archive older history to object storage for audit instead of paying for hot retention.",
+          "keyIdea": "7 days on the broker for replay; older history goes to cheap object storage.",
+          "focus": ["broker", "archive"],
+          "flow": [ { "edge": "b-arch", "dir": "fwd", "kind": "async", "label": "older history" } ],
+          "source": "requirements"
+        }
+      ]
+    }
+  ]
+}

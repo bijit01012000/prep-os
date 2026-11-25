@@ -1,0 +1,173 @@
+{
+  "topicId": "hld/database-replication",
+  "hook": "Replication buys availability and read scale, and the price is lag and failover risk.",
+  "mentalModel": {
+    "analogy": "A newspaper printed in several cities: the master copy goes out first, and the far editions may be a day behind.",
+    "chunks": [
+      "One primary takes every write",
+      "Replicas replay the log in order",
+      "Async is fast, but can lose writes",
+      "Lag makes stale reads",
+      "Fence the old primary before promoting"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "write-path",
+      "title": "Write and copy",
+      "kind": "flow",
+      "source": "s3",
+      "metrics": [
+        { "id": "wlat", "label": "Write latency" },
+        { "id": "copies", "label": "Copies of data" }
+      ],
+      "legend": ["request", "response", "async", "error"],
+      "nodes": [
+        { "id": "client", "label": "Client", "icon": "user", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "primary", "label": "Primary", "icon": "db", "shape": "cylinder", "x": 2, "y": 2, "tier": "data" },
+        { "id": "r1", "label": "Replica 1", "icon": "db", "shape": "cylinder", "x": 4, "y": 1, "tier": "data" },
+        { "id": "r2", "label": "Replica 2", "icon": "db", "shape": "cylinder", "x": 4, "y": 3, "tier": "data" }
+      ],
+      "edges": [
+        { "id": "e-w", "from": "client", "to": "primary", "label": "write" },
+        { "id": "e-r1", "from": "primary", "to": "r1", "label": "log", "style": "dashed" },
+        { "id": "e-r2", "from": "primary", "to": "r2", "label": "log", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "One server is the risk",
+          "tag": "problem",
+          "text": "If the only database server fails, the application loses access to all of its data.",
+          "keyIdea": "A single database server is a single point of failure.",
+          "show": ["client", "primary", "r1", "r2"],
+          "focus": ["client", "primary"],
+          "flow": [ { "edge": "e-w", "dir": "fwd", "kind": "request", "label": "write" } ],
+          "source": "s1"
+        },
+        {
+          "title": "Primary streams its log",
+          "tag": "solution",
+          "text": "The primary records each change and streams it to the replicas.",
+          "keyIdea": "The primary logs each change and streams it to replicas.",
+          "focus": ["primary", "r1", "r2"],
+          "flow": [
+            { "edge": "e-r1", "dir": "fwd", "kind": "async", "label": "log" },
+            { "edge": "e-r2", "dir": "fwd", "kind": "async", "label": "log" }
+          ],
+          "source": "s3"
+        },
+        {
+          "title": "Async: ack before copies",
+          "tag": "key",
+          "text": "The primary stores the write locally and acknowledges the client immediately.",
+          "keyIdea": "Asynchronous: the client gets its ack before replicas catch up.",
+          "focus": ["primary", "client"],
+          "flow": [ { "edge": "e-w", "dir": "back", "kind": "response", "label": "ack" } ],
+          "annotations": [ { "node": "primary", "text": "ack before replicas" } ],
+          "metrics": { "wlat": "low" },
+          "source": "s7"
+        },
+        {
+          "title": "✗ Lost on failover",
+          "tag": "trap",
+          "text": "If the primary fails after acknowledging but before shipping, the latest writes are lost.",
+          "keyIdea": "A primary that dies after acking but before shipping loses those writes.",
+          "focus": ["primary", "r1"],
+          "flow": [ { "edge": "e-r1", "dir": "fwd", "kind": "error", "label": "lost" } ],
+          "source": "s7"
+        },
+        {
+          "title": "Sync waits for a replica",
+          "tag": "tradeoff",
+          "text": "Only after the required replica acknowledges does the client get a success response.",
+          "keyIdea": "Sync mode waits for a replica before the client gets success.",
+          "focus": ["client", "primary", "r1"],
+          "flow": [
+            { "edge": "e-r1", "dir": "back", "kind": "response", "label": "confirm" },
+            { "edge": "e-w", "dir": "back", "kind": "response", "label": "success" }
+          ],
+          "metrics": { "wlat": "higher" },
+          "source": "s6"
+        }
+      ]
+    },
+    {
+      "id": "failover",
+      "title": "Failover and lag",
+      "kind": "flow",
+      "source": "s11",
+      "metrics": [
+        { "id": "lag", "label": "Replication lag" },
+        { "id": "writers", "label": "Accepting writes" }
+      ],
+      "legend": ["request", "response", "error"],
+      "nodes": [
+        { "id": "oldp", "label": "Old primary", "icon": "db", "shape": "cylinder", "x": 0, "y": 0, "tier": "data", "rejected": true },
+        { "id": "mon", "label": "Monitor", "icon": "gear", "shape": "hex", "x": 2, "y": 0, "tier": "app" },
+        { "id": "rep", "label": "Replica", "icon": "db", "shape": "cylinder", "x": 2, "y": 2, "tier": "data" },
+        { "id": "newp", "label": "New primary", "icon": "db", "shape": "cylinder", "x": 4, "y": 2, "tier": "data" },
+        { "id": "client", "label": "Clients", "icon": "people", "shape": "actor", "x": 4, "y": 4, "tier": "edge" }
+      ],
+      "edges": [
+        { "id": "f-elect", "from": "mon", "to": "rep", "label": "elect" },
+        { "id": "f-promote", "from": "rep", "to": "newp", "label": "promote" },
+        { "id": "f-repoint", "from": "newp", "to": "client", "label": "repoint" },
+        { "id": "f-read", "from": "client", "to": "rep", "label": "read", "style": "dashed" },
+        { "id": "f-fence", "from": "mon", "to": "oldp", "label": "fence", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "Replicas trail the primary",
+          "tag": "problem",
+          "text": "Lag is the gap between the primary's latest commit and what a replica has applied.",
+          "keyIdea": "Lag is how far a replica has fallen behind the primary's commits.",
+          "show": ["oldp", "mon", "rep", "newp", "client"],
+          "focus": ["rep"],
+          "metrics": { "lag": "seconds behind" },
+          "source": "s8"
+        },
+        {
+          "title": "✗ Stale read from replica",
+          "tag": "trap",
+          "text": "Reads routed to it can return stale rows that the user already changed.",
+          "keyIdea": "A read sent to a lagging replica can return old rows.",
+          "focus": ["client", "rep"],
+          "flow": [ { "edge": "f-read", "dir": "fwd", "kind": "error", "label": "stale" } ],
+          "source": "s8"
+        },
+        {
+          "title": "Elect and promote",
+          "tag": "solution",
+          "text": "Automated failover must detect the failure, choose the most up-to-date replica, promote it, and repoint clients.",
+          "keyIdea": "Failover picks the freshest replica, promotes it, and repoints clients.",
+          "focus": ["mon", "rep", "newp", "client"],
+          "flow": [
+            { "edge": "f-elect", "dir": "fwd", "kind": "request", "label": "elect" },
+            { "edge": "f-promote", "dir": "fwd", "kind": "request", "label": "promote" },
+            { "edge": "f-repoint", "dir": "fwd", "kind": "response", "label": "repoint" }
+          ],
+          "metrics": { "writers": "one" },
+          "source": "s11"
+        },
+        {
+          "title": "✗ Split brain",
+          "tag": "trap",
+          "text": "Split brain happens when the old primary is alive but unreachable and a replica promotes itself, so two nodes accept writes.",
+          "keyIdea": "A live old primary plus a promoted replica means two writers.",
+          "focus": ["oldp", "newp"],
+          "flow": [ { "edge": "f-fence", "dir": "fwd", "kind": "error", "label": "fence" } ],
+          "metrics": { "writers": "two without fencing" },
+          "source": "s11"
+        },
+        {
+          "title": "Replicas copy mistakes too",
+          "tag": "trap",
+          "text": "A replicated DROP TABLE or bad update propagates to every replica within seconds.",
+          "keyIdea": "A bad change reaches every replica within seconds, so replicas are not backups.",
+          "focus": ["rep", "newp"],
+          "source": "s13"
+        }
+      ]
+    }
+  ]
+}

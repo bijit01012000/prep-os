@@ -1,0 +1,195 @@
+{
+  "topicId": "hld/book-32-design-a-web-crawler",
+  "hook": "What it really tests: a URL frontier with priority and politeness, deduplication at billions of pages, distributed workers, and robustness against traps.",
+  "mentalModel": {
+    "analogy": "A librarian who sends one courier per street, never twice to the same door in a minute, and throws away any address already on the list.",
+    "chunks": [
+      "Frontier: priority, then per-host queues",
+      "Fetch: DNS and robots, cached",
+      "Parse, normalise, drop seen URLs",
+      "Dedupe content by hash and SimHash",
+      "Bound traps, recrawl by change rate"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "big-picture",
+      "title": "Big picture",
+      "kind": "flow",
+      "source": "5-architecture",
+      "metrics": [
+        { "id": "fetch", "label": "Fetch rate", "unit": "/s" },
+        { "id": "store", "label": "Stored / month", "unit": "TB" }
+      ],
+      "legend": ["request", "response", "async", "error"],
+      "nodes": [
+        { "id": "sched", "label": "Scheduler", "icon": "clock", "shape": "box", "x": 0, "y": 1, "tier": "async" },
+        { "id": "frontier", "label": "URL frontier", "icon": "queue", "shape": "stack", "x": 2, "y": 1, "tier": "app" },
+        { "id": "fetch", "label": "Fetchers", "icon": "worker", "shape": "stack", "x": 4, "y": 1, "tier": "app" },
+        { "id": "dns", "label": "DNS + robots", "icon": "dns", "shape": "hex", "x": 4, "y": 3, "tier": "edge" },
+        { "id": "content", "label": "Content store", "icon": "file", "shape": "cylinder", "x": 6, "y": 1, "tier": "data" },
+        { "id": "parse", "label": "Parsers", "icon": "code", "shape": "box", "x": 4, "y": 0, "tier": "app" },
+        { "id": "seen", "label": "Seen URLs", "icon": "magnifier", "shape": "box", "x": 2, "y": 0, "tier": "data" },
+        { "id": "dup", "label": "Content hash", "icon": "key", "shape": "hex", "x": 6, "y": 3, "tier": "data" }
+      ],
+      "edges": [
+        { "id": "s-front", "from": "sched", "to": "frontier", "label": "seeds" },
+        { "id": "front-fetch", "from": "frontier", "to": "fetch", "label": "next URL" },
+        { "id": "fetch-dns", "from": "fetch", "to": "dns", "label": "DNS, robots", "style": "dashed" },
+        { "id": "fetch-content", "from": "fetch", "to": "content", "label": "raw HTML" },
+        { "id": "fetch-parse", "from": "fetch", "to": "parse", "label": "fetched page" },
+        { "id": "parse-front", "from": "parse", "to": "frontier", "label": "new links" },
+        { "id": "parse-seen", "from": "parse", "to": "seen", "label": "check seen" },
+        { "id": "seen-front", "from": "seen", "to": "frontier", "label": "unseen URLs" },
+        { "id": "content-dup", "from": "content", "to": "dup", "label": "hash" }
+      ],
+      "steps": [
+        {
+          "title": "Crawl at a steady rate",
+          "tag": "problem",
+          "text": "given seed URLs, fetch pages, extract links, store content, keep crawling; recrawl based on change frequency.",
+          "keyIdea": "Seed URLs in, pages fetched and stored, links extracted, and recrawl by change frequency.",
+          "show": ["sched", "frontier", "fetch", "dns", "content", "parse", "seen", "dup"],
+          "focus": ["sched", "frontier", "fetch"],
+          "flow": [
+            { "edge": "s-front", "dir": "fwd", "kind": "request", "label": "seeds" },
+            { "edge": "front-fetch", "dir": "fwd", "kind": "request", "label": "next URL" }
+          ],
+          "metrics": { "fetch": "400", "store": "30" },
+          "source": "1-requirements"
+        },
+        {
+          "title": "Per-host politeness queues",
+          "tag": "solution",
+          "text": "Frontier’s front queues (by priority) feed back queues (one per host); a host is eligible only after its politeness delay.",
+          "keyIdea": "Priority queues feed one queue per host, and a host waits out its politeness delay.",
+          "focus": ["frontier", "fetch"],
+          "flow": [{ "edge": "front-fetch", "dir": "fwd", "kind": "request", "label": "next URL" }],
+          "source": "6-flow"
+        },
+        {
+          "title": "Fetch checks DNS and robots",
+          "tag": "solution",
+          "text": "Fetcher resolves DNS (cached), checks robots.txt (cached per host), fetches with timeouts and size limits, follows limited redirects.",
+          "keyIdea": "Fetchers use cached DNS and robots rules, with timeouts and size limits.",
+          "focus": ["fetch", "dns", "content"],
+          "flow": [
+            { "edge": "fetch-dns", "dir": "fwd", "kind": "request", "label": "DNS, robots" },
+            { "edge": "fetch-dns", "dir": "back", "kind": "response", "label": "cached" },
+            { "edge": "fetch-content", "dir": "fwd", "kind": "request", "label": "raw HTML" }
+          ],
+          "source": "6-flow"
+        },
+        {
+          "title": "Parse, normalise, check seen",
+          "tag": "key",
+          "text": "Parser extracts links, normalises (lowercase host, strip fragments/tracking params, resolve relative), filters (robots, blocklists, depth, URL length), checks seen (Bloom → metadata table), enqueues new URLs.",
+          "keyIdea": "Parsers normalise links, filter them, and drop URLs already seen before enqueueing.",
+          "focus": ["parse", "seen", "frontier"],
+          "flow": [
+            { "edge": "parse-seen", "dir": "fwd", "kind": "request", "label": "check seen" },
+            { "edge": "seen-front", "dir": "fwd", "kind": "async", "label": "unseen URLs" }
+          ],
+          "source": "6-flow"
+        },
+        {
+          "title": "Traps are bounded",
+          "tag": "trap",
+          "text": "Traps: max depth, max URLs per host, URL length limits, detect repeating path patterns, session-id parameters, calendar pages.",
+          "keyIdea": "Depth, per-host and URL-length limits, plus pattern checks, bound crawler traps.",
+          "focus": ["parse", "seen"],
+          "flow": [{ "edge": "parse-seen", "dir": "fwd", "kind": "error", "label": "trap URLs" }],
+          "annotations": [{ "node": "parse", "text": "depth and length limits" }],
+          "source": "7-3-robustness-and-recrawl"
+        }
+      ]
+    },
+    {
+      "id": "dedupe",
+      "title": "Dedupe at three levels",
+      "kind": "flow",
+      "source": "7-2-deduplication",
+      "legend": ["request", "async", "error"],
+      "nodes": [
+        { "id": "parse", "label": "Parser", "icon": "code", "shape": "box", "x": 0, "y": 3, "tier": "app" },
+        { "id": "norm", "label": "Normalise", "icon": "gear", "shape": "note", "x": 1, "y": 2, "tier": "app" },
+        { "id": "bloom", "label": "Bloom filter", "icon": "shield", "shape": "box", "x": 2, "y": 1, "tier": "data" },
+        { "id": "meta", "label": "URL metadata", "icon": "db", "shape": "cylinder", "x": 4, "y": 1, "tier": "data" },
+        { "id": "frontier", "label": "Frontier", "icon": "queue", "shape": "box", "x": 2, "y": 4, "tier": "async" },
+        { "id": "hash", "label": "Content hash", "icon": "key", "shape": "hex", "x": 4, "y": 3, "tier": "data" },
+        { "id": "fp", "label": "Fingerprint KV", "icon": "db", "shape": "cylinder", "x": 6, "y": 1, "tier": "data" },
+        { "id": "simhash", "label": "SimHash", "icon": "chart", "shape": "box", "x": 6, "y": 3, "tier": "app" },
+        { "id": "recrawl", "label": "Recrawl timer", "icon": "clock", "shape": "box", "x": 0, "y": 4, "tier": "async" }
+      ],
+      "edges": [
+        { "id": "parse-norm", "from": "parse", "to": "norm", "label": "raw links" },
+        { "id": "norm-bloom", "from": "norm", "to": "bloom", "label": "new URL?" },
+        { "id": "bloom-meta", "from": "bloom", "to": "meta", "label": "maybe seen", "style": "dashed" },
+        { "id": "bloom-front", "from": "bloom", "to": "frontier", "label": "not seen" },
+        { "id": "parse-hash", "from": "parse", "to": "hash", "label": "page body" },
+        { "id": "hash-fp", "from": "hash", "to": "fp", "label": "exact match" },
+        { "id": "hash-sim", "from": "hash", "to": "simhash", "label": "near dup" },
+        { "id": "sim-fp", "from": "simhash", "to": "fp", "label": "near match" },
+        { "id": "recrawl-front", "from": "recrawl", "to": "frontier", "label": "due pages" }
+      ],
+      "steps": [
+        {
+          "title": "Bloom filter then metadata",
+          "tag": "key",
+          "text": "Bloom filter + URL metadata table",
+          "keyIdea": "A Bloom filter answers most new-URL checks; metadata confirms the maybe-seen ones.",
+          "show": ["parse", "norm", "bloom", "meta", "frontier", "hash", "fp", "simhash", "recrawl"],
+          "focus": ["norm", "bloom", "meta"],
+          "flow": [
+            { "edge": "norm-bloom", "dir": "fwd", "kind": "request", "label": "new URL?" },
+            { "edge": "bloom-meta", "dir": "fwd", "kind": "request", "label": "maybe seen" },
+            { "edge": "bloom-front", "dir": "fwd", "kind": "async", "label": "not seen" }
+          ],
+          "source": "4-data-model"
+        },
+        {
+          "title": "Exact duplicates by hash",
+          "tag": "solution",
+          "text": "SHA-256 of normalised body",
+          "keyIdea": "A SHA-256 of the normalised body catches exact duplicate pages.",
+          "focus": ["hash", "fp"],
+          "flow": [
+            { "edge": "parse-hash", "dir": "fwd", "kind": "request", "label": "page body" },
+            { "edge": "hash-fp", "dir": "fwd", "kind": "request", "label": "exact match" }
+          ],
+          "source": "7-2-deduplication"
+        },
+        {
+          "title": "Near duplicates by SimHash",
+          "tag": "solution",
+          "text": "SimHash (64-bit fingerprint; small Hamming distance = near-duplicate)",
+          "keyIdea": "A 64-bit SimHash with a small Hamming distance flags near-duplicate pages.",
+          "focus": ["hash", "simhash", "fp"],
+          "flow": [
+            { "edge": "hash-sim", "dir": "fwd", "kind": "request", "label": "near dup" },
+            { "edge": "sim-fp", "dir": "fwd", "kind": "request", "label": "near match" }
+          ],
+          "source": "7-2-deduplication"
+        },
+        {
+          "title": "Recrawl uses change rate",
+          "tag": "solution",
+          "text": "Recrawl scheduling: estimate change rate per URL (did the hash change?) → adaptive intervals; conditional GET with If-Modified-Since /ETag to save bandwidth.",
+          "keyIdea": "Recrawl intervals adapt to change rate; conditional GET saves bandwidth.",
+          "focus": ["recrawl", "frontier"],
+          "flow": [{ "edge": "recrawl-front", "dir": "fwd", "kind": "async", "label": "due pages" }],
+          "source": "7-3-robustness-and-recrawl"
+        },
+        {
+          "title": "Recap: bounded and adaptive",
+          "tag": "trap",
+          "text": "Traps are bounded by depth and per-host limits, and recrawl intervals adapt to how often pages change.",
+          "keyIdea": "Depth and per-host limits bound traps; recrawl adapts to how often pages change.",
+          "focus": ["recrawl", "parse"],
+          "flow": [{ "edge": "recrawl-front", "dir": "back", "kind": "error", "label": "trap URLs" }],
+          "source": "9-wrap-up-say-this"
+        }
+      ]
+    }
+  ]
+}

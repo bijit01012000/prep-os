@@ -1,0 +1,195 @@
+{
+  "topicId": "hld/grpc",
+  "hook": "In one line: gRPC turns a method call in a `.proto` contract into a network call over HTTP/2 with compact binary messages, which suits internal service-to-service communication.",
+  "mentalModel": {
+    "analogy": "A switchboard with one open line: every named call rides the same wire, so routing and deadlines must be decided per call, not per line.",
+    "chunks": [
+      "Method call from a .proto contract",
+      "Binary messages, field numbers matter",
+      "One HTTP/2 connection, many streams",
+      "Deadlines and interceptors on every call",
+      "Balance per stream, not per connection"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "one-call",
+      "title": "One call over HTTP/2",
+      "kind": "flow",
+      "source": "s1",
+      "legend": ["request", "response", "async", "error"],
+      "nodes": [
+        { "id": "client", "label": "Client stub", "icon": "code", "shape": "box", "x": 0, "y": 2, "tier": "app" },
+        { "id": "proto", "label": ".proto file", "icon": "file", "shape": "note", "x": 0, "y": 0, "tier": "app" },
+        { "id": "conn", "label": "HTTP/2 connection", "icon": "gateway", "shape": "hex", "x": 2, "y": 2, "tier": "edge" },
+        { "id": "intc", "label": "Interceptors", "icon": "gear", "shape": "box", "x": 2, "y": 0, "tier": "app" },
+        { "id": "server", "label": "OrderService", "icon": "server", "shape": "box", "x": 4, "y": 2, "tier": "app" },
+        { "id": "deadline", "label": "Deadline", "icon": "clock", "shape": "box", "x": 4, "y": 0, "tier": "app" }
+      ],
+      "edges": [
+        { "id": "proto-client", "from": "proto", "to": "client", "label": "generates", "style": "dashed" },
+        { "id": "client-conn", "from": "client", "to": "conn", "label": "GetOrder" },
+        { "id": "conn-server", "from": "conn", "to": "server", "label": "HTTP/2 stream" },
+        { "id": "intc-server", "from": "intc", "to": "server", "label": "auth, metrics", "style": "dashed" },
+        { "id": "deadline-server", "from": "deadline", "to": "server", "label": "remaining budget", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "A remote call looks local",
+          "tag": "problem",
+          "text": "Calling a remote method looks like calling a local function, which keeps service code readable.",
+          "keyIdea": "A method declared in the .proto becomes a network call with the same shape as a local call.",
+          "show": ["client", "proto", "conn", "intc", "server", "deadline"],
+          "focus": ["client", "server"],
+          "flow": [
+            { "edge": "client-conn", "dir": "fwd", "kind": "request", "label": "GetOrder" },
+            { "edge": "conn-server", "dir": "fwd", "kind": "request" },
+            { "edge": "conn-server", "dir": "back", "kind": "response" },
+            { "edge": "client-conn", "dir": "back", "kind": "response", "label": "Order" }
+          ],
+          "source": "s1"
+        },
+        {
+          "title": "Binary messages from the contract",
+          "tag": "solution",
+          "text": "The wire format is binary and uses field numbers, not names, so payloads are compact and parsing is fast.",
+          "keyIdea": "The .proto is the contract; generated code sends binary messages keyed by field numbers.",
+          "focus": ["proto", "client"],
+          "flow": [ { "edge": "proto-client", "dir": "fwd", "kind": "async", "label": "generates" } ],
+          "annotations": [ { "node": "proto", "text": "field numbers, not names" } ],
+          "source": "s2"
+        },
+        {
+          "title": "Many calls, one connection",
+          "tag": "solution",
+          "text": "gRPC uses HTTP/2 as its transport, which gives multiplexed streams over one connection.",
+          "keyIdea": "Many concurrent calls share one HTTP/2 connection, so there is no handshake per request.",
+          "focus": ["conn", "client", "server"],
+          "flow": [
+            { "edge": "client-conn", "dir": "fwd", "kind": "request" },
+            { "edge": "conn-server", "dir": "fwd", "kind": "request" }
+          ],
+          "annotations": [ { "node": "conn", "text": "multiplexed streams" } ],
+          "source": "s3"
+        },
+        {
+          "title": "Deadlines and interceptors wrap calls",
+          "tag": "key",
+          "text": "Every call should set a **deadline**, and the remaining budget should propagate to downstream calls.",
+          "keyIdea": "Each call carries a deadline, and the remaining budget reaches downstream calls.",
+          "focus": ["deadline", "intc", "server"],
+          "flow": [
+            { "edge": "deadline-server", "dir": "fwd", "kind": "async", "label": "remaining budget" },
+            { "edge": "intc-server", "dir": "fwd", "kind": "async", "label": "auth, metrics" }
+          ],
+          "annotations": [ { "node": "intc", "text": "auth, logging, metrics" } ],
+          "source": "s6"
+        },
+        {
+          "title": "✗ Retry without an idempotency key",
+          "tag": "trap",
+          "text": "Because a timeout is an unknown outcome, non-idempotent calls need an idempotency key before retrying.",
+          "keyIdea": "A timeout is an unknown outcome, so retrying a non-idempotent call needs an idempotency key.",
+          "focus": ["client", "conn", "server"],
+          "flow": [
+            { "edge": "client-conn", "dir": "back", "kind": "error", "label": "timeout" },
+            { "edge": "client-conn", "dir": "fwd", "kind": "request", "label": "retry" }
+          ],
+          "source": "s6"
+        },
+        {
+          "title": "Streams are not resumable",
+          "tag": "tradeoff",
+          "text": "Streams are not resumable by default: if the connection drops, the call fails and the client must restart.",
+          "keyIdea": "A dropped stream fails the call, and the client has to restart it.",
+          "focus": ["conn", "client"],
+          "flow": [ { "edge": "conn-server", "dir": "back", "kind": "error", "label": "connection drops" } ],
+          "source": "s4"
+        }
+      ]
+    },
+    {
+      "id": "balancing",
+      "title": "Load balancing trap",
+      "kind": "flow",
+      "source": "s8",
+      "legend": ["request", "error"],
+      "nodes": [
+        { "id": "client", "label": "Client", "icon": "user", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "lb", "label": "Connection LB", "icon": "lb", "shape": "hex", "x": 2, "y": 2, "tier": "edge" },
+        { "id": "clientlb", "label": "Client LB", "icon": "gear", "shape": "box", "x": 2, "y": 0, "tier": "app" },
+        { "id": "l7", "label": "L7 proxy", "icon": "gateway", "shape": "hex", "x": 2, "y": 4, "tier": "edge" },
+        { "id": "podB", "label": "Pod B", "icon": "server", "shape": "box", "x": 4, "y": 0, "tier": "app" },
+        { "id": "podA", "label": "Pod A", "icon": "server", "shape": "box", "x": 4, "y": 2, "tier": "app" },
+        { "id": "podC", "label": "Pod C", "icon": "server", "shape": "box", "x": 4, "y": 4, "tier": "app" }
+      ],
+      "edges": [
+        { "id": "client-lb", "from": "client", "to": "lb", "label": "one connection" },
+        { "id": "lb-a", "from": "lb", "to": "podA", "label": "all calls" },
+        { "id": "lb-c", "from": "lb", "to": "podC", "style": "dashed" },
+        { "id": "client-clientlb", "from": "client", "to": "clientlb", "label": "spread calls" },
+        { "id": "clientlb-b", "from": "clientlb", "to": "podB", "label": "call" },
+        { "id": "client-l7", "from": "client", "to": "l7", "style": "dashed" },
+        { "id": "l7-c", "from": "l7", "to": "podC", "label": "per stream" }
+      ],
+      "steps": [
+        {
+          "title": "One connection pins one backend",
+          "tag": "problem",
+          "text": "Because HTTP/2 multiplexes, a single long-lived connection can pin all traffic to one backend.",
+          "keyIdea": "All calls on one long-lived connection land on one backend.",
+          "show": ["client", "lb", "clientlb", "l7", "podB", "podA", "podC"],
+          "focus": ["client", "lb", "podA"],
+          "flow": [
+            { "edge": "client-lb", "dir": "fwd", "kind": "request" },
+            { "edge": "lb-a", "dir": "fwd", "kind": "request" }
+          ],
+          "annotations": [ { "node": "lb", "text": "connection-count balancing" } ],
+          "source": "s8"
+        },
+        {
+          "title": "✗ Balancing by connection count",
+          "tag": "trap",
+          "text": "Because one connection carries many calls, connection-count-based load balancing is misleading for gRPC.",
+          "keyIdea": "Balancing by connection count sends every call on that connection to one pod.",
+          "focus": ["lb", "podA", "client"],
+          "flow": [ { "edge": "lb-a", "dir": "fwd", "kind": "error", "label": "all traffic" } ],
+          "source": "s3"
+        },
+        {
+          "title": "Client-side balancing spreads calls",
+          "tag": "solution",
+          "text": "Client-side load balancing lets the caller spread calls across endpoints it discovers itself.",
+          "keyIdea": "The caller picks from endpoints it discovered and spreads calls across them.",
+          "focus": ["clientlb", "client", "podB"],
+          "flow": [
+            { "edge": "client-clientlb", "dir": "fwd", "kind": "request", "label": "spread calls" },
+            { "edge": "clientlb-b", "dir": "fwd", "kind": "request", "label": "call" }
+          ],
+          "source": "s8"
+        },
+        {
+          "title": "Least-request beats counting",
+          "tag": "key",
+          "text": "Least-request or power-of-two policies fit better than connection counts for multiplexed traffic.",
+          "keyIdea": "Least-request or power-of-two policies suit multiplexed traffic better than counting connections.",
+          "focus": ["clientlb", "podB", "podC"],
+          "annotations": [ { "node": "clientlb", "text": "least-request policy" } ],
+          "source": "s8"
+        },
+        {
+          "title": "L7 proxy balances per stream",
+          "tag": "solution",
+          "text": "Layer 7 proxies that understand HTTP/2 can balance per stream instead of per connection.",
+          "keyIdea": "A layer 7 proxy can balance each stream instead of each connection.",
+          "focus": ["l7", "podC", "client"],
+          "flow": [
+            { "edge": "client-l7", "dir": "fwd", "kind": "request" },
+            { "edge": "l7-c", "dir": "fwd", "kind": "request", "label": "per stream" }
+          ],
+          "source": "s8"
+        }
+      ]
+    }
+  ]
+}

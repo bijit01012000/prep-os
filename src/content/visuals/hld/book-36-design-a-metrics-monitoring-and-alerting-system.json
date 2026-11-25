@@ -1,0 +1,198 @@
+{
+  "topicId": "hld/book-36-design-a-metrics-monitoring-and-alerting-system",
+  "hook": "What it really tests: a high-throughput write path, time-series storage and compression, retention and downsampling, querying, alert evaluation, and cardinality control.",
+  "mentalModel": {
+    "analogy": "A weather station network that writes every reading to a notebook in the field, bundles pages every two hours into a locked archive, and rings the duty officer only when a reading stays bad for five minutes.",
+    "chunks": [
+      "Collect, validate, buffer in Kafka",
+      "Ingester: WAL + head, 2 h blocks",
+      "Compact and downsample to object storage",
+      "Query by label, recent and history",
+      "Rules every 30 s, group and route"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "ingest-store",
+      "title": "Ingest and store",
+      "kind": "flow",
+      "source": "5-architecture",
+      "metrics": [
+        { "id": "samples", "label": "Samples", "unit": "/s" },
+        { "id": "series", "label": "Active series" },
+        { "id": "daily", "label": "Raw per day", "unit": "GB" }
+      ],
+      "legend": ["request", "response", "async", "error"],
+      "nodes": [
+        { "id": "hosts", "label": "Hosts", "icon": "server", "shape": "stack", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "coll", "label": "Collectors", "icon": "gateway", "shape": "hex", "x": 1, "y": 2, "tier": "edge" },
+        { "id": "kafka", "label": "Kafka", "icon": "queue", "shape": "box", "x": 2, "y": 2, "tier": "async" },
+        { "id": "ing", "label": "Ingesters", "icon": "server", "shape": "stack", "x": 3, "y": 1, "tier": "app" },
+        { "id": "blocks", "label": "Object storage", "icon": "cloud", "shape": "cylinder", "x": 5, "y": 1, "tier": "data" },
+        { "id": "comp", "label": "Compactor", "icon": "gear", "shape": "box", "x": 5, "y": 3, "tier": "app" },
+        { "id": "query", "label": "Query service", "icon": "server", "shape": "box", "x": 3, "y": 3, "tier": "app" },
+        { "id": "eval", "label": "Alert evaluator", "icon": "bolt", "shape": "box", "x": 1, "y": 4, "tier": "app" },
+        { "id": "pager", "label": "Alertmanager", "icon": "pager", "shape": "box", "x": 5, "y": 4, "tier": "app" },
+        { "id": "oncall", "label": "On-call", "icon": "people", "shape": "actor", "x": 6, "y": 4, "tier": "ext" }
+      ],
+      "edges": [
+        { "id": "h-c", "from": "hosts", "to": "coll", "label": "push metrics" },
+        { "id": "c-k", "from": "coll", "to": "kafka", "label": "validated" },
+        { "id": "k-i", "from": "kafka", "to": "ing", "label": "by series hash" },
+        { "id": "i-b", "from": "ing", "to": "blocks", "label": "2 h blocks", "style": "dashed" },
+        { "id": "b-comp", "from": "blocks", "to": "comp", "label": "downsample" },
+        { "id": "q-i", "from": "query", "to": "ing", "label": "recent" },
+        { "id": "q-b", "from": "query", "to": "blocks", "label": "history" },
+        { "id": "e-q", "from": "eval", "to": "query", "label": "run rules" },
+        { "id": "e-a", "from": "eval", "to": "pager", "label": "alerts" },
+        { "id": "a-o", "from": "pager", "to": "oncall", "label": "page" }
+      ],
+      "steps": [
+        {
+          "title": "Ingest millions of samples",
+          "tag": "problem",
+          "text": "Non-functional: ingest millions of samples/s; query recent data in < 1 s; the monitoring system must be more available than what it monitors; cost-efficient long retention.",
+          "keyIdea": "Millions of samples a second, fast recent queries, and monitoring more available than what it watches.",
+          "show": ["hosts", "coll", "kafka", "ing", "blocks", "comp", "query", "eval", "pager", "oncall"],
+          "focus": ["hosts", "coll", "kafka"],
+          "flow": [
+            { "edge": "h-c", "dir": "fwd", "kind": "request", "label": "push metrics" },
+            { "edge": "c-k", "dir": "fwd", "kind": "request", "label": "validated" },
+            { "edge": "k-i", "dir": "fwd", "kind": "async", "label": "by series hash" }
+          ],
+          "metrics": { "samples": "2M", "series": "20M", "daily": "260" },
+          "source": "1-requirements"
+        },
+        {
+          "title": "Write path to object storage",
+          "tag": "solution",
+          "text": "Write: agent batches samples → collector (auth, validation, per-tenant cardinality limits) → Kafka partitioned by series hash → ingester appends to WAL + in-memory head block → every 2 h flushes a compressed block to object storage → compactor merges blocks and produces 1-min / 1-h downsampled versions.",
+          "keyIdea": "Kafka buffers by series hash, ingesters write a WAL and head, and blocks flush every two hours.",
+          "focus": ["ing", "blocks", "comp"],
+          "flow": [
+            { "edge": "k-i", "dir": "fwd", "kind": "async", "label": "by series hash" },
+            { "edge": "i-b", "dir": "fwd", "kind": "async", "label": "2 h blocks" },
+            { "edge": "b-comp", "dir": "fwd", "kind": "async", "label": "downsample" }
+          ],
+          "source": "6-flows"
+        },
+        {
+          "title": "Append-only writes are cheap",
+          "tag": "key",
+          "text": "Write path is append-only in memory + WAL; immutable blocks on disk/object storage → cheap, cacheable.",
+          "keyIdea": "Writes are append-only in memory plus a WAL; immutable blocks are cheap and cacheable.",
+          "focus": ["ing", "blocks"],
+          "flow": [{ "edge": "i-b", "dir": "fwd", "kind": "async", "label": "2 h blocks" }],
+          "annotations": [{ "node": "ing", "text": "WAL + in-memory head" }],
+          "source": "7-2-storage-efficiency"
+        },
+        {
+          "title": "Kafka buffer decouples producers",
+          "tag": "tradeoff",
+          "text": "Either way a Kafka buffer decouples producers from storage hiccups and allows replay.",
+          "keyIdea": "Kafka decouples producers from storage hiccups and allows replay, whether pull or push.",
+          "focus": ["coll", "kafka"],
+          "flow": [{ "edge": "c-k", "dir": "fwd", "kind": "request", "label": "validated" }],
+          "source": "7-1-pull-vs-push-ingestion"
+        },
+        {
+          "title": "Query merges recent and history",
+          "tag": "recap",
+          "text": "Query: query service parses expression → resolves series via label index → fetches recent data from ingesters and older blocks from object storage (with caching) → aggregates → returns.",
+          "keyIdea": "Queries read recent data from ingesters and older data from blocks, then aggregate.",
+          "focus": ["query", "ing", "blocks"],
+          "flow": [
+            { "edge": "q-i", "dir": "fwd", "kind": "request", "label": "recent" },
+            { "edge": "q-b", "dir": "fwd", "kind": "request", "label": "history" }
+          ],
+          "source": "6-flows"
+        }
+      ]
+    },
+    {
+      "id": "cardinality-alerts",
+      "title": "Cardinality and alerts",
+      "kind": "flow",
+      "source": "7-3-cardinality",
+      "legend": ["request", "async", "error"],
+      "nodes": [
+        { "id": "host", "label": "Services", "icon": "server", "shape": "actor", "x": 0, "y": 0, "tier": "edge" },
+        { "id": "sl", "label": "Series limit", "icon": "shield", "shape": "box", "x": 2, "y": 0, "tier": "app" },
+        { "id": "ev", "label": "Evaluator", "icon": "bolt", "shape": "box", "x": 0, "y": 2, "tier": "app" },
+        { "id": "qs", "label": "Query service", "icon": "server", "shape": "box", "x": 2, "y": 2, "tier": "app" },
+        { "id": "am", "label": "Alerts", "icon": "pager", "shape": "box", "x": 4, "y": 2, "tier": "app" },
+        { "id": "oc", "label": "On-call", "icon": "people", "shape": "actor", "x": 6, "y": 2, "tier": "ext" },
+        { "id": "ch", "label": "Slack", "icon": "chat", "shape": "box", "x": 4, "y": 4, "tier": "ext" }
+      ],
+      "edges": [
+        { "id": "h-sl", "from": "host", "to": "sl", "label": "push samples" },
+        { "id": "ev-qs", "from": "ev", "to": "qs", "label": "run rule" },
+        { "id": "qs-am", "from": "qs", "to": "am", "label": "for: 5m" },
+        { "id": "am-oc", "from": "am", "to": "oc", "label": "page" },
+        { "id": "am-ch", "from": "am", "to": "ch", "label": "group + route" }
+      ],
+      "steps": [
+        {
+          "title": "Each label set is a series",
+          "tag": "problem",
+          "text": "Every unique label combination is a new series costing memory in ingesters and index.",
+          "keyIdea": "Each unique label combination is a new series that costs memory.",
+          "show": ["host", "sl", "ev", "qs", "am", "oc", "ch"],
+          "focus": ["host", "sl"],
+          "flow": [{ "edge": "h-sl", "dir": "fwd", "kind": "request", "label": "push samples" }],
+          "annotations": [{ "node": "sl", "text": "limit series per tenant" }],
+          "source": "7-3-cardinality"
+        },
+        {
+          "title": "Keep ids out of labels",
+          "tag": "trap",
+          "text": "Never use user id, request id, raw URL or timestamps as labels.",
+          "keyIdea": "User ids, request ids, raw URLs and timestamps never belong in labels.",
+          "focus": ["host", "sl"],
+          "flow": [{ "edge": "h-sl", "dir": "back", "kind": "error", "label": "bad labels" }],
+          "source": "7-3-cardinality"
+        },
+        {
+          "title": "Limit series at collectors",
+          "tag": "solution",
+          "text": "Enforce per-tenant series limits at collectors; drop or aggregate offending labels; put high-cardinality details into logs/traces linked by trace id.",
+          "keyIdea": "Collectors enforce series limits, dropping or aggregating bad labels.",
+          "focus": ["sl"],
+          "flow": [{ "edge": "h-sl", "dir": "fwd", "kind": "request", "label": "push samples" }],
+          "source": "7-3-cardinality"
+        },
+        {
+          "title": "Alert on symptoms, group them",
+          "tag": "solution",
+          "text": "Alert on symptoms (SLO burn rate, error ratio, latency) rather than every cause; for: durations to ignore blips; grouping (one notification for 200 hosts with the same failure); inhibition (suppress downstream alerts when a parent fails); silences during maintenance; monitoring of the monitoring (a separate minimal watchdog).",
+          "keyIdea": "Alert on symptoms, group duplicates, inhibit downstream alerts, and watch the watchdog.",
+          "focus": ["ev", "qs", "am", "ch"],
+          "flow": [
+            { "edge": "ev-qs", "dir": "fwd", "kind": "request", "label": "run rule" },
+            { "edge": "qs-am", "dir": "fwd", "kind": "request", "label": "for: 5m" },
+            { "edge": "am-ch", "dir": "fwd", "kind": "async", "label": "group + route" }
+          ],
+          "source": "7-4-alerting-without-storms"
+        },
+        {
+          "title": "Limit expensive queries",
+          "tag": "solution",
+          "text": "Query limits, timeouts, result caching, splitting by time",
+          "keyIdea": "Query limits, timeouts, caching and time splitting stop runaway queries.",
+          "focus": ["qs"],
+          "flow": [{ "edge": "ev-qs", "dir": "back", "kind": "response", "label": "run rule" }],
+          "source": "8-scaling-and-failures"
+        },
+        {
+          "title": "Recap: rules, group, route",
+          "tag": "recap",
+          "text": "An alert evaluator runs rules on a schedule and an alert manager groups, deduplicates and routes notifications.",
+          "keyIdea": "Rules run on a schedule; the alert manager groups, deduplicates and routes notifications.",
+          "focus": ["ev", "am", "oc"],
+          "flow": [{ "edge": "am-oc", "dir": "fwd", "kind": "async", "label": "page" }],
+          "source": "9-wrap-up-say-this"
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,306 @@
+{
+  "topicId": "hld/book-27-design-a-video-platform-youtube-netflix",
+  "hook": "What it really tests: large-file uploads, an asynchronous transcoding pipeline, adaptive bitrate streaming, CDN economics, and metadata/view-count scale.",
+  "mentalModel": {
+    "analogy": "A film lab: you drop the reel straight into the vault, the lab cuts it into short strips that many technicians copy in parallel at every size, and cinemas everywhere keep copies close to the audience.",
+    "chunks": [
+      "Pre-signed multipart → S3",
+      "Event → split → parallel transcode",
+      "Package HLS/DASH + manifests",
+      "CDN serves immutable segments",
+      "Player adapts per segment"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "big-picture",
+      "title": "Big picture",
+      "kind": "flow",
+      "source": "5-architecture",
+      "metrics": [
+        { "id": "upload", "label": "Uploaded" },
+        { "id": "starts", "label": "View starts", "unit": "/s" },
+        { "id": "egress", "label": "Egress" },
+        { "id": "encoded", "label": "Encoded storage" }
+      ],
+      "legend": ["request", "response", "async", "error"],
+      "nodes": [
+        { "id": "uploader", "label": "Uploader", "icon": "user", "shape": "actor", "x": 0, "y": 0, "tier": "edge" },
+        { "id": "raw", "label": "Raw S3", "icon": "file", "shape": "cylinder", "x": 2, "y": 0, "tier": "data" },
+        { "id": "orch", "label": "Orchestrator", "icon": "gear", "shape": "hex", "x": 4, "y": 0, "tier": "async" },
+        { "id": "trans", "label": "Transcoders", "icon": "worker", "shape": "stack", "x": 6, "y": 0, "tier": "async" },
+        { "id": "svc", "label": "Video service", "icon": "server", "shape": "box", "x": 2, "y": 2, "tier": "app" },
+        { "id": "metadb", "label": "Metadata DB", "icon": "db", "shape": "cylinder", "x": 4, "y": 2, "tier": "data" },
+        { "id": "encoded", "label": "Encoded S3", "icon": "file", "shape": "cylinder", "x": 6, "y": 2, "tier": "data" },
+        { "id": "viewer", "label": "Viewer", "icon": "browser", "shape": "actor", "x": 0, "y": 4, "tier": "edge" },
+        { "id": "cdn", "label": "CDN", "icon": "cdn", "shape": "hex", "x": 4, "y": 4, "tier": "edge" }
+      ],
+      "edges": [
+        { "id": "u-raw", "from": "uploader", "to": "raw", "label": "multipart upload" },
+        { "id": "u-svc", "from": "uploader", "to": "svc", "label": "create / complete" },
+        { "id": "raw-orch", "from": "raw", "to": "orch", "label": "upload event", "style": "dashed" },
+        { "id": "orch-trans", "from": "orch", "to": "trans", "label": "chunk × rendition" },
+        { "id": "trans-enc", "from": "trans", "to": "encoded", "label": "segments" },
+        { "id": "orch-svc", "from": "orch", "to": "svc", "label": "READY", "style": "dashed" },
+        { "id": "svc-db", "from": "svc", "to": "metadb" },
+        { "id": "v-svc", "from": "viewer", "to": "svc", "label": "metadata" },
+        { "id": "v-cdn", "from": "viewer", "to": "cdn", "label": "manifest, segments" },
+        { "id": "cdn-enc", "from": "cdn", "to": "encoded", "label": "miss", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "Massively read-heavy video",
+          "tag": "problem",
+          "text": "**Non-functional:** playback start < 2 s, minimal rebuffering, global reach, uploads resumable; processing within minutes is fine; massively read-heavy.",
+          "keyIdea": "500 h uploaded per minute, ~12K view starts/s, ~5 Tbps egress — only a CDN can do this.",
+          "show": ["uploader", "raw", "orch", "trans", "svc", "metadb", "encoded", "viewer", "cdn"],
+          "focus": ["viewer", "cdn", "encoded"],
+          "metrics": { "upload": "500 h/min", "starts": "~12K", "egress": "~5 Tbps", "encoded": "~1 PB/day" },
+          "annotations": [ { "node": "raw", "text": "~720 TB/day raw" } ],
+          "source": "2-capacity-estimates"
+        },
+        {
+          "title": "Bytes never touch services",
+          "tag": "key",
+          "text": "*Bytes go client → object storage → transcoding workers → object storage → CDN; services only coordinate.*",
+          "keyIdea": "The video service only handles metadata; media flows S3 → workers → S3 → CDN.",
+          "focus": ["uploader", "raw", "trans", "encoded", "cdn"],
+          "flow": [
+            { "edge": "u-raw", "dir": "fwd", "kind": "request", "label": "multipart upload" },
+            { "edge": "raw-orch", "dir": "fwd", "kind": "async", "label": "upload event" },
+            { "edge": "orch-trans", "dir": "fwd", "kind": "async" },
+            { "edge": "trans-enc", "dir": "fwd", "kind": "request", "label": "segments" },
+            { "edge": "cdn-enc", "dir": "back", "kind": "response", "label": "cache fill" }
+          ],
+          "source": "5-architecture"
+        },
+        {
+          "title": "Event starts the workflow",
+          "tag": "solution",
+          "text": "An event starts a workflow that splits the video and transcodes chunks in parallel into several renditions, then packages HLS/DASH with manifests and thumbnails.",
+          "keyIdea": "Upload complete → object-created event → orchestrator fans out chunk encodes → status READY.",
+          "focus": ["uploader", "svc", "raw", "orch", "trans", "metadb"],
+          "flow": [
+            { "edge": "u-svc", "dir": "fwd", "kind": "request", "label": "complete" },
+            { "edge": "raw-orch", "dir": "fwd", "kind": "async", "label": "object created" },
+            { "edge": "orch-trans", "dir": "fwd", "kind": "async", "label": "chunk × rendition" },
+            { "edge": "orch-svc", "dir": "fwd", "kind": "async", "label": "READY" },
+            { "edge": "svc-db", "dir": "fwd", "kind": "request", "label": "status READY" }
+          ],
+          "source": "9-wrap-up-say-this"
+        },
+        {
+          "title": "Watch: metadata, then CDN",
+          "tag": "solution",
+          "text": "Viewers fetch manifests and segments from a CDN and the player adapts bitrate per segment.",
+          "keyIdea": "The API returns metadata and the manifest URL; every manifest and segment comes from the CDN.",
+          "focus": ["viewer", "svc", "cdn"],
+          "flow": [
+            { "edge": "v-svc", "dir": "fwd", "kind": "request", "label": "GET video" },
+            { "edge": "v-svc", "dir": "back", "kind": "response", "label": "manifest URL" },
+            { "edge": "v-cdn", "dir": "fwd", "kind": "request", "label": "manifest, segments" }
+          ],
+          "source": "9-wrap-up-say-this"
+        },
+        {
+          "title": "Viral video miss storm",
+          "tag": "trap",
+          "text": "Origin shield collapses misses; pre-warm",
+          "keyIdea": "Thousands of edges missing at once would hammer storage; an origin shield collapses them.",
+          "focus": ["cdn", "encoded"],
+          "flow": [ { "edge": "cdn-enc", "dir": "fwd", "kind": "error", "label": "miss storm" } ],
+          "annotations": [ { "node": "cdn", "text": "edges + origin shield" } ],
+          "source": "8-scaling-and-failures"
+        },
+        {
+          "title": "Transcoder backlog",
+          "tag": "tradeoff",
+          "text": "Autoscale worker pool on queue depth; spot instances; priorities",
+          "keyIdea": "Scale workers on queue depth with cheap spot instances; popular creators go first.",
+          "focus": ["orch", "trans"],
+          "flow": [ { "edge": "orch-trans", "dir": "fwd", "kind": "async", "label": "queue depth" } ],
+          "annotations": [ { "node": "trans", "text": "GPU/CPU pool" } ],
+          "source": "8-scaling-and-failures"
+        }
+      ]
+    },
+    {
+      "id": "upload-transcode",
+      "title": "Upload and transcode",
+      "kind": "flow",
+      "source": "7-2-transcoding-pipeline",
+      "legend": ["request", "response", "async", "error"],
+      "nodes": [
+        { "id": "uploader", "label": "Uploader", "icon": "user", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "proxy", "label": "Proxy via API", "icon": "server", "shape": "box", "x": 1, "y": 0, "tier": "ext", "rejected": true },
+        { "id": "raw", "label": "Raw S3", "icon": "file", "shape": "cylinder", "x": 2, "y": 2, "tier": "data" },
+        { "id": "split", "label": "Splitter", "icon": "wrench", "shape": "hex", "x": 3, "y": 2, "tier": "async" },
+        { "id": "seq", "label": "One machine", "icon": "clock", "shape": "box", "x": 4, "y": 4, "tier": "ext", "rejected": true },
+        { "id": "enc1", "label": "Encode 720p", "icon": "worker", "shape": "stack", "x": 5, "y": 1, "tier": "async" },
+        { "id": "enc2", "label": "Encode 1080p", "icon": "worker", "shape": "stack", "x": 5, "y": 3, "tier": "async" },
+        { "id": "pack", "label": "Packager", "icon": "gear", "shape": "box", "x": 6, "y": 2, "tier": "async" },
+        { "id": "out", "label": "Encoded S3", "icon": "file", "shape": "cylinder", "x": 6, "y": 4, "tier": "data" }
+      ],
+      "edges": [
+        { "id": "u-proxy", "from": "uploader", "to": "proxy", "rejected": true },
+        { "id": "u-raw", "from": "uploader", "to": "raw", "label": "PUT parts" },
+        { "id": "raw-split", "from": "raw", "to": "split" },
+        { "id": "split-seq", "from": "split", "to": "seq", "rejected": true },
+        { "id": "split-e1", "from": "split", "to": "enc1", "label": "chunk i" },
+        { "id": "split-e2", "from": "split", "to": "enc2", "label": "chunk i" },
+        { "id": "e1-pack", "from": "enc1", "to": "pack" },
+        { "id": "e2-pack", "from": "enc2", "to": "pack" },
+        { "id": "pack-out", "from": "pack", "to": "out", "label": "HLS/DASH" }
+      ],
+      "steps": [
+        {
+          "title": "✗ Bytes through our servers",
+          "tag": "trap",
+          "text": "Services only coordinate metadata; bytes never pass through them.",
+          "keyIdea": "Proxying 10 GB files through the API wastes servers and makes uploads fragile.",
+          "show": ["uploader", "proxy", "raw", "split", "seq", "enc1", "enc2", "pack", "out"],
+          "focus": ["uploader", "proxy"],
+          "flow": [ { "edge": "u-proxy", "dir": "fwd", "kind": "error", "label": "10 GB through API" } ],
+          "source": "9-wrap-up-say-this"
+        },
+        {
+          "title": "✓ Pre-signed multipart",
+          "tag": "solution",
+          "text": "Pre-signed **multipart** upload directly to object storage: parallel parts, resumable (client stores uploadId and completed parts), our servers never proxy bytes.",
+          "keyIdea": "Parts go straight to S3 in parallel; failed parts are retried; lifecycle rules clean up incomplete uploads.",
+          "focus": ["uploader", "raw"],
+          "flow": [ { "edge": "u-raw", "dir": "fwd", "kind": "request", "label": "PUT parts" } ],
+          "annotations": [ { "node": "raw", "text": "resumable by uploadId" } ],
+          "source": "7-1-upload-path"
+        },
+        {
+          "title": "✗ Encode on one machine",
+          "tag": "trap",
+          "text": "Encoding a two-hour video sequentially at five resolutions would take hours on one machine.",
+          "keyIdea": "Sequential encoding of every rendition takes hours; one failure redoes everything.",
+          "focus": ["split", "seq"],
+          "flow": [ { "edge": "split-seq", "dir": "fwd", "kind": "error", "label": "hours" } ],
+          "source": "interviewer-follow-ups"
+        },
+        {
+          "title": "✓ Chunks × renditions in parallel",
+          "tag": "solution",
+          "text": "Splitting at keyframe boundaries lets hundreds of workers encode chunks in parallel, so processing time is bounded by the slowest chunk, and a failure only retries one small chunk.",
+          "keyIdea": "GOP-aligned chunks of ~2–10 s, each encoded per rendition in parallel, then packaged.",
+          "focus": ["raw", "split", "enc1", "enc2", "pack", "out"],
+          "flow": [
+            { "edge": "raw-split", "dir": "fwd", "kind": "async" },
+            { "edge": "split-e1", "dir": "fwd", "kind": "async", "label": "chunk i" },
+            { "edge": "split-e2", "dir": "fwd", "kind": "async", "label": "chunk i" },
+            { "edge": "e1-pack", "dir": "fwd", "kind": "async" },
+            { "edge": "e2-pack", "dir": "fwd", "kind": "async" },
+            { "edge": "pack-out", "dir": "fwd", "kind": "request", "label": "HLS/DASH" }
+          ],
+          "annotations": [ { "node": "split", "text": "GOP-aligned ~2–10 s" } ],
+          "source": "interviewer-follow-ups"
+        },
+        {
+          "title": "Worker crashes mid-chunk",
+          "tag": "key",
+          "text": "Modelled as a **DAG** in a workflow engine (Temporal/Step Functions): retries per task, only failed chunks redone, progress tracking, priority queues (popular creators first).",
+          "keyIdea": "The workflow retries only that chunk; idempotent output keys make the retry safe.",
+          "focus": ["split", "enc2"],
+          "flow": [
+            { "edge": "split-e2", "dir": "fwd", "kind": "error", "label": "worker crash" },
+            { "edge": "split-e2", "dir": "fwd", "kind": "async", "label": "retry chunk" }
+          ],
+          "annotations": [ { "node": "enc2", "text": "idempotent output keys" } ],
+          "source": "7-2-transcoding-pipeline"
+        },
+        {
+          "title": "Pay for AV1 only when popular",
+          "tag": "tradeoff",
+          "text": "Cost levers: encode expensive codecs (AV1) only for videos that get popular; fewer renditions for low-view videos.",
+          "keyIdea": "Spend encoding effort where egress is: popular videos get AV1, the long tail gets fewer renditions.",
+          "focus": ["enc1", "enc2", "pack"],
+          "source": "7-2-transcoding-pipeline"
+        }
+      ]
+    },
+    {
+      "id": "playback",
+      "title": "Playback with ABR",
+      "kind": "flow",
+      "source": "7-3-playback-and-cdn",
+      "legend": ["request", "response", "error"],
+      "nodes": [
+        { "id": "api", "label": "API", "icon": "gateway", "shape": "hex", "x": 0, "y": 0, "tier": "edge" },
+        { "id": "player", "label": "Player", "icon": "phone", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "edge", "label": "CDN edge", "icon": "cdn", "shape": "hex", "x": 2, "y": 2, "tier": "edge" },
+        { "id": "isp", "label": "ISP cache", "icon": "cache", "shape": "box", "x": 2, "y": 4, "tier": "edge" },
+        { "id": "shield", "label": "Origin shield", "icon": "shield", "shape": "hex", "x": 4, "y": 2, "tier": "edge" },
+        { "id": "s3", "label": "S3 segments", "icon": "file", "shape": "cylinder", "x": 6, "y": 2, "tier": "data" }
+      ],
+      "edges": [
+        { "id": "p-api", "from": "player", "to": "api", "label": "GET video" },
+        { "id": "p-edge", "from": "player", "to": "edge", "label": "manifest, segments" },
+        { "id": "p-isp", "from": "player", "to": "isp", "label": "most-watched" },
+        { "id": "edge-shield", "from": "edge", "to": "shield", "label": "miss" },
+        { "id": "shield-s3", "from": "shield", "to": "s3", "label": "miss" }
+      ],
+      "steps": [
+        {
+          "title": "Player picks per segment",
+          "tag": "solution",
+          "text": "**Adaptive bitrate (ABR):** master manifest lists renditions; player picks per segment based on throughput and buffer level → no stalls on weak networks.",
+          "keyIdea": "Fetch the master manifest, play segment 1 at 720p, measure bandwidth/buffer, switch to 1080p or 480p.",
+          "show": ["api", "player", "edge", "isp", "shield", "s3"],
+          "focus": ["api", "player", "edge"],
+          "flow": [
+            { "edge": "p-api", "dir": "fwd", "kind": "request", "label": "GET video" },
+            { "edge": "p-edge", "dir": "fwd", "kind": "request", "label": "master manifest" },
+            { "edge": "p-edge", "dir": "fwd", "kind": "request", "label": "segment 1 @ 720p" },
+            { "edge": "p-edge", "dir": "fwd", "kind": "request", "label": "segment 2 @ 1080p" }
+          ],
+          "source": "7-3-playback-and-cdn"
+        },
+        {
+          "title": "Immutable segments, long TTL",
+          "tag": "tradeoff",
+          "text": "Segments are **immutable** → long CDN TTLs; manifests short TTL.",
+          "keyIdea": "Segments never change so they cache for a long time; manifests change, so their TTL is short.",
+          "focus": ["edge"],
+          "annotations": [ { "node": "edge", "text": "segments: long TTL" } ],
+          "source": "7-3-playback-and-cdn"
+        },
+        {
+          "title": "Edge → shield → S3",
+          "tag": "key",
+          "text": "CDN tiers: edge → regional/origin shield → S3.",
+          "keyIdea": "Misses climb edge → origin shield → S3; the long tail is served from the shield.",
+          "focus": ["edge", "shield", "s3"],
+          "flow": [
+            { "edge": "edge-shield", "dir": "fwd", "kind": "request", "label": "miss" },
+            { "edge": "shield-s3", "dir": "fwd", "kind": "request", "label": "miss" },
+            { "edge": "shield-s3", "dir": "back", "kind": "response", "label": "segment" },
+            { "edge": "edge-shield", "dir": "back", "kind": "response", "label": "segment" }
+          ],
+          "source": "7-3-playback-and-cdn"
+        },
+        {
+          "title": "Cut CDN cost",
+          "tag": "tradeoff",
+          "text": "Better compression codecs like AV1 or HEVC for popular content (which dominates egress), per-title encoding that picks bitrates based on content complexity, high cache hit ratios through origin shields and long TTLs on immutable segments, and placing caches inside ISP networks for the most-watched catalogue.",
+          "keyIdea": "Better codecs for popular titles, per-title bitrates, high hit ratios, and caches inside ISP networks.",
+          "focus": ["player", "isp", "shield"],
+          "flow": [ { "edge": "p-isp", "dir": "fwd", "kind": "request", "label": "most-watched" } ],
+          "source": "interviewer-follow-ups"
+        },
+        {
+          "title": "Paid video URL shared",
+          "tag": "trap",
+          "text": "Private/paid content: signed URLs/cookies, DRM for premium.",
+          "keyIdea": "A plain CDN URL can be shared; private content needs signed URLs or cookies, premium needs DRM.",
+          "focus": ["player", "edge"],
+          "flow": [ { "edge": "p-edge", "dir": "fwd", "kind": "error", "label": "unsigned URL" } ],
+          "source": "7-3-playback-and-cdn"
+        }
+      ]
+    }
+  ]
+}

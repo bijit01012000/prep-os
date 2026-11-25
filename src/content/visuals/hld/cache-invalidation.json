@@ -1,0 +1,605 @@
+{
+  "topicId": "hld/cache-invalidation",
+  "hook": "The hard part is doing invalidation without races, misses, or stampedes.",
+  "mentalModel": {
+    "analogy": "A price tag on a shelf: the till holds the true price, and every copied tag must be pulled or replaced before a customer reads an old one.",
+    "chunks": [
+      "Source of truth wins on disagreement",
+      "Expire, delete, or update a stale copy",
+      "Delete on write, after the commit",
+      "Versioned keys dodge repopulation races",
+      "Every cache layer needs its own purge"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "delete-on-write",
+      "title": "Delete on write",
+      "kind": "flow",
+      "source": "s5",
+      "legend": [
+        "request",
+        "response",
+        "error"
+      ],
+      "nodes": [
+        {
+          "id": "app",
+          "label": "Application",
+          "icon": "server",
+          "shape": "box",
+          "x": 0,
+          "y": 2,
+          "tier": "app"
+        },
+        {
+          "id": "reader",
+          "label": "Reader",
+          "icon": "browser",
+          "shape": "actor",
+          "x": 0,
+          "y": 0,
+          "tier": "edge"
+        },
+        {
+          "id": "cache",
+          "label": "Cache",
+          "icon": "cache",
+          "shape": "cylinder",
+          "x": 3,
+          "y": 1,
+          "tier": "data"
+        },
+        {
+          "id": "db",
+          "label": "Database",
+          "icon": "db",
+          "shape": "cylinder",
+          "x": 5,
+          "y": 2,
+          "tier": "data"
+        }
+      ],
+      "edges": [
+        {
+          "id": "w-db",
+          "from": "app",
+          "to": "db",
+          "label": "write"
+        },
+        {
+          "id": "del",
+          "from": "app",
+          "to": "cache",
+          "label": "delete key"
+        },
+        {
+          "id": "rd",
+          "from": "reader",
+          "to": "cache",
+          "label": "read"
+        },
+        {
+          "id": "reload",
+          "from": "cache",
+          "to": "db",
+          "label": "reload",
+          "style": "dashed"
+        }
+      ],
+      "steps": [
+        {
+          "title": "A cached copy goes stale",
+          "tag": "problem",
+          "text": "The problem is that the original data can change while the cached copy does not, and a cached value is only a copy.",
+          "keyIdea": "The source can change while the cached copy does not, so copies drift apart.",
+          "show": [
+            "app",
+            "reader",
+            "cache",
+            "db"
+          ],
+          "focus": [
+            "db",
+            "cache"
+          ],
+          "source": "s1"
+        },
+        {
+          "title": "Write the DB, then delete",
+          "tag": "solution",
+          "text": "The common pattern: write the database, then delete the cache key.",
+          "keyIdea": "Write the database first, then delete the cache key.",
+          "focus": [
+            "app",
+            "db",
+            "cache"
+          ],
+          "flow": [
+            {
+              "edge": "w-db",
+              "dir": "fwd",
+              "kind": "request",
+              "label": "write"
+            },
+            {
+              "edge": "del",
+              "dir": "fwd",
+              "kind": "request",
+              "label": "delete"
+            }
+          ],
+          "source": "s5"
+        },
+        {
+          "title": "Next read repopulates",
+          "tag": "solution",
+          "text": "The next read misses and reloads the current value, so the cache converges to the source.",
+          "keyIdea": "The next read misses, reloads the current value, and the cache converges.",
+          "focus": [
+            "reader",
+            "cache",
+            "db"
+          ],
+          "flow": [
+            {
+              "edge": "rd",
+              "dir": "fwd",
+              "kind": "request",
+              "label": "read"
+            },
+            {
+              "edge": "reload",
+              "dir": "fwd",
+              "kind": "request",
+              "label": "reload"
+            },
+            {
+              "edge": "reload",
+              "dir": "back",
+              "kind": "response",
+              "label": "fresh"
+            },
+            {
+              "edge": "rd",
+              "dir": "back",
+              "kind": "response",
+              "label": "fresh"
+            }
+          ],
+          "source": "s5"
+        },
+        {
+          "title": "✗ Delete fails, copy stays",
+          "tag": "trap",
+          "text": "The delete can fail — the process dies, the network drops, the cache is briefly unavailable — so a TTL is still required.",
+          "keyIdea": "A failed delete leaves the key stale until its TTL or a repair job fixes it.",
+          "focus": [
+            "app",
+            "cache"
+          ],
+          "flow": [
+            {
+              "edge": "del",
+              "dir": "fwd",
+              "kind": "error",
+              "label": "delete fails"
+            }
+          ],
+          "source": "s5"
+        },
+        {
+          "title": "Delete after the commit",
+          "tag": "key",
+          "text": "Ordering matters: delete after the database commit, not before.",
+          "keyIdea": "Delete after the commit; deleting before it lets a reader repopulate the old value.",
+          "focus": [
+            "app",
+            "db"
+          ],
+          "flow": [
+            {
+              "edge": "w-db",
+              "dir": "fwd",
+              "kind": "request",
+              "label": "commit"
+            }
+          ],
+          "source": "s5"
+        }
+      ]
+    },
+    {
+      "id": "races",
+      "title": "Races and versions",
+      "kind": "flow",
+      "source": "s7",
+      "legend": [
+        "request",
+        "response",
+        "error"
+      ],
+      "nodes": [
+        {
+          "id": "writer",
+          "label": "Writer",
+          "icon": "server",
+          "shape": "box",
+          "x": 0,
+          "y": 1,
+          "tier": "app"
+        },
+        {
+          "id": "reader",
+          "label": "Reader",
+          "icon": "browser",
+          "shape": "actor",
+          "x": 0,
+          "y": 4,
+          "tier": "edge"
+        },
+        {
+          "id": "cache",
+          "label": "Cache",
+          "icon": "cache",
+          "shape": "cylinder",
+          "x": 5,
+          "y": 2,
+          "tier": "data"
+        },
+        {
+          "id": "db",
+          "label": "Database",
+          "icon": "db",
+          "shape": "cylinder",
+          "x": 5,
+          "y": 0,
+          "tier": "data"
+        }
+      ],
+      "edges": [
+        {
+          "id": "wr-cache",
+          "from": "writer",
+          "to": "cache",
+          "label": "delete key"
+        },
+        {
+          "id": "wr-db",
+          "from": "writer",
+          "to": "db",
+          "label": "commit"
+        },
+        {
+          "id": "rd-db",
+          "from": "reader",
+          "to": "db",
+          "label": "load old",
+          "style": "dashed"
+        },
+        {
+          "id": "rd-cache",
+          "from": "reader",
+          "to": "cache",
+          "label": "write old"
+        }
+      ],
+      "steps": [
+        {
+          "title": "Naive races leave stale data",
+          "tag": "problem",
+          "text": "Every one of these produces a permanently stale entry that only a TTL will eventually repair.",
+          "keyIdea": "Each naive race leaves a permanently stale entry that only a TTL repairs.",
+          "show": [
+            "writer",
+            "reader",
+            "cache",
+            "db"
+          ],
+          "focus": [
+            "cache"
+          ],
+          "source": "s7"
+        },
+        {
+          "title": "✗ Stale repopulation",
+          "tag": "trap",
+          "text": "Stale repopulation: reader misses, loads old value from the source, and writes it to cache after a writer already deleted the key.",
+          "keyIdea": "A reader writes its old value back after the writer has already deleted the key.",
+          "focus": [
+            "reader",
+            "cache",
+            "writer"
+          ],
+          "flow": [
+            {
+              "edge": "rd-db",
+              "dir": "fwd",
+              "kind": "request",
+              "label": "load old"
+            },
+            {
+              "edge": "rd-db",
+              "dir": "back",
+              "kind": "response",
+              "label": "old value"
+            },
+            {
+              "edge": "rd-cache",
+              "dir": "fwd",
+              "kind": "error",
+              "label": "write old"
+            }
+          ],
+          "source": "s7"
+        },
+        {
+          "title": "Version the cache key",
+          "tag": "solution",
+          "text": "Put a version or generation number in the cache key, such as `product:123:v7`.",
+          "keyIdea": "Put a version in the key so invalidation changes identity, not the value.",
+          "focus": [
+            "writer",
+            "cache"
+          ],
+          "flow": [
+            {
+              "edge": "wr-cache",
+              "dir": "fwd",
+              "kind": "request",
+              "label": "bump version"
+            }
+          ],
+          "source": "s8"
+        },
+        {
+          "title": "Old keys are never read",
+          "tag": "key",
+          "text": "An invalidation increments the version, so old entries are simply never read again and expire naturally.",
+          "keyIdea": "Old versioned entries are never read again and expire on their own.",
+          "focus": [
+            "reader",
+            "cache"
+          ],
+          "flow": [
+            {
+              "edge": "rd-cache",
+              "dir": "fwd",
+              "kind": "request",
+              "label": "read new key"
+            }
+          ],
+          "source": "s8"
+        },
+        {
+          "title": "✗ Update lets old write win",
+          "tag": "trap",
+          "text": "If two writers interleave, the slower one can overwrite the newer cached value.",
+          "keyIdea": "When two writers interleave, the slower write can overwrite the newer value.",
+          "focus": [
+            "writer",
+            "cache"
+          ],
+          "flow": [
+            {
+              "edge": "wr-cache",
+              "dir": "fwd",
+              "kind": "error",
+              "label": "older write"
+            }
+          ],
+          "source": "s6"
+        },
+        {
+          "title": "Versions trade storage",
+          "tag": "tradeoff",
+          "text": "It trades storage (old entries linger until eviction) for correctness and simplicity.",
+          "keyIdea": "Versioned keys buy correctness at the cost of memory until eviction.",
+          "focus": [
+            "cache"
+          ],
+          "source": "s8"
+        }
+      ]
+    },
+    {
+      "id": "layers",
+      "title": "Layers and stampedes",
+      "kind": "flow",
+      "source": "s10",
+      "legend": [
+        "request",
+        "response",
+        "error"
+      ],
+      "nodes": [
+        {
+          "id": "browser",
+          "label": "Browser",
+          "icon": "browser",
+          "shape": "actor",
+          "x": 0,
+          "y": 2,
+          "tier": "edge"
+        },
+        {
+          "id": "cdn",
+          "label": "CDN edge",
+          "icon": "cdn",
+          "shape": "hex",
+          "x": 2,
+          "y": 2,
+          "tier": "edge"
+        },
+        {
+          "id": "cache",
+          "label": "App cache",
+          "icon": "cache",
+          "shape": "cylinder",
+          "x": 4,
+          "y": 2,
+          "tier": "data"
+        },
+        {
+          "id": "db",
+          "label": "Database",
+          "icon": "db",
+          "shape": "cylinder",
+          "x": 6,
+          "y": 2,
+          "tier": "data"
+        },
+        {
+          "id": "purge",
+          "label": "Purge origin",
+          "icon": "gear",
+          "shape": "box",
+          "x": 4,
+          "y": 0,
+          "tier": "app"
+        }
+      ],
+      "edges": [
+        {
+          "id": "b-cdn",
+          "from": "browser",
+          "to": "cdn",
+          "label": "GET asset"
+        },
+        {
+          "id": "cdn-cache",
+          "from": "cdn",
+          "to": "cache",
+          "label": "miss"
+        },
+        {
+          "id": "cache-db",
+          "from": "cache",
+          "to": "db",
+          "label": "miss"
+        },
+        {
+          "id": "purge-cache",
+          "from": "purge",
+          "to": "cache",
+          "label": "purge",
+          "style": "dashed"
+        }
+      ],
+      "steps": [
+        {
+          "title": "Each layer holds a copy",
+          "tag": "problem",
+          "text": "Each layer holds its own copy and must have its own expiry or purge mechanism.",
+          "keyIdea": "Every layer holds its own copy and needs its own expiry or purge.",
+          "show": [
+            "browser",
+            "cdn",
+            "cache",
+            "db",
+            "purge"
+          ],
+          "focus": [
+            "browser",
+            "cdn",
+            "cache"
+          ],
+          "source": "s10"
+        },
+        {
+          "title": "✗ Purge one layer only",
+          "tag": "trap",
+          "text": "Purging the origin cache does not touch a CDN edge or a browser's local copy.",
+          "keyIdea": "Purging the origin leaves the CDN edge and the browser copy stale.",
+          "focus": [
+            "purge",
+            "cache"
+          ],
+          "flow": [
+            {
+              "edge": "purge-cache",
+              "dir": "fwd",
+              "kind": "request",
+              "label": "purge"
+            }
+          ],
+          "source": "s10"
+        },
+        {
+          "title": "Versioned URLs for edges",
+          "tag": "solution",
+          "text": "Use versioned URLs or explicit purge APIs for shared edge layers; short TTLs for browser layers.",
+          "keyIdea": "Versioned URLs or purge APIs for edges; short TTLs for browsers.",
+          "focus": [
+            "browser",
+            "cdn"
+          ],
+          "flow": [
+            {
+              "edge": "b-cdn",
+              "dir": "fwd",
+              "kind": "request",
+              "label": "new URL"
+            }
+          ],
+          "source": "s10"
+        },
+        {
+          "title": "Stop the stampede",
+          "tag": "solution",
+          "text": "Mitigations: a per-key lock so only one loader refreshes, request coalescing, or serving stale data briefly while refreshing.",
+          "keyIdea": "A per-key lock, request coalescing, or brief stale serving keeps misses from piling up.",
+          "focus": [
+            "cache",
+            "db"
+          ],
+          "flow": [
+            {
+              "edge": "cache-db",
+              "dir": "fwd",
+              "kind": "request",
+              "label": "one refresh"
+            }
+          ],
+          "source": "s11"
+        },
+        {
+          "title": "✗ Hot key deleted",
+          "tag": "trap",
+          "text": "Deleting a hot key means the next reads all miss simultaneously.",
+          "keyIdea": "Deleting a hot key sends all the next reads to the database at once.",
+          "focus": [
+            "cdn",
+            "cache",
+            "db"
+          ],
+          "flow": [
+            {
+              "edge": "cdn-cache",
+              "dir": "fwd",
+              "kind": "error",
+              "label": "all miss"
+            },
+            {
+              "edge": "cache-db",
+              "dir": "fwd",
+              "kind": "error",
+              "label": "load burst"
+            }
+          ],
+          "source": "s11"
+        },
+        {
+          "title": "Stale-while-revalidate",
+          "tag": "tradeoff",
+          "text": "Keeping a slightly stale value during refresh (stale-while-revalidate) protects availability at the cost of freshness.",
+          "keyIdea": "Serving stale during refresh protects availability at the cost of freshness.",
+          "focus": [
+            "cache"
+          ],
+          "source": "s11"
+        }
+      ]
+    }
+  ]
+}

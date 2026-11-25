@@ -1,0 +1,232 @@
+{
+  "topicId": "hld/key-value-stores",
+  "hook": "A key-value store is the simplest useful database: a value under a unique key.",
+  "mentalModel": {
+    "analogy": "A hotel key rack: you hand over the room number and get exactly one key back, and nobody can search the rack by guest name.",
+    "chunks": [
+      "Value under a unique key",
+      "Get, put, delete: nothing else",
+      "Cache-aside with TTL",
+      "Shard by hash, replicate by quorum",
+      "Hot keys need their own fix"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "big-picture",
+      "title": "Big picture",
+      "kind": "flow",
+      "source": "s1",
+      "legend": ["request", "response", "error"],
+      "nodes": [
+        { "id": "app", "label": "App servers", "icon": "server", "shape": "stack", "x": 0, "y": 2, "tier": "app" },
+        { "id": "kv", "label": "Key-value store", "icon": "cache", "shape": "cylinder", "x": 3, "y": 2, "tier": "data" },
+        { "id": "city", "label": "Find by city", "icon": "magnifier", "shape": "box", "x": 0, "y": 0, "tier": "ext", "rejected": true }
+      ],
+      "edges": [
+        { "id": "app-kv", "from": "app", "to": "kv", "label": "get / put" },
+        { "id": "app-city", "from": "app", "to": "city", "label": "find by city", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "Sessions on every request",
+          "tag": "problem",
+          "text": "A web application with millions of logged-in users loads a session on every request: who the user is, their permissions, and their cart.",
+          "keyIdea": "Every request loads a session by its id, so the lookup must be fast and always the same.",
+          "show": ["app", "kv", "city"],
+          "focus": ["app", "kv"],
+          "flow": [ { "edge": "app-kv", "dir": "fwd", "kind": "request", "label": "get session" } ],
+          "source": "s1"
+        },
+        {
+          "title": "Pairs: key and value",
+          "tag": "solution",
+          "text": "Data is stored as pairs: a unique key and the value associated with it.",
+          "keyIdea": "Each record is one unique key mapped to one value.",
+          "focus": ["kv"],
+          "flow": [ { "edge": "app-kv", "dir": "back", "kind": "response", "label": "value" } ],
+          "source": "s2"
+        },
+        {
+          "title": "Three verbs only",
+          "tag": "key",
+          "text": "The interface is tiny — **put** stores, **get** returns, **delete** removes.",
+          "keyIdea": "The whole interface is put, get and delete.",
+          "focus": ["app", "kv"],
+          "source": "s2"
+        },
+        {
+          "title": "✗ Find by value",
+          "tag": "trap",
+          "text": "You can look data up efficiently **only by its key**.",
+          "keyIdea": "Without the key there is no efficient path; a value search means a scan.",
+          "focus": ["app", "city"],
+          "flow": [ { "edge": "app-city", "dir": "fwd", "kind": "error", "label": "no index" } ],
+          "annotations": [ { "node": "city", "text": "no efficient path" } ],
+          "source": "s10"
+        },
+        {
+          "title": "Session by session id",
+          "tag": "key",
+          "text": "Session storage uses the session id as key and the session data as value, which lets any app server serve any user.",
+          "keyIdea": "Sessions are keyed by session id, so any app server can serve any user.",
+          "focus": ["app", "kv"],
+          "flow": [ { "edge": "app-kv", "dir": "fwd", "kind": "request", "label": "session id" } ],
+          "source": "s3-3"
+        }
+      ]
+    },
+    {
+      "id": "cache-expiry",
+      "title": "Cache and expiry",
+      "kind": "flow",
+      "source": "s3-2",
+      "legend": ["request", "response", "error"],
+      "nodes": [
+        { "id": "app", "label": "App servers", "icon": "server", "shape": "stack", "x": 0, "y": 2, "tier": "app" },
+        { "id": "cache", "label": "Redis cache", "icon": "cache", "shape": "cylinder", "x": 2, "y": 1, "tier": "data" },
+        { "id": "db", "label": "Database", "icon": "db", "shape": "cylinder", "x": 4, "y": 3, "tier": "data" }
+      ],
+      "edges": [
+        { "id": "app-cache", "from": "app", "to": "cache", "label": "read key" },
+        { "id": "app-db", "from": "app", "to": "db", "label": "on miss", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "Cache in front of the database",
+          "tag": "problem",
+          "text": "Store the result of an expensive query or API call under a key derived from the request.",
+          "keyIdea": "Store an expensive result under a key derived from the request.",
+          "show": ["app", "cache", "db"],
+          "focus": ["app", "cache", "db"],
+          "source": "s3-2"
+        },
+        {
+          "title": "Cache-aside: read, miss, store",
+          "tag": "solution",
+          "text": "The **cache-aside** flow: read the cache; on a hit return; on a miss read the database, store the result with a TTL, then return it.",
+          "keyIdea": "Read the cache; on a miss read the database, store with a TTL, then return.",
+          "focus": ["app", "cache", "db"],
+          "flow": [
+            { "edge": "app-cache", "dir": "fwd", "kind": "request", "label": "read" },
+            { "edge": "app-cache", "dir": "back", "kind": "response", "label": "hit: return" },
+            { "edge": "app-db", "dir": "fwd", "kind": "request", "label": "miss: read" },
+            { "edge": "app-db", "dir": "back", "kind": "response", "label": "row" },
+            { "edge": "app-cache", "dir": "fwd", "kind": "request", "label": "set + TTL" }
+          ],
+          "annotations": [ { "node": "cache", "text": "store with a TTL" } ],
+          "source": "s3-2"
+        },
+        {
+          "title": "TTL expires keys",
+          "tag": "key",
+          "text": "**TTL** lets the store delete a key automatically, so the application does not need a cleanup job.",
+          "keyIdea": "TTL deletes a key automatically, so no cleanup job is needed.",
+          "focus": ["cache"],
+          "annotations": [ { "node": "cache", "text": "auto-delete, no cleanup" } ],
+          "source": "s7"
+        },
+        {
+          "title": "✗ Cache that rejects writes",
+          "tag": "trap",
+          "text": "Choosing noeviction for a cache and then rejecting writes when memory fills.",
+          "keyIdea": "noeviction on a cache means writes are rejected once memory is full.",
+          "focus": ["app", "cache"],
+          "flow": [ { "edge": "app-cache", "dir": "back", "kind": "error", "label": "writes rejected" } ],
+          "source": "traps"
+        },
+        {
+          "title": "Freshness is the cost",
+          "tag": "tradeoff",
+          "text": "The cost is freshness: the cached value can be older than the database until it expires or is deleted.",
+          "keyIdea": "A cached value can be older than the database until it expires or is deleted.",
+          "focus": ["cache", "db"],
+          "annotations": [ { "node": "cache", "text": "may be stale" } ],
+          "source": "s3-2"
+        }
+      ]
+    },
+    {
+      "id": "scale-replicate",
+      "title": "Scale and replicate",
+      "kind": "flow",
+      "source": "s8",
+      "legend": ["request", "response", "error"],
+      "nodes": [
+        { "id": "app", "label": "App servers", "icon": "server", "shape": "stack", "x": 0, "y": 2, "tier": "app" },
+        { "id": "ring", "label": "Hash ring", "icon": "key", "shape": "hex", "x": 2, "y": 2, "tier": "app" },
+        { "id": "modulo", "label": "hash % N", "icon": "gear", "shape": "box", "x": 2, "y": 4, "tier": "ext", "rejected": true },
+        { "id": "na", "label": "Node A", "icon": "db", "shape": "cylinder", "x": 4, "y": 0, "tier": "data" },
+        { "id": "nb", "label": "Node B", "icon": "db", "shape": "cylinder", "x": 4, "y": 2, "tier": "data" },
+        { "id": "nc", "label": "Node C", "icon": "db", "shape": "cylinder", "x": 4, "y": 4, "tier": "data" },
+        { "id": "replica", "label": "Replica of B", "icon": "db", "shape": "cylinder", "x": 6, "y": 2, "tier": "data" }
+      ],
+      "edges": [
+        { "id": "app-ring", "from": "app", "to": "ring", "label": "get key" },
+        { "id": "ring-na", "from": "ring", "to": "na" },
+        { "id": "ring-nb", "from": "ring", "to": "nb", "label": "next clockwise" },
+        { "id": "ring-nc", "from": "ring", "to": "nc" },
+        { "id": "mod-nc", "from": "modulo", "to": "nc", "label": "remaps most keys", "style": "dashed" },
+        { "id": "nb-replica", "from": "nb", "to": "replica", "label": "copies writes" }
+      ],
+      "steps": [
+        {
+          "title": "One machine is not enough",
+          "tag": "problem",
+          "text": "One machine eventually cannot hold all keys or serve all requests, and keys are independent, so they partition naturally.",
+          "keyIdea": "Keys are independent, so one machine cannot hold them all and they partition naturally.",
+          "show": ["app", "ring", "modulo", "na", "nb", "nc", "replica"],
+          "focus": ["app", "ring"],
+          "flow": [ { "edge": "app-ring", "dir": "fwd", "kind": "request", "label": "get key" } ],
+          "source": "s8"
+        },
+        {
+          "title": "Consistent hashing ring",
+          "tag": "solution",
+          "text": "Consistent hashing places nodes and keys on a ring; a key belongs to the next node clockwise.",
+          "keyIdea": "Nodes and keys sit on a ring; a key belongs to the next node clockwise.",
+          "focus": ["ring", "na", "nb", "nc"],
+          "flow": [ { "edge": "ring-nb", "dir": "fwd", "kind": "request", "label": "next clockwise" } ],
+          "source": "s8"
+        },
+        {
+          "title": "✗ Modulo remaps keys",
+          "tag": "trap",
+          "text": "Its flaw is resharding: changing N remaps most keys, so adding one node moves a large share of the data.",
+          "keyIdea": "Changing N under hash modulo remaps most keys when a node is added.",
+          "focus": ["modulo", "nc"],
+          "flow": [ { "edge": "mod-nc", "dir": "fwd", "kind": "error", "label": "remaps most keys" } ],
+          "source": "s8"
+        },
+        {
+          "title": "Primary copies to a replica",
+          "tag": "solution",
+          "text": "**Primary-replica** replication sends writes to one primary that copies to followers; on failure a replica is promoted.",
+          "keyIdea": "A primary copies writes to followers; on failure a replica is promoted.",
+          "focus": ["nb", "replica"],
+          "flow": [ { "edge": "nb-replica", "dir": "fwd", "kind": "async", "label": "copies writes" } ],
+          "source": "s9"
+        },
+        {
+          "title": "Quorum overlap rule",
+          "tag": "key",
+          "text": "With N replicas, W write acknowledgments, and R read responses, `R + W > N` guarantees the read set overlaps the newest write.",
+          "keyIdea": "If R + W exceeds N, the read set overlaps the newest write.",
+          "focus": ["na", "nb", "nc"],
+          "annotations": [ { "node": "nb", "text": "R + W > N" } ],
+          "source": "s9"
+        },
+        {
+          "title": "✗ Hot key on one node",
+          "tag": "trap",
+          "text": "Sharding a hot key and expecting partitioning to spread one key's load.",
+          "keyIdea": "Sharding does not fix one hot key; it needs its own strategy.",
+          "focus": ["app", "na"],
+          "flow": [ { "edge": "ring-na", "dir": "fwd", "kind": "error", "label": "hot key" } ],
+          "annotations": [ { "node": "na", "text": "one node saturates" } ],
+          "source": "s11"
+        }
+      ]
+    }
+  ]
+}

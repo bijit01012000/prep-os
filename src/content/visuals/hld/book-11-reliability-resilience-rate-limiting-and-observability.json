@@ -1,0 +1,227 @@
+{
+  "topicId": "hld/book-11-reliability-resilience-rate-limiting-and-observability",
+  "hook": "The last 5–10 minutes of most interviews are “what happens when X fails?” and “how would you operate this?”.",
+  "mentalModel": {
+    "analogy": "A ship's crew that seals off one flooded room, drops the extra weight, and keeps every other deck running.",
+    "chunks": [
+      "Bulkheads and timeouts contain slowness",
+      "Breaker fails fast with a fallback",
+      "Retry once, with backoff and budget",
+      "Token bucket limits per client",
+      "Canary, flags, tested failover"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "slow-dependency",
+      "title": "Contain a slow dependency",
+      "kind": "flow",
+      "source": "3-the-resilience-toolkit",
+      "legend": ["request", "response", "error"],
+      "nodes": [
+        { "id": "client", "label": "Client", "icon": "user", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "gw", "label": "Gateway", "icon": "lb", "shape": "hex", "x": 1, "y": 2, "tier": "edge" },
+        { "id": "svc", "label": "Checkout", "icon": "server", "shape": "box", "x": 2, "y": 2, "tier": "app" },
+        { "id": "cb", "label": "Circuit breaker", "icon": "shield", "shape": "hex", "x": 2, "y": 0, "tier": "app" },
+        { "id": "bh", "label": "Bulkhead", "icon": "gear", "shape": "hex", "x": 3, "y": 2, "tier": "app" },
+        { "id": "fb", "label": "Cached data", "icon": "cache", "shape": "note", "x": 4, "y": 0, "tier": "data" },
+        { "id": "dep", "label": "Slow dependency", "icon": "cloud", "shape": "box", "x": 5, "y": 2, "tier": "ext" }
+      ],
+      "edges": [
+        { "id": "c-gw", "from": "client", "to": "gw", "label": "request" },
+        { "id": "gw-svc", "from": "gw", "to": "svc", "label": "GET /checkout" },
+        { "id": "svc-cb", "from": "svc", "to": "cb", "label": "every call" },
+        { "id": "svc-bh", "from": "svc", "to": "bh", "label": "stock + price" },
+        { "id": "bh-dep", "from": "bh", "to": "dep", "label": "slow" },
+        { "id": "cb-fb", "from": "cb", "to": "fb", "label": "fail fast", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "Slow calls pile up",
+          "tag": "problem",
+          "text": "Requests to the slow dependency hold threads and connections, the pools fill up, and soon even requests that don’t need that dependency queue behind them",
+          "keyIdea": "A slow dependency holds threads until the pools fill and unrelated requests queue behind it.",
+          "show": ["client", "gw", "svc", "cb", "bh", "fb", "dep"],
+          "focus": ["svc", "dep"],
+          "flow": [
+            { "edge": "c-gw", "dir": "fwd", "kind": "request" },
+            { "edge": "gw-svc", "dir": "fwd", "kind": "request", "label": "GET /checkout" },
+            { "edge": "svc-bh", "dir": "fwd", "kind": "request" },
+            { "edge": "bh-dep", "dir": "fwd", "kind": "error", "label": "slow" }
+          ],
+          "source": "3-the-resilience-toolkit"
+        },
+        {
+          "title": "Own bounded pool per dependency",
+          "tag": "solution",
+          "text": "isolate it with its own bounded connection pool so it can’t starve other work",
+          "keyIdea": "Each dependency gets its own bounded pool, so it cannot starve other work.",
+          "focus": ["bh"],
+          "flow": [ { "edge": "svc-bh", "dir": "fwd", "kind": "request", "label": "own pool" } ],
+          "annotations": [ { "node": "bh", "text": "own bounded pool" } ],
+          "source": "3-the-resilience-toolkit"
+        },
+        {
+          "title": "Breaker fails fast",
+          "tag": "solution",
+          "text": "wrap it in a circuit breaker that opens when the error or timeout rate spikes, failing fast with a fallback like cached data",
+          "keyIdea": "The breaker opens on error spikes and fails fast to a fallback such as cached data.",
+          "focus": ["cb", "fb"],
+          "flow": [
+            { "edge": "svc-cb", "dir": "fwd", "kind": "request" },
+            { "edge": "cb-fb", "dir": "fwd", "kind": "response", "label": "fallback" }
+          ],
+          "source": "3-the-resilience-toolkit"
+        },
+        {
+          "title": "Retry storms multiply calls",
+          "tag": "trap",
+          "text": "with 3 retries at each of 3 layers, one failing call becomes 27 calls.",
+          "keyIdea": "Retries at every layer multiply one failing call; retry at one layer, with a budget.",
+          "focus": ["svc", "bh"],
+          "flow": [ { "edge": "svc-bh", "dir": "back", "kind": "error", "label": "retry" } ],
+          "annotations": [ { "node": "svc", "text": "3 retries × 3 layers" } ],
+          "source": "3-the-resilience-toolkit"
+        }
+      ]
+    },
+    {
+      "id": "rate-limit",
+      "title": "Rate limit with a token bucket",
+      "kind": "flow",
+      "source": "4-rate-limiting",
+      "legend": ["request", "response", "error"],
+      "nodes": [
+        { "id": "client", "label": "Client", "icon": "user", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "gw", "label": "API gateway", "icon": "gateway", "shape": "hex", "x": 2, "y": 2, "tier": "edge" },
+        { "id": "bucket", "label": "Token bucket", "icon": "bolt", "shape": "note", "x": 2, "y": 0, "tier": "app" },
+        { "id": "redis", "label": "Redis", "icon": "cache", "shape": "cylinder", "x": 4, "y": 2, "tier": "data" },
+        { "id": "svc", "label": "Backend", "icon": "server", "shape": "box", "x": 4, "y": 4, "tier": "app" }
+      ],
+      "edges": [
+        { "id": "c-gw", "from": "client", "to": "gw", "label": "API key" },
+        { "id": "bucket-gw", "from": "bucket", "to": "gw", "label": "rate, capacity", "style": "dashed" },
+        { "id": "gw-redis", "from": "gw", "to": "redis", "label": "check" },
+        { "id": "gw-svc", "from": "gw", "to": "svc", "label": "allowed" }
+      ],
+      "steps": [
+        {
+          "title": "Enforce at the gateway",
+          "tag": "problem",
+          "text": "I’d enforce it at the API gateway per API key and per endpoint class",
+          "keyIdea": "Enforce the limit at the API gateway, per API key and per endpoint class.",
+          "show": ["client", "gw", "bucket", "redis", "svc"],
+          "focus": ["client", "gw"],
+          "flow": [ { "edge": "c-gw", "dir": "fwd", "kind": "request", "label": "API key" } ],
+          "source": "4-rate-limiting"
+        },
+        {
+          "title": "Token bucket in Redis",
+          "tag": "solution",
+          "text": "stored in Redis and updated with a Lua script so the refill, check and decrement are atomic across all gateway instances",
+          "keyIdea": "Redis holds the bucket; a Lua script makes refill, check, and decrement atomic.",
+          "focus": ["bucket", "redis"],
+          "flow": [
+            { "edge": "gw-redis", "dir": "fwd", "kind": "request", "label": "check" },
+            { "edge": "gw-redis", "dir": "back", "kind": "response", "label": "tokens" }
+          ],
+          "annotations": [ { "node": "redis", "text": "atomic refill + check" } ],
+          "source": "4-rate-limiting"
+        },
+        {
+          "title": "Allowed requests reach backend",
+          "tag": "key",
+          "text": "Placement: API gateway (global per client), service-level (protect itself), per-dependency (protect partners).",
+          "keyIdea": "Admitted requests continue to the backend; the gateway owns the global per-client limit.",
+          "focus": ["gw", "svc"],
+          "flow": [ { "edge": "gw-svc", "dir": "fwd", "kind": "response", "label": "allowed" } ],
+          "source": "4-rate-limiting"
+        },
+        {
+          "title": "Rejected with 429",
+          "tag": "trap",
+          "text": "Rejected requests get 429 with Retry-After and remaining-quota headers.",
+          "keyIdea": "Rejected requests get 429 with Retry-After and remaining-quota headers.",
+          "focus": ["gw", "client"],
+          "flow": [ { "edge": "c-gw", "dir": "back", "kind": "error", "label": "429" } ],
+          "source": "4-rate-limiting"
+        },
+        {
+          "title": "Fail open or fail closed",
+          "tag": "tradeoff",
+          "text": "If Redis is unavailable I fail open with a local per-instance limiter for most endpoints, and fail closed for expensive or abuse-prone ones like OTP sending.",
+          "keyIdea": "Redis down: fail open for most endpoints, fail closed for expensive or abuse-prone ones.",
+          "focus": ["gw", "redis"],
+          "flow": [ { "edge": "gw-redis", "dir": "fwd", "kind": "error", "label": "Redis down" } ],
+          "annotations": [ { "node": "gw", "text": "decide open vs closed" } ],
+          "source": "4-rate-limiting"
+        }
+      ]
+    },
+    {
+      "id": "safe-change",
+      "title": "Safe change and recovery",
+      "kind": "flow",
+      "source": "5-safe-change-deployments-and-migrations",
+      "legend": ["request", "error"],
+      "nodes": [
+        { "id": "users", "label": "Users", "icon": "people", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "lb", "label": "Splitter", "icon": "lb", "shape": "hex", "x": 2, "y": 2, "tier": "edge" },
+        { "id": "stable", "label": "Stable", "icon": "server", "shape": "stack", "x": 4, "y": 1, "tier": "app" },
+        { "id": "canary", "label": "Canary", "icon": "rocket", "shape": "box", "x": 4, "y": 3, "tier": "app" },
+        { "id": "metrics", "label": "Metric check", "icon": "chart", "shape": "note", "x": 6, "y": 2, "tier": "data" },
+        { "id": "standby", "label": "Standby region", "icon": "globe", "shape": "box", "x": 2, "y": 4, "tier": "ext" }
+      ],
+      "edges": [
+        { "id": "u-lb", "from": "users", "to": "lb", "label": "traffic" },
+        { "id": "lb-stable", "from": "lb", "to": "stable", "label": "most" },
+        { "id": "lb-canary", "from": "lb", "to": "canary", "label": "1%", "style": "dashed" },
+        { "id": "canary-metrics", "from": "canary", "to": "metrics", "label": "automated" },
+        { "id": "lb-standby", "from": "lb", "to": "standby", "label": "failover", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "Canary with metric checks",
+          "tag": "solution",
+          "text": "canary (1% → 10% → 100% with automated metric checks)",
+          "keyIdea": "Canary steps go 1%, then 10%, then 100%, gated by automated metric checks.",
+          "show": ["users", "lb", "stable", "canary", "metrics", "standby"],
+          "focus": ["lb", "canary"],
+          "flow": [
+            { "edge": "u-lb", "dir": "fwd", "kind": "request" },
+            { "edge": "lb-canary", "dir": "fwd", "kind": "request", "label": "1%" }
+          ],
+          "source": "5-safe-change-deployments-and-migrations"
+        },
+        {
+          "title": "Flags separate deploy from release",
+          "tag": "key",
+          "text": "Feature flags separate deploy from release.",
+          "keyIdea": "Feature flags let code ship before it is released to users.",
+          "focus": ["stable", "canary"],
+          "annotations": [ { "node": "canary", "text": "deployed, not released" } ],
+          "source": "5-safe-change-deployments-and-migrations"
+        },
+        {
+          "title": "Expand, migrate, contract",
+          "tag": "solution",
+          "text": "Backward-compatible schema changes (expand → migrate → contract) so old and new code run together.",
+          "keyIdea": "Expand, migrate, contract keeps old and new code running together.",
+          "focus": ["stable", "canary"],
+          "flow": [ { "edge": "lb-stable", "dir": "fwd", "kind": "request", "label": "old code" } ],
+          "source": "5-safe-change-deployments-and-migrations"
+        },
+        {
+          "title": "Untested failover usually fails",
+          "tag": "trap",
+          "text": "Either way we rehearse failovers regularly, because an untested failover usually fails.",
+          "keyIdea": "Rehearse failovers regularly, because an untested failover usually fails.",
+          "focus": ["lb", "standby"],
+          "flow": [ { "edge": "lb-standby", "dir": "fwd", "kind": "error", "label": "failover" } ],
+          "annotations": [ { "node": "standby", "text": "rehearse failover" } ],
+          "source": "6-disaster-recovery"
+        }
+      ]
+    }
+  ]
+}

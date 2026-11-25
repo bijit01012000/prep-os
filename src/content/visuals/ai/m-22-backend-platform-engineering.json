@@ -1,0 +1,288 @@
+{
+  "topicId": "ai/m-22-backend-platform-engineering",
+  "hook": "Design the service around the model: API contracts, idempotency, queues, storage, containers and tests.",
+  "mentalModel": {
+    "analogy": "A restaurant kitchen around one slow, moody chef: a ticket number stops double orders, a bounded rail limits the queue, and failed dishes go to a returns shelf.",
+    "chunks": [
+      "Idempotency key makes retries safe",
+      "Deadlines and bounded queues",
+      "Queue + worker for long work",
+      "Postgres first, vector DB when measured",
+      "Layered tests, fixture corpus",
+      "Assert properties, not strings"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "endpoint",
+      "title": "The AI endpoint",
+      "kind": "flow",
+      "source": "1-api-contracts",
+      "legend": ["request", "response", "async", "error"],
+      "nodes": [
+        { "id": "client", "label": "Client", "icon": "user", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "blind", "label": "Blind retry", "icon": "warning", "shape": "note", "x": 0, "y": 0, "tier": "edge", "rejected": true },
+        { "id": "api", "label": "API endpoint", "icon": "gateway", "shape": "hex", "x": 2, "y": 2, "tier": "app" },
+        { "id": "keys", "label": "Key store", "icon": "key", "shape": "cylinder", "x": 2, "y": 0, "tier": "data" },
+        { "id": "model", "label": "LLM provider", "icon": "cloud", "shape": "box", "x": 5, "y": 2, "tier": "ext" },
+        { "id": "queue", "label": "Queue", "icon": "queue", "shape": "box", "x": 2, "y": 4, "tier": "async" },
+        { "id": "worker", "label": "Worker", "icon": "worker", "shape": "box", "x": 4, "y": 4, "tier": "async" },
+        { "id": "dlq", "label": "Dead-letter", "icon": "pager", "shape": "note", "x": 6, "y": 4, "tier": "async" }
+      ],
+      "edges": [
+        { "id": "c-b", "from": "client", "to": "blind", "label": "retry, no key", "rejected": true },
+        { "id": "c-a", "from": "client", "to": "api", "label": "request + key" },
+        { "id": "a-k", "from": "api", "to": "keys", "label": "dedupe" },
+        { "id": "a-m", "from": "api", "to": "model", "label": "deadline" },
+        { "id": "a-q", "from": "api", "to": "queue", "label": "long work" },
+        { "id": "q-w", "from": "queue", "to": "worker", "label": "pull" },
+        { "id": "w-d", "from": "worker", "to": "dlq", "label": "keeps failing", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "Slow, rate-limited dependency",
+          "tag": "problem",
+          "text": "An AI endpoint is an API with a slow, non-deterministic, rate-limited dependency. Version the schema, validate at the edge, authenticate, set timeouts, and return structured errors.",
+          "keyIdea": "The endpoint wraps an unreliable model, so it needs versioned schemas, edge validation, timeouts and structured errors.",
+          "show": ["client", "blind", "api", "keys", "model", "queue", "worker", "dlq"],
+          "focus": ["client", "api", "model"],
+          "flow": [
+            { "edge": "c-a", "dir": "fwd", "kind": "request", "label": "request + key" },
+            { "edge": "a-m", "dir": "fwd", "kind": "request", "label": "deadline" }
+          ],
+          "annotations": [
+            { "node": "api", "text": "validate at the edge" }
+          ],
+          "source": "1-api-contracts"
+        },
+        {
+          "title": "Idempotency pattern",
+          "tag": "key",
+          "text": "Client key + server dedupe + stored result.",
+          "keyIdea": "The client sends a key; the server dedupes on it and returns the stored result on a repeat.",
+          "focus": ["client", "api", "keys"],
+          "flow": [
+            { "edge": "c-a", "dir": "fwd", "kind": "request", "label": "request + key" },
+            { "edge": "a-k", "dir": "fwd", "kind": "request", "label": "dedupe" }
+          ],
+          "annotations": [
+            { "node": "keys", "text": "key, user, request hash" }
+          ],
+          "source": "1-api-contracts"
+        },
+        {
+          "title": "Retry after timeout",
+          "tag": "trap",
+          "text": "Retries after timeouts must not duplicate a write.",
+          "keyIdea": "A retry without a key can run the action twice; check downstream state before retrying.",
+          "focus": ["client", "blind"],
+          "flow": [
+            { "edge": "c-b", "dir": "fwd", "kind": "error", "label": "double write" }
+          ],
+          "source": "5-check-your-understanding"
+        },
+        {
+          "title": "Backpressure",
+          "tag": "tradeoff",
+          "text": "Bounded queues, concurrency semaphores, 429 with Retry-After.",
+          "keyIdea": "Slow producers down with bounded queues and 429 instead of letting the model saturate.",
+          "focus": ["api", "model"],
+          "annotations": [
+            { "node": "api", "text": "429 + Retry-After" }
+          ],
+          "source": "1-api-contracts"
+        },
+        {
+          "title": "Async work and failures",
+          "tag": "solution",
+          "text": "Queue + worker for ingestion, batch eval and long agents.",
+          "keyIdea": "Long jobs leave the request path; messages that keep failing land in a dead-letter queue.",
+          "focus": ["api", "queue", "worker", "dlq"],
+          "flow": [
+            { "edge": "a-q", "dir": "fwd", "kind": "async", "label": "long work" },
+            { "edge": "q-w", "dir": "fwd", "kind": "async", "label": "pull" },
+            { "edge": "w-d", "dir": "fwd", "kind": "error", "label": "keeps failing" }
+          ],
+          "annotations": [
+            { "node": "dlq", "text": "inspect later" }
+          ],
+          "source": "1-api-contracts"
+        },
+        {
+          "title": "Stream the answer",
+          "tag": "recap",
+          "text": "SSE events: sources, token, done, error.",
+          "keyIdea": "Tokens stream back to the client as SSE events while the model is still generating.",
+          "focus": ["client", "api", "model"],
+          "flow": [
+            { "edge": "c-a", "dir": "back", "kind": "response", "label": "SSE events" }
+          ],
+          "source": "1-api-contracts"
+        }
+      ]
+    },
+    {
+      "id": "storage",
+      "title": "Choose storage",
+      "kind": "flow",
+      "source": "2-storage",
+      "legend": ["request", "async"],
+      "nodes": [
+        { "id": "app", "label": "AI service", "icon": "server", "shape": "box", "x": 0, "y": 2, "tier": "app" },
+        { "id": "pg", "label": "Postgres", "icon": "db", "shape": "cylinder", "x": 3, "y": 0, "tier": "data" },
+        { "id": "vec", "label": "Vector DB", "icon": "magnifier", "shape": "cylinder", "x": 6, "y": 0, "tier": "data" },
+        { "id": "redis", "label": "Redis", "icon": "cache", "shape": "cylinder", "x": 3, "y": 2, "tier": "data" },
+        { "id": "obj", "label": "Object storage", "icon": "file", "shape": "cylinder", "x": 3, "y": 4, "tier": "data" }
+      ],
+      "edges": [
+        { "id": "a-pg", "from": "app", "to": "pg", "label": "chunks, sessions" },
+        { "id": "a-r", "from": "app", "to": "redis", "label": "cache, counters" },
+        { "id": "a-o", "from": "app", "to": "obj", "label": "raw documents" },
+        { "id": "pg-v", "from": "pg", "to": "vec", "label": "when measured", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "Postgres as the default",
+          "tag": "key",
+          "text": "documents, chunks, metadata, sessions, eval sets, audit; pgvector for moderate scale.",
+          "keyIdea": "One Postgres holds records and, with pgvector, moderate-scale vectors alongside metadata.",
+          "show": ["app", "pg", "vec", "redis", "obj"],
+          "focus": ["app", "pg"],
+          "flow": [
+            { "edge": "a-pg", "dir": "fwd", "kind": "request", "label": "chunks, sessions" }
+          ],
+          "annotations": [
+            { "node": "pg", "text": "pgvector" }
+          ],
+          "source": "2-storage"
+        },
+        {
+          "title": "Redis for hot state",
+          "tag": "key",
+          "text": "cache, rate-limit counters, session state.",
+          "keyIdea": "Fast ephemeral state lives in Redis, not in the system of record.",
+          "focus": ["app", "redis"],
+          "flow": [
+            { "edge": "a-r", "dir": "fwd", "kind": "request", "label": "cache, counters" }
+          ],
+          "source": "2-storage"
+        },
+        {
+          "title": "Objects for big files",
+          "tag": "key",
+          "text": "raw documents, images, eval artifacts.",
+          "keyIdea": "Large raw files and artifacts go to object storage.",
+          "focus": ["app", "obj"],
+          "flow": [
+            { "edge": "a-o", "dir": "fwd", "kind": "request", "label": "raw documents" }
+          ],
+          "source": "2-storage"
+        },
+        {
+          "title": "pgvector or dedicated?",
+          "tag": "tradeoff",
+          "text": "Postgres for simplicity/moderate scale; dedicated when filtered ANN is the bottleneck.",
+          "keyIdea": "Start simple; move to a dedicated vector DB only when filtered ANN is the measured bottleneck.",
+          "focus": ["pg", "vec"],
+          "flow": [
+            { "edge": "pg-v", "dir": "fwd", "kind": "async", "label": "when measured" }
+          ],
+          "annotations": [
+            { "node": "vec", "text": "filtered ANN bottleneck" }
+          ],
+          "source": "5-check-your-understanding"
+        },
+        {
+          "title": "Benchmark before moving",
+          "tag": "recap",
+          "text": "Benchmark with your filters and recall target.",
+          "keyIdea": "Decide with your own filters and recall target, not with a vendor chart.",
+          "focus": ["pg", "vec"],
+          "source": "questions"
+        }
+      ]
+    },
+    {
+      "id": "testing",
+      "title": "Test without flakiness",
+      "kind": "flow",
+      "source": "3-testing",
+      "legend": ["request", "response", "error"],
+      "nodes": [
+        { "id": "commit", "label": "Every commit", "icon": "code", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "unit", "label": "Unit + contract", "icon": "check", "shape": "box", "x": 2, "y": 2, "tier": "app" },
+        { "id": "fix", "label": "Fixture test", "icon": "file", "shape": "box", "x": 4, "y": 2, "tier": "app" },
+        { "id": "exact", "label": "Exact text", "icon": "warning", "shape": "note", "x": 4, "y": 4, "tier": "app", "rejected": true },
+        { "id": "eval", "label": "Full eval", "icon": "chart", "shape": "box", "x": 6, "y": 2, "tier": "data" },
+        { "id": "chaos", "label": "Chaos + load", "icon": "fire", "shape": "hex", "x": 4, "y": 0, "tier": "async" }
+      ],
+      "edges": [
+        { "id": "c-u", "from": "commit", "to": "unit", "label": "fast" },
+        { "id": "u-f", "from": "unit", "to": "fix", "label": "small corpus" },
+        { "id": "f-x", "from": "fix", "to": "exact", "label": "assert text", "rejected": true },
+        { "id": "f-e", "from": "fix", "to": "eval", "label": "nightly" },
+        { "id": "f-c", "from": "fix", "to": "chaos", "label": "429, 500", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "Right test, right moment",
+          "tag": "solution",
+          "text": "Fast unit/contract tests on every commit; a small fixture integration test; the full eval only on prompt/model/retrieval changes and nightly.",
+          "keyIdea": "Cheap tests run on every commit; the expensive eval runs only on prompt, model or retrieval changes and nightly.",
+          "show": ["commit", "unit", "fix", "exact", "eval", "chaos"],
+          "focus": ["commit", "unit", "fix", "eval"],
+          "flow": [
+            { "edge": "c-u", "dir": "fwd", "kind": "request", "label": "fast" },
+            { "edge": "u-f", "dir": "fwd", "kind": "request", "label": "small corpus" },
+            { "edge": "f-e", "dir": "fwd", "kind": "request", "label": "nightly" }
+          ],
+          "source": "questions"
+        },
+        {
+          "title": "What unit tests cover",
+          "tag": "key",
+          "text": "Chunking, prompt assembly, schema validation, cache keys, cost math.",
+          "keyIdea": "Pure logic around the model is unit tested; provider shapes get contract tests.",
+          "focus": ["unit"],
+          "annotations": [
+            { "node": "unit", "text": "tool schemas, MCP manifests" }
+          ],
+          "source": "3-testing"
+        },
+        {
+          "title": "Why a fixture corpus",
+          "tag": "key",
+          "text": "Deterministic integration tests without depending on production data.",
+          "keyIdea": "A fixed corpus makes retrieval, generation and citation tests repeatable.",
+          "focus": ["fix"],
+          "source": "5-check-your-understanding"
+        },
+        {
+          "title": "Asserting exact text",
+          "tag": "trap",
+          "text": "Assert properties, not exact strings.",
+          "keyIdea": "Model output varies run to run, so exact-string assertions make tests flaky.",
+          "focus": ["fix", "exact"],
+          "flow": [
+            { "edge": "f-x", "dir": "fwd", "kind": "error", "label": "flaky" }
+          ],
+          "source": "questions"
+        },
+        {
+          "title": "Break it on purpose",
+          "tag": "key",
+          "text": "429/500, timeout, malformed JSON, vector DB down.",
+          "keyIdea": "Chaos tests inject provider and store failures; load tests watch p95 and queue depth.",
+          "focus": ["fix", "chaos"],
+          "flow": [
+            { "edge": "f-c", "dir": "fwd", "kind": "error", "label": "429, 500" }
+          ],
+          "annotations": [
+            { "node": "chaos", "text": "p95, queue depth" }
+          ],
+          "source": "3-testing"
+        }
+      ]
+    }
+  ]
+}

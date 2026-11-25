@@ -126,10 +126,10 @@ export default function VisualizeApp({ visual, title, learnUrl, anchors }: Props
     const free = inside || el === document.body || el === document.documentElement || !el;
     if ((free && e.key === 'ArrowRight') || (inside && e.key === 'ArrowDown')) { e.preventDefault(); move(1); }
     else if ((free && e.key === 'ArrowLeft') || (inside && e.key === 'ArrowUp')) { e.preventDefault(); move(-1); }
-    else if (!inside) return;
+    else if (!free) return;
     else if (e.key === 'Escape') { setPlaying(false); setActive(-1); }
     else if (e.key === 'r' || e.key === 'R') setReplay((r) => r + 1);
-    else if (e.key === ' ' && !el?.closest?.('button, a, summary, [role="button"]')) { e.preventDefault(); togglePlay(); }
+    else if (e.key === ' ' && inside && !el?.closest?.('button, a, summary, [role="button"]')) { e.preventDefault(); togglePlay(); }
   };
   useEffect(() => { const h = (e: KeyboardEvent) => keyRef.current?.(e); document.addEventListener('keydown', h); return () => document.removeEventListener('keydown', h); }, []);
 

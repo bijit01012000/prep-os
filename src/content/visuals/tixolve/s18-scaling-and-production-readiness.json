@@ -1,0 +1,245 @@
+{
+  "topicId": "tixolve/s18-scaling-and-production-readiness",
+  "hook": "How would you scale if traffic 10×'d?",
+  "mentalModel": {
+    "analogy": "A food court at rush hour: add counters where orders are stateless, add cooks to the kitchen line, but the table-service waiter who must remember your table needs either a fixed section or a shared order pad — and the slow oven gets a timer.",
+    "chunks": [
+      "Scale per service, not the whole",
+      "Stateless REST: more instances behind LB",
+      "Consumers: group members and partitions",
+      "SSE stateful: sticky or externalize",
+      "Chat path: breaker + timeout on LLM",
+      "Measure RAG quality, don't eyeball"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "scale",
+      "title": "Scale per service",
+      "kind": "flow",
+      "source": "questions",
+      "legend": ["request", "async", "error"],
+      "nodes": [
+        { "id": "lb", "label": "LB", "icon": "lb", "shape": "hex", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "stateless", "label": "ticket + auth", "icon": "server", "shape": "stack", "x": 2, "y": 0, "tier": "app" },
+        { "id": "chat", "label": "chat-service", "icon": "chat", "shape": "stack", "x": 2, "y": 4, "tier": "app" },
+        { "id": "kafka", "label": "Kafka", "icon": "queue", "shape": "box", "x": 4, "y": 2, "tier": "async" },
+        { "id": "notif", "label": "Notification group", "icon": "pager", "shape": "stack", "x": 6, "y": 1, "tier": "async" },
+        { "id": "workers", "label": "Ingestion workers", "icon": "worker", "shape": "stack", "x": 6, "y": 3, "tier": "async" },
+        { "id": "pg", "label": "pgvector", "icon": "db", "shape": "cylinder", "x": 4, "y": 4, "tier": "data" }
+      ],
+      "edges": [
+        { "id": "lb-st", "from": "lb", "to": "stateless", "label": "REST" },
+        { "id": "lb-ch", "from": "lb", "to": "chat", "label": "SSE" },
+        { "id": "st-k", "from": "stateless", "to": "kafka", "label": "events", "style": "dashed" },
+        { "id": "k-n", "from": "kafka", "to": "notif", "label": "partitions", "style": "dashed" },
+        { "id": "k-w", "from": "kafka", "to": "workers", "label": "more partitions", "style": "dashed" },
+        { "id": "ch-pg", "from": "chat", "to": "pg", "label": "search" }
+      ],
+      "steps": [
+        {
+          "title": "Stateless REST scales out",
+          "tag": "key",
+          "text": "Per service. ticket-service and auth-service are stateless REST — scale horizontally behind the LB.",
+          "keyIdea": "Scale each service on its own; ticket and auth are stateless REST, so add instances behind the LB.",
+          "show": ["lb", "stateless", "chat", "kafka", "notif", "workers", "pg"],
+          "focus": ["lb", "stateless"],
+          "flow": [ { "edge": "lb-st", "dir": "fwd", "kind": "request", "label": "REST" } ],
+          "annotations": [ { "node": "stateless", "text": "scale horizontally" } ],
+          "source": "questions"
+        },
+        {
+          "title": "Consumers: group + partitions",
+          "tag": "solution",
+          "text": "notification-service — more instances in one consumer group, Kafka redistributes partitions. knowledge-service ingestion — add partitions so more workers embed in parallel.",
+          "keyIdea": "More notification instances in one consumer group; more partitions so more ingestion workers embed in parallel.",
+          "focus": ["kafka", "notif", "workers"],
+          "flow": [
+            { "edge": "k-n", "dir": "fwd", "kind": "async", "label": "redistribute" },
+            { "edge": "k-w", "dir": "fwd", "kind": "async", "label": "embed in parallel" }
+          ],
+          "annotations": [
+            { "node": "notif", "text": "one consumer group" },
+            { "node": "workers", "text": "add partitions" }
+          ],
+          "source": "questions"
+        },
+        {
+          "title": "SSE connections are stateful",
+          "tag": "trap",
+          "text": "chat-service scales horizontally, but SSE connections are stateful, so I'd need sticky sessions or externalize connection state.",
+          "keyIdea": "Chat scales out too, but each SSE stream lives on one instance — sticky sessions or external connection state.",
+          "focus": ["lb", "chat"],
+          "flow": [ { "edge": "lb-ch", "dir": "fwd", "kind": "error", "label": "stateful SSE" } ],
+          "annotations": [ { "node": "chat", "text": "sticky or externalize state" } ],
+          "source": "questions"
+        },
+        {
+          "title": "pgvector at high volume",
+          "tag": "tradeoff",
+          "text": "pgvector — read replicas for search; a dedicated vector DB at very high vector counts.",
+          "keyIdea": "Read replicas for search first; only at very high vector counts move to a dedicated vector DB.",
+          "focus": ["pg", "chat"],
+          "flow": [ { "edge": "ch-pg", "dir": "fwd", "kind": "request", "label": "search" } ],
+          "annotations": [ { "node": "pg", "text": "read replicas" } ],
+          "source": "questions"
+        }
+      ]
+    },
+    {
+      "id": "chat-path",
+      "title": "Harden the chat path",
+      "kind": "flow",
+      "source": "questions",
+      "legend": ["request", "response", "error"],
+      "nodes": [
+        { "id": "user", "label": "User", "icon": "browser", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "chat", "label": "chat-service", "icon": "chat", "shape": "box", "x": 2, "y": 2, "tier": "app" },
+        { "id": "knowledge", "label": "knowledge-service", "icon": "server", "shape": "box", "x": 4, "y": 0, "tier": "app" },
+        { "id": "redis", "label": "Redis", "icon": "cache", "shape": "cylinder", "x": 4, "y": 2, "tier": "data" },
+        { "id": "cb", "label": "Breaker + timeout", "icon": "shield", "shape": "hex", "x": 4, "y": 4, "tier": "app" },
+        { "id": "llm", "label": "LLM", "icon": "cloud", "shape": "box", "x": 6, "y": 4, "tier": "ext" }
+      ],
+      "edges": [
+        { "id": "u-c", "from": "user", "to": "chat", "label": "SSE" },
+        { "id": "c-k", "from": "chat", "to": "knowledge", "label": "REST" },
+        { "id": "c-r", "from": "chat", "to": "redis" },
+        { "id": "c-cb", "from": "chat", "to": "cb" },
+        { "id": "cb-l", "from": "cb", "to": "llm", "label": "LLM call" }
+      ],
+      "steps": [
+        {
+          "title": "Most dependencies, one request",
+          "tag": "problem",
+          "text": "The synchronous chat path has the most dependencies in one request: SSE lifecycle + knowledge-service REST + LLM call + (Redis).",
+          "keyIdea": "One synchronous chat request touches SSE, knowledge-service REST, the LLM and Redis — the biggest risk.",
+          "show": ["user", "chat", "knowledge", "redis", "cb", "llm"],
+          "focus": ["user", "chat", "knowledge", "redis", "llm"],
+          "flow": [
+            { "edge": "u-c", "dir": "fwd", "kind": "request", "label": "SSE" },
+            { "edge": "c-k", "dir": "fwd", "kind": "request", "label": "REST" },
+            { "edge": "c-r", "dir": "fwd", "kind": "request" },
+            { "edge": "c-cb", "dir": "fwd", "kind": "request" },
+            { "edge": "cb-l", "dir": "fwd", "kind": "request", "label": "LLM call" }
+          ],
+          "source": "questions"
+        },
+        {
+          "title": "The unpredictable one",
+          "tag": "trap",
+          "text": "The LLM latency is the unpredictable one.",
+          "keyIdea": "LLM latency is what you can't predict — without a limit the whole request hangs.",
+          "focus": ["llm", "chat"],
+          "flow": [ { "edge": "cb-l", "dir": "fwd", "kind": "error", "label": "slow" } ],
+          "annotations": [ { "node": "llm", "text": "unpredictable latency" } ],
+          "source": "questions"
+        },
+        {
+          "title": "Breaker, timeout, degrade",
+          "tag": "solution",
+          "text": "First thing I'd harden is a circuit breaker + timeout on the LLM and retrieval calls with graceful degradation — respond with a clear error and an immediate escalation offer instead of hanging.",
+          "keyIdea": "Breaker + timeout on LLM and retrieval calls; degrade to a clear error plus an escalation offer, never hang.",
+          "focus": ["cb", "chat", "user", "knowledge"],
+          "flow": [
+            { "edge": "cb-l", "dir": "fwd", "kind": "error", "label": "timeout" },
+            { "edge": "c-cb", "dir": "back", "kind": "response", "label": "breaker open" },
+            { "edge": "u-c", "dir": "back", "kind": "response", "label": "escalation offer" }
+          ],
+          "annotations": [ { "node": "cb", "text": "graceful degradation" } ],
+          "source": "questions"
+        },
+        {
+          "title": "Before production-ready",
+          "tag": "key",
+          "text": "In priority: automated tests (esp. idempotency + outbox integration), distributed tracing (OpenTelemetry), circuit breakers on chat's downstream calls, a Kafka dead-letter topic with retry policy, and cancel-on-disconnect for the LLM stream.",
+          "keyIdea": "In order: tests, OpenTelemetry tracing, breakers on chat's calls, Kafka dead-letter topic + retry, cancel-on-disconnect.",
+          "focus": ["chat", "cb", "llm", "user"],
+          "annotations": [
+            { "node": "chat", "text": "OpenTelemetry tracing" },
+            { "node": "llm", "text": "cancel-on-disconnect" }
+          ],
+          "source": "questions"
+        }
+      ]
+    },
+    {
+      "id": "rag-quality",
+      "title": "Measure RAG quality",
+      "kind": "flow",
+      "source": "questions",
+      "legend": ["request", "async", "error"],
+      "nodes": [
+        { "id": "queue", "label": "Ingestion queue", "icon": "queue", "shape": "box", "x": 0, "y": 0, "tier": "async" },
+        { "id": "embed", "label": "Embedding", "icon": "worker", "shape": "box", "x": 2, "y": 0, "tier": "async" },
+        { "id": "dash", "label": "Grafana", "icon": "chart", "shape": "box", "x": 2, "y": 2, "tier": "ext" },
+        { "id": "retrieval", "label": "Retrieval", "icon": "magnifier", "shape": "box", "x": 4, "y": 2, "tier": "app" },
+        { "id": "user", "label": "User", "icon": "user", "shape": "actor", "x": 0, "y": 4, "tier": "edge" },
+        { "id": "thumbs", "label": "Thumbs up/down", "icon": "star", "shape": "box", "x": 2, "y": 4, "tier": "edge" },
+        { "id": "rerank", "label": "Re-ranking", "icon": "gear", "shape": "hex", "x": 4, "y": 4, "tier": "app" },
+        { "id": "evalset", "label": "Labeled questions", "icon": "file", "shape": "note", "x": 6, "y": 0, "tier": "data" },
+        { "id": "eval", "label": "Offline eval", "icon": "check", "shape": "box", "x": 6, "y": 2, "tier": "app" }
+      ],
+      "edges": [
+        { "id": "q-e", "from": "queue", "to": "embed" },
+        { "id": "e-r", "from": "embed", "to": "retrieval", "label": "chunks" },
+        { "id": "q-d", "from": "queue", "to": "dash", "label": "queue depth", "style": "dashed" },
+        { "id": "e-d", "from": "embed", "to": "dash", "label": "embedding latency", "style": "dashed" },
+        { "id": "r-d", "from": "retrieval", "to": "dash", "label": "hit rate", "style": "dashed" },
+        { "id": "u-t", "from": "user", "to": "thumbs", "label": "on answers" },
+        { "id": "t-rr", "from": "thumbs", "to": "rerank", "label": "feedback" },
+        { "id": "rr-r", "from": "rerank", "to": "retrieval", "label": "signal" },
+        { "id": "s-ev", "from": "evalset", "to": "eval" },
+        { "id": "ev-r", "from": "eval", "to": "retrieval", "label": "right chunks?" }
+      ],
+      "steps": [
+        {
+          "title": "What the dashboard tracks",
+          "tag": "key",
+          "text": "The RAG Grafana dashboard tracks ingestion queue depth, embedding latency, and retrieval hit rate.",
+          "keyIdea": "Grafana shows ingestion queue depth, embedding latency and retrieval hit rate.",
+          "show": ["queue", "embed", "dash", "retrieval", "user", "thumbs", "rerank", "evalset", "eval"],
+          "focus": ["queue", "embed", "retrieval", "dash"],
+          "flow": [
+            { "edge": "q-d", "dir": "fwd", "kind": "async", "label": "queue depth" },
+            { "edge": "e-d", "dir": "fwd", "kind": "async", "label": "latency" },
+            { "edge": "r-d", "dir": "fwd", "kind": "async", "label": "hit rate" }
+          ],
+          "source": "questions"
+        },
+        {
+          "title": "Feedback loop + offline eval",
+          "tag": "solution",
+          "text": "The next step is a feedback loop — thumbs up/down on answers feeding a re-ranking signal — plus offline evaluation of retrieval (do the right chunks show up for a labeled question set).",
+          "keyIdea": "Thumbs up/down feed a re-ranking signal; a labeled question set checks offline that the right chunks come back.",
+          "focus": ["user", "thumbs", "rerank", "retrieval", "evalset", "eval"],
+          "flow": [
+            { "edge": "u-t", "dir": "fwd", "kind": "request", "label": "thumbs" },
+            { "edge": "t-rr", "dir": "fwd", "kind": "async", "label": "feedback" },
+            { "edge": "rr-r", "dir": "fwd", "kind": "async", "label": "signal" },
+            { "edge": "s-ev", "dir": "fwd", "kind": "request" },
+            { "edge": "ev-r", "dir": "fwd", "kind": "request", "label": "right chunks?" }
+          ],
+          "source": "questions"
+        },
+        {
+          "title": "Don't eyeball quality",
+          "tag": "trap",
+          "text": "Retrieval quality is measurable, and I'd measure it rather than eyeball it.",
+          "keyIdea": "Retrieval quality is a number you measure, not a feeling from reading a few answers.",
+          "focus": ["eval", "retrieval"],
+          "annotations": [ { "node": "eval", "text": "measure, don't eyeball" } ],
+          "source": "questions"
+        },
+        {
+          "title": "Then better output and chunks",
+          "tag": "tradeoff",
+          "text": "Then structured output for escalation and semantic chunking for retrieval quality.",
+          "keyIdea": "After the production basics: structured output for escalation, semantic chunking for retrieval quality.",
+          "focus": ["embed", "retrieval"],
+          "annotations": [ { "node": "embed", "text": "semantic chunking" } ],
+          "source": "questions"
+        }
+      ]
+    }
+  ]
+}

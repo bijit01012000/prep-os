@@ -1,0 +1,236 @@
+{
+  "topicId": "hld/book-37-design-a-distributed-job-scheduler",
+  "hook": "What it really tests: storing schedules, claiming due jobs exactly once among many schedulers, at-least-once execution with leases, retries, and scaling the “everyone at midnight” spike.",
+  "mentalModel": {
+    "analogy": "A hospital ward rota: each nurse owns some beds, signs off due doses on a chart where every dose slot can be signed only once, and a supervisor hands any dose whose nurse vanished to someone else.",
+    "chunks": [
+      "Jobs indexed by next_run_at",
+      "etcd leases own partitions",
+      "SKIP LOCKED claim, unique run id",
+      "Advance next_run_at, enqueue, one transaction",
+      "Worker lease + heartbeat, reaper re-queues",
+      "Target dedupes by runId"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "big-picture",
+      "title": "Big picture",
+      "kind": "flow",
+      "source": "5-architecture",
+      "metrics": [
+        { "id": "jobs", "label": "Scheduled jobs" },
+        { "id": "peak", "label": "Peak executions" },
+        { "id": "spike", "label": "Midnight burst" },
+        { "id": "start", "label": "Start within" }
+      ],
+      "legend": ["request", "response", "async", "error"],
+      "nodes": [
+        { "id": "client", "label": "Clients / API", "icon": "user", "shape": "actor", "x": 0, "y": 1, "tier": "edge" },
+        { "id": "kafkaonly", "label": "Kafka only", "icon": "queue", "shape": "box", "x": 0, "y": 4, "tier": "ext", "rejected": true },
+        { "id": "coord", "label": "Coordinator", "icon": "lock", "shape": "hex", "x": 2, "y": 0, "tier": "app" },
+        { "id": "sched", "label": "Schedulers", "icon": "clock", "shape": "stack", "x": 2, "y": 1, "tier": "app" },
+        { "id": "jobsdb", "label": "Jobs + runs DB", "icon": "db", "shape": "cylinder", "x": 2, "y": 3, "tier": "data" },
+        { "id": "queue", "label": "Execution queue", "icon": "queue", "shape": "box", "x": 4, "y": 1, "tier": "async" },
+        { "id": "worker", "label": "Worker pool", "icon": "worker", "shape": "stack", "x": 5, "y": 2, "tier": "app" },
+        { "id": "target", "label": "Targets", "icon": "globe", "shape": "box", "x": 6, "y": 2, "tier": "ext" },
+        { "id": "reaper", "label": "Lease reaper", "icon": "gear", "shape": "box", "x": 4, "y": 4, "tier": "async" }
+      ],
+      "edges": [
+        { "id": "c-db", "from": "client", "to": "jobsdb", "label": "create / pause" },
+        { "id": "c-kafka", "from": "client", "to": "kafkaonly", "style": "dashed" },
+        { "id": "coord-sched", "from": "coord", "to": "sched", "label": "lease partitions" },
+        { "id": "sched-db", "from": "sched", "to": "jobsdb", "label": "claim due jobs" },
+        { "id": "sched-q", "from": "sched", "to": "queue", "label": "enqueue run" },
+        { "id": "q-worker", "from": "queue", "to": "worker" },
+        { "id": "worker-target", "from": "worker", "to": "target", "label": "execute" },
+        { "id": "worker-db", "from": "worker", "to": "jobsdb", "label": "status", "style": "dashed" },
+        { "id": "reaper-db", "from": "reaper", "to": "jobsdb", "label": "expired leases", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "Millions due, start on time",
+          "tag": "problem",
+          "text": "**Non-functional:** 10M scheduled jobs, 100K executions/min peak; jobs start within ~5 s of due time; each run executes **at least once and effectively once**; no single point of failure.",
+          "keyIdea": "10M jobs, 100K runs/min at peak, each started within ~5 s and executed at least once, effectively once.",
+          "show": ["client", "kafkaonly", "coord", "sched", "jobsdb", "queue", "worker", "target", "reaper"],
+          "focus": ["client", "jobsdb", "sched"],
+          "metrics": { "jobs": "10M", "peak": "100K/min", "spike": "~1M jobs", "start": "~5 s" },
+          "annotations": [
+            { "node": "jobsdb", "text": "10 GB — modest" },
+            { "node": "queue", "text": "absorbs the midnight burst" }
+          ],
+          "source": "1-requirements"
+        },
+        {
+          "title": "Own partitions, claim, enqueue",
+          "tag": "solution",
+          "text": "*Each scheduler owns some partitions, claims due jobs atomically, and enqueues runs; workers execute under leases.*",
+          "keyIdea": "Jobs go into a partitioned DB; each scheduler leases partitions from etcd, claims due jobs atomically and enqueues runs.",
+          "focus": ["client", "jobsdb", "coord", "sched", "queue"],
+          "flow": [
+            { "edge": "c-db", "dir": "fwd", "kind": "request", "label": "create / pause" },
+            { "edge": "coord-sched", "dir": "fwd", "kind": "response", "label": "lease partitions" },
+            { "edge": "sched-db", "dir": "fwd", "kind": "request", "label": "claim due jobs" },
+            { "edge": "sched-q", "dir": "fwd", "kind": "async", "label": "enqueue run" }
+          ],
+          "annotations": [ { "node": "coord", "text": "etcd: partition ownership" } ],
+          "source": "5-architecture"
+        },
+        {
+          "title": "Workers run under leases",
+          "tag": "solution",
+          "text": "Worker takes a run: conditional update `QUEUED → RUNNING` with `lease_owner, lease_expires_at` ; heartbeats extend the lease; calls the target with `runId` as idempotency key.",
+          "keyIdea": "A worker flips the run QUEUED → RUNNING with a lease, heartbeats to extend it, and calls the target with runId as idempotency key.",
+          "focus": ["queue", "worker", "jobsdb", "target"],
+          "flow": [
+            { "edge": "q-worker", "dir": "fwd", "kind": "async", "label": "take run" },
+            { "edge": "worker-db", "dir": "fwd", "kind": "request", "label": "QUEUED → RUNNING" },
+            { "edge": "worker-target", "dir": "fwd", "kind": "request", "label": "execute(runId)" },
+            { "edge": "worker-db", "dir": "fwd", "kind": "request", "label": "SUCCEEDED" }
+          ],
+          "annotations": [ { "node": "worker", "text": "heartbeats extend the lease" } ],
+          "source": "6-flow"
+        },
+        {
+          "title": "Worker dies mid-run",
+          "tag": "trap",
+          "text": "Exactly-once execution is impossible end to end (a worker can crash after the side effect but before recording success). We provide **at-least-once with leases**, and make targets **idempotent** using `runId` .",
+          "keyIdea": "Exactly-once is impossible: a worker can crash after the side effect. The reaper re-queues expired leases; the target dedupes by runId.",
+          "focus": ["worker", "target", "reaper", "jobsdb"],
+          "flow": [
+            { "edge": "worker-target", "dir": "fwd", "kind": "error", "label": "crash after effect" },
+            { "edge": "reaper-db", "dir": "fwd", "kind": "async", "label": "RUNNING → QUEUED" },
+            { "edge": "q-worker", "dir": "fwd", "kind": "async", "label": "re-queued run" },
+            { "edge": "worker-target", "dir": "fwd", "kind": "request", "label": "same runId" }
+          ],
+          "annotations": [
+            { "node": "target", "text": "dedupes by runId" },
+            { "node": "reaper", "text": "expired lease → re-queue" }
+          ],
+          "source": "7-2-execution-guarantees"
+        },
+        {
+          "title": "✗ Kafka delays for everything",
+          "tag": "trap",
+          "text": "Kafka has no native per-message delay and isn’t designed for millions of far-future scheduled items, cancellations or edits. A database is better for the schedule — queryable, editable, indexed by time — and a queue is better for dispatching what’s due now. So the database holds the future; the queue carries the present.",
+          "keyIdea": "Kafka has no per-message delay and can't edit far-future items. The database holds the future; the queue carries the present.",
+          "focus": ["client", "kafkaonly", "jobsdb", "queue"],
+          "flow": [
+            { "edge": "c-kafka", "dir": "fwd", "kind": "error", "label": "no per-message delay" },
+            { "edge": "c-db", "dir": "fwd", "kind": "request", "label": "the future" },
+            { "edge": "sched-q", "dir": "fwd", "kind": "async", "label": "due now" }
+          ],
+          "source": "interviewer-follow-ups"
+        }
+      ]
+    },
+    {
+      "id": "claim",
+      "title": "Claim each run once",
+      "kind": "flow",
+      "source": "7-1-claiming-without-duplicates",
+      "metrics": [
+        { "id": "parts", "label": "Partitions" },
+        { "id": "window", "label": "Pre-fetch window" },
+        { "id": "batch", "label": "Rows per scan" },
+        { "id": "spike", "label": "Midnight burst" }
+      ],
+      "legend": ["request", "response", "async", "error"],
+      "nodes": [
+        { "id": "etcd", "label": "etcd leases", "icon": "lock", "shape": "hex", "x": 0, "y": 2, "tier": "app" },
+        { "id": "schedA", "label": "Scheduler A", "icon": "clock", "shape": "box", "x": 2, "y": 1, "tier": "app" },
+        { "id": "schedB", "label": "Scheduler B", "icon": "clock", "shape": "box", "x": 2, "y": 3, "tier": "app" },
+        { "id": "jobs", "label": "jobs table", "icon": "db", "shape": "cylinder", "x": 4, "y": 0, "tier": "data" },
+        { "id": "runs", "label": "runs table", "icon": "db", "shape": "cylinder", "x": 4, "y": 4, "tier": "data" },
+        { "id": "queue", "label": "Execution queue", "icon": "queue", "shape": "box", "x": 6, "y": 2, "tier": "async" }
+      ],
+      "edges": [
+        { "id": "e-a", "from": "etcd", "to": "schedA", "label": "own partitions" },
+        { "id": "e-b", "from": "etcd", "to": "schedB", "label": "own partitions" },
+        { "id": "a-jobs", "from": "schedA", "to": "jobs", "label": "SKIP LOCKED" },
+        { "id": "b-jobs", "from": "schedB", "to": "jobs", "label": "SKIP LOCKED" },
+        { "id": "a-runs", "from": "schedA", "to": "runs", "label": "insert run_id" },
+        { "id": "b-runs", "from": "schedB", "to": "runs", "label": "insert run_id" },
+        { "id": "a-q", "from": "schedA", "to": "queue", "label": "enqueue run" }
+      ],
+      "steps": [
+        {
+          "title": "Many schedulers, no duplicates",
+          "tag": "problem",
+          "text": "**Deep dives:** (1) finding due jobs efficiently and claiming them without duplicates, (2) execution guarantees: leases, heartbeats, retries, idempotency, (3) scaling: partitioning and the top-of-the-hour spike.",
+          "keyIdea": "First deep dive: find due jobs efficiently and claim them without duplicates while many schedulers run.",
+          "show": ["etcd", "schedA", "schedB", "jobs", "runs", "queue"],
+          "focus": ["schedA", "schedB", "jobs"],
+          "metrics": { "parts": "1,024", "window": "now + 5 s", "batch": "500", "spike": "~1M jobs" },
+          "annotations": [ { "node": "jobs", "text": "index (partition, next_run_at)" } ],
+          "source": "7-1-claiming-without-duplicates"
+        },
+        {
+          "title": "etcd assigns partition owners",
+          "tag": "solution",
+          "text": "**Partition ownership** via etcd leases/consistent hashing → normally only one scheduler scans a partition.",
+          "keyIdea": "etcd leases (or consistent hashing) give each partition one owner, so normally one scheduler scans it.",
+          "focus": ["etcd", "schedA", "schedB"],
+          "flow": [
+            { "edge": "e-a", "dir": "fwd", "kind": "response", "label": "own partitions" },
+            { "edge": "e-b", "dir": "fwd", "kind": "response", "label": "own partitions" }
+          ],
+          "source": "7-1-claiming-without-duplicates"
+        },
+        {
+          "title": "SKIP LOCKED scan",
+          "tag": "solution",
+          "text": "`FOR UPDATE SKIP LOCKED` lets several schedulers scan safely without blocking each other.",
+          "keyIdea": "Every second each scheduler selects due rows FOR UPDATE SKIP LOCKED, so scans never block each other.",
+          "focus": ["schedA", "schedB", "jobs"],
+          "flow": [
+            { "edge": "a-jobs", "dir": "fwd", "kind": "request", "label": "SKIP LOCKED" },
+            { "edge": "b-jobs", "dir": "fwd", "kind": "request", "label": "SKIP LOCKED" },
+            { "edge": "a-jobs", "dir": "back", "kind": "response", "label": "due rows" }
+          ],
+          "annotations": [ { "node": "jobs", "text": "LIMIT 500, now + 5s" } ],
+          "source": "6-flow"
+        },
+        {
+          "title": "Unique run id, one transaction",
+          "tag": "key",
+          "text": "In the same transaction: insert `runs(run_id = job_id+scheduled_for)` (unique → no duplicate run), compute and set the job’s **next** `next_run_at` from the cron expression → commit → enqueue run messages.",
+          "keyIdea": "Insert the run (job + scheduled time, unique), advance next_run_at, commit, then enqueue. A second insert of the same occurrence fails.",
+          "focus": ["schedA", "schedB", "runs", "jobs", "queue"],
+          "flow": [
+            { "edge": "a-runs", "dir": "fwd", "kind": "request", "label": "insert run_id" },
+            { "edge": "a-jobs", "dir": "fwd", "kind": "request", "label": "next next_run_at" },
+            { "edge": "a-q", "dir": "fwd", "kind": "async", "label": "enqueue run" },
+            { "edge": "b-runs", "dir": "fwd", "kind": "error", "label": "duplicate rejected" }
+          ],
+          "annotations": [ { "node": "runs", "text": "unique = final guard" } ],
+          "source": "6-flow"
+        },
+        {
+          "title": "Scheduler dies",
+          "tag": "trap",
+          "text": "Its etcd lease expires; another instance takes its partitions; unique run ids prevent duplicates",
+          "keyIdea": "A dead scheduler's etcd lease expires and another takes its partitions; unique run ids stop duplicates even after failover.",
+          "focus": ["etcd", "schedA", "schedB", "runs"],
+          "flow": [
+            { "edge": "e-a", "dir": "fwd", "kind": "error", "label": "lease expires" },
+            { "edge": "e-b", "dir": "fwd", "kind": "response", "label": "takes partitions" },
+            { "edge": "b-runs", "dir": "fwd", "kind": "request", "label": "insert run_id" }
+          ],
+          "source": "8-scaling-and-failures"
+        },
+        {
+          "title": "Flatten the midnight spike",
+          "tag": "tradeoff",
+          "text": "**Jitter** recurring jobs that allow it (“run daily around 2 am”) to flatten spikes.",
+          "keyIdea": "Jitter jobs that allow it; the pre-fetch window and the queue absorb bursts while workers autoscale on queue depth.",
+          "focus": ["schedA", "queue"],
+          "flow": [ { "edge": "a-q", "dir": "fwd", "kind": "async", "label": "burst absorbed" } ],
+          "annotations": [ { "node": "queue", "text": "priority queues, autoscale" } ],
+          "source": "7-3-scaling-and-the-midnight-spike"
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,211 @@
+{
+  "topicId": "hld/webhooks",
+  "hook": "A webhook is an HTTP callback: the provider POSTs an event to a URL you registered, so you stop polling and start reacting — but reliable delivery is entirely your problem.",
+  "mentalModel": {
+    "analogy": "A courier who rings until someone signs — and rings again if he never saw the signature — so the front desk signs fast, logs the parcel number, and lets the back office open it later.",
+    "chunks": [
+      "Provider POSTs signed event to you",
+      "At-least-once: duplicates will happen",
+      "Verify, store, then 200 quickly",
+      "Unique event ID makes retries safe",
+      "Workers process; DLQ for exhausted",
+      "Provider: isolate every endpoint"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "consumer",
+      "title": "Consumer: accept, then process",
+      "kind": "flow",
+      "source": "s7",
+      "legend": ["request", "response", "async", "error"],
+      "nodes": [
+        { "id": "attacker", "label": "Attacker", "icon": "warning", "shape": "actor", "x": 0, "y": 0, "tier": "ext", "rejected": true },
+        { "id": "provider", "label": "Provider", "icon": "cloud", "shape": "box", "x": 0, "y": 2, "tier": "ext" },
+        { "id": "endpoint", "label": "Webhook endpoint", "icon": "server", "shape": "box", "x": 2, "y": 2, "tier": "app" },
+        { "id": "ids", "label": "Event IDs", "icon": "key", "shape": "cylinder", "x": 2, "y": 0, "tier": "data" },
+        { "id": "queue", "label": "Queue", "icon": "queue", "shape": "box", "x": 4, "y": 2, "tier": "async" },
+        { "id": "workers", "label": "Workers", "icon": "worker", "shape": "stack", "x": 6, "y": 2, "tier": "async" },
+        { "id": "orders", "label": "Orders DB", "icon": "db", "shape": "cylinder", "x": 6, "y": 0, "tier": "data" },
+        { "id": "dlq", "label": "Dead-letter queue", "icon": "warning", "shape": "box", "x": 6, "y": 4, "tier": "async" }
+      ],
+      "edges": [
+        { "id": "att-e", "from": "attacker", "to": "endpoint", "label": "forged POST" },
+        { "id": "p-e", "from": "provider", "to": "endpoint", "label": "POST event" },
+        { "id": "e-ids", "from": "endpoint", "to": "ids", "label": "insert event_id" },
+        { "id": "e-q", "from": "endpoint", "to": "queue", "label": "store" },
+        { "id": "q-w", "from": "queue", "to": "workers", "style": "dashed" },
+        { "id": "w-orders", "from": "workers", "to": "orders", "label": "update order" },
+        { "id": "w-dlq", "from": "workers", "to": "dlq", "label": "exhausted", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "The same event arrives twice",
+          "tag": "problem",
+          "text": "Your server processes an event successfully, but the network fails before the provider receives the HTTP response.",
+          "keyIdea": "Lost acks and timeouts make the provider retry, so delivery is at-least-once, never exactly-once.",
+          "show": ["attacker", "provider", "endpoint", "ids", "queue", "workers", "orders", "dlq"],
+          "focus": ["provider", "endpoint"],
+          "flow": [
+            { "edge": "p-e", "dir": "fwd", "kind": "request", "label": "POST event" },
+            { "edge": "p-e", "dir": "back", "kind": "error", "label": "response lost" },
+            { "edge": "p-e", "dir": "fwd", "kind": "request", "label": "retry: same event" }
+          ],
+          "source": "s4"
+        },
+        {
+          "title": "Verify, store, then 200",
+          "tag": "solution",
+          "text": "The reliable pattern is: validate the request, store the event durably, return success quickly.",
+          "keyIdea": "The endpoint only accepts responsibility; a slow handler hits the provider timeout and triggers a retry.",
+          "focus": ["provider", "endpoint", "ids", "queue"],
+          "flow": [
+            { "edge": "p-e", "dir": "fwd", "kind": "request", "label": "POST + signature" },
+            { "edge": "e-ids", "dir": "fwd", "kind": "request", "label": "insert event_id" },
+            { "edge": "e-q", "dir": "fwd", "kind": "request", "label": "store" },
+            { "edge": "p-e", "dir": "back", "kind": "response", "label": "200 OK" }
+          ],
+          "annotations": [ { "node": "endpoint", "text": "store before 200" } ],
+          "source": "s6"
+        },
+        {
+          "title": "Unique constraint drops duplicates",
+          "tag": "key",
+          "text": "Store processed IDs in reliable storage with a **unique constraint**, so two concurrent deliveries cannot both slip through.",
+          "keyIdea": "ON CONFLICT DO NOTHING: no row inserted means a duplicate — skip side effects, but still return success.",
+          "focus": ["provider", "endpoint", "ids"],
+          "flow": [
+            { "edge": "e-ids", "dir": "fwd", "kind": "error", "label": "already seen" },
+            { "edge": "p-e", "dir": "back", "kind": "response", "label": "200 anyway" }
+          ],
+          "annotations": [ { "node": "ids", "text": "retention > retry window" } ],
+          "source": "s5"
+        },
+        {
+          "title": "Workers do the slow part",
+          "tag": "solution",
+          "text": "Background workers then perform the expensive business logic asynchronously.",
+          "keyIdea": "The queue absorbs bursts; workers scale on backlog and retry; exhausted events go to a dead-letter queue.",
+          "focus": ["queue", "workers", "orders", "dlq"],
+          "flow": [
+            { "edge": "q-w", "dir": "fwd", "kind": "async" },
+            { "edge": "w-orders", "dir": "fwd", "kind": "request", "label": "update order" },
+            { "edge": "w-dlq", "dir": "fwd", "kind": "async", "label": "exhausted" }
+          ],
+          "annotations": [ { "node": "queue", "text": "outbox avoids dual-write" } ],
+          "source": "s6"
+        },
+        {
+          "title": "✗ Forged or replayed POST",
+          "tag": "trap",
+          "text": "Webhook endpoints are publicly reachable, so anyone who finds the URL can POST a fake payment_succeeded event.",
+          "keyIdea": "HMAC over the raw body, constant-time compare, reject stale signed timestamps; failure is 401 or 403, never a silent 200.",
+          "focus": ["attacker", "endpoint"],
+          "flow": [ { "edge": "att-e", "dir": "fwd", "kind": "error", "label": "forged POST" } ],
+          "annotations": [ { "node": "endpoint", "text": "HMAC over raw body" } ],
+          "source": "s9"
+        },
+        {
+          "title": "✗ Cancel before create",
+          "tag": "trap",
+          "text": "Assuming webhooks arrive in order and applying a cancellation before the creation it refers to.",
+          "keyIdea": "Ignore events older than the last applied version, or treat the webhook as a trigger and fetch the latest state.",
+          "focus": ["workers", "orders"],
+          "flow": [ { "edge": "w-orders", "dir": "fwd", "kind": "error", "label": "stale version" } ],
+          "source": "traps"
+        }
+      ]
+    },
+    {
+      "id": "provider",
+      "title": "Provider: isolated delivery",
+      "kind": "flow",
+      "source": "s12",
+      "legend": ["request", "response", "async", "error"],
+      "nodes": [
+        { "id": "svc", "label": "Business service", "icon": "server", "shape": "box", "x": 0, "y": 2, "tier": "app" },
+        { "id": "stream", "label": "Event stream", "icon": "queue", "shape": "box", "x": 2, "y": 2, "tier": "async" },
+        { "id": "delivery", "label": "Delivery service", "icon": "worker", "shape": "stack", "x": 4, "y": 2, "tier": "app" },
+        { "id": "subs", "label": "Subscribers", "icon": "db", "shape": "cylinder", "x": 4, "y": 0, "tier": "data" },
+        { "id": "a", "label": "Customer A", "icon": "server", "shape": "box", "x": 6, "y": 1, "tier": "ext" },
+        { "id": "b", "label": "Customer B", "icon": "server", "shape": "box", "x": 6, "y": 3, "tier": "ext" },
+        { "id": "dlq", "label": "Per-endpoint DLQ", "icon": "warning", "shape": "box", "x": 4, "y": 4, "tier": "async" }
+      ],
+      "edges": [
+        { "id": "svc-stream", "from": "svc", "to": "stream", "label": "write event" },
+        { "id": "stream-del", "from": "stream", "to": "delivery", "style": "dashed" },
+        { "id": "del-subs", "from": "delivery", "to": "subs", "label": "find endpoints" },
+        { "id": "del-a", "from": "delivery", "to": "a", "label": "signed POST" },
+        { "id": "del-b", "from": "delivery", "to": "b", "label": "signed POST" },
+        { "id": "del-dlq", "from": "delivery", "to": "dlq", "label": "exhausted", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "Don't send from the source",
+          "tag": "problem",
+          "text": "When a platform delivers webhooks to thousands of customers, the service that created the event should not send them directly.",
+          "keyIdea": "Write the event to a durable stream; the originating service never waits on a customer's server.",
+          "show": ["svc", "stream", "delivery", "subs", "a", "b", "dlq"],
+          "focus": ["svc", "stream"],
+          "flow": [ { "edge": "svc-stream", "dir": "fwd", "kind": "request", "label": "write event" } ],
+          "source": "s12"
+        },
+        {
+          "title": "Delivery service fans out",
+          "tag": "solution",
+          "text": "A dedicated **webhook delivery service** reads it, finds subscribed endpoints, and sends the requests.",
+          "keyIdea": "Each attempt is tracked: response status, retry count and next retry time.",
+          "focus": ["stream", "delivery", "subs", "a"],
+          "flow": [
+            { "edge": "stream-del", "dir": "fwd", "kind": "async" },
+            { "edge": "del-subs", "dir": "fwd", "kind": "request", "label": "find endpoints" },
+            { "edge": "del-a", "dir": "fwd", "kind": "request", "label": "signed POST" },
+            { "edge": "del-a", "dir": "back", "kind": "response", "label": "2xx accepted" }
+          ],
+          "annotations": [ { "node": "delivery", "text": "records every attempt" } ],
+          "source": "s12"
+        },
+        {
+          "title": "Retry with backoff and jitter",
+          "tag": "key",
+          "text": "It stores the event durably and retries later, usually with **exponential backoff**: for example 1, 2, 4, then 8 minutes.",
+          "keyIdea": "Jitter spreads thousands of retries; a retry window or attempt cap ends it, then the dead-letter queue.",
+          "focus": ["delivery", "b", "dlq"],
+          "flow": [
+            { "edge": "del-b", "dir": "fwd", "kind": "request", "label": "signed POST" },
+            { "edge": "del-b", "dir": "back", "kind": "error", "label": "503" },
+            { "edge": "del-b", "dir": "fwd", "kind": "request", "label": "retry + jitter" },
+            { "edge": "del-dlq", "dir": "fwd", "kind": "async", "label": "exhausted" }
+          ],
+          "annotations": [ { "node": "b", "text": "1, 2, 4, 8 minutes" } ],
+          "source": "s3"
+        },
+        {
+          "title": "Status codes steer retries",
+          "tag": "key",
+          "text": "2xx means accepted or already handled; most 4xx codes mean retrying will not help; 5xx and 429 generally signal a retryable failure.",
+          "keyIdea": "400 malformed, 401/403 bad signature, 404 may disable the subscription, 429 when overloaded.",
+          "focus": ["delivery", "a", "b"],
+          "flow": [
+            { "edge": "del-a", "dir": "back", "kind": "response", "label": "2xx: done" },
+            { "edge": "del-b", "dir": "back", "kind": "error", "label": "429: retry later" }
+          ],
+          "source": "s10"
+        },
+        {
+          "title": "✗ One dead endpoint stalls all",
+          "tag": "trap",
+          "text": "Giving every customer endpoint shared retry state and worker capacity, so one dead endpoint stalls everyone else.",
+          "keyIdea": "Per-endpoint retry state, rate limit, short timeout and concurrency cap; quarantine persistent failures and notify the customer.",
+          "focus": ["delivery", "b", "a", "dlq"],
+          "flow": [
+            { "edge": "del-b", "dir": "fwd", "kind": "error", "label": "timeout" },
+            { "edge": "del-a", "dir": "fwd", "kind": "request", "label": "unaffected" }
+          ],
+          "annotations": [ { "node": "dlq", "text": "inspect and replay" } ],
+          "source": "traps"
+        }
+      ]
+    }
+  ]
+}

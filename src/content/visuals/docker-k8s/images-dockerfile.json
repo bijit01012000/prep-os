@@ -1,0 +1,203 @@
+{
+  "topicId": "docker-k8s/images-dockerfile",
+  "hook": "Walk through your Dockerfile top to bottom and justify each line by cache, size, security, signals.",
+  "mentalModel": {
+    "analogy": "A layer cake baked in a workshop: the slow layers go at the bottom so only the top is re-baked, and only the cake (not the oven) is shipped.",
+    "chunks": [
+      "Least-changing layers first, source last",
+      "pom.xml before src, cache mount",
+      "Multi-stage: only a JRE ships",
+      "Layered jar: push the small layer",
+      "Exec form: java is PID 1",
+      "Heap 75% of the container limit"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "build",
+      "title": "Build: cache and stages",
+      "kind": "flow",
+      "source": "spring-boot-dockerfile",
+      "legend": ["request", "response", "error"],
+      "nodes": [
+        { "id": "ctx", "label": "Build context", "icon": "file", "shape": "box", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "m2", "label": "~/.m2 cache", "icon": "cache", "shape": "note", "x": 2, "y": 0, "tier": "data" },
+        { "id": "build", "label": "Build stage", "icon": "gear", "shape": "box", "x": 2, "y": 2, "tier": "app" },
+        { "id": "copyall", "label": "COPY . .", "icon": "warning", "shape": "box", "x": 0, "y": 4, "tier": "ext", "rejected": true },
+        { "id": "runtime", "label": "Runtime image", "icon": "file", "shape": "stack", "x": 4, "y": 2, "tier": "app" },
+        { "id": "secret", "label": "Baked secret", "icon": "key", "shape": "box", "x": 4, "y": 4, "tier": "ext", "rejected": true },
+        { "id": "registry", "label": "Registry", "icon": "cloud", "shape": "cylinder", "x": 6, "y": 2, "tier": "data" }
+      ],
+      "edges": [
+        { "id": "ctx-build", "from": "ctx", "to": "build", "label": "pom.xml, then src" },
+        { "id": "m2-build", "from": "m2", "to": "build", "label": "cache mount", "style": "dashed" },
+        { "id": "copyall-build", "from": "copyall", "to": "build", "style": "dashed" },
+        { "id": "build-runtime", "from": "build", "to": "runtime", "label": "COPY --from=build" },
+        { "id": "secret-runtime", "from": "secret", "to": "runtime", "style": "dashed" },
+        { "id": "runtime-registry", "from": "runtime", "to": "registry", "label": "push" }
+      ],
+      "steps": [
+        {
+          "title": "One changed layer busts the rest",
+          "tag": "problem",
+          "text": "**The first changed layer invalidates every layer after it.** So order instructions from *least* to *most* frequently changing: base image → OS packages → dependency descriptor (`pom.xml`) → dependencies → source code.",
+          "keyIdea": "The cache is reused only up to the first changed layer, so put rarely-changing steps first and the source last.",
+          "show": ["ctx", "m2", "build", "copyall", "runtime", "secret", "registry"],
+          "focus": ["ctx", "build"],
+          "annotations": [ { "node": "build", "text": "base → deps → source" } ],
+          "source": "layers-cache"
+        },
+        {
+          "title": "pom.xml before src",
+          "tag": "solution",
+          "text": "Copy **only `pom.xml` first**, run `mvn dependency:go-offline` (that layer stays cached until the pom changes), **then copy `src`** and run `mvn package`.",
+          "keyIdea": "The dependency layer stays cached until the pom changes; the cache mount keeps ~/.m2 between builds without baking it into a layer.",
+          "focus": ["ctx", "m2", "build"],
+          "flow": [
+            { "edge": "ctx-build", "dir": "fwd", "kind": "request", "label": "pom.xml" },
+            { "edge": "m2-build", "dir": "fwd", "kind": "response", "label": "cached deps" },
+            { "edge": "ctx-build", "dir": "fwd", "kind": "request", "label": "src" }
+          ],
+          "annotations": [ { "node": "ctx", "text": ".dockerignore target/, .git" } ],
+          "source": "questions"
+        },
+        {
+          "title": "✗ COPY . . first",
+          "tag": "trap",
+          "text": "`COPY . .` before `mvn dependency:go-offline` → every code change re-downloads all dependencies.",
+          "keyIdea": "Copying the whole source first means every code edit invalidates the dependency layer.",
+          "focus": ["copyall", "build"],
+          "flow": [ { "edge": "copyall-build", "dir": "fwd", "kind": "error", "label": "re-downloads all" } ],
+          "source": "best-practices"
+        },
+        {
+          "title": "Multi-stage: only a JRE ships",
+          "tag": "solution",
+          "text": "Build tools, sources and the `~/.m2` cache never ship → smaller image, smaller attack surface.",
+          "keyIdea": "Stage 1 has the JDK and Maven; stage 2 copies just the extracted jar layers onto a JRE.",
+          "focus": ["build", "runtime"],
+          "flow": [ { "edge": "build-runtime", "dir": "fwd", "kind": "request", "label": "COPY --from=build" } ],
+          "annotations": [ { "node": "runtime", "text": "eclipse-temurin:21-jre, non-root" } ],
+          "source": "spring-boot-dockerfile"
+        },
+        {
+          "title": "Layered jar: push the small layer",
+          "tag": "key",
+          "text": "Dependencies (~tens of MB, rarely change) and your classes (KBs, change every commit) become separate image layers → pushes and pulls move only the small application layer.",
+          "keyIdea": "dependencies, spring-boot-loader, snapshot-dependencies, application: a code change moves only the application layer.",
+          "focus": ["runtime", "registry"],
+          "flow": [ { "edge": "runtime-registry", "dir": "fwd", "kind": "request", "label": "application layer" } ],
+          "annotations": [ { "node": "registry", "text": "dependency layer stays cached" } ],
+          "source": "spring-boot-dockerfile"
+        },
+        {
+          "title": "✗ Secrets baked into layers",
+          "tag": "trap",
+          "text": "Anyone who pulls the image can read layers/history. Use `RUN --mount=type=secret` at build time; inject at runtime (K8s Secrets, vault).",
+          "keyIdea": "ENV, ARG and copied .env files are visible in docker history; mount secrets at build, inject them at runtime.",
+          "focus": ["secret", "runtime", "registry"],
+          "flow": [
+            { "edge": "secret-runtime", "dir": "fwd", "kind": "error", "label": "ARG TOKEN" },
+            { "edge": "runtime-registry", "dir": "fwd", "kind": "error", "label": "readable by all" }
+          ],
+          "source": "best-practices"
+        }
+      ]
+    },
+    {
+      "id": "run",
+      "title": "Run: signals and memory",
+      "kind": "flow",
+      "source": "best-practices",
+      "metrics": [
+        { "id": "defheap", "label": "Default max heap" },
+        { "id": "maxram", "label": "MaxRAMPercentage" },
+        { "id": "oom", "label": "OOM exit code" }
+      ],
+      "legend": ["request", "response", "error"],
+      "nodes": [
+        { "id": "orch", "label": "docker / K8s", "icon": "gear", "shape": "hex", "x": 0, "y": 2, "tier": "ext" },
+        { "id": "shell", "label": "Shell form", "icon": "code", "shape": "box", "x": 2, "y": 0, "tier": "ext", "rejected": true },
+        { "id": "jvm", "label": "java · PID 1", "icon": "server", "shape": "box", "x": 3, "y": 2, "tier": "app" },
+        { "id": "layers", "label": "Image layers", "icon": "file", "shape": "stack", "x": 3, "y": 4, "tier": "data" },
+        { "id": "limit", "label": "cgroup limit", "icon": "shield", "shape": "note", "x": 6, "y": 2, "tier": "ext" },
+        { "id": "volume", "label": "Volume", "icon": "db", "shape": "cylinder", "x": 6, "y": 4, "tier": "data" }
+      ],
+      "edges": [
+        { "id": "orch-jvm", "from": "orch", "to": "jvm", "label": "SIGTERM" },
+        { "id": "orch-shell", "from": "orch", "to": "shell", "label": "SIGTERM" },
+        { "id": "shell-jvm", "from": "shell", "to": "jvm", "label": "not forwarded", "style": "dashed" },
+        { "id": "jvm-layers", "from": "jvm", "to": "layers", "label": "read-only", "style": "dashed" },
+        { "id": "jvm-limit", "from": "jvm", "to": "limit", "label": "heap vs limit" },
+        { "id": "jvm-volume", "from": "jvm", "to": "volume", "label": "persist data" }
+      ],
+      "steps": [
+        {
+          "title": "A container is just a process",
+          "tag": "problem",
+          "text": "A **container** is a running instance of an image: the image layers plus a thin **writable layer**, isolated by Linux **namespaces** (PID, network, mount, user…) and resource-limited by **cgroups**. It is a process on the host kernel, not a VM.",
+          "keyIdea": "Image layers + a writable layer, namespaces for isolation, cgroups for limits — a process, not a VM.",
+          "show": ["orch", "shell", "jvm", "layers", "limit", "volume"],
+          "focus": ["jvm", "layers", "limit"],
+          "metrics": { "defheap": "25%", "maxram": "70–75%", "oom": "137" },
+          "source": "overview"
+        },
+        {
+          "title": "Exec form: java gets SIGTERM",
+          "tag": "solution",
+          "text": "Use the **exec form** (`[\"java\",\"-jar\",\"app.jar\"]`): the process runs as **PID 1** and receives `SIGTERM` directly.",
+          "keyIdea": "With exec-form ENTRYPOINT the JVM is PID 1, receives SIGTERM and shuts down gracefully.",
+          "focus": ["orch", "jvm"],
+          "flow": [ { "edge": "orch-jvm", "dir": "fwd", "kind": "request", "label": "SIGTERM" } ],
+          "annotations": [ { "node": "jvm", "text": "graceful shutdown" } ],
+          "source": "questions"
+        },
+        {
+          "title": "✗ Shell form swallows SIGTERM",
+          "tag": "trap",
+          "text": "Shell-form ENTRYPOINT → `SIGTERM` lost → container killed after the grace period, in-flight requests dropped.",
+          "keyIdea": "Under /bin/sh -c the shell is PID 1 and may not forward signals; the app is SIGKILLed mid-request.",
+          "focus": ["orch", "shell", "jvm"],
+          "flow": [
+            { "edge": "orch-shell", "dir": "fwd", "kind": "request", "label": "SIGTERM" },
+            { "edge": "shell-jvm", "dir": "fwd", "kind": "error", "label": "not forwarded" }
+          ],
+          "annotations": [ { "node": "shell", "text": "/bin/sh -c is PID 1" } ],
+          "source": "best-practices"
+        },
+        {
+          "title": "Default heap is too small",
+          "tag": "trap",
+          "text": "Default max heap = 25% of the container limit — usually too small; set `-XX:MaxRAMPercentage=70–75` and leave the rest for Metaspace, thread stacks, direct buffers, code cache.",
+          "keyIdea": "JVMs read cgroup limits but default to 25% heap; set 70–75% and leave headroom for non-heap memory.",
+          "focus": ["jvm", "limit"],
+          "flow": [ { "edge": "jvm-limit", "dir": "fwd", "kind": "request", "label": "MaxRAMPercentage=75" } ],
+          "metrics": { "defheap": "25%", "maxram": "70–75%" },
+          "source": "best-practices"
+        },
+        {
+          "title": "Over the limit: exit 137",
+          "tag": "trap",
+          "text": "Exceeding the memory limit → kernel OOM kill → exit code **137**.",
+          "keyIdea": "Total RSS over the limit means an OOM kill (137); ExitOnOutOfMemoryError makes a heap OOM restart cleanly.",
+          "focus": ["jvm", "limit"],
+          "flow": [ { "edge": "jvm-limit", "dir": "back", "kind": "error", "label": "OOMKilled 137" } ],
+          "metrics": { "oom": "137" },
+          "source": "best-practices"
+        },
+        {
+          "title": "Writable layer is ephemeral",
+          "tag": "key",
+          "text": "Ephemeral: delete it and its writable layer is gone — persist data in **volumes**.",
+          "keyIdea": "Image layers are read-only and the writable layer dies with the container; keep data in volumes.",
+          "focus": ["jvm", "layers", "volume"],
+          "flow": [
+            { "edge": "jvm-layers", "dir": "fwd", "kind": "request", "label": "read-only" },
+            { "edge": "jvm-volume", "dir": "fwd", "kind": "request", "label": "persist data" }
+          ],
+          "source": "overview"
+        }
+      ]
+    }
+  ]
+}

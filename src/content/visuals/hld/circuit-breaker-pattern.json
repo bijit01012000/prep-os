@@ -1,0 +1,160 @@
+{
+  "topicId": "hld/circuit-breaker-pattern",
+  "hook": "Why isn't a timeout enough?",
+  "mentalModel": {
+    "analogy": "An electrical breaker that trips to protect the wiring instead of trying harder to push current through.",
+    "chunks": [
+      "Slow dependency drains caller threads",
+      "Timeouts bound calls, breaker stops them",
+      "Closed → Open → Half-open",
+      "Trip on failure or slow-call rate",
+      "Fallback, one breaker per dependency"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "guard-call",
+      "title": "Guard the call",
+      "kind": "flow",
+      "source": "s3",
+      "legend": ["request", "response", "error"],
+      "nodes": [
+        { "id": "order", "label": "Order svc", "icon": "server", "shape": "box", "x": 0, "y": 2, "tier": "app" },
+        { "id": "bk", "label": "Circuit breaker", "icon": "shield", "shape": "hex", "x": 2, "y": 2, "tier": "app" },
+        { "id": "payment", "label": "Payment svc", "icon": "server", "shape": "box", "x": 4, "y": 2, "tier": "app" },
+        { "id": "fallback", "label": "Fallback", "icon": "clock", "shape": "note", "x": 2, "y": 0, "tier": "app" }
+      ],
+      "edges": [
+        { "id": "o-bk", "from": "order", "to": "bk", "label": "checkout" },
+        { "id": "bk-pay", "from": "bk", "to": "payment", "label": "call" },
+        { "id": "bk-fb", "from": "bk", "to": "fallback", "label": "when open", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "Slow dependency hangs callers",
+          "tag": "problem",
+          "text": "If payment's database saturates, calls do not fail fast — they hang for many seconds each.",
+          "keyIdea": "A saturated dependency makes each call hang for many seconds.",
+          "show": ["order", "bk", "payment", "fallback"],
+          "focus": ["order", "payment"],
+          "flow": [
+            { "edge": "bk-pay", "dir": "fwd", "kind": "request" },
+            { "edge": "bk-pay", "dir": "back", "kind": "error", "label": "hangs" }
+          ],
+          "source": "s1"
+        },
+        {
+          "title": "Trip and fail fast",
+          "tag": "solution",
+          "text": "When the failure or slow-call rate crosses a threshold, it stops forwarding calls and fails them fast.",
+          "keyIdea": "Past the threshold, the breaker stops forwarding calls and fails them fast.",
+          "focus": ["bk", "fallback"],
+          "flow": [
+            { "edge": "o-bk", "dir": "fwd", "kind": "request" },
+            { "edge": "bk-fb", "dir": "fwd", "kind": "response", "label": "fast reply" }
+          ],
+          "source": "s3"
+        },
+        {
+          "title": "Cool-down, then probe",
+          "tag": "key",
+          "text": "After a cool-down it admits a small number of probe calls to test recovery.",
+          "keyIdea": "After a cool-down, a few probe calls test whether the dependency recovered.",
+          "focus": ["bk", "payment"],
+          "flow": [ { "edge": "bk-pay", "dir": "fwd", "kind": "request", "label": "probe" } ],
+          "source": "s3"
+        },
+        {
+          "title": "Slow calls count as failures",
+          "tag": "key",
+          "text": "Track a **slow-call rate** as well as errors; a call that takes many seconds is a failure for capacity purposes.",
+          "keyIdea": "Track the slow-call rate too; many-second calls are failures for capacity.",
+          "focus": ["bk", "payment"],
+          "flow": [ { "edge": "bk-pay", "dir": "back", "kind": "error", "label": "slow" } ],
+          "annotations": [ { "node": "bk", "text": "slow call = failure" } ],
+          "source": "s5"
+        },
+        {
+          "title": "✗ Breaker without timeouts",
+          "tag": "trap",
+          "text": "Adding a breaker without timeouts, so slow calls never produce a bounded outcome to count.",
+          "keyIdea": "Without timeouts, slow calls never give the breaker a bounded outcome to count.",
+          "focus": ["bk", "payment"],
+          "flow": [ { "edge": "bk-pay", "dir": "fwd", "kind": "error", "label": "no timeout" } ],
+          "annotations": [ { "node": "bk", "text": "no bounded outcome" } ],
+          "source": "traps"
+        }
+      ]
+    },
+    {
+      "id": "states",
+      "title": "Three states and recovery",
+      "kind": "flow",
+      "source": "s4",
+      "legend": ["request", "response", "error"],
+      "nodes": [
+        { "id": "closed", "label": "Closed", "icon": "check", "shape": "box", "x": 0, "y": 2, "tier": "app" },
+        { "id": "open", "label": "Open", "icon": "lock", "shape": "box", "x": 2, "y": 0, "tier": "app" },
+        { "id": "half", "label": "Half-open", "icon": "magnifier", "shape": "box", "x": 4, "y": 2, "tier": "app" },
+        { "id": "fallback", "label": "Fallback", "icon": "clock", "shape": "note", "x": 2, "y": 4, "tier": "app" }
+      ],
+      "edges": [
+        { "id": "cl-op", "from": "closed", "to": "open", "label": "failure rate high" },
+        { "id": "op-half", "from": "open", "to": "half", "label": "cool-down ends" },
+        { "id": "half-cl", "from": "half", "to": "closed", "label": "probe succeeds" },
+        { "id": "half-op", "from": "half", "to": "open", "label": "probe fails", "style": "dashed" },
+        { "id": "op-fb", "from": "open", "to": "fallback", "label": "fail fast", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "Closed: calls flow through",
+          "tag": "key",
+          "text": "**Closed** is normal operation; the breaker is invisible except for its metrics.",
+          "keyIdea": "Closed is normal operation; the breaker only records outcomes.",
+          "show": ["closed", "open", "half", "fallback"],
+          "focus": ["closed"],
+          "source": "s4"
+        },
+        {
+          "title": "Open: reject, then wait",
+          "tag": "solution",
+          "text": "**Open** protects the caller and gives the dependency room to recover, but every rejected call needs a defined behavior.",
+          "keyIdea": "Open protects the caller, and every rejected call needs a defined behavior.",
+          "focus": ["open", "fallback"],
+          "flow": [ { "edge": "op-fb", "dir": "fwd", "kind": "response", "label": "fail fast" } ],
+          "source": "s4"
+        },
+        {
+          "title": "Half-open: test recovery",
+          "tag": "key",
+          "text": "**Half-open** answers the question the timer cannot: has the dependency actually recovered?",
+          "keyIdea": "Half-open checks whether the dependency has actually recovered.",
+          "focus": ["half", "open"],
+          "flow": [ { "edge": "op-half", "dir": "fwd", "kind": "request", "label": "probe" } ],
+          "source": "s4"
+        },
+        {
+          "title": "Probe result sets the state",
+          "tag": "key",
+          "text": "Probes succeed (close) or any probe fails (reopen)",
+          "keyIdea": "A successful probe closes the breaker; a failed probe reopens it.",
+          "focus": ["half", "closed", "open"],
+          "flow": [
+            { "edge": "half-cl", "dir": "fwd", "kind": "response", "label": "probe succeeds" },
+            { "edge": "half-op", "dir": "fwd", "kind": "error", "label": "probe fails" }
+          ],
+          "source": "s4"
+        },
+        {
+          "title": "✗ Retries on an open breaker",
+          "tag": "trap",
+          "text": "Retries on top of an open breaker turn rejection into a delay loop unless retries are suppressed.",
+          "keyIdea": "Retries on an open breaker become a delay loop unless they are suppressed.",
+          "focus": ["open", "fallback"],
+          "flow": [ { "edge": "op-fb", "dir": "back", "kind": "error", "label": "retry loop" } ],
+          "source": "s11"
+        }
+      ]
+    }
+  ]
+}

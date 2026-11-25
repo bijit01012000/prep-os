@@ -1,0 +1,141 @@
+{
+  "topicId": "hld/saga-pattern",
+  "hook": "A saga replaces one distributed transaction with local transactions plus compensating actions.",
+  "mentalModel": {
+    "analogy": "Booking a trip is confirmed piece by piece, and if one piece fails the earlier bookings are refunded rather than erased.",
+    "chunks": [
+      "One local transaction per service",
+      "Compensate backward, never roll back",
+      "Orchestrator or choreography drives it",
+      "No isolation: intermediate states show",
+      "Idempotent steps survive retries"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "orchestrated",
+      "title": "Orchestrated order saga",
+      "kind": "flow",
+      "source": "s3",
+      "legend": ["request", "error"],
+      "nodes": [
+        { "id": "cust", "label": "Customer", "icon": "user", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "orch", "label": "Orchestrator", "icon": "gear", "shape": "hex", "x": 2, "y": 2, "tier": "app" },
+        { "id": "inv", "label": "Inventory", "icon": "db", "shape": "cylinder", "x": 4, "y": 0, "tier": "data" },
+        { "id": "pay", "label": "Payment", "icon": "money", "shape": "box", "x": 4, "y": 2, "tier": "app" },
+        { "id": "ship", "label": "Shipping", "icon": "calendar", "shape": "box", "x": 4, "y": 4, "tier": "app" },
+        { "id": "comp", "label": "Compensate", "icon": "wrench", "shape": "box", "x": 2, "y": 0, "tier": "ext" }
+      ],
+      "edges": [
+        { "id": "c-o", "from": "cust", "to": "orch", "label": "place order" },
+        { "id": "o-i", "from": "orch", "to": "inv", "label": "reserve" },
+        { "id": "o-p", "from": "orch", "to": "pay", "label": "charge" },
+        { "id": "o-s", "from": "orch", "to": "ship", "label": "schedule" },
+        { "id": "o-c", "from": "orch", "to": "comp", "label": "undo done steps", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "No single transaction spans services",
+          "tag": "problem",
+          "text": "Each service owns its own database, so there is no single transaction that can cover the whole flow.",
+          "keyIdea": "Each service owns its database, so no single transaction covers the whole order.",
+          "show": ["cust", "orch", "inv", "pay", "ship", "comp"],
+          "focus": ["cust", "orch"],
+          "flow": [ { "edge": "c-o", "dir": "fwd", "kind": "request" } ],
+          "source": "s1"
+        },
+        {
+          "title": "Local transactions in sequence",
+          "tag": "solution",
+          "text": "A saga is a sequence of local transactions `T1 … Tn`, one per service.",
+          "keyIdea": "A saga is a sequence of local transactions, one per service.",
+          "focus": ["orch", "inv", "pay", "ship"],
+          "flow": [
+            { "edge": "o-i", "dir": "fwd", "kind": "request" },
+            { "edge": "o-p", "dir": "fwd", "kind": "request" },
+            { "edge": "o-s", "dir": "fwd", "kind": "request" }
+          ],
+          "source": "s3"
+        },
+        {
+          "title": "Failure triggers compensations",
+          "tag": "key",
+          "text": "If step `Tk` fails, the saga runs compensations `Ck-1 … C1` for the steps that already completed.",
+          "keyIdea": "A failed step triggers compensations for the steps that already completed.",
+          "focus": ["orch", "comp", "inv"],
+          "flow": [ { "edge": "o-c", "dir": "fwd", "kind": "error", "label": "undo done steps" } ],
+          "source": "s3"
+        },
+        {
+          "title": "✗ Undo is not rollback",
+          "tag": "trap",
+          "text": "Compensation is a **semantic undo**, not a database rollback: you refund a charge, you do not un-charge it.",
+          "keyIdea": "Compensation is a semantic undo: a refund, not an un-charge.",
+          "focus": ["comp", "pay"],
+          "flow": [ { "edge": "o-c", "dir": "back", "kind": "error", "label": "refund, not un-charge" } ],
+          "source": "s5"
+        }
+      ]
+    },
+    {
+      "id": "isolation",
+      "title": "No isolation, so make steps safe",
+      "kind": "flow",
+      "source": "s9",
+      "legend": ["request", "error"],
+      "nodes": [
+        { "id": "retry", "label": "Duplicate msg", "icon": "bolt", "shape": "note", "x": 4, "y": 0, "tier": "async" },
+        { "id": "key", "label": "Dedupe key", "icon": "key", "shape": "box", "x": 2, "y": 2, "tier": "app" },
+        { "id": "svc", "label": "Payment svc", "icon": "server", "shape": "box", "x": 4, "y": 2, "tier": "app" },
+        { "id": "inbox", "label": "Inbox table", "icon": "db", "shape": "cylinder", "x": 6, "y": 2, "tier": "data" },
+        { "id": "reader", "label": "Other saga", "icon": "people", "shape": "actor", "x": 0, "y": 4, "tier": "edge" },
+        { "id": "half", "label": "Half-done read", "icon": "warning", "shape": "box", "x": 4, "y": 4, "tier": "ext", "rejected": true }
+      ],
+      "edges": [
+        { "id": "r-k", "from": "retry", "to": "svc", "label": "retry", "style": "dashed" },
+        { "id": "k-s", "from": "key", "to": "svc", "label": "same key" },
+        { "id": "s-i", "from": "svc", "to": "inbox", "label": "record key" },
+        { "id": "rd-h", "from": "reader", "to": "half", "label": "reads mid-saga", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "Other sagas read half-done work",
+          "tag": "problem",
+          "text": "Without isolation, another transaction can read a half-finished state and make a decision on it.",
+          "keyIdea": "Without isolation, another transaction can act on a half-finished state.",
+          "show": ["retry", "key", "svc", "inbox", "reader", "half"],
+          "focus": ["reader", "half"],
+          "flow": [ { "edge": "rd-h", "dir": "fwd", "kind": "error", "label": "reads mid-saga" } ],
+          "source": "s9"
+        },
+        {
+          "title": "Idempotency key per step",
+          "tag": "solution",
+          "text": "Assign an idempotency key derived from the saga ID and step ID.",
+          "keyIdea": "Each step gets an idempotency key derived from the saga and step IDs.",
+          "focus": ["key", "svc"],
+          "flow": [ { "edge": "k-s", "dir": "fwd", "kind": "request", "label": "same key" } ],
+          "source": "s10"
+        },
+        {
+          "title": "Record key with the effect",
+          "tag": "key",
+          "text": "Record the key and apply the effect in the same local transaction, so a retry cannot double-apply.",
+          "keyIdea": "Record the key and the effect in one local transaction, so a retry cannot double-apply.",
+          "focus": ["svc", "inbox"],
+          "flow": [ { "edge": "s-i", "dir": "fwd", "kind": "request", "label": "record key" } ],
+          "source": "s10"
+        },
+        {
+          "title": "✗ Duplicates are normal",
+          "tag": "trap",
+          "text": "Messages are usually delivered at least once, so duplicates are normal, not exceptional.",
+          "keyIdea": "At-least-once delivery means duplicates are normal; a retry must not double-apply.",
+          "focus": ["retry", "svc"],
+          "flow": [ { "edge": "r-k", "dir": "fwd", "kind": "error", "label": "duplicate" } ],
+          "source": "s10"
+        }
+      ]
+    }
+  ]
+}

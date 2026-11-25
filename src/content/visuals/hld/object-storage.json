@@ -1,0 +1,235 @@
+{
+  "topicId": "hld/object-storage",
+  "hook": "Blobs in one place, pointers in another: the store holds the bytes, and something else must say which bytes are current.",
+  "mentalModel": {
+    "analogy": "A giant key-value map for blobs: a key fetches the whole object, and nothing is browsed like a folder tree.",
+    "chunks": [
+      "Whole objects under flat keys",
+      "Metadata finds, data layer stores",
+      "Presigned direct upload, then events",
+      "Two systems: write, commit, reconcile",
+      "Costs: requests, egress, lifecycle rules"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "big-picture",
+      "title": "Big picture",
+      "kind": "flow",
+      "source": "s5",
+      "legend": ["request", "response", "error"],
+      "nodes": [
+        { "id": "client", "label": "Client", "icon": "user", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "app", "label": "App server", "icon": "server", "shape": "box", "x": 2, "y": 2, "tier": "app" },
+        { "id": "meta", "label": "Metadata layer", "icon": "db", "shape": "cylinder", "x": 4, "y": 1, "tier": "data" },
+        { "id": "data", "label": "Data nodes", "icon": "server", "shape": "stack", "x": 4, "y": 3, "tier": "data" },
+        { "id": "cdn", "label": "CDN", "icon": "cdn", "shape": "hex", "x": 6, "y": 3, "tier": "edge" }
+      ],
+      "edges": [
+        { "id": "c-app", "from": "client", "to": "app", "label": "PUT /bucket/key" },
+        { "id": "app-meta", "from": "app", "to": "meta", "label": "lookup key" },
+        { "id": "app-data", "from": "app", "to": "data", "label": "read chunks" },
+        { "id": "data-cdn", "from": "data", "to": "cdn", "label": "serve reads", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "Whole objects under flat keys",
+          "tag": "problem",
+          "text": "Data is stored as whole objects addressed by a key, not as blocks on a device or files in a mounted directory.",
+          "keyIdea": "Objects are whole blobs under flat keys, not blocks or mounted files.",
+          "show": ["client", "app", "meta", "data", "cdn"],
+          "focus": ["client", "app"],
+          "flow": [ { "edge": "c-app", "dir": "fwd", "kind": "request", "label": "PUT /bucket/key" } ],
+          "source": "s1"
+        },
+        {
+          "title": "Metadata maps key to location",
+          "tag": "solution",
+          "text": "A metadata layer maps bucket plus key to object location, size, and attributes; it is the part that must be highly available.",
+          "keyIdea": "The metadata layer maps bucket and key to location, and must be highly available.",
+          "focus": ["app", "meta"],
+          "flow": [
+            { "edge": "app-meta", "dir": "fwd", "kind": "request", "label": "lookup key" },
+            { "edge": "app-meta", "dir": "back", "kind": "response", "label": "location" }
+          ],
+          "source": "s5"
+        },
+        {
+          "title": "Data layer holds immutable chunks",
+          "tag": "solution",
+          "text": "A data layer stores immutable chunks on many storage nodes, often with its own local redundancy.",
+          "keyIdea": "Immutable chunks sit on many storage nodes, each with local redundancy.",
+          "focus": ["app", "data"],
+          "flow": [
+            { "edge": "app-data", "dir": "fwd", "kind": "request", "label": "read chunks" },
+            { "edge": "app-data", "dir": "back", "kind": "response", "label": "bytes" },
+            { "edge": "data-cdn", "dir": "fwd", "kind": "async", "label": "serve reads" }
+          ],
+          "source": "s5"
+        },
+        {
+          "title": "Placement needs no central directory",
+          "tag": "key",
+          "text": "Placement usually hashes the key or an object id to choose a set of nodes, so no central directory tracks every byte.",
+          "keyIdea": "Placement hashes the key or object id to pick nodes, so no directory tracks every byte.",
+          "focus": ["meta", "data"],
+          "source": "s5"
+        },
+        {
+          "title": "Hot prefix, hot nodes",
+          "tag": "trap",
+          "text": "Hot keys or a poorly distributed prefix can concentrate traffic on a small set of nodes.",
+          "keyIdea": "A poorly distributed prefix concentrates traffic on a few nodes.",
+          "focus": ["data"],
+          "annotations": [ { "node": "data", "text": "hot prefix, hot nodes" } ],
+          "source": "s5"
+        }
+      ]
+    },
+    {
+      "id": "upload-path",
+      "title": "Upload directly",
+      "kind": "flow",
+      "source": "s8",
+      "legend": ["request", "response", "async"],
+      "nodes": [
+        { "id": "client", "label": "Client", "icon": "user", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "app", "label": "App server", "icon": "server", "shape": "box", "x": 2, "y": 0, "tier": "app" },
+        { "id": "store", "label": "Object store", "icon": "file", "shape": "cylinder", "x": 4, "y": 2, "tier": "data" },
+        { "id": "queue", "label": "Upload queue", "icon": "queue", "shape": "box", "x": 2, "y": 4, "tier": "async" },
+        { "id": "workers", "label": "Workers", "icon": "worker", "shape": "box", "x": 4, "y": 4, "tier": "async" }
+      ],
+      "edges": [
+        { "id": "c-app", "from": "client", "to": "app", "label": "ask for slot" },
+        { "id": "c-store", "from": "client", "to": "store", "label": "PUT parts" },
+        { "id": "store-queue", "from": "store", "to": "queue", "label": "upload event" },
+        { "id": "queue-workers", "from": "queue", "to": "workers", "label": "job" },
+        { "id": "workers-store", "from": "workers", "to": "store", "label": "derived assets" }
+      ],
+      "steps": [
+        {
+          "title": "Large uploads bypass app servers",
+          "tag": "problem",
+          "text": "Upload directly from the client with a presigned URL so application servers never buffer large files.",
+          "keyIdea": "Large payloads go straight from client to storage, never through app memory.",
+          "show": ["client", "app", "store", "queue", "workers"],
+          "focus": ["client", "app"],
+          "flow": [
+            { "edge": "c-app", "dir": "fwd", "kind": "request", "label": "ask for slot" },
+            { "edge": "c-app", "dir": "back", "kind": "response", "label": "presigned URL" }
+          ],
+          "source": "s8"
+        },
+        {
+          "title": "Presign grants one short-lived operation",
+          "tag": "solution",
+          "text": "A presigned URL delegates a single operation for a limited time, so browsers upload without long-lived credentials.",
+          "keyIdea": "A presigned URL grants one operation for a limited time, with no long-lived credentials.",
+          "focus": ["client", "store"],
+          "flow": [ { "edge": "c-store", "dir": "fwd", "kind": "request", "label": "PUT parts" } ],
+          "source": "s4"
+        },
+        {
+          "title": "Multipart: parallel parts, explicit commit",
+          "tag": "solution",
+          "text": "For large assets, use multipart upload: parts upload in parallel, retries are per part, and the commit is explicit.",
+          "keyIdea": "Parts upload in parallel, retry per part, and commit explicitly.",
+          "focus": ["store"],
+          "annotations": [ { "node": "store", "text": "commit is explicit" } ],
+          "source": "s8"
+        },
+        {
+          "title": "Events drive derived assets",
+          "tag": "key",
+          "text": "Process asynchronously: the upload event triggers a queue, and workers generate thumbnails, transcode video, or extract text.",
+          "keyIdea": "The upload event goes through a queue to workers that derive new assets.",
+          "focus": ["store", "queue", "workers"],
+          "flow": [
+            { "edge": "store-queue", "dir": "fwd", "kind": "async", "label": "upload event" },
+            { "edge": "queue-workers", "dir": "fwd", "kind": "async", "label": "job" },
+            { "edge": "workers-store", "dir": "fwd", "kind": "async", "label": "derived assets" }
+          ],
+          "source": "s8"
+        },
+        {
+          "title": "Abandoned uploads still cost money",
+          "tag": "trap",
+          "text": "An abandoned multipart upload leaves invisible parts that still cost money until an abort lifecycle rule cleans them up.",
+          "keyIdea": "Abandoned parts stay billed until an abort lifecycle rule removes them.",
+          "focus": ["store"],
+          "annotations": [ { "node": "store", "text": "abort rule cleans parts" } ],
+          "source": "s9"
+        }
+      ]
+    },
+    {
+      "id": "two-systems",
+      "title": "Two systems, no transaction",
+      "kind": "flow",
+      "source": "s11",
+      "legend": ["request", "error", "async"],
+      "nodes": [
+        { "id": "app", "label": "App server", "icon": "server", "shape": "box", "x": 0, "y": 2, "tier": "app" },
+        { "id": "store", "label": "Object store", "icon": "file", "shape": "cylinder", "x": 4, "y": 0, "tier": "data" },
+        { "id": "db", "label": "Metadata DB", "icon": "db", "shape": "cylinder", "x": 4, "y": 2, "tier": "data" },
+        { "id": "sweeper", "label": "Cleanup job", "icon": "worker", "shape": "box", "x": 6, "y": 2, "tier": "async" }
+      ],
+      "edges": [
+        { "id": "app-store", "from": "app", "to": "store", "label": "put temp key" },
+        { "id": "app-db", "from": "app", "to": "db", "label": "commit row" },
+        { "id": "sweep-store", "from": "sweeper", "to": "store", "label": "delete stale", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "Two stores, no shared transaction",
+          "tag": "problem",
+          "text": "Two systems cannot be updated atomically, so eventual repair is part of the design.",
+          "keyIdea": "The bytes and the row cannot update atomically, so repair is part of the design.",
+          "show": ["app", "store", "db", "sweeper"],
+          "focus": ["app", "store", "db"],
+          "flow": [
+            { "edge": "app-store", "dir": "fwd", "kind": "request", "label": "put temp key" },
+            { "edge": "app-db", "dir": "fwd", "kind": "request", "label": "commit row" }
+          ],
+          "source": "s11"
+        },
+        {
+          "title": "Upload succeeds, row fails",
+          "tag": "trap",
+          "text": "A failed upload can leave an orphaned object with no database row; reconcile with a periodic sweep or a write-then-commit ordering.",
+          "keyIdea": "A failed upload leaves an orphan object; reconcile with a sweep or ordering.",
+          "focus": ["app", "store"],
+          "flow": [ { "edge": "app-store", "dir": "back", "kind": "error", "label": "orphan bytes" } ],
+          "source": "s11"
+        },
+        {
+          "title": "Row written, bytes missing",
+          "tag": "trap",
+          "text": "A failed database write after a successful upload leaves bytes nobody references — the mirror image of the same problem.",
+          "keyIdea": "A failed row write after upload leaves unreferenced bytes.",
+          "focus": ["app", "db"],
+          "flow": [ { "edge": "app-db", "dir": "back", "kind": "error", "label": "row write fails" } ],
+          "source": "s11"
+        },
+        {
+          "title": "Delete order decides the failure",
+          "tag": "trap",
+          "text": "Deleting the database row first and the object second risks leaking bytes; deleting the object first risks broken references.",
+          "keyIdea": "Row-first leaks bytes; object-first breaks references.",
+          "focus": ["db", "store"],
+          "annotations": [ { "node": "store", "text": "pick one order" } ],
+          "source": "s11"
+        },
+        {
+          "title": "Background job repairs both sides",
+          "tag": "solution",
+          "text": "A common approach writes the object under a temporary or unique key, commits the database row, then marks it current, with a background job deleting unreferenced bytes and repairing missing ones.",
+          "keyIdea": "Temp key, commit row, mark current, and a background job cleans both sides.",
+          "focus": ["sweeper", "store"],
+          "flow": [ { "edge": "sweep-store", "dir": "fwd", "kind": "async", "label": "delete stale" } ],
+          "source": "questions-2"
+        }
+      ]
+    }
+  ]
+}

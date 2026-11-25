@@ -1,0 +1,159 @@
+{
+  "topicId": "hld/blue-green-deployments",
+  "hook": "A release becomes a router change, and recovery is the same change in reverse.",
+  "mentalModel": {
+    "analogy": "Like building the next stage set backstage, then swapping it in with one move and swapping the old one back if the new one fails.",
+    "chunks": [
+      "Blue serves, green takes the release",
+      "Warm and smoke-test the idle side",
+      "Cutover is a router change",
+      "Blue stays as the rollback target",
+      "Shared database limits rollback"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "two-environments",
+      "title": "Two environments, one switch",
+      "kind": "flow",
+      "source": "s2",
+      "legend": ["request", "response", "error"],
+      "nodes": [
+        { "id": "users", "label": "Users", "icon": "user", "shape": "actor", "x": 0, "y": 1, "tier": "edge" },
+        { "id": "lb", "label": "Load balancer", "icon": "lb", "shape": "hex", "x": 1, "y": 1, "tier": "edge" },
+        { "id": "blue", "label": "Blue v1", "icon": "server", "shape": "stack", "x": 2, "y": 0, "tier": "app" },
+        { "id": "green", "label": "Green v2", "icon": "server", "shape": "stack", "x": 2, "y": 2, "tier": "app" },
+        { "id": "db", "label": "Shared database", "icon": "db", "shape": "cylinder", "x": 3, "y": 1, "tier": "data" },
+        { "id": "gone", "label": "Blue removed", "icon": "warning", "shape": "box", "x": 3, "y": 0, "tier": "ext", "rejected": true }
+      ],
+      "edges": [
+        { "id": "u-lb", "from": "users", "to": "lb", "label": "requests" },
+        { "id": "lb-blue", "from": "lb", "to": "blue", "label": "live traffic" },
+        { "id": "lb-green", "from": "lb", "to": "green", "label": "after cutover", "style": "dashed" },
+        { "id": "blue-db", "from": "blue", "to": "db", "label": "shared data" },
+        { "id": "green-db", "from": "green", "to": "db", "label": "shared data" },
+        { "id": "blue-gone", "from": "blue", "to": "gone", "label": "scaled down", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "Recovery is the only question",
+          "tag": "problem",
+          "text": "When a release breaks in production, the only question that matters is how quickly users can be back on the last working version.",
+          "keyIdea": "The question that matters is how fast users can return to the last working version.",
+          "show": ["users", "lb", "blue", "green", "db", "gone"],
+          "focus": ["users", "lb", "blue"],
+          "flow": [ { "edge": "u-lb", "dir": "fwd", "kind": "request", "label": "requests" } ],
+          "source": "s1"
+        },
+        {
+          "title": "Deploy to the idle side",
+          "tag": "solution",
+          "text": "Version 2 is deployed to green while blue continues serving normally, so the deploy itself is invisible to users.",
+          "keyIdea": "Green gets version 2 while blue keeps serving, so the deploy is invisible to users.",
+          "focus": ["green", "blue"],
+          "source": "s2"
+        },
+        {
+          "title": "Cutover to green",
+          "tag": "solution",
+          "text": "When green is trusted, the router or load balancer sends production traffic to it.",
+          "keyIdea": "Once green is trusted, the router sends production traffic to it.",
+          "focus": ["lb", "green"],
+          "flow": [ { "edge": "lb-green", "dir": "fwd", "kind": "request", "label": "after cutover" } ],
+          "source": "s2"
+        },
+        {
+          "title": "Blue stays as rollback",
+          "tag": "key",
+          "text": "Blue keeps running afterwards, holding the previous version as an instant rollback target.",
+          "keyIdea": "Blue keeps running as an instant rollback target.",
+          "focus": ["blue", "lb"],
+          "flow": [ { "edge": "lb-blue", "dir": "back", "kind": "response", "label": "rollback" } ],
+          "source": "s2"
+        },
+        {
+          "title": "✗ Scale blue down too soon",
+          "tag": "trap",
+          "text": "Promising seconds-long rollback while scaling down or redeploying the blue environment right after cutover.",
+          "keyIdea": "Scaling blue down right after cutover removes the seconds-long rollback it promised.",
+          "focus": ["gone", "blue"],
+          "flow": [ { "edge": "blue-gone", "dir": "fwd", "kind": "error", "label": "scaled down" } ],
+          "source": "traps"
+        }
+      ]
+    },
+    {
+      "id": "shared-database",
+      "title": "The shared database",
+      "kind": "flow",
+      "source": "s6",
+      "legend": ["request", "error"],
+      "nodes": [
+        { "id": "blue", "label": "Blue v1", "icon": "server", "shape": "stack", "x": 1, "y": 0, "tier": "app" },
+        { "id": "drop", "label": "Drop column", "icon": "warning", "shape": "box", "x": 2, "y": 0, "tier": "ext", "rejected": true },
+        { "id": "db", "label": "Shared database", "icon": "db", "shape": "cylinder", "x": 2, "y": 1, "tier": "data" },
+        { "id": "green", "label": "Green v2", "icon": "server", "shape": "stack", "x": 1, "y": 2, "tier": "app" },
+        { "id": "backfill", "label": "Backfill", "icon": "gear", "shape": "box", "x": 2, "y": 2, "tier": "app" }
+      ],
+      "edges": [
+        { "id": "blue-db", "from": "blue", "to": "db", "label": "reads, writes" },
+        { "id": "green-db", "from": "green", "to": "db", "label": "reads, writes" },
+        { "id": "green-backfill", "from": "green", "to": "backfill", "label": "expand" },
+        { "id": "backfill-db", "from": "backfill", "to": "db", "label": "backfill" },
+        { "id": "drop-db", "from": "drop", "to": "db", "label": "breaks blue", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "One database, one constraint",
+          "tag": "problem",
+          "text": "Both environments almost always share a single database, which quietly turns every schema change into a rollback constraint.",
+          "keyIdea": "A shared database makes every schema change a rollback constraint.",
+          "show": ["blue", "drop", "db", "green", "backfill"],
+          "focus": ["blue", "green", "db"],
+          "flow": [
+            { "edge": "blue-db", "dir": "fwd", "kind": "request", "label": "reads, writes" },
+            { "edge": "green-db", "dir": "fwd", "kind": "request", "label": "reads, writes" }
+          ],
+          "source": "s6"
+        },
+        {
+          "title": "✗ Drop the old column",
+          "tag": "trap",
+          "text": "If version 2 adds a column with a default and drops the old one, version 1 can no longer run against the schema.",
+          "keyIdea": "Dropping the old column leaves version 1 unable to run against the schema.",
+          "focus": ["drop", "blue"],
+          "flow": [ { "edge": "drop-db", "dir": "fwd", "kind": "error", "label": "breaks blue" } ],
+          "source": "s6"
+        },
+        {
+          "title": "Expand, backfill, then remove",
+          "tag": "solution",
+          "text": "Safe schema changes are additive: add first, backfill, dual-write or dual-read, then remove later.",
+          "keyIdea": "Schema changes are additive first; removal waits for later.",
+          "focus": ["green", "backfill", "db"],
+          "flow": [
+            { "edge": "green-backfill", "dir": "fwd", "kind": "request", "label": "expand" },
+            { "edge": "backfill-db", "dir": "fwd", "kind": "request", "label": "backfill" }
+          ],
+          "source": "s6"
+        },
+        {
+          "title": "Removal in a later release",
+          "tag": "key",
+          "text": "The removal step must happen in a separate release, after blue is no longer needed as a rollback target.",
+          "keyIdea": "Removal happens in a separate release, after blue is no longer a rollback target.",
+          "focus": ["drop", "blue"],
+          "source": "s6"
+        },
+        {
+          "title": "Per-environment databases trade-off",
+          "tag": "tradeoff",
+          "text": "A separate database per environment solves schema coupling but creates a data-merge problem that is usually worse.",
+          "keyIdea": "Separate databases fix schema coupling but add a data-merge problem.",
+          "focus": ["db"],
+          "source": "s6"
+        }
+      ]
+    }
+  ]
+}

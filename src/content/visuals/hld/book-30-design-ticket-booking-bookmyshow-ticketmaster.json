@@ -1,0 +1,196 @@
+{
+  "topicId": "hld/book-30-design-ticket-booking-bookmyshow-ticketmaster",
+  "hook": "What it really tests: strong consistency for a contended resource, time-limited holds, payment as a saga, and surviving a flash crowd.",
+  "mentalModel": {
+    "analogy": "A cinema box office where browsing happens at the window display, but each seat is sold by one clerk at one till that checks the seat is still free.",
+    "chunks": [
+      "Browse from caches",
+      "Waiting room for hot events",
+      "Hold = one conditional UPDATE",
+      "Pay with hold id, confirm if still mine",
+      "Expire holds lazily, sweep the rest"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "big-picture",
+      "title": "Big picture",
+      "kind": "flow",
+      "source": "5-architecture",
+      "metrics": [
+        { "id": "browse", "label": "Catalogue reads", "unit": "/s" },
+        { "id": "seatreads", "label": "Seat-map reads", "unit": "/s" },
+        { "id": "holds", "label": "Hold attempts", "unit": "/s" }
+      ],
+      "legend": ["request", "response", "async"],
+      "nodes": [
+        { "id": "users", "label": "Users", "icon": "user", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "cdn", "label": "CDN", "icon": "cdn", "shape": "hex", "x": 1, "y": 0, "tier": "edge" },
+        { "id": "gw", "label": "API gateway", "icon": "gateway", "shape": "hex", "x": 1, "y": 2, "tier": "edge" },
+        { "id": "vq", "label": "Waiting room", "icon": "clock", "shape": "box", "x": 1, "y": 4, "tier": "async" },
+        { "id": "cat", "label": "Catalogue", "icon": "server", "shape": "box", "x": 3, "y": 0, "tier": "app" },
+        { "id": "seat", "label": "Seat-map cache", "icon": "cache", "shape": "cylinder", "x": 0, "y": 0, "tier": "data" },
+        { "id": "book", "label": "Booking", "icon": "server", "shape": "box", "x": 3, "y": 2, "tier": "app" },
+        { "id": "db", "label": "Seats DB", "icon": "db", "shape": "cylinder", "x": 5, "y": 2, "tier": "data" },
+        { "id": "pay", "label": "Payments", "icon": "money", "shape": "box", "x": 3, "y": 4, "tier": "ext" },
+        { "id": "sweeper", "label": "Hold sweeper", "icon": "gear", "shape": "box", "x": 5, "y": 4, "tier": "async" }
+      ],
+      "edges": [
+        { "id": "u-cdn", "from": "users", "to": "cdn", "label": "event pages" },
+        { "id": "u-gw", "from": "users", "to": "gw", "label": "browse, hold" },
+        { "id": "gw-cat", "from": "gw", "to": "cat", "label": "events" },
+        { "id": "gw-seat", "from": "gw", "to": "seat", "label": "seat map" },
+        { "id": "gw-vq", "from": "gw", "to": "vq", "label": "hot event" },
+        { "id": "gw-book", "from": "gw", "to": "book", "label": "holds, payments" },
+        { "id": "book-db", "from": "book", "to": "db", "label": "seat update" },
+        { "id": "book-pay", "from": "book", "to": "pay", "label": "charge" },
+        { "id": "sweep-db", "from": "sweeper", "to": "db", "label": "expire holds", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "Browse is cached, booking is strict",
+          "tag": "problem",
+          "text": "Browse traffic is served from caches; only admitted users reach the strongly consistent hold path.",
+          "keyIdea": "Browsing is cached; only admitted users reach the strongly consistent hold path.",
+          "show": ["users", "cdn", "gw", "vq", "cat", "seat", "book", "db", "pay", "sweeper"],
+          "focus": ["users", "cdn", "cat", "seat"],
+          "flow": [
+            { "edge": "u-gw", "dir": "fwd", "kind": "request", "label": "browse, hold" },
+            { "edge": "gw-cat", "dir": "fwd", "kind": "request", "label": "events" },
+            { "edge": "gw-seat", "dir": "fwd", "kind": "request", "label": "seat map" }
+          ],
+          "metrics": { "browse": "12K", "seatreads": "400K", "holds": "3.3K" },
+          "source": "5-architecture"
+        },
+        {
+          "title": "Waiting room for hot events",
+          "tag": "solution",
+          "text": "Virtual waiting room: users get a queue position; admitted at the rate the booking service can serve (tokens with expiry); fair and protects the backend.",
+          "keyIdea": "Users queue for a position and enter at the rate the booking service can serve.",
+          "focus": ["gw", "vq"],
+          "flow": [
+            { "edge": "gw-vq", "dir": "fwd", "kind": "request", "label": "hot event" },
+            { "edge": "gw-vq", "dir": "back", "kind": "response", "label": "admitted token" }
+          ],
+          "source": "7-3-flash-crowd-hot-concert"
+        },
+        {
+          "title": "Stale seat maps are cheap",
+          "tag": "tradeoff",
+          "text": "Seat maps served from Redis/CDN with 1–2 s staleness; the hold is the real check, so stale maps only cost a 409 and a refresh.",
+          "keyIdea": "Seat maps may be 1–2 s stale; the hold is the real check, so a stale map costs a 409 and a refresh.",
+          "focus": ["gw", "seat", "book"],
+          "flow": [{ "edge": "gw-seat", "dir": "back", "kind": "response", "label": "seat map" }],
+          "source": "5-architecture"
+        },
+        {
+          "title": "Hold is one conditional update",
+          "tag": "key",
+          "text": "Choice: conditional update for holds (all-or-nothing within a transaction) + unique constraint as a final guard; optional Redis pre-filter for hot events.",
+          "keyIdea": "A conditional update holds all seats or none, with a unique constraint as the final guard.",
+          "focus": ["book", "db"],
+          "flow": [{ "edge": "book-db", "dir": "fwd", "kind": "request", "label": "seat update" }],
+          "source": "7-1-preventing-double-booking"
+        },
+        {
+          "title": "Recap: cache browse, own seats",
+          "tag": "recap",
+          "text": "Browsing and seat maps are cached and eventually consistent; seat ownership is strongly consistent in a relational store sharded by show.",
+          "keyIdea": "Browsing is cached and eventually consistent; seat ownership is strongly consistent.",
+          "focus": ["cat", "db"],
+          "flow": [{ "edge": "book-db", "dir": "back", "kind": "response", "label": "seat update" }],
+          "source": "9-wrap-up-say-this"
+        }
+      ]
+    },
+    {
+      "id": "hold-pay-confirm",
+      "title": "Hold, pay, confirm",
+      "kind": "flow",
+      "source": "6-flows",
+      "legend": ["request", "response", "async", "error"],
+      "nodes": [
+        { "id": "user", "label": "User", "icon": "user", "shape": "actor", "x": 0, "y": 1, "tier": "edge" },
+        { "id": "book", "label": "Booking", "icon": "server", "shape": "box", "x": 2, "y": 1, "tier": "app" },
+        { "id": "db", "label": "Seats DB", "icon": "db", "shape": "cylinder", "x": 4, "y": 0, "tier": "data" },
+        { "id": "pay", "label": "Payments", "icon": "money", "shape": "box", "x": 4, "y": 2, "tier": "app" },
+        { "id": "psp", "label": "PSP", "icon": "cloud", "shape": "box", "x": 6, "y": 2, "tier": "ext" },
+        { "id": "sweeper", "label": "Sweeper", "icon": "gear", "shape": "box", "x": 2, "y": 3, "tier": "async" }
+      ],
+      "edges": [
+        { "id": "u-book", "from": "user", "to": "book", "label": "POST holds" },
+        { "id": "book-db", "from": "book", "to": "db", "label": "UPDATE seats" },
+        { "id": "book-pay", "from": "book", "to": "pay", "label": "pay(holdId)" },
+        { "id": "pay-psp", "from": "pay", "to": "psp", "label": "charge" },
+        { "id": "pay-book", "from": "pay", "to": "book", "label": "confirm" },
+        { "id": "sweep-db", "from": "sweeper", "to": "db", "label": "expire holds", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "Hold, pay, confirm",
+          "tag": "problem",
+          "text": "Hold → pay → confirm. Both seat transitions are conditional single statements.",
+          "keyIdea": "Hold, pay, then confirm; both seat transitions are conditional single statements.",
+          "show": ["user", "book", "db", "pay", "psp", "sweeper"],
+          "focus": ["user", "book"],
+          "flow": [
+            { "edge": "u-book", "dir": "fwd", "kind": "request", "label": "POST holds" },
+            { "edge": "book-db", "dir": "fwd", "kind": "request", "label": "UPDATE seats" }
+          ],
+          "source": "6-flows"
+        },
+        {
+          "title": "Expired holds count as free",
+          "tag": "solution",
+          "text": "Expired holds are treated as available by the hold query itself (lazy expiry); a sweeper resets them for clean seat maps.",
+          "keyIdea": "The hold query treats expired holds as available; a sweeper resets them for clean seat maps.",
+          "focus": ["db", "sweeper"],
+          "flow": [{ "edge": "sweep-db", "dir": "fwd", "kind": "async", "label": "expire holds" }],
+          "source": "7-2-hold-expiry-and-payment-saga"
+        },
+        {
+          "title": "Payment keyed by holdId",
+          "tag": "key",
+          "text": "Payment uses `holdId` as idempotency key. On success webhook: confirm transaction `HELD(hold) → BOOKED` **only if the hold is still ours**.",
+          "keyIdea": "Payment is keyed by holdId; the confirm only applies if the hold is still ours.",
+          "focus": ["pay", "psp", "book"],
+          "flow": [
+            { "edge": "book-pay", "dir": "fwd", "kind": "request", "label": "pay(holdId)" },
+            { "edge": "pay-psp", "dir": "fwd", "kind": "request", "label": "charge" },
+            { "edge": "pay-psp", "dir": "back", "kind": "async", "label": "webhook" },
+            { "edge": "pay-book", "dir": "fwd", "kind": "response", "label": "confirm" }
+          ],
+          "source": "7-2-hold-expiry-and-payment-saga"
+        },
+        {
+          "title": "Paid but the hold expired",
+          "tag": "trap",
+          "text": "**Paid but expired:** confirm fails → automatic refund (idempotent) + notify user.",
+          "keyIdea": "If the hold expired after payment, the confirm fails and the money is refunded automatically.",
+          "focus": ["pay", "book"],
+          "flow": [{ "edge": "pay-book", "dir": "fwd", "kind": "error", "label": "confirm fails" }],
+          "annotations": [{ "node": "book", "text": "refund if expired" }],
+          "source": "7-2-hold-expiry-and-payment-saga"
+        },
+        {
+          "title": "Abandon releases the hold",
+          "tag": "solution",
+          "text": "User abandons → release hold explicitly.",
+          "keyIdea": "When a user abandons checkout, the hold is released explicitly.",
+          "focus": ["user", "book", "db"],
+          "flow": [{ "edge": "u-book", "dir": "fwd", "kind": "request", "label": "DELETE hold" }],
+          "source": "7-2-hold-expiry-and-payment-saga"
+        },
+        {
+          "title": "Recap: conditional transitions",
+          "tag": "recap",
+          "text": "A hold is a single conditional update that only succeeds if every requested seat is available or its hold expired; confirmation after payment is another conditional transition, and a unique constraint makes double booking impossible.",
+          "keyIdea": "Hold and confirm are both conditional transitions; a unique constraint blocks double booking.",
+          "focus": ["book", "db"],
+          "flow": [{ "edge": "book-db", "dir": "back", "kind": "response", "label": "UPDATE seats" }],
+          "source": "9-wrap-up-say-this"
+        }
+      ]
+    }
+  ]
+}

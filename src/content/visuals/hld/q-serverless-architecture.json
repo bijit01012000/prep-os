@@ -1,0 +1,903 @@
+{
+  "topicId": "hld/q-serverless-architecture",
+  "hook": "Serverless is managed event-driven compute plus managed services: the provider handles provisioning and patching, while idempotency, concurrency limits, cold starts, peak-cost economics, and lock-in stay design problems.",
+  "mentalModel": {
+    "analogy": "Hiring taxis instead of owning a fleet: one turns up for every fare and you pay per ride, but the first ride waits for a car to arrive, nobody remembers your bags between rides, and a daily commute costs more than a car.",
+    "chunks": [
+      "Functions are glue; services are the architecture",
+      "Stateless: state lives outside",
+      "Queue the burst, cap concurrency",
+      "At-least-once: idempotent, DLQ",
+      "Cold starts on the interactive path",
+      "Cost at peak, not demo traffic"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "big-picture",
+      "title": "Big picture",
+      "kind": "flow",
+      "source": "architecture",
+      "metrics": [
+        {
+          "id": "inv",
+          "label": "Invocations",
+          "unit": "/day"
+        },
+        {
+          "id": "dur",
+          "label": "Average duration"
+        },
+        {
+          "id": "rate",
+          "label": "Average rate",
+          "unit": "/s"
+        },
+        {
+          "id": "conc",
+          "label": "10x burst concurrency"
+        }
+      ],
+      "legend": [
+        "request",
+        "response",
+        "async",
+        "error"
+      ],
+      "nodes": [
+        {
+          "id": "client",
+          "label": "Client",
+          "icon": "phone",
+          "shape": "actor",
+          "x": 0,
+          "y": 1,
+          "tier": "edge"
+        },
+        {
+          "id": "gw",
+          "label": "API gateway",
+          "icon": "gateway",
+          "shape": "hex",
+          "x": 1,
+          "y": 1,
+          "tier": "edge"
+        },
+        {
+          "id": "sched",
+          "label": "Scheduler",
+          "icon": "calendar",
+          "shape": "box",
+          "x": 3,
+          "y": 0,
+          "tier": "async"
+        },
+        {
+          "id": "queue",
+          "label": "Queue",
+          "icon": "queue",
+          "shape": "box",
+          "x": 1,
+          "y": 3,
+          "tier": "async"
+        },
+        {
+          "id": "obj",
+          "label": "Object store",
+          "icon": "file",
+          "shape": "cylinder",
+          "x": 2,
+          "y": 4,
+          "tier": "data"
+        },
+        {
+          "id": "fn",
+          "label": "Function",
+          "icon": "bolt",
+          "shape": "stack",
+          "x": 3,
+          "y": 2,
+          "tier": "app"
+        },
+        {
+          "id": "db",
+          "label": "Managed DB",
+          "icon": "db",
+          "shape": "cylinder",
+          "x": 5,
+          "y": 1,
+          "tier": "data"
+        },
+        {
+          "id": "cache",
+          "label": "Cache",
+          "icon": "cache",
+          "shape": "cylinder",
+          "x": 5,
+          "y": 3,
+          "tier": "data"
+        },
+        {
+          "id": "dlq",
+          "label": "Dead-letter queue",
+          "icon": "warning",
+          "shape": "box",
+          "x": 4,
+          "y": 4,
+          "tier": "async"
+        },
+        {
+          "id": "logs",
+          "label": "Logs + traces",
+          "icon": "chart",
+          "shape": "box",
+          "x": 6,
+          "y": 2,
+          "tier": "ext"
+        }
+      ],
+      "edges": [
+        {
+          "id": "c-gw",
+          "from": "client",
+          "to": "gw"
+        },
+        {
+          "id": "gw-fn",
+          "from": "gw",
+          "to": "fn",
+          "label": "HTTP event"
+        },
+        {
+          "id": "sched-fn",
+          "from": "sched",
+          "to": "fn",
+          "label": "schedule",
+          "style": "dashed"
+        },
+        {
+          "id": "queue-fn",
+          "from": "queue",
+          "to": "fn",
+          "label": "batch",
+          "style": "dashed"
+        },
+        {
+          "id": "obj-fn",
+          "from": "obj",
+          "to": "fn",
+          "label": "object key",
+          "style": "dashed"
+        },
+        {
+          "id": "fn-db",
+          "from": "fn",
+          "to": "db",
+          "label": "durable state"
+        },
+        {
+          "id": "fn-cache",
+          "from": "fn",
+          "to": "cache",
+          "label": "hot reads"
+        },
+        {
+          "id": "fn-dlq",
+          "from": "fn",
+          "to": "dlq",
+          "label": "poison",
+          "style": "dashed"
+        },
+        {
+          "id": "fn-logs",
+          "from": "fn",
+          "to": "logs",
+          "label": "trace_id",
+          "style": "dashed"
+        }
+      ],
+      "steps": [
+        {
+          "title": "Duration and memory drive cost",
+          "tag": "problem",
+          "text": "Assume 5M invocations per day at 200 ms average and 512 MB: about 1M invocation-seconds per day, so duration and memory drive cost as much as request count.",
+          "keyIdea": "~58 invocations/s on average, but a 10x burst needs ~116 concurrent executions.",
+          "show": [
+            "client",
+            "gw",
+            "sched",
+            "queue",
+            "obj",
+            "fn",
+            "db",
+            "cache",
+            "dlq",
+            "logs"
+          ],
+          "focus": [
+            "fn"
+          ],
+          "metrics": {
+            "inv": "5M",
+            "dur": "200 ms",
+            "rate": "~58",
+            "conc": "~116"
+          },
+          "annotations": [
+            {
+              "node": "fn",
+              "text": "512 MB"
+            }
+          ],
+          "source": "requirements"
+        },
+        {
+          "title": "Functions are glue",
+          "tag": "key",
+          "text": "Functions are glue; the real architecture is the set of managed services around them, and each one brings its own limits and failure modes.",
+          "keyIdea": "HTTP, queue, object-upload, and schedule triggers all invoke the same thin handler.",
+          "focus": [
+            "client",
+            "gw",
+            "sched",
+            "queue",
+            "obj",
+            "fn"
+          ],
+          "flow": [
+            {
+              "edge": "c-gw",
+              "dir": "fwd",
+              "kind": "request"
+            },
+            {
+              "edge": "gw-fn",
+              "dir": "fwd",
+              "kind": "request",
+              "label": "HTTP event"
+            },
+            {
+              "edge": "queue-fn",
+              "dir": "fwd",
+              "kind": "async",
+              "label": "batch"
+            },
+            {
+              "edge": "obj-fn",
+              "dir": "fwd",
+              "kind": "async",
+              "label": "object key"
+            },
+            {
+              "edge": "sched-fn",
+              "dir": "fwd",
+              "kind": "async",
+              "label": "schedule"
+            }
+          ],
+          "source": "architecture"
+        },
+        {
+          "title": "Stateless, state outside",
+          "tag": "solution",
+          "text": "Concurrent environments are isolated and can be destroyed at any time, so in-memory state is neither shared nor durable.",
+          "keyIdea": "Durable state goes to the managed DB, cache, or object store; memory is a best-effort warm cache.",
+          "focus": [
+            "fn",
+            "db",
+            "cache"
+          ],
+          "flow": [
+            {
+              "edge": "fn-db",
+              "dir": "fwd",
+              "kind": "request",
+              "label": "durable state"
+            },
+            {
+              "edge": "fn-cache",
+              "dir": "fwd",
+              "kind": "request",
+              "label": "hot reads"
+            },
+            {
+              "edge": "gw-fn",
+              "dir": "back",
+              "kind": "response"
+            }
+          ],
+          "source": "model"
+        },
+        {
+          "title": "In-memory cache that lies",
+          "tag": "trap",
+          "text": "Assuming function instances are reused, so an in-memory cache appears to work in testing and then silently misses in production.",
+          "keyIdea": "Warm reuse is best-effort; a new environment starts with empty memory.",
+          "focus": [
+            "gw",
+            "fn"
+          ],
+          "flow": [
+            {
+              "edge": "gw-fn",
+              "dir": "fwd",
+              "kind": "error",
+              "label": "new environment"
+            }
+          ],
+          "source": "traps"
+        },
+        {
+          "title": "Large files by reference",
+          "tag": "trap",
+          "text": "Passing large files or multi-MB payloads through function arguments instead of object-storage references.",
+          "keyIdea": "Keep events to tens of KB; pass an object key or pre-signed URL for files.",
+          "focus": [
+            "obj",
+            "fn"
+          ],
+          "flow": [
+            {
+              "edge": "obj-fn",
+              "dir": "fwd",
+              "kind": "async",
+              "label": "key, not bytes"
+            }
+          ],
+          "source": "traps"
+        },
+        {
+          "title": "Telemetry leaves the function",
+          "tag": "key",
+          "text": "Execution environments are ephemeral, so host files and local metrics disappear with them.",
+          "keyIdea": "Structured logs and spans keyed by request_id and trace_id, stored outside; track throttles and cold starts.",
+          "focus": [
+            "fn",
+            "logs"
+          ],
+          "flow": [
+            {
+              "edge": "fn-logs",
+              "dir": "fwd",
+              "kind": "async",
+              "label": "trace_id"
+            }
+          ],
+          "source": "model"
+        }
+      ]
+    },
+    {
+      "id": "burst",
+      "title": "Burst without drowning the DB",
+      "kind": "flow",
+      "source": "architecture",
+      "metrics": [
+        {
+          "id": "conc",
+          "label": "Burst concurrency"
+        },
+        {
+          "id": "replay",
+          "label": "Replay window"
+        },
+        {
+          "id": "dlq",
+          "label": "DLQ retention"
+        }
+      ],
+      "legend": [
+        "request",
+        "async",
+        "error"
+      ],
+      "nodes": [
+        {
+          "id": "events",
+          "label": "Event burst",
+          "icon": "bolt",
+          "shape": "actor",
+          "x": 0,
+          "y": 2,
+          "tier": "edge"
+        },
+        {
+          "id": "queue",
+          "label": "Queue",
+          "icon": "queue",
+          "shape": "box",
+          "x": 2,
+          "y": 2,
+          "tier": "async"
+        },
+        {
+          "id": "fn",
+          "label": "Function",
+          "icon": "bolt",
+          "shape": "stack",
+          "x": 4,
+          "y": 2,
+          "tier": "app"
+        },
+        {
+          "id": "keys",
+          "label": "Idempotency keys",
+          "icon": "key",
+          "shape": "cylinder",
+          "x": 4,
+          "y": 0,
+          "tier": "data"
+        },
+        {
+          "id": "pool",
+          "label": "Pooler",
+          "icon": "lb",
+          "shape": "hex",
+          "x": 5,
+          "y": 2,
+          "tier": "data"
+        },
+        {
+          "id": "db",
+          "label": "Managed DB",
+          "icon": "db",
+          "shape": "cylinder",
+          "x": 6,
+          "y": 2,
+          "tier": "data"
+        },
+        {
+          "id": "dlq",
+          "label": "Dead-letter queue",
+          "icon": "warning",
+          "shape": "box",
+          "x": 4,
+          "y": 4,
+          "tier": "async"
+        },
+        {
+          "id": "uncapped",
+          "label": "Uncapped scale-out",
+          "icon": "fire",
+          "shape": "box",
+          "x": 6,
+          "y": 4,
+          "tier": "ext",
+          "rejected": true
+        }
+      ],
+      "edges": [
+        {
+          "id": "e-q",
+          "from": "events",
+          "to": "queue",
+          "label": "spike"
+        },
+        {
+          "id": "q-fn",
+          "from": "queue",
+          "to": "fn",
+          "label": "capped pull",
+          "style": "dashed"
+        },
+        {
+          "id": "fn-keys",
+          "from": "fn",
+          "to": "keys",
+          "label": "conditional write"
+        },
+        {
+          "id": "fn-pool",
+          "from": "fn",
+          "to": "pool"
+        },
+        {
+          "id": "pool-db",
+          "from": "pool",
+          "to": "db"
+        },
+        {
+          "id": "fn-dlq",
+          "from": "fn",
+          "to": "dlq",
+          "label": "capped retries",
+          "style": "dashed"
+        },
+        {
+          "id": "uncapped-db",
+          "from": "uncapped",
+          "to": "db",
+          "style": "dashed"
+        }
+      ],
+      "steps": [
+        {
+          "title": "Scale-out can exhaust the DB",
+          "tag": "problem",
+          "text": "One function holding a database connection at 100 concurrency can exhaust a small pool, so cap concurrency or put a connection pooler in front.",
+          "keyIdea": "The platform scales as fast as events arrive; the database does not.",
+          "show": [
+            "events",
+            "queue",
+            "fn",
+            "keys",
+            "pool",
+            "db",
+            "dlq",
+            "uncapped"
+          ],
+          "focus": [
+            "fn",
+            "db"
+          ],
+          "metrics": {
+            "conc": "~116",
+            "replay": "7 days",
+            "dlq": "14 days"
+          },
+          "annotations": [
+            {
+              "node": "db",
+              "text": "100 concurrency, small pool"
+            }
+          ],
+          "source": "requirements"
+        },
+        {
+          "title": "Queue it, cap concurrency",
+          "tag": "solution",
+          "text": "Put a queue between a burst and the downstream system, then cap function concurrency so auto-scaling cannot exhaust database connections.",
+          "keyIdea": "The queue absorbs the spike; a concurrency cap and a pooler protect the database.",
+          "focus": [
+            "events",
+            "queue",
+            "fn",
+            "pool",
+            "db"
+          ],
+          "flow": [
+            {
+              "edge": "e-q",
+              "dir": "fwd",
+              "kind": "async",
+              "label": "spike"
+            },
+            {
+              "edge": "q-fn",
+              "dir": "fwd",
+              "kind": "async",
+              "label": "capped pull"
+            },
+            {
+              "edge": "fn-pool",
+              "dir": "fwd",
+              "kind": "request"
+            },
+            {
+              "edge": "pool-db",
+              "dir": "fwd",
+              "kind": "request"
+            }
+          ],
+          "source": "architecture"
+        },
+        {
+          "title": "At-least-once, so idempotent",
+          "tag": "solution",
+          "text": "Treat every asynchronous trigger as at-least-once: assign the event ID before the first attempt and make the side effect idempotent.",
+          "keyIdea": "A conditional write keyed by event_id makes a redelivery a no-op.",
+          "focus": [
+            "fn",
+            "keys"
+          ],
+          "flow": [
+            {
+              "edge": "fn-keys",
+              "dir": "fwd",
+              "kind": "request",
+              "label": "conditional write"
+            }
+          ],
+          "annotations": [
+            {
+              "node": "keys",
+              "text": "bounded TTL"
+            }
+          ],
+          "source": "architecture"
+        },
+        {
+          "title": "Poison event, dead letter",
+          "tag": "trap",
+          "text": "One failed invocation or poison event must not block a stream or take down unrelated functions.",
+          "keyIdea": "Cap retries, then move the event to a DLQ kept 14 days for replay.",
+          "focus": [
+            "fn",
+            "dlq"
+          ],
+          "flow": [
+            {
+              "edge": "fn-dlq",
+              "dir": "fwd",
+              "kind": "error",
+              "label": "capped retries"
+            }
+          ],
+          "annotations": [
+            {
+              "node": "dlq",
+              "text": "replay after the fix"
+            }
+          ],
+          "source": "requirements"
+        },
+        {
+          "title": "✗ Uncapped scale-out",
+          "tag": "trap",
+          "text": "Ignoring concurrency limits until scale-out exhausts the database connection pool.",
+          "keyIdea": "Auto-scaling without a cap overwhelms the database or a third-party API.",
+          "focus": [
+            "uncapped",
+            "db"
+          ],
+          "flow": [
+            {
+              "edge": "uncapped-db",
+              "dir": "fwd",
+              "kind": "error",
+              "label": "pool exhausted"
+            }
+          ],
+          "source": "traps"
+        }
+      ]
+    },
+    {
+      "id": "cold-cost",
+      "title": "Cold starts and cost",
+      "kind": "flow",
+      "source": "tradeoffs",
+      "legend": [
+        "request",
+        "response",
+        "error"
+      ],
+      "nodes": [
+        {
+          "id": "user",
+          "label": "User",
+          "icon": "phone",
+          "shape": "actor",
+          "x": 0,
+          "y": 2,
+          "tier": "edge"
+        },
+        {
+          "id": "gw",
+          "label": "API gateway",
+          "icon": "gateway",
+          "shape": "hex",
+          "x": 1,
+          "y": 2,
+          "tier": "edge"
+        },
+        {
+          "id": "env",
+          "label": "New environment",
+          "icon": "clock",
+          "shape": "box",
+          "x": 3,
+          "y": 2,
+          "tier": "app"
+        },
+        {
+          "id": "pkg",
+          "label": "Code package",
+          "icon": "file",
+          "shape": "box",
+          "x": 3,
+          "y": 0,
+          "tier": "app"
+        },
+        {
+          "id": "handler",
+          "label": "Handler",
+          "icon": "code",
+          "shape": "box",
+          "x": 5,
+          "y": 2,
+          "tier": "app"
+        },
+        {
+          "id": "containers",
+          "label": "Containers",
+          "icon": "server",
+          "shape": "stack",
+          "x": 1,
+          "y": 4,
+          "tier": "ext"
+        }
+      ],
+      "edges": [
+        {
+          "id": "u-gw",
+          "from": "user",
+          "to": "gw"
+        },
+        {
+          "id": "gw-env",
+          "from": "gw",
+          "to": "env",
+          "label": "scale-out"
+        },
+        {
+          "id": "pkg-env",
+          "from": "pkg",
+          "to": "env",
+          "label": "pull + init",
+          "style": "dashed"
+        },
+        {
+          "id": "env-h",
+          "from": "env",
+          "to": "handler"
+        },
+        {
+          "id": "gw-cont",
+          "from": "gw",
+          "to": "containers",
+          "label": "sustained load",
+          "style": "dashed"
+        }
+      ],
+      "steps": [
+        {
+          "title": "What a cold start costs",
+          "tag": "problem",
+          "text": "A new execution environment must be scheduled, have code or an image pulled, start its runtime, and run module initialization, so package size and startup work dominate.",
+          "keyIdea": "Schedule, pull code, start runtime, run init: interactive users feel the tail.",
+          "show": [
+            "user",
+            "gw",
+            "env",
+            "pkg",
+            "handler",
+            "containers"
+          ],
+          "focus": [
+            "gw",
+            "env",
+            "pkg",
+            "handler"
+          ],
+          "flow": [
+            {
+              "edge": "u-gw",
+              "dir": "fwd",
+              "kind": "request"
+            },
+            {
+              "edge": "gw-env",
+              "dir": "fwd",
+              "kind": "request",
+              "label": "scale-out"
+            },
+            {
+              "edge": "pkg-env",
+              "dir": "fwd",
+              "kind": "request",
+              "label": "pull + init"
+            },
+            {
+              "edge": "env-h",
+              "dir": "fwd",
+              "kind": "request"
+            }
+          ],
+          "source": "followups"
+        },
+        {
+          "title": "Init outside the handler",
+          "tag": "solution",
+          "text": "Initialize SDK clients and configuration outside the handler and lazy-load heavy dependencies, so warm invocations skip most of the cold-start cost.",
+          "keyIdea": "Small package, lazy loading, fast runtime; warm calls reuse clients and connections.",
+          "focus": [
+            "pkg",
+            "env",
+            "handler"
+          ],
+          "annotations": [
+            {
+              "node": "pkg",
+              "text": "shrink the package"
+            }
+          ],
+          "source": "architecture"
+        },
+        {
+          "title": "Provisioned only where it matters",
+          "tag": "tradeoff",
+          "text": "Use provisioned concurrency only on latency-critical paths; asynchronous work can usually tolerate a cold start.",
+          "keyIdea": "Provisioned concurrency removes cold starts but brings back paying for idle capacity.",
+          "focus": [
+            "user",
+            "gw",
+            "handler"
+          ],
+          "flow": [
+            {
+              "edge": "env-h",
+              "dir": "fwd",
+              "kind": "response",
+              "label": "already warm"
+            }
+          ],
+          "source": "architecture"
+        },
+        {
+          "title": "Timeout past the caller",
+          "tag": "trap",
+          "text": "Set the function timeout below the caller or upstream deadline, for example a 10s handler behind a 15s API deadline, and split longer work into chunks.",
+          "keyIdea": "A handler that outlives the API deadline wastes work; chunk it or queue it.",
+          "focus": [
+            "gw",
+            "handler"
+          ],
+          "flow": [
+            {
+              "edge": "u-gw",
+              "dir": "back",
+              "kind": "error",
+              "label": "15s deadline hit"
+            }
+          ],
+          "annotations": [
+            {
+              "node": "handler",
+              "text": "10s timeout"
+            }
+          ],
+          "source": "requirements"
+        },
+        {
+          "title": "Sustained load: containers win",
+          "tag": "tradeoff",
+          "text": "At sustained high utilization, because per-invocation and per-duration charges plus managed-service fees can exceed reserved capacity.",
+          "keyIdea": "Per-use pricing suits spiky, low-average traffic; steady high throughput favours reserved containers.",
+          "focus": [
+            "gw",
+            "containers"
+          ],
+          "flow": [
+            {
+              "edge": "gw-cont",
+              "dir": "fwd",
+              "kind": "request",
+              "label": "sustained load"
+            }
+          ],
+          "source": "followups"
+        },
+        {
+          "title": "Costed at demo traffic",
+          "tag": "trap",
+          "text": "Estimating cost only at low traffic and being surprised by retries, polling, and peak concurrency.",
+          "keyIdea": "Model cost at average and at peak, including retries and polling.",
+          "focus": [
+            "gw",
+            "env"
+          ],
+          "flow": [
+            {
+              "edge": "gw-env",
+              "dir": "fwd",
+              "kind": "error",
+              "label": "peak + retries"
+            }
+          ],
+          "source": "traps"
+        }
+      ]
+    }
+  ]
+}

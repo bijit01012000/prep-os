@@ -1,0 +1,142 @@
+{
+  "topicId": "hld/book-10-distributed-transactions-and-data-integrity",
+  "hook": "Keep multi-service operations correct: 2PC is avoided, sagas compensate, and the outbox publishes reliably.",
+  "mentalModel": {
+    "analogy": "A checkout where each service signs for its own part, and a mistake is fixed with a refund rather than an erasure.",
+    "chunks": [
+      "2PC: atomic, but blocks on the coordinator",
+      "Saga: local steps plus compensations",
+      "Outbox: event row in the same commit",
+      "Inbox: dedupe in the same transaction",
+      "Idempotency keys end to end"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "why-not-2pc",
+      "title": "Why not 2PC",
+      "kind": "flow",
+      "source": "2-two-phase-commit-2pc",
+      "legend": ["request", "response", "error"],
+      "nodes": [
+        { "id": "order", "label": "Order svc", "icon": "server", "shape": "box", "x": 0, "y": 2, "tier": "app" },
+        { "id": "coord", "label": "Coordinator", "icon": "gear", "shape": "hex", "x": 2, "y": 2, "tier": "app" },
+        { "id": "odb", "label": "Orders DB", "icon": "db", "shape": "cylinder", "x": 4, "y": 0, "tier": "data" },
+        { "id": "pdb", "label": "Payment DB", "icon": "db", "shape": "cylinder", "x": 4, "y": 2, "tier": "data" },
+        { "id": "psp", "label": "No 2PC here", "icon": "warning", "shape": "box", "x": 4, "y": 4, "tier": "ext", "rejected": true }
+      ],
+      "edges": [
+        { "id": "o-c", "from": "order", "to": "coord", "label": "checkout" },
+        { "id": "c-o", "from": "coord", "to": "odb", "label": "prepare" },
+        { "id": "c-p", "from": "coord", "to": "pdb", "label": "prepare" },
+        { "id": "c-x", "from": "coord", "to": "psp", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "Several services, no shared transaction",
+          "tag": "problem",
+          "text": "A business operation spans services with separate databases (order, payment, inventory). There’s no shared ACID transaction, networks fail between steps, and messages can be duplicated or delayed.",
+          "keyIdea": "Separate databases, no shared transaction, and messages that can be duplicated or delayed.",
+          "show": ["order", "coord", "odb", "pdb", "psp"],
+          "focus": ["order", "coord"],
+          "flow": [ { "edge": "o-c", "dir": "fwd", "kind": "request" } ],
+          "source": "1-the-problem"
+        },
+        {
+          "title": "2PC: prepare, then commit",
+          "tag": "solution",
+          "text": "*2PC: prepare everywhere, then commit everywhere — participants block in between.*",
+          "keyIdea": "Prepare everywhere, then commit everywhere; participants block in between.",
+          "focus": ["coord", "odb", "pdb"],
+          "flow": [
+            { "edge": "c-o", "dir": "fwd", "kind": "request", "label": "prepare" },
+            { "edge": "c-p", "dir": "fwd", "kind": "request", "label": "prepare" }
+          ],
+          "source": "2-two-phase-commit-2pc"
+        },
+        {
+          "title": "✗ Third parties cannot prepare",
+          "tag": "trap",
+          "text": "It also needs every participant to support the protocol, which queues, NoSQL stores and third-party APIs like payment providers don’t.",
+          "keyIdea": "Queues, NoSQL stores and payment providers cannot take part in 2PC.",
+          "focus": ["coord", "psp"],
+          "flow": [ { "edge": "c-x", "dir": "fwd", "kind": "error", "label": "no prepare" } ],
+          "source": "7-interviewer-probes"
+        },
+        {
+          "title": "Sagas trade isolation for availability",
+          "tag": "tradeoff",
+          "text": "Sagas trade atomic isolation for availability: local transactions, explicit intermediate states and compensations, which fits services that own their data.",
+          "keyIdea": "Sagas trade atomic isolation for availability and fit services that own their data.",
+          "focus": ["odb", "pdb"],
+          "flow": [ { "edge": "o-c", "dir": "back", "kind": "response" } ],
+          "source": "7-interviewer-probes"
+        }
+      ]
+    },
+    {
+      "id": "saga-outbox",
+      "title": "Saga, outbox and inbox",
+      "kind": "flow",
+      "source": "4-outbox-pattern-and-cdc",
+      "legend": ["request", "async", "error"],
+      "nodes": [
+        { "id": "svc", "label": "Order svc", "icon": "server", "shape": "box", "x": 0, "y": 2, "tier": "app" },
+        { "id": "odb", "label": "Orders DB", "icon": "db", "shape": "cylinder", "x": 2, "y": 2, "tier": "data" },
+        { "id": "relay", "label": "Debezium", "icon": "worker", "shape": "box", "x": 2, "y": 4, "tier": "async" },
+        { "id": "kafka", "label": "Kafka", "icon": "queue", "shape": "box", "x": 4, "y": 4, "tier": "async" },
+        { "id": "cons", "label": "Consumers", "icon": "people", "shape": "stack", "x": 6, "y": 4, "tier": "app" },
+        { "id": "dual", "label": "Two writes", "icon": "warning", "shape": "box", "x": 0, "y": 0, "tier": "ext", "rejected": true }
+      ],
+      "edges": [
+        { "id": "s-o", "from": "svc", "to": "odb", "label": "one txn" },
+        { "id": "o-r", "from": "odb", "to": "relay", "label": "outbox rows", "style": "dashed" },
+        { "id": "r-k", "from": "relay", "to": "kafka", "label": "publish" },
+        { "id": "k-c", "from": "kafka", "to": "cons", "label": "at-least-once", "style": "dashed" },
+        { "id": "s-d", "from": "svc", "to": "dual", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "The dual-write problem",
+          "tag": "problem",
+          "text": "**Dual-write problem:** `db.save(order); kafka.publish(OrderPlaced)` — a crash between them leaves DB and events inconsistent; publish-then-save has the opposite problem.",
+          "keyIdea": "Saving then publishing, a crash between them leaves the DB and events inconsistent.",
+          "show": ["svc", "odb", "relay", "kafka", "cons", "dual"],
+          "focus": ["svc", "dual"],
+          "flow": [ { "edge": "s-d", "dir": "fwd", "kind": "error", "label": "save then publish" } ],
+          "source": "4-outbox-pattern-and-cdc"
+        },
+        {
+          "title": "Outbox row in the same commit",
+          "tag": "solution",
+          "text": "*Outbox: the event row commits atomically with the business row; a relay publishes it.*",
+          "keyIdea": "The event row commits atomically with the business row; a relay publishes it.",
+          "focus": ["svc", "odb"],
+          "flow": [ { "edge": "s-o", "dir": "fwd", "kind": "request", "label": "one txn" } ],
+          "source": "4-outbox-pattern-and-cdc"
+        },
+        {
+          "title": "Relay publishes, then marks sent",
+          "tag": "key",
+          "text": "Relay polls the outbox table or **CDC** tails the database’s replication log (Debezium) → publishes → marks sent. At-least-once → consumers dedupe by event id.",
+          "keyIdea": "A relay or CDC connector publishes outbox rows; consumers dedupe by event ID.",
+          "focus": ["relay", "kafka"],
+          "flow": [
+            { "edge": "o-r", "dir": "fwd", "kind": "request", "label": "outbox rows" },
+            { "edge": "r-k", "dir": "fwd", "kind": "async", "label": "publish" }
+          ],
+          "source": "4-outbox-pattern-and-cdc"
+        },
+        {
+          "title": "✗ Duplicates reach consumers",
+          "tag": "trap",
+          "text": "**Inbox pattern** on the consumer side: record processed message ids in the same transaction as the effect.",
+          "keyIdea": "Consumers record processed message IDs in the same transaction as the effect.",
+          "focus": ["kafka", "cons"],
+          "flow": [ { "edge": "k-c", "dir": "fwd", "kind": "async", "label": "at-least-once" } ],
+          "source": "4-outbox-pattern-and-cdc"
+        }
+      ]
+    }
+  ]
+}

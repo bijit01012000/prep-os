@@ -1,0 +1,259 @@
+{
+  "topicId": "spring/spring-20-filters-modify-request-response",
+  "hook": "A servlet Filter can do more than inspect a request and response: it can change what the client receives and what downstream sees.",
+  "mentalModel": {
+    "analogy": "The response is a pipe already flowing to the client and the request body is a tape that plays once — to edit either, you record a copy (a wrapper) and replay it.",
+    "chunks": [
+      "Headers and status: set before commit",
+      "No getBody(): wrap the response",
+      "W-R-R-W-C, never skip copyBodyToResponse()",
+      "Request is read-only: wrapper overrides getters",
+      "Body is a one-pass stream: R-C-W-F",
+      "@Component or FilterRegistrationBean, never both"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "change-response",
+      "title": "Changing the response",
+      "kind": "flow",
+      "source": "4-contentcachingresponsewrapper-and-copybodytoresponse",
+      "legend": ["request", "response", "error"],
+      "nodes": [
+        { "id": "late", "label": "Header after commit", "icon": "warning", "shape": "note", "x": 0, "y": 0, "tier": "ext", "rejected": true },
+        { "id": "client", "label": "Client", "icon": "browser", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "resp", "label": "Response", "icon": "file", "shape": "box", "x": 2, "y": 0, "tier": "edge" },
+        { "id": "filter", "label": "Filter", "icon": "shield", "shape": "hex", "x": 2, "y": 2, "tier": "edge" },
+        { "id": "getbody", "label": "getBody()", "icon": "warning", "shape": "note", "x": 2, "y": 4, "tier": "ext", "rejected": true },
+        { "id": "wrapper", "label": "Caching wrapper", "icon": "cache", "shape": "stack", "x": 4, "y": 2, "tier": "app" },
+        { "id": "ctl", "label": "Controller", "icon": "code", "shape": "box", "x": 6, "y": 2, "tier": "app" },
+        { "id": "empty", "label": "Empty body", "icon": "warning", "shape": "note", "x": 6, "y": 4, "tier": "ext", "rejected": true }
+      ],
+      "edges": [
+        { "id": "c-f", "from": "client", "to": "filter", "label": "GET /students" },
+        { "id": "f-resp", "from": "filter", "to": "resp", "label": "setHeader" },
+        { "id": "late-resp", "from": "late", "to": "resp", "label": "too late", "style": "dashed" },
+        { "id": "f-get", "from": "filter", "to": "getbody", "label": "read body?", "style": "dashed" },
+        { "id": "f-w", "from": "filter", "to": "wrapper", "label": "wrap" },
+        { "id": "w-ctl", "from": "wrapper", "to": "ctl", "label": "chain.doFilter" },
+        { "id": "w-resp", "from": "wrapper", "to": "resp", "label": "copyBodyToResponse" },
+        { "id": "w-empty", "from": "wrapper", "to": "empty", "label": "no copy", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "The rules are not symmetric",
+          "tag": "key",
+          "text": "The rules are not symmetric: response headers and status are easy to change, response bodies need a wrapper, request headers and parameters are read-only, and the request body is a stream.",
+          "keyIdea": "Headers/status → set directly; body → ContentCachingResponseWrapper; return without chain.doFilter() to answer the request yourself.",
+          "show": ["late", "client", "resp", "filter", "getbody", "wrapper", "ctl", "empty"],
+          "focus": ["client", "filter", "resp", "wrapper", "ctl"],
+          "flow": [
+            { "edge": "c-f", "dir": "fwd", "kind": "request", "label": "GET /students" },
+            { "edge": "f-resp", "dir": "fwd", "kind": "response", "label": "setHeader" },
+            { "edge": "f-w", "dir": "fwd", "kind": "request", "label": "wrap" },
+            { "edge": "w-ctl", "dir": "fwd", "kind": "request", "label": "chain.doFilter" }
+          ],
+          "source": "1-modifying-the-http-response-headers-and-status"
+        },
+        {
+          "title": "✗ setHeader = addHeader",
+          "tag": "trap",
+          "text": "Verdict: False. `setHeader()` replaces the existing value; `addHeader()` adds another value alongside it.",
+          "keyIdea": "setHeader(\"X-Application-Name\", ...) replaces; addHeader(\"X-Feature\", ...) twice keeps both values.",
+          "focus": ["filter", "resp"],
+          "flow": [ { "edge": "f-resp", "dir": "fwd", "kind": "response", "label": "addHeader" } ],
+          "source": "1-modifying-the-http-response-headers-and-status"
+        },
+        {
+          "title": "✗ Change headers after commit",
+          "tag": "trap",
+          "text": "A committed response means its status and headers may already have been sent to the client. After that point, changing them may have no effect or may cause an error.",
+          "keyIdea": "Add always-present headers early; check httpResponse.isCommitted() for logic that must run after chain.doFilter().",
+          "focus": ["late", "resp"],
+          "flow": [ { "edge": "late-resp", "dir": "fwd", "kind": "error", "label": "too late" } ],
+          "source": "2-why-add-headers-before-the-response-is-committed"
+        },
+        {
+          "title": "✗ response.getBody()",
+          "tag": "trap",
+          "text": "Verdict: False. No such method exists on `HttpServletResponse`; the body goes to an output stream, so `ContentCachingResponseWrapper` is required.",
+          "keyIdea": "The ordinary response is a destination for writes, not an object you can read back.",
+          "focus": ["filter", "getbody"],
+          "flow": [ { "edge": "f-get", "dir": "fwd", "kind": "error", "label": "read body?" } ],
+          "source": "3-modifying-the-response-body-and-why-getbody-does-not-exist"
+        },
+        {
+          "title": "Wrap, run, read, write, copy",
+          "tag": "solution",
+          "text": "Mnemonic for the response-body dance - **W-R-R-W-C**: Wrap, Run the chain, Read the bytes, reset and Write, then Copy to the real response.",
+          "keyIdea": "getContentAsByteArray() → resetBuffer() keeps status and headers → write new bytes → copyBodyToResponse(). ResponseBodyAdvice is often cleaner.",
+          "focus": ["filter", "wrapper", "ctl", "resp"],
+          "flow": [
+            { "edge": "f-w", "dir": "fwd", "kind": "request", "label": "wrap" },
+            { "edge": "w-ctl", "dir": "fwd", "kind": "request", "label": "chain.doFilter" },
+            { "edge": "w-ctl", "dir": "back", "kind": "response", "label": "cached bytes" },
+            { "edge": "w-resp", "dir": "fwd", "kind": "response", "label": "copyBodyToResponse" }
+          ],
+          "source": "4-contentcachingresponsewrapper-and-copybodytoresponse"
+        },
+        {
+          "title": "✗ Skip copyBodyToResponse()",
+          "tag": "trap",
+          "text": "Verdict: False. Without it, the client may receive an empty response because the final body remains inside the wrapper.",
+          "keyIdea": "The controller wrote into the wrapper, not the real response — copy it out.",
+          "focus": ["wrapper", "empty"],
+          "flow": [ { "edge": "w-empty", "dir": "fwd", "kind": "error", "label": "no copy" } ],
+          "source": "19-common-trap-questions"
+        }
+      ]
+    },
+    {
+      "id": "change-request",
+      "title": "Request: read-only and one-pass",
+      "kind": "flow",
+      "source": "9-why-the-request-body-cannot-be-read-repeatedly",
+      "legend": ["request", "response", "error"],
+      "nodes": [
+        { "id": "client", "label": "Client", "icon": "browser", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "filter", "label": "Filter", "icon": "shield", "shape": "hex", "x": 2, "y": 2, "tier": "edge" },
+        { "id": "setter", "label": "setHeader()", "icon": "warning", "shape": "note", "x": 2, "y": 4, "tier": "ext", "rejected": true },
+        { "id": "bytes", "label": "Cached bytes", "icon": "cache", "shape": "note", "x": 4, "y": 0, "tier": "data" },
+        { "id": "wrapper", "label": "Request wrapper", "icon": "file", "shape": "stack", "x": 4, "y": 2, "tier": "app" },
+        { "id": "ctl", "label": "Controller", "icon": "code", "shape": "box", "x": 6, "y": 2, "tier": "app" },
+        { "id": "missing", "label": "Body missing", "icon": "warning", "shape": "note", "x": 6, "y": 0, "tier": "ext", "rejected": true }
+      ],
+      "edges": [
+        { "id": "c-f", "from": "client", "to": "filter", "label": "POST JSON" },
+        { "id": "f-set", "from": "filter", "to": "setter", "label": "mutate?", "style": "dashed" },
+        { "id": "f-bytes", "from": "filter", "to": "bytes", "label": "read once" },
+        { "id": "f-w", "from": "filter", "to": "wrapper", "label": "wrap request" },
+        { "id": "bytes-w", "from": "bytes", "to": "wrapper", "label": "fresh stream" },
+        { "id": "w-ctl", "from": "wrapper", "to": "ctl", "label": "@RequestBody" },
+        { "id": "ctl-missing", "from": "ctl", "to": "missing", "label": "stream at end", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "✗ Set request headers directly",
+          "tag": "trap",
+          "text": "Verdict: False. `HttpServletRequest` is read-oriented; `setHeader()` and `setParameter()` do not exist. A wrapper must override the getters.",
+          "keyIdea": "Extend HttpServletRequestWrapper and override getHeader/getHeaders/getHeaderNames or the whole getParameter family, not just getParameter().",
+          "show": ["client", "filter", "setter", "bytes", "wrapper", "ctl", "missing"],
+          "focus": ["filter", "setter", "wrapper"],
+          "flow": [
+            { "edge": "f-set", "dir": "fwd", "kind": "error", "label": "mutate?" },
+            { "edge": "f-w", "dir": "fwd", "kind": "request", "label": "wrap request" }
+          ],
+          "source": "6-modifying-request-data-and-the-request-wrapper-concept"
+        },
+        {
+          "title": "The body is a byte stream",
+          "tag": "key",
+          "text": "At the HTTP level, the body is a sequence of bytes arriving from the client.",
+          "keyIdea": "No getBody(): only getInputStream() or getReader(); the container can't assume JSON, size, parser or encoding.",
+          "focus": ["client", "filter"],
+          "flow": [ { "edge": "c-f", "dir": "fwd", "kind": "request", "label": "POST JSON" } ],
+          "source": "8-understanding-the-request-body-as-a-stream"
+        },
+        {
+          "title": "✗ Read in filter, bind later",
+          "tag": "trap",
+          "text": "Verdict: False. `getReader()` and `getInputStream()` consume the same body, so the controller can fail with \"Required request body is missing\" unless the body is cached and re-served through a wrapper.",
+          "keyIdea": "Each read moves the stream position forward; once at the end, the bytes are not rewound.",
+          "focus": ["filter", "ctl", "missing"],
+          "flow": [ { "edge": "ctl-missing", "dir": "fwd", "kind": "error", "label": "stream at end" } ],
+          "source": "9-why-the-request-body-cannot-be-read-repeatedly"
+        },
+        {
+          "title": "Why Tomcat won't rewind",
+          "tag": "tradeoff",
+          "text": "Streaming therefore lets the server process data without storing every body in full.",
+          "keyIdea": "Buffering every body (a 2 GB video) would cost memory and disk, add latency, cut throughput and invite denial of service.",
+          "focus": ["client", "filter"],
+          "source": "10-why-java-and-tomcat-do-not-rewind-the-body"
+        },
+        {
+          "title": "Read, cache, wrap, fresh stream",
+          "tag": "solution",
+          "text": "Mnemonic for the request fix - **R-C-W-F**: Read once, Cache the bytes, Wrap the request, give a Fresh stream.",
+          "keyIdea": "Overridden getInputStream() and getReader() return a new ByteArrayInputStream at position zero; caching costs memory, never log bodies blindly.",
+          "focus": ["filter", "bytes", "wrapper", "ctl"],
+          "flow": [
+            { "edge": "f-bytes", "dir": "fwd", "kind": "request", "label": "read once" },
+            { "edge": "bytes-w", "dir": "fwd", "kind": "request", "label": "fresh stream" },
+            { "edge": "w-ctl", "dir": "fwd", "kind": "request", "label": "@RequestBody" }
+          ],
+          "source": "11-re-reading-or-replacing-a-request-body"
+        }
+      ]
+    },
+    {
+      "id": "register-and-scope",
+      "title": "Registering and scoping filters",
+      "kind": "flow",
+      "source": "13-registering-filters-in-spring-boot-component-vs-filterregistr",
+      "legend": ["request", "response", "error"],
+      "nodes": [
+        { "id": "comp", "label": "@Component", "icon": "gear", "shape": "note", "x": 0, "y": 0, "tier": "app" },
+        { "id": "dup", "label": "Both at once", "icon": "warning", "shape": "note", "x": 0, "y": 2, "tier": "ext", "rejected": true },
+        { "id": "frb", "label": "Registration bean", "icon": "file", "shape": "box", "x": 0, "y": 4, "tier": "app" },
+        { "id": "tomcat", "label": "Tomcat", "icon": "server", "shape": "hex", "x": 2, "y": 2, "tier": "edge" },
+        { "id": "api", "label": "/api/* paths", "icon": "lb", "shape": "box", "x": 4, "y": 0, "tier": "app" },
+        { "id": "other", "label": "/hello", "icon": "globe", "shape": "box", "x": 4, "y": 4, "tier": "ext" },
+        { "id": "opf", "label": "OncePerRequest", "icon": "shield", "shape": "box", "x": 6, "y": 2, "tier": "app" }
+      ],
+      "edges": [
+        { "id": "comp-t", "from": "comp", "to": "tomcat", "label": "maps /*" },
+        { "id": "dup-t", "from": "dup", "to": "tomcat", "label": "runs twice", "style": "dashed" },
+        { "id": "frb-t", "from": "frb", "to": "tomcat", "label": "addUrlPatterns" },
+        { "id": "t-api", "from": "tomcat", "to": "api", "label": "filtered" },
+        { "id": "t-other", "from": "tomcat", "to": "other", "label": "skipped", "style": "dashed" },
+        { "id": "api-opf", "from": "api", "to": "opf", "label": "doFilterInternal" }
+      ],
+      "steps": [
+        {
+          "title": "Broad vs explicit registration",
+          "tag": "tradeoff",
+          "text": "Approach 2: register with `FilterRegistrationBean`, which gives explicit control over URL patterns, order, name, dispatcher types, whether registration is enabled, and async support.",
+          "keyIdea": "@Component: auto-detected, mapped broadly to /*. FilterRegistrationBean: only /api/*, not /actuator/* or /swagger-ui/*.",
+          "show": ["comp", "dup", "frb", "tomcat", "api", "other", "opf"],
+          "focus": ["comp", "frb", "tomcat", "api", "other"],
+          "flow": [
+            { "edge": "comp-t", "dir": "fwd", "kind": "request", "label": "maps /*" },
+            { "edge": "frb-t", "dir": "fwd", "kind": "request", "label": "addUrlPatterns" },
+            { "edge": "t-api", "dir": "fwd", "kind": "request", "label": "filtered" },
+            { "edge": "t-other", "dir": "fwd", "kind": "request", "label": "skipped" }
+          ],
+          "source": "13-registering-filters-in-spring-boot-component-vs-filterregistr"
+        },
+        {
+          "title": "✗ @Component plus registration bean",
+          "tag": "trap",
+          "text": "Verdict: False. It can produce two registrations and execute the Filter logic more than once. Choose one strategy.",
+          "keyIdea": "Don't annotate the filter with @Component when you also call setFilter(new RequestLoggingFilter()).",
+          "focus": ["dup", "tomcat"],
+          "flow": [ { "edge": "dup-t", "dir": "fwd", "kind": "error", "label": "runs twice" } ],
+          "source": "19-common-trap-questions"
+        },
+        {
+          "title": "Lower order runs first",
+          "tag": "key",
+          "text": "`registrationBean.setOrder(1)` sets the order, and a lower value runs earlier on the request.",
+          "keyIdea": "LoggingFilter (1) → AuthenticationFilter (2) → DispatcherServlet → Controller; the response returns in reverse.",
+          "focus": ["frb", "tomcat"],
+          "annotations": [ { "node": "frb", "text": "setOrder(1)" } ],
+          "source": "14-controlling-filter-order"
+        },
+        {
+          "title": "✗ OncePerRequest means once, ever",
+          "tag": "trap",
+          "text": "Verdict: Misleading. It prevents duplicate execution within the same dispatch; other dispatch types such as ERROR, ASYNC, FORWARD, and INCLUDE can still involve the Filter.",
+          "keyIdea": "doFilterInternal() gets HttpServletRequest directly, no casting; shouldNotFilter() returning true skips, e.g. !path.startsWith(\"/api/\").",
+          "focus": ["api", "opf", "other"],
+          "flow": [ { "edge": "api-opf", "dir": "fwd", "kind": "request", "label": "doFilterInternal" } ],
+          "annotations": [ { "node": "opf", "text": "shouldNotFilter()" } ],
+          "source": "15-filtering-specific-urls-and-onceperrequestfilter"
+        }
+      ]
+    }
+  ]
+}

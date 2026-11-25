@@ -1,0 +1,202 @@
+{
+  "topicId": "hld/rest-api-design",
+  "hook": "A good REST API is predictable: the same conventions for resources, methods, status codes, errors, pagination, and versioning everywhere, so learning one endpoint teaches you the rest.",
+  "mentalModel": {
+    "analogy": "A well-run library: every shelf is labelled with a noun, the desk answers with standard slips (201, 404, 409), you borrow in pages with a bookmark, and any librarian can serve you.",
+    "chunks": [
+      "Nouns in URIs, honest HTTP methods",
+      "Status class, never 200 for errors",
+      "ETag: 304 on read, If-Match on write",
+      "Stateless: any instance serves any request",
+      "Paginate always; cursor beats offset",
+      "Idempotency key plus backoff for retries"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "request-path",
+      "title": "Create, read, cache",
+      "kind": "flow",
+      "source": "s4",
+      "legend": ["request", "response", "error"],
+      "nodes": [
+        { "id": "client", "label": "Client", "icon": "browser", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "cdn", "label": "CDN / proxy", "icon": "cdn", "shape": "hex", "x": 2, "y": 0, "tier": "edge" },
+        { "id": "lb", "label": "Load balancer", "icon": "lb", "shape": "hex", "x": 2, "y": 2, "tier": "edge" },
+        { "id": "api", "label": "Instances", "icon": "server", "shape": "stack", "x": 4, "y": 2, "tier": "app" },
+        { "id": "session", "label": "RAM session", "icon": "warning", "shape": "box", "x": 4, "y": 4, "tier": "ext", "rejected": true },
+        { "id": "db", "label": "Orders DB", "icon": "db", "shape": "cylinder", "x": 6, "y": 2, "tier": "data" }
+      ],
+      "edges": [
+        { "id": "c-lb", "from": "client", "to": "lb", "label": "POST /orders" },
+        { "id": "c-cdn", "from": "client", "to": "cdn", "label": "GET /orders/1001" },
+        { "id": "cdn-api", "from": "cdn", "to": "api", "label": "revalidate", "style": "dashed" },
+        { "id": "lb-api", "from": "lb", "to": "api" },
+        { "id": "api-db", "from": "api", "to": "db" },
+        { "id": "api-session", "from": "api", "to": "session", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "Nouns, not verbs",
+          "tag": "key",
+          "text": "Model **nouns**, not verbs: `/customers`, `/orders`, `/orders/1001`.",
+          "keyIdea": "The path names the thing, the method names the action: GET /orders, not /getOrders; cancel via /orders/1001/cancellation.",
+          "show": ["client", "cdn", "lb", "api", "session", "db"],
+          "focus": ["client", "lb", "cdn"],
+          "annotations": [ { "node": "client", "text": "not /getOrderById" } ],
+          "source": "s2"
+        },
+        {
+          "title": "Create returns 201 + Location",
+          "tag": "solution",
+          "text": "`201 Created` for a successful create, ideally with a `Location` header pointing at the new resource.",
+          "keyIdea": "POST creates, the server answers 201 with the new resource's URL in Location.",
+          "focus": ["client", "lb", "api", "db"],
+          "flow": [
+            { "edge": "c-lb", "dir": "fwd", "kind": "request", "label": "POST /orders" },
+            { "edge": "lb-api", "dir": "fwd", "kind": "request" },
+            { "edge": "api-db", "dir": "fwd", "kind": "request", "label": "insert" },
+            { "edge": "c-lb", "dir": "back", "kind": "response", "label": "201 + Location" }
+          ],
+          "source": "s4"
+        },
+        {
+          "title": "✗ 200 with an error body",
+          "tag": "trap",
+          "text": "Do not return `200` with an error body: clients, dashboards, and retry logic all key off the status.",
+          "keyIdea": "Use the status class plus one error envelope: machine-readable code, message, requestId — no stack traces.",
+          "focus": ["client", "lb", "api"],
+          "flow": [ { "edge": "c-lb", "dir": "back", "kind": "error", "label": "200 + error" } ],
+          "annotations": [ { "node": "api", "text": "400, 404, 409, 422" } ],
+          "source": "s4"
+        },
+        {
+          "title": "ETag revalidation → 304",
+          "tag": "solution",
+          "text": "Return an `ETag` and support `If-None-Match` so clients can revalidate cheaply with `304 Not Modified`.",
+          "keyIdea": "Safe, shared GETs are cached at the CDN; the client sends its ETag and gets 304 with no body if unchanged.",
+          "focus": ["client", "cdn", "api"],
+          "flow": [
+            { "edge": "c-cdn", "dir": "fwd", "kind": "request", "label": "If-None-Match" },
+            { "edge": "cdn-api", "dir": "fwd", "kind": "request", "label": "revalidate" },
+            { "edge": "c-cdn", "dir": "back", "kind": "response", "label": "304 Not Modified" }
+          ],
+          "annotations": [ { "node": "cdn", "text": "Cache-Control" } ],
+          "source": "s9"
+        },
+        {
+          "title": "✗ Personal data, shared cache",
+          "tag": "trap",
+          "text": "Vary caches correctly by authorization or tenant, or one user's response can be served to another.",
+          "keyIdea": "User-specific or sensitive responses get no-store, or a cache key that varies by caller.",
+          "focus": ["client", "cdn"],
+          "flow": [ { "edge": "c-cdn", "dir": "back", "kind": "error", "label": "another user's data" } ],
+          "source": "s9"
+        },
+        {
+          "title": "Stateless: any instance serves",
+          "tag": "tradeoff",
+          "text": "Statelessness is what lets you add instances behind a load balancer without sticky sessions.",
+          "keyIdea": "Session state lives in a token or shared store, never in one instance's memory — so instances scale and restart freely.",
+          "focus": ["lb", "api", "session"],
+          "flow": [
+            { "edge": "lb-api", "dir": "fwd", "kind": "request", "label": "any instance" },
+            { "edge": "api-session", "dir": "fwd", "kind": "error", "label": "sticky sessions" }
+          ],
+          "source": "s10"
+        }
+      ]
+    },
+    {
+      "id": "paging-and-writes",
+      "title": "Paging and safe writes",
+      "kind": "flow",
+      "source": "s7",
+      "legend": ["request", "response", "error"],
+      "nodes": [
+        { "id": "client", "label": "Client", "icon": "phone", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "api", "label": "Orders API", "icon": "server", "shape": "box", "x": 3, "y": 2, "tier": "app" },
+        { "id": "offset", "label": "Offset paging", "icon": "warning", "shape": "box", "x": 3, "y": 0, "tier": "ext", "rejected": true },
+        { "id": "db", "label": "Orders DB", "icon": "db", "shape": "cylinder", "x": 6, "y": 2, "tier": "data" },
+        { "id": "keys", "label": "Idempotency keys", "icon": "key", "shape": "cylinder", "x": 6, "y": 4, "tier": "data" }
+      ],
+      "edges": [
+        { "id": "c-api", "from": "client", "to": "api", "label": "GET /orders" },
+        { "id": "api-offset", "from": "api", "to": "offset", "style": "dashed" },
+        { "id": "offset-db", "from": "offset", "to": "db", "style": "dashed" },
+        { "id": "api-db", "from": "api", "to": "db", "label": "keyset query" },
+        { "id": "api-keys", "from": "api", "to": "keys", "label": "store outcome" }
+      ],
+      "steps": [
+        {
+          "title": "Never an unbounded list",
+          "tag": "problem",
+          "text": "Never return an unbounded collection; always paginate with an explicit limit and a maximum.",
+          "keyIdea": "Every collection is paginated, bounded and deterministically sorted with a tie-breaker.",
+          "show": ["client", "api", "offset", "db", "keys"],
+          "focus": ["client", "api"],
+          "flow": [ { "edge": "c-api", "dir": "fwd", "kind": "request", "label": "GET /orders?limit" } ],
+          "source": "s7"
+        },
+        {
+          "title": "✗ Offset drifts on inserts",
+          "tag": "trap",
+          "text": "**Offset pagination** is simple and supports jumping to a page, but drifts when items are inserted or deleted mid-traversal.",
+          "keyIdea": "On a fast-changing feed offsets silently skip or repeat rows and get slow at deep pages.",
+          "focus": ["api", "offset", "db"],
+          "flow": [
+            { "edge": "api-offset", "dir": "fwd", "kind": "request", "label": "?page=" },
+            { "edge": "offset-db", "dir": "fwd", "kind": "error", "label": "skips / repeats" }
+          ],
+          "source": "s7"
+        },
+        {
+          "title": "Cursor from the last item",
+          "tag": "solution",
+          "text": "**Cursor pagination** uses an opaque marker from the last item, giving stable results and better index performance.",
+          "keyIdea": "The server returns an opaque next cursor; clients never build one, so the encoding can change.",
+          "focus": ["client", "api", "db"],
+          "flow": [
+            { "edge": "api-db", "dir": "fwd", "kind": "request", "label": "keyset query" },
+            { "edge": "c-api", "dir": "back", "kind": "response", "label": "page + next cursor" }
+          ],
+          "source": "s7"
+        },
+        {
+          "title": "If-Match stops lost updates",
+          "tag": "solution",
+          "text": "Use optimistic concurrency: return an ETag or version on read, require it on write through `If-Match` or a version field, and reject stale writes with `409` or `412`.",
+          "keyIdea": "Two clients edit the same order; the one with the stale ETag is rejected instead of overwriting.",
+          "focus": ["client", "api", "db"],
+          "flow": [
+            { "edge": "c-api", "dir": "fwd", "kind": "request", "label": "PUT + If-Match" },
+            { "edge": "c-api", "dir": "back", "kind": "error", "label": "412 stale" }
+          ],
+          "source": "questions-2"
+        },
+        {
+          "title": "Idempotency key on create",
+          "tag": "solution",
+          "text": "Accept an `Idempotency-Key` header on create and payment endpoints and store the outcome.",
+          "keyIdea": "A timeout is an unknown outcome; the retry with the same key gets the stored result, not a second order.",
+          "focus": ["client", "api", "keys"],
+          "flow": [
+            { "edge": "c-api", "dir": "fwd", "kind": "request", "label": "Idempotency-Key" },
+            { "edge": "api-keys", "dir": "fwd", "kind": "request", "label": "store outcome" }
+          ],
+          "source": "s11"
+        },
+        {
+          "title": "✗ Retry storm",
+          "tag": "trap",
+          "text": "Retries need backoff with jitter, plus a cap, or a struggling service gets hammered.",
+          "keyIdea": "Document which errors are retryable; 429 carries Retry-After; back off with jitter and a cap.",
+          "focus": ["client", "api"],
+          "flow": [ { "edge": "c-api", "dir": "fwd", "kind": "error", "label": "retry, retry, retry" } ],
+          "annotations": [ { "node": "api", "text": "429 + Retry-After" } ],
+          "source": "s11"
+        }
+      ]
+    }
+  ]
+}

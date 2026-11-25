@@ -1,0 +1,189 @@
+{
+  "topicId": "hld/book-35-design-a-leaderboard-and-top-k-trending",
+  "hook": "What it really tests: ranking at scale with the right data structure, time-windowed aggregation over streams, and exact versus approximate top-K.",
+  "mentalModel": {
+    "analogy": "A scoreboard on a stadium wall where each score is nudged in one place, and a second board counts what is hot in the last hour.",
+    "chunks": [
+      "Leaderboard: Redis sorted set",
+      "ZINCRBY to add, ZREVRANGE for top",
+      "Shard huge boards by score range",
+      "Trending: key by item, window, heap",
+      "Merge partition top-K, cache result"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "leaderboard",
+      "title": "Game leaderboard",
+      "kind": "flow",
+      "source": "a3-data-model-and-design",
+      "metrics": [
+        { "id": "upd", "label": "Score updates", "unit": "/s" },
+        { "id": "players", "label": "Players" },
+        { "id": "rank", "label": "Rank p99", "unit": "ms" }
+      ],
+      "legend": ["request", "response", "async", "error"],
+      "nodes": [
+        { "id": "client", "label": "Players", "icon": "user", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "api", "label": "Score API", "icon": "server", "shape": "box", "x": 1, "y": 2, "tier": "app" },
+        { "id": "zset", "label": "Redis ZSET", "icon": "cache", "shape": "cylinder", "x": 3, "y": 2, "tier": "data" },
+        { "id": "shards", "label": "Shard ranges", "icon": "server", "shape": "stack", "x": 5, "y": 2, "tier": "data" },
+        { "id": "kafka", "label": "Kafka", "icon": "queue", "shape": "box", "x": 3, "y": 4, "tier": "async" },
+        { "id": "store", "label": "Rebuild store", "icon": "db", "shape": "cylinder", "x": 5, "y": 4, "tier": "data" }
+      ],
+      "edges": [
+        { "id": "c-api", "from": "client", "to": "api", "label": "POST score" },
+        { "id": "api-zset", "from": "api", "to": "zset", "label": "ZINCRBY" },
+        { "id": "api-kafka", "from": "api", "to": "kafka", "label": "score event", "style": "dashed" },
+        { "id": "kafka-store", "from": "kafka", "to": "store", "label": "persist", "style": "dashed" },
+        { "id": "zset-shards", "from": "zset", "to": "shards", "label": "split by score", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "Real-time, 50M players",
+          "tag": "problem",
+          "text": "Non-functional: real-time (< 1 s), 50M players, 10K score updates/s, rank queries p99 < 50 ms.",
+          "keyIdea": "Real-time updates for 50M players, with fast rank queries.",
+          "show": ["client", "api", "zset", "shards", "kafka", "store"],
+          "focus": ["client", "api"],
+          "flow": [{ "edge": "c-api", "dir": "fwd", "kind": "request", "label": "POST score" }],
+          "metrics": { "upd": "10K", "players": "50M", "rank": "50" },
+          "source": "a1-requirements"
+        },
+        {
+          "title": "One sorted set per board",
+          "tag": "solution",
+          "text": "Redis sorted set per board: ZINCRBY lb:{board} delta p42 (O(log n))",
+          "keyIdea": "Each board is a Redis sorted set, so each score update is O(log n).",
+          "focus": ["api", "zset"],
+          "flow": [
+            { "edge": "api-zset", "dir": "fwd", "kind": "request", "label": "ZINCRBY" },
+            { "edge": "api-zset", "dir": "back", "kind": "response", "label": "top 100" }
+          ],
+          "source": "a3-data-model-and-design"
+        },
+        {
+          "title": "Events persisted for rebuilds",
+          "tag": "key",
+          "text": "Durability: every score event also written to a durable store (Kafka → DB) so boards can be rebuilt; Redis with AOF + replicas.",
+          "keyIdea": "Every score event is also stored durably, so a board can be rebuilt.",
+          "focus": ["kafka", "store", "zset"],
+          "flow": [
+            { "edge": "api-kafka", "dir": "fwd", "kind": "async", "label": "score event" },
+            { "edge": "kafka-store", "dir": "fwd", "kind": "async", "label": "persist" }
+          ],
+          "source": "a3-data-model-and-design"
+        },
+        {
+          "title": "One node has a write limit",
+          "tag": "trap",
+          "text": "One Redis node holds 50M members (~5 GB)",
+          "keyIdea": "One Redis node holds 50M members, which is fine only up to a point.",
+          "focus": ["zset"],
+          "flow": [{ "edge": "api-zset", "dir": "fwd", "kind": "error", "label": "write limit" }],
+          "annotations": [{ "node": "zset", "text": "single node write limit" }],
+          "source": "a4-scaling-to-hundreds-of-millions-of-players"
+        },
+        {
+          "title": "Shard by score range",
+          "tag": "solution",
+          "text": "Board split into ranges on different nodes; rank = count of players in higher ranges + local rank",
+          "keyIdea": "Score ranges spread across nodes; rank adds the counts of higher ranges.",
+          "focus": ["zset", "shards"],
+          "flow": [{ "edge": "zset-shards", "dir": "fwd", "kind": "async", "label": "split by score" }],
+          "source": "a4-scaling-to-hundreds-of-millions-of-players"
+        }
+      ]
+    },
+    {
+      "id": "trending",
+      "title": "Top-K trending pipeline",
+      "kind": "flow",
+      "source": "b2-architecture",
+      "legend": ["request", "response", "async"],
+      "nodes": [
+        { "id": "clients", "label": "Clients", "icon": "user", "shape": "actor", "x": 0, "y": 0, "tier": "edge" },
+        { "id": "kafka", "label": "Kafka", "icon": "queue", "shape": "box", "x": 0, "y": 2, "tier": "async" },
+        { "id": "flink", "label": "Window counts", "icon": "worker", "shape": "box", "x": 2, "y": 2, "tier": "app" },
+        { "id": "local", "label": "Local top-K", "icon": "chart", "shape": "box", "x": 3, "y": 1, "tier": "app" },
+        { "id": "merge", "label": "Global merger", "icon": "gear", "shape": "box", "x": 4, "y": 2, "tier": "app" },
+        { "id": "redis", "label": "Redis cache", "icon": "cache", "shape": "cylinder", "x": 5, "y": 2, "tier": "data" },
+        { "id": "api", "label": "Trending API", "icon": "server", "shape": "box", "x": 5, "y": 0, "tier": "edge" },
+        { "id": "lake", "label": "Data lake", "icon": "db", "shape": "cylinder", "x": 2, "y": 4, "tier": "data" }
+      ],
+      "edges": [
+        { "id": "c-kafka", "from": "clients", "to": "kafka", "label": "hashtag events" },
+        { "id": "kafka-flink", "from": "kafka", "to": "flink", "label": "by hashtag" },
+        { "id": "flink-local", "from": "flink", "to": "local", "label": "counts" },
+        { "id": "local-merge", "from": "local", "to": "merge", "label": "local top-K" },
+        { "id": "lake-merge", "from": "lake", "to": "merge", "label": "long windows", "style": "dashed" },
+        { "id": "merge-redis", "from": "merge", "to": "redis", "label": "global top-K" },
+        { "id": "c-api", "from": "clients", "to": "api", "label": "GET trending" },
+        { "id": "api-redis", "from": "api", "to": "redis", "label": "read" }
+      ],
+      "steps": [
+        {
+          "title": "500K events a second",
+          "tag": "problem",
+          "text": "Non-functional: 500K events/s, results updated every ~10 s, approximate counts acceptable.",
+          "keyIdea": "500K events a second, refreshed about every 10 seconds, with approximate counts allowed.",
+          "show": ["clients", "kafka", "flink", "local", "merge", "redis", "api", "lake"],
+          "focus": ["clients", "kafka"],
+          "flow": [{ "edge": "c-kafka", "dir": "fwd", "kind": "request", "label": "hashtag events" }],
+          "source": "b1-requirements"
+        },
+        {
+          "title": "Partition by item, merge tops",
+          "tag": "solution",
+          "text": "Events are partitioned by item; each partition keeps windowed counts and a local top-K; a merger produces the global top-K.",
+          "keyIdea": "Each partition keeps windowed counts and a local top-K; a merger makes the global list.",
+          "focus": ["kafka", "flink", "local", "merge"],
+          "flow": [
+            { "edge": "kafka-flink", "dir": "fwd", "kind": "async", "label": "by hashtag" },
+            { "edge": "flink-local", "dir": "fwd", "kind": "async", "label": "counts" },
+            { "edge": "local-merge", "dir": "fwd", "kind": "async", "label": "local top-K" }
+          ],
+          "source": "b2-architecture"
+        },
+        {
+          "title": "Sliding one-hour window",
+          "tag": "key",
+          "text": "Windows: sliding 1 h window advancing every 1 min = 60 one-minute buckets per hashtag; add newest bucket, drop oldest.",
+          "keyIdea": "A one-hour window moves every minute over 60 buckets per hashtag.",
+          "focus": ["flink"],
+          "flow": [{ "edge": "kafka-flink", "dir": "fwd", "kind": "async", "label": "by hashtag" }],
+          "annotations": [{ "node": "flink", "text": "60 one-minute buckets" }],
+          "source": "b3-deep-dives"
+        },
+        {
+          "title": "One partition owns each tag",
+          "tag": "key",
+          "text": "Partitioning by hashtag means each hashtag is counted on exactly one worker → local counts are exact → global top-K = merge of each partition’s top-K (correct, because a hashtag’s full count lives in one partition).",
+          "keyIdea": "Each hashtag is counted on one worker, so merging partition top-K lists is exact.",
+          "focus": ["local", "merge"],
+          "flow": [{ "edge": "local-merge", "dir": "fwd", "kind": "async", "label": "local top-K" }],
+          "source": "b3-deep-dives"
+        },
+        {
+          "title": "Trending is not most popular",
+          "tag": "trap",
+          "text": "Trending ≠ most popular: score = current window count ÷ baseline (e.g. same hour last week) to surface spikes.",
+          "keyIdea": "Score spikes against a baseline, not raw popularity.",
+          "focus": ["flink", "local"],
+          "flow": [{ "edge": "flink-local", "dir": "fwd", "kind": "error", "label": "raw count" }],
+          "annotations": [{ "node": "flink", "text": "spike vs baseline" }],
+          "source": "b3-deep-dives"
+        },
+        {
+          "title": "Approximate counts at extreme scale",
+          "tag": "tradeoff",
+          "text": "Extreme cardinality (billions of distinct items): Count-Min Sketch for approximate counts + heap of heavy hitters; small overestimation acceptable.",
+          "keyIdea": "Count-Min Sketch gives approximate counts for billions of items, with small overestimation.",
+          "focus": ["flink", "local"],
+          "flow": [{ "edge": "flink-local", "dir": "fwd", "kind": "request", "label": "counts" }],
+          "source": "b3-deep-dives"
+        }
+      ]
+    }
+  ]
+}

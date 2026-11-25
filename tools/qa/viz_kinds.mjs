@@ -12,7 +12,7 @@ const ICONS = new Set(('user browser phone server lb gateway cache db queue work
 const SHAPES = new Set(['box', 'cylinder', 'hex', 'actor', 'stack', 'note']);
 const TIERS = new Set(['edge', 'app', 'data', 'async', 'ext']);
 const PACKETS = new Set(['request', 'response', 'async', 'handshake', 'error']);
-const FRAMES = new Set(['loop', 'alt', 'opt', 'par']);
+const FRAMES = new Set(['loop', 'alt', 'opt', 'par']); // alt may carry `else: <message id>` (+ `elseLabel`) — the dashed separator
 const STRUCTS = new Set(['array', 'grid', 'list', 'tree', 'graph', 'buckets']);
 const PIN_COLORS = new Set(['accent', 'accent-2', 'info', 'warning', 'success', 'danger']);
 const isInt = (n) => Number.isInteger(n);
@@ -51,12 +51,23 @@ export function checkSequence(c) {
     labelCheck(c, M, m?.label);
     if (m?.kind !== undefined && !PACKETS.has(m.kind)) E(`${M}: kind "${m.kind}" not in ${[...PACKETS].join('|')}`);
     for (const b of ['reply', 'async', 'rejected']) if (m?.[b] !== undefined && typeof m[b] !== 'boolean') E(`${M}: ${b} must be boolean`);
+    // a reply goes back to its caller: some earlier non-reply message must run to → from
+    if (m?.reply === true && m.from !== m.to && !msgs.slice(0, i).some((p) => p && !p.reply && p.from === m.to && p.to === m.from))
+      E(`${M}: reply ${m.from} → ${m.to} has no earlier call ${m.to} → ${m.from} (a reply must go back to its caller)`);
   });
   (sc.frames ?? []).forEach((f, i) => {
     const F = `${S}.frame[${i}]`;
     if (!mIds.has(f?.from) || !mIds.has(f?.to)) E(`${F}: from/to must be message ids`);
     if (f?.kind !== undefined && !FRAMES.has(f.kind)) E(`${F}: kind "${f.kind}" not in ${[...FRAMES].join('|')}`);
     if (f?.label !== undefined) labelCheck(c, F, f.label);
+    if (f?.else !== undefined) {
+      const lo = Math.min(msgs.findIndex((m) => m?.id === f.from), msgs.findIndex((m) => m?.id === f.to));
+      const hi = Math.max(msgs.findIndex((m) => m?.id === f.from), msgs.findIndex((m) => m?.id === f.to));
+      const e = msgs.findIndex((m) => m?.id === f.else);
+      if (f.kind !== 'alt') E(`${F}: "else" is only for kind "alt"`);
+      if (e < 0) E(`${F}: else "${f.else}" is not a message`); else if (e <= lo || e > hi) E(`${F}: else "${f.else}" must be a message inside the frame, after its first one`);
+    }
+    if (f?.elseLabel !== undefined) { if (f.else === undefined) E(`${F}: elseLabel needs else`); labelCheck(c, `${F}.elseLabel`, f.elseLabel); }
   });
   (sc.activations ?? []).forEach((a, i) => {
     const A = `${S}.activation[${i}]`;

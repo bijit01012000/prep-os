@@ -147,3 +147,94 @@ phones) is approved — keep it (see `public/viz-demo/index.html` + `tools/viz-d
 - **Story kind (behavioral):** all panels visible at once as a comic grid (2 columns on phone, one row/2 rows on desktop)
   with the tension road above it; each panel shows art + beat pill + title + stat badge + keyIdea-length gist; tap a
   panel to expand its verbatim text. Recall mode blurs text/gists, keeps pictures + stats. Max 6 panels.
+
+## v1.3 kinds — `sequence` · `cells` · `map` (ENGINE-2, 2026-11-24)
+Same v1.2 UX and content rules: overview first, **4–6 points per scene**, every point = `{title ≤ 6 words, tag, text (VERBATIM
+from the lesson), keyIdea ≤ 25 words, source (valid anchor)}`; every number in any authored string must exist in the lesson;
+≥ 1 `trap`/`tradeoff` point per scene where the lesson has one. Point cards, Play all, keys and captions come from
+`VisualizeApp` (all three kinds use `steps`). Renderers: `src/components/viz/{Sequence,Cells,Map}Scene.tsx` (+ `kindkit.tsx`,
+`kinds.css`), registered in `viz/registry.ts`. Kind checks: `tools/qa/viz_kinds.mjs` (`checkSequence`, `checkCells`, `checkMap`),
+run by `test_visuals.mjs`. Gold examples: `visuals/lld/behavioural-observer.json` (sequence), `visuals/dsa/binary-search.json`
+(cells), `visuals/interview-qa/step-05-java-design-patterns.json` (map).
+
+### kind: "sequence" — who calls whom over time (LLD patterns, TCP handshake, process states, Spring internals)
+```jsonc
+{
+  "id": "ship-and-notify", "kind": "sequence", "title": "Ship and notify", "source": "observer",
+  "legend": ["request", "error"],                       // optional packet-colour legend (shared)
+  "actors": [                                           // 2–6 lifelines, left → right; illustrated heads (same icon/shape/tier as flow nodes)
+    { "id": "svc", "label": "OrderService", "icon": "server", "shape": "box", "tier": "app" }
+  ],
+  "messages": [                                         // ≤ 14, top → bottom = time; label ≤ 4 words (≤ 18 chars reads best)
+    { "id": "ship-1", "from": "demo", "to": "svc", "label": "ship(ORD-1, asha)" },
+    { "id": "ack", "from": "svc", "to": "demo", "label": "200 OK", "reply": true },     // dashed, open arrowhead
+    { "id": "evt", "from": "svc", "to": "bus", "label": "publish", "async": true },     // dashed
+    { "id": "self", "from": "svc", "to": "svc", "label": "validate()" },               // self-call loop
+    { "id": "bad", "from": "svc", "to": "email", "label": "no email", "rejected": true } // red dashed + ✗ (the trap)
+    // optional "kind": request | response | async | handshake | error (packet colour; default from reply/async/rejected)
+  ],
+  "frames": [ { "from": "n1-email", "to": "n1-an", "kind": "loop", "label": "each listener" },   // loop | alt | opt | par
+              { "from": "hit", "to": "miss-db", "kind": "alt", "label": "cache", "else": "miss-db", "elseLabel": "miss" } ],
+              // alt only: "else" = first message of the else branch (dashed separator, "[elseLabel]" or "[else]")
+  "activations": [ { "actor": "svc", "from": "ship-1", "to": "n1-an" } ],  // optional; default: auto (call opens a bar on the callee, its reply closes it)
+  "steps": [ { "title": "…", "tag": "solution", "text": "…verbatim…", "keyIdea": "…", "source": "observer",
+               "msgs": ["ship-1", "n1-email"],          // the span of messages this point lights; packets play along them in order
+               "focus": ["svc"],                        // optional extra actors to lift
+               "annotations": [ { "msg": "ship-1", "text": "≤ 5 words" }, { "node": "svc", "text": "≤ 5 words" } ] } ]
+}
+```
+Rules: a `reply` must go back to its caller (an earlier non-reply message runs to → from); `else` must sit inside its alt frame.
+Rendering: heads on plinths + label pills, dashed lifelines, 3-D activation bars, numbered message arrows with chips, frames with a
+tab and caption. Phones (< 640 px) fit the width and scroll vertically, with sticky actor names. A point dims everything else, zooms to its actors × rows (sticky actor-name chips when the heads scroll away).
+
+### kind: "cells" — DSA techniques and data-structure internals as chunky isometric cells
+```jsonc
+{
+  "id": "classic", "kind": "cells", "title": "Classic search", "source": "1-binary-search",
+  "structure": "array",                 // array | grid | list | tree | graph | buckets
+  "cells": ["-1", "0", "3", "5", "9", "12"],                    // array (≤ 14) · list (≤ 8): values are strings
+  // grid:    "rows": [["0","1"],["1","2"]], "rowLabels": [...], "colLabels": [...]   (≤ 10 × 12; DP tables)
+  // tree:    "nodes": [{ "v": "8" }, { "v": "3", "parent": 0, "side": "L" }, …]      (one root; ≤ 15)
+  // graph:   "nodes": [{ "v": "A", "x": 0, "y": 1 }, …], "edges": [{ "from": 0, "to": 1, "label": "4", "directed": true }]
+  // buckets: "buckets": [["k1","k9"], [], ["k2"]], "bucketLabels": ["0","1","2"]    (hash map chains)
+  "pointers": [ { "id": "low", "label": "low", "color": "info" } ],   // ≤ 4 pins; color: accent | accent-2 | info | warning | success | danger
+  "vars": [ { "id": "target", "label": "target" } ],                   // variable chips in the dock
+  "complexity": [ { "label": "time", "value": "O(log n)" } ],          // ≤ 3; the O(...) text must appear in the lesson
+  "overview": 2,                        // point index whose snapshot the overview shows (default: last) — the most telling one
+  "steps": [ {                           // every point is a SNAPSHOT (nothing is cumulative)
+    "title": "…", "tag": "solution", "text": "…verbatim…", "keyIdea": "…", "source": "1-binary-search",
+    "at": { "low": 0, "mid": 2, "high": 5 },   // pointer → cell ref (array/list/tree/graph: index; grid/buckets: [r, c]); null hides
+    "hl": [2], "dim": [0, 1], "ok": [4], "bad": [3],   // highlight (lift) · discarded · found (✓) · rejected (✗)
+    "range": { "from": 3, "to": 5, "label": "search space" },   // window / search-space band (array, list, grid)
+    "values": { "3": "7" }, "cells": ["…same length…"],         // change some values · replace the whole array/list
+    "edges": [[0, 1]],                    // tree/graph edges to light
+    "links": { "2": 4 },                  // list: rewire next pointers for this snapshot (null = ends)
+    "vars": { "target": "9" }, "note": "arr[2] = 3 < 9 → low = mid+1"   // note ≤ 9 words, numbers from the lesson
+  } ]
+}
+```
+Every numeric cell value (`cells`, `rows`, `nodes[].v`, `buckets`, step `values`/`cells`) must appear in the lesson or its Q&A answers.
+Rendering: cubes on a tray (arrays/grids), wide node cubes with next-arrows (lists), coins (trees/graphs), bucket slots with chains.
+Tapping a point animates pins sliding, cells lifting/sinking, values popping; reduced motion = instant.
+
+### kind: "map" — concept map for Q&A banks, Most-Asked and index pages
+```jsonc
+{
+  "id": "families", "kind": "map", "title": "Pattern families", "source": "index",
+  "center": { "label": "16 patterns · 80 Qs", "icon": "book" },     // hub (label ≤ 5 words)
+  "clusters": [ { "id": "cre", "label": "Creational", "icon": "gear", "tier": "app" } ],   // 3–7; icon from the shared icon set
+  "questions": [ {                                                   // ≤ 24 chips, ≤ 8 per cluster
+    "id": "observer", "cluster": "beh", "label": "Observer",         // label ≤ 6 words (authored cue)
+    "n": "Q61",                                                      // optional number badge (the number must exist in the lesson)
+    "q": "What is the Observer pattern and when would you use it?",  // optional; VERBATIM question (tooltip / aria-label)
+    "href": "/visualize/lld/behavioural-observer/"                   // optional link: "#<anchor of this lesson>" |
+  } ],                                                               //   "/learn/<s>/<slug>/[#anchor]" | "/visualize/<s>/<slug>/" (must exist)
+  "steps": [ { "title": "…", "tag": "key", "text": "…verbatim…", "keyIdea": "…", "source": "pre-13-observer-pattern",
+               "clusters": ["beh"], "questions": ["observer"] } ]   // lights clusters and/or chips; others dim
+}
+```
+Rendering: hex hub, cluster platforms with sticker icons, chips hanging off a spine per cluster (one row ≤ 4 clusters, two rows
+for 5–7). Phones (< 640 px) get the same map as HTML lists (cluster cards + chip lists).
+All three kinds keep text ≥ 11 px on screen (label scale k = max(1, 1/camera scale), capped at 2.2). Linked chips show ↗ and are real links (keyboard focusable).
+**Known validator limit:** the generic number check also scans `href`, so `#q-q07` style question anchors fail ("07" is not
+in the text) — link to section anchors (`#pre-2-factory-pattern`) or `/visualize/...` until `href` is exempted.

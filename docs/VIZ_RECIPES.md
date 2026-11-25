@@ -34,3 +34,17 @@
 - **Behavioral (story):** like q23. 6 panels max, beats from the answer's own STAR split, distinct icons per panel, cue titles that don't
   give the answer away, stat badges for every number, keyIdea gists ≤ 15 words. Personal material: keep it local.
 - **Salary (story or flow):** the negotiation sequence as panels or a decision flow. Personal material: keep it local.
+
+## v1.3 kinds (schema: docs/VISUALIZE.md "v1.3 kinds"; gold: lld/behavioural-observer, dsa/binary-search, interview-qa/step-05-java-design-patterns)
+- **LLD patterns (sequence, + flow if a class/object picture helps):** who calls whom, in order: client → context → strategy/observer/handler…;
+  one scene = the pattern at runtime, optional 2nd scene = the interview problem it solves or the trap (misuse drawn as a red ✗ message).
+  **Machine-coding problems (flow or sequence):** the core entities and the main use-case call sequence (e.g. park → allocate spot → ticket).
+  **Concurrency for LLD (sequence):** threads as actors, locks and waits as frames, the race or deadlock as the ✗ trap.
+- **DSA (cells):** one technique per topic. Scene 1 = the canonical example of the technique as 4–6 snapshots (pointers moving, window,
+  table filling, tree or graph traversal), scene 2 (optional) = the classic trap or variant. Use the topic's own example values. Complexity chips come from the lesson.
+- **Java lectures:** a runtime picture where one exists. Use flow (JVM memory: stack → heap; class loading; thread pool), cells (HashMap buckets,
+  ArrayList growth, String pool, collections internals) or sequence (thread interactions, try/finally, constructor chaining).
+  Pick the ONE mechanism the lecture is about. A pure syntax or listing lecture → `skip`.
+- **Interview-Q&A PDFs, Most-Asked (trending) and index/overview pages (map):** 3–7 clusters (the ideas) with the topic's own question
+  chips around them. Link chips to the lesson anchor or to `/visualize/<subject>/<slug>/` of a topic that draws it. 1–2 scenes.
+- **CS fundamentals:** sequence (TCP handshake, process/thread states via messages) or flow; DBMS normalization/isolation → cells (tables) or flow.
