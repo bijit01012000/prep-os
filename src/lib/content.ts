@@ -111,8 +111,8 @@ export function resolveSources(topic: Topic, ids: unknown): SourceInfo[] {
   });
 }
 
-/** Learn-block indices (top level) whose answer the user may edit: for `behavioral` topics, markdown/StarToggle blocks
- *  under a heading containing "answer" (e.g. "The answer"); StarToggle blocks anywhere. Keys → 'md' | 'star'. */
+/** Learn-block indices (top level) the user may edit: StarToggle blocks anywhere; for `behavioral`, markdown under an "answer" heading;
+ *  for `behavioral` and `projects`, any markdown block of ≥ 140 chars. Keys → 'md' | 'star'. */
 export function editableBlocks(topic: Topic): Map<number, 'md' | 'star'> {
   const out = new Map<number, 'md' | 'star'>();
   let inAnswer = false;
@@ -121,6 +121,8 @@ export function editableBlocks(topic: Topic): Map<number, 'md' | 'star'> {
     if (b.type === 'heading') { inAnswer = /answer/i.test(String(b.text ?? '')); return; }
     if (b.type === 'interactive' && b.component === 'StarToggle') out.set(i, 'star');
     else if (b.type === 'markdown' && topic.subject === 'behavioral' && inAnswer) out.set(i, 'md');
+    // Behavioral + Projects: every substantial paragraph/list block (your own story, project explanations) can get a "My version".
+    else if (b.type === 'markdown' && (topic.subject === 'behavioral' || topic.subject === 'projects') && String(b.md ?? '').trim().length >= 140) out.set(i, 'md');
   });
   return out;
 }
