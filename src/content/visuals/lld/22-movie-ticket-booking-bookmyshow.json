@@ -1,0 +1,169 @@
+{
+  "topicId": "lld/22-movie-ticket-booking-bookmyshow",
+  "hook": "The concurrency problem.",
+  "mentalModel": {
+    "analogy": "A cinema usher's clipboard: pencil your seats in for 5 minutes, ink them when you pay — and a pencil mark past its time is ignored.",
+    "chunks": ["Seats go FREE → HELD → BOOKED", "Hold for 5 minutes, then pay", "All-or-nothing, one lock per show", "Expired holds read as free", "Many servers: database is the referee"]
+  },
+  "scenes": [
+    {
+      "id": "hold-confirm",
+      "title": "Hold, pay, confirm",
+      "kind": "sequence",
+      "source": "3-code",
+      "legend": ["request", "response"],
+      "actors": [
+        { "id": "asha", "label": "User asha", "icon": "user", "shape": "actor", "tier": "edge" },
+        { "id": "svc", "label": "BookingService", "icon": "server", "tier": "app" },
+        { "id": "clock", "label": "Clock", "icon": "clock", "tier": "ext" },
+        { "id": "show", "label": "Show S1", "icon": "calendar", "tier": "data" }
+      ],
+      "messages": [
+        { "id": "b-hold", "from": "asha", "to": "svc", "label": "hold(S1, A1, A2)" },
+        { "id": "b-now", "from": "svc", "to": "clock", "label": "instant()" },
+        { "id": "b-nowr", "from": "clock", "to": "svc", "label": "now", "reply": true },
+        { "id": "b-try", "from": "svc", "to": "show", "label": "tryHold(hold)" },
+        { "id": "b-chk", "from": "show", "to": "show", "label": "all seats free?" },
+        { "id": "b-held", "from": "show", "to": "show", "label": "A1, A2 → HELD" },
+        { "id": "b-holdr", "from": "svc", "to": "asha", "label": "Hold (+5 min)", "reply": true },
+        { "id": "b-conf", "from": "asha", "to": "svc", "label": "confirm(holdId)" },
+        { "id": "b-book", "from": "svc", "to": "show", "label": "book(hold, now)" },
+        { "id": "b-booked", "from": "show", "to": "show", "label": "→ BOOKED" },
+        { "id": "b-bk", "from": "svc", "to": "asha", "label": "Booking", "reply": true }
+      ],
+      "activations": [
+        { "actor": "svc", "from": "b-hold", "to": "b-holdr" },
+        { "actor": "clock", "from": "b-now", "to": "b-nowr" },
+        { "actor": "show", "from": "b-try", "to": "b-held" },
+        { "actor": "svc", "from": "b-conf", "to": "b-bk" },
+        { "actor": "show", "from": "b-book", "to": "b-booked" }
+      ],
+      "steps": [
+        {
+          "title": "Hold first, pay, confirm",
+          "tag": "key",
+          "text": "Select seats → hold for 5 minutes → pay → confirm",
+          "keyIdea": "`hold` returns a `Hold` with an expiry; `confirm` turns it into a `Booking` after payment succeeds.",
+          "msgs": ["b-hold", "b-holdr", "b-conf", "b-bk"],
+          "focus": ["asha", "svc", "show"],
+          "source": "1-clarify"
+        },
+        {
+          "title": "One lock per show",
+          "tag": "solution",
+          "text": "**Lock granularity:** one lock per `Show` — bookings for different shows never contend, and multi-seat holds stay atomic.",
+          "keyIdea": "`Show.tryHold` is synchronized: it checks every seat first, then marks them all HELD.",
+          "msgs": ["b-try", "b-chk", "b-held"],
+          "annotations": [{ "node": "show", "text": "synchronized per show" }],
+          "source": "5-edge-cases-and-concurrency"
+        },
+        {
+          "title": "A hold that expires itself",
+          "tag": "solution",
+          "text": "A short, expiring hold reserves seats while the user pays, without locking anything during think time (optimistic in spirit), and expired holds self-heal.",
+          "keyIdea": "The expiry is `now + HOLD_TIME` from the injected clock; nothing stays locked while the user types.",
+          "msgs": ["b-now", "b-nowr", "b-holdr"],
+          "annotations": [{ "msg": "b-holdr", "text": "HOLD_TIME = 5 min" }],
+          "source": "questions"
+        },
+        {
+          "title": "Confirm after payment",
+          "tag": "solution",
+          "text": "call after payment succeeds",
+          "keyIdea": "`book` checks the hold is unexpired and still owns each seat, then marks them BOOKED.",
+          "msgs": ["b-conf", "b-book", "b-booked", "b-bk"],
+          "source": "3-code"
+        },
+        {
+          "title": "Per-seat locks invite deadlock",
+          "tag": "trap",
+          "text": "Per-seat locks would need sorted acquisition to avoid deadlock.",
+          "keyIdea": "Two users locking A1 then A2 and A2 then A1 can deadlock; one show lock avoids it.",
+          "msgs": ["b-try", "b-held"],
+          "focus": ["show"],
+          "source": "5-edge-cases-and-concurrency"
+        }
+      ]
+    },
+    {
+      "id": "races-expiry",
+      "title": "Races and expired holds",
+      "kind": "sequence",
+      "source": "4-tests",
+      "legend": ["request", "response", "error"],
+      "actors": [
+        { "id": "asha2", "label": "User asha", "icon": "user", "shape": "actor", "tier": "edge" },
+        { "id": "ravi", "label": "User ravi", "icon": "people", "shape": "actor", "tier": "edge" },
+        { "id": "svc2", "label": "BookingService", "icon": "server", "tier": "app" },
+        { "id": "show2", "label": "Show S1", "icon": "calendar", "tier": "data" }
+      ],
+      "messages": [
+        { "id": "c-a", "from": "asha2", "to": "svc2", "label": "hold(A2)" },
+        { "id": "c-a2", "from": "svc2", "to": "show2", "label": "tryHold(A2)" },
+        { "id": "c-ar", "from": "svc2", "to": "asha2", "label": "Hold", "reply": true },
+        { "id": "c-r", "from": "ravi", "to": "svc2", "label": "hold(A1, A2)" },
+        { "id": "c-r2", "from": "svc2", "to": "show2", "label": "tryHold(A1, A2)" },
+        { "id": "c-rx", "from": "show2", "to": "svc2", "label": "A2 not available", "rejected": true, "kind": "error" },
+        { "id": "c-rr", "from": "svc2", "to": "ravi", "label": "SeatUnavailable", "reply": true, "kind": "error" },
+        { "id": "c-late", "from": "asha2", "to": "svc2", "label": "confirm (6 min)" },
+        { "id": "c-lb", "from": "svc2", "to": "show2", "label": "book(hold)" },
+        { "id": "c-lx", "from": "show2", "to": "svc2", "label": "hold expired", "rejected": true, "kind": "error" },
+        { "id": "c-lr", "from": "svc2", "to": "asha2", "label": "fails → refund", "reply": true, "kind": "error" }
+      ],
+      "activations": [
+        { "actor": "svc2", "from": "c-a", "to": "c-ar" },
+        { "actor": "svc2", "from": "c-r", "to": "c-rr" },
+        { "actor": "show2", "from": "c-r2", "to": "c-rx" },
+        { "actor": "svc2", "from": "c-late", "to": "c-lr" },
+        { "actor": "show2", "from": "c-lb", "to": "c-lx" }
+      ],
+      "steps": [
+        {
+          "title": "Exactly one wins",
+          "tag": "problem",
+          "text": "Exactly one wins; holds are all-or-nothing",
+          "keyIdea": "asha holds A2; ravi then asks for A1 and A2 on the same show — the show lock serialises them.",
+          "msgs": ["c-a", "c-a2", "c-ar", "c-r", "c-r2"],
+          "focus": ["asha2", "ravi", "show2"],
+          "source": "1-clarify"
+        },
+        {
+          "title": "No partial hold",
+          "tag": "trap",
+          "text": "assertThrows(SeatUnavailableException.class, () -> service.hold(\"S1\", \"ravi\", Set.of(\"A1\", \"A2\")));",
+          "keyIdea": "A2 is taken, so ravi gets nothing — A1 stays FREE instead of being half-held.",
+          "msgs": ["c-rx", "c-rr"],
+          "annotations": [{ "msg": "c-rr", "text": "A1 stays FREE" }],
+          "source": "4-tests"
+        },
+        {
+          "title": "Paid after the hold expired",
+          "tag": "trap",
+          "text": "**Payment succeeded after hold expired** → `confirm` fails; refund via payment service (idempotent by hold id).",
+          "keyIdea": "After 6 minutes the 5-minute hold is gone; `confirm` throws and the payment is refunded by hold id.",
+          "msgs": ["c-late", "c-lb", "c-lx", "c-lr"],
+          "source": "5-edge-cases-and-concurrency"
+        },
+        {
+          "title": "Expired reads as free",
+          "tag": "solution",
+          "text": "**Expiry without a background job:** an expired HELD seat is treated as FREE on read (lazy expiry); a sweeper can clean up eventually.",
+          "keyIdea": "No timer is needed: `isAvailable` treats a HELD seat past its expiry as FREE.",
+          "msgs": ["c-lb", "c-lx"],
+          "focus": ["show2"],
+          "annotations": [{ "node": "show2", "text": "lazy expiry" }],
+          "source": "5-edge-cases-and-concurrency"
+        },
+        {
+          "title": "Many servers: database referee",
+          "tag": "tradeoff",
+          "text": "**Many servers → the database is the referee.** Conditional update and check the row count.",
+          "keyIdea": "The in-memory lock protects one process; across servers a conditional UPDATE on seat rows decides the winner.",
+          "msgs": ["c-a2", "c-r2"],
+          "focus": ["svc2", "show2"],
+          "source": "questions"
+        }
+      ]
+    }
+  ]
+}

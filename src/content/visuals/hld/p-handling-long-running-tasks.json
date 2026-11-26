@@ -1,0 +1,198 @@
+{
+  "topicId": "hld/p-handling-long-running-tasks",
+  "hook": "A request that takes minutes cannot live inside a request/response cycle: accept, persist, and acknowledge the work.",
+  "mentalModel": {
+    "analogy": "A dry cleaner: you get a ticket at the counter, the work happens out back, and the ticket tells you when it is ready.",
+    "chunks": [
+      "Validate, write job row, enqueue ID",
+      "Return 202 + job ID",
+      "Workers lease, heartbeat, checkpoint",
+      "Status record is the truth",
+      "Retry transient, dead-letter the rest",
+      "At-least-once, so idempotent steps"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "accept",
+      "title": "Accept, persist, acknowledge",
+      "kind": "flow",
+      "source": "s3",
+      "legend": ["request", "response", "async", "error"],
+      "nodes": [
+        { "id": "client", "label": "Client", "icon": "browser", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "api", "label": "API", "icon": "server", "shape": "box", "x": 2, "y": 2, "tier": "app" },
+        { "id": "inline", "label": "Inline work", "icon": "clock", "shape": "box", "x": 2, "y": 4, "tier": "ext", "rejected": true },
+        { "id": "jobs", "label": "Job records", "icon": "db", "shape": "cylinder", "x": 4, "y": 0, "tier": "data" },
+        { "id": "queue", "label": "Job queue", "icon": "queue", "shape": "box", "x": 4, "y": 2, "tier": "async" },
+        { "id": "worker", "label": "Workers", "icon": "worker", "shape": "stack", "x": 6, "y": 2, "tier": "async" },
+        { "id": "obj", "label": "Result store", "icon": "cloud", "shape": "cylinder", "x": 6, "y": 0, "tier": "data" }
+      ],
+      "edges": [
+        { "id": "c-api", "from": "client", "to": "api", "label": "POST /exports" },
+        { "id": "api-jobs", "from": "api", "to": "jobs", "label": "queued row" },
+        { "id": "api-q", "from": "api", "to": "queue", "label": "job ID", "style": "dashed" },
+        { "id": "q-w", "from": "queue", "to": "worker", "label": "lease", "style": "dashed" },
+        { "id": "w-jobs", "from": "worker", "to": "jobs", "label": "heartbeat" },
+        { "id": "w-obj", "from": "worker", "to": "obj", "label": "result" },
+        { "id": "i-api", "from": "inline", "to": "api", "label": "raise timeout", "style": "dashed", "rejected": true }
+      ],
+      "steps": [
+        {
+          "title": "Timeouts beat long work",
+          "tag": "problem",
+          "text": "HTTP clients, load balancers, and proxies impose timeouts well below the duration of this work.",
+          "keyIdea": "A held connection wastes capacity, and a disconnect or restart loses the work with it.",
+          "show": ["client", "api", "inline", "jobs", "queue", "worker", "obj"],
+          "focus": ["client", "api"],
+          "source": "s1"
+        },
+        {
+          "title": "Persist, then enqueue",
+          "tag": "solution",
+          "text": "Write a **job record** to durable storage with status queued, then enqueue its ID.",
+          "keyIdea": "The durable record is the source of truth; the queue only carries its ID.",
+          "focus": ["client", "api", "jobs", "queue"],
+          "flow": [
+            { "edge": "c-api", "dir": "fwd", "kind": "request", "label": "POST /exports" },
+            { "edge": "api-jobs", "dir": "fwd", "kind": "request", "label": "queued row" },
+            { "edge": "api-q", "dir": "fwd", "kind": "async", "label": "job ID" }
+          ],
+          "annotations": [ { "node": "jobs", "text": "persist before enqueue" } ],
+          "source": "s3"
+        },
+        {
+          "title": "202 with a job ID",
+          "tag": "key",
+          "text": "Return `202 Accepted` with a job ID and a status URL — not a fake success.",
+          "keyIdea": "The client gets a handle it can poll, independent of the original connection.",
+          "focus": ["client", "api"],
+          "flow": [ { "edge": "c-api", "dir": "back", "kind": "response", "label": "202 + job ID" } ],
+          "source": "s3"
+        },
+        {
+          "title": "Workers lease and heartbeat",
+          "tag": "solution",
+          "text": "A **heartbeat** renews the lease, proving the worker is alive and letting the system detect orphans.",
+          "keyIdea": "Stateless workers pull jobs, renew the lease while running, and put big results in object storage.",
+          "focus": ["queue", "worker", "jobs", "obj"],
+          "flow": [
+            { "edge": "q-w", "dir": "fwd", "kind": "async", "label": "lease" },
+            { "edge": "w-jobs", "dir": "fwd", "kind": "request", "label": "heartbeat + progress" },
+            { "edge": "w-obj", "dir": "fwd", "kind": "request", "label": "result" }
+          ],
+          "annotations": [ { "node": "queue", "text": "scale on oldest age" } ],
+          "source": "s6"
+        },
+        {
+          "title": "Status record is the truth",
+          "tag": "key",
+          "text": "Whatever the channel, the status record remains the source of truth; notifications are hints to go read it.",
+          "keyIdea": "Polling, webhooks, SSE, or email all just send the client back to read the job record.",
+          "focus": ["client", "api", "jobs"],
+          "flow": [
+            { "edge": "c-api", "dir": "fwd", "kind": "request", "label": "GET status" },
+            { "edge": "api-jobs", "dir": "fwd", "kind": "request", "label": "read record" },
+            { "edge": "c-api", "dir": "back", "kind": "response", "label": "running, progress" }
+          ],
+          "source": "s12"
+        },
+        {
+          "title": "Inline plus a bigger timeout",
+          "tag": "trap",
+          "text": "Doing the work inline and raising the load balancer timeout instead of decoupling it.",
+          "keyIdea": "A longer timeout still loses the work on a disconnect or deploy, and gives no progress.",
+          "focus": ["inline", "api"],
+          "flow": [ { "edge": "i-api", "dir": "fwd", "kind": "error", "label": "raise timeout" } ],
+          "source": "traps"
+        }
+      ]
+    },
+    {
+      "id": "failure",
+      "title": "When workers fail",
+      "kind": "flow",
+      "source": "s7",
+      "legend": ["request", "async", "error"],
+      "nodes": [
+        { "id": "queue", "label": "Job queue", "icon": "queue", "shape": "box", "x": 0, "y": 2, "tier": "async" },
+        { "id": "dlq", "label": "Dead letters", "icon": "queue", "shape": "box", "x": 0, "y": 4, "tier": "async" },
+        { "id": "wa", "label": "Worker A", "icon": "worker", "shape": "box", "x": 2, "y": 0, "tier": "async" },
+        { "id": "wb", "label": "Worker B", "icon": "worker", "shape": "box", "x": 2, "y": 4, "tier": "async" },
+        { "id": "jobs", "label": "Job record", "icon": "db", "shape": "cylinder", "x": 4, "y": 2, "tier": "data" },
+        { "id": "ext", "label": "Payment API", "icon": "globe", "shape": "box", "x": 4, "y": 4, "tier": "ext" }
+      ],
+      "edges": [
+        { "id": "q-wa", "from": "queue", "to": "wa", "label": "lease" },
+        { "id": "q-wb", "from": "queue", "to": "wb", "label": "redeliver" },
+        { "id": "q-dlq", "from": "queue", "to": "dlq", "label": "cap reached", "style": "dashed" },
+        { "id": "wa-jobs", "from": "wa", "to": "jobs", "label": "checkpoint" },
+        { "id": "wb-jobs", "from": "wb", "to": "jobs", "label": "complete" },
+        { "id": "wb-ext", "from": "wb", "to": "ext", "label": "side effect" }
+      ],
+      "steps": [
+        {
+          "title": "Lease shorter than the job",
+          "tag": "trap",
+          "text": "Setting a visibility timeout shorter than the job, causing duplicate concurrent execution.",
+          "keyIdea": "If the lease runs out while the job is still running, a second worker starts the same job.",
+          "show": ["queue", "dlq", "wa", "wb", "jobs", "ext"],
+          "focus": ["queue", "wa", "wb"],
+          "flow": [
+            { "edge": "q-wa", "dir": "fwd", "kind": "async", "label": "lease" },
+            { "edge": "q-wb", "dir": "fwd", "kind": "error", "label": "redelivered early" }
+          ],
+          "source": "traps"
+        },
+        {
+          "title": "Lease expires, job retried",
+          "tag": "solution",
+          "text": "Its lease expires because heartbeats stop, and the job becomes claimable again.",
+          "keyIdea": "A crashed worker stops heartbeating; another worker picks the job up again.",
+          "focus": ["wa", "queue", "wb"],
+          "flow": [ { "edge": "q-wb", "dir": "fwd", "kind": "async", "label": "redeliver" } ],
+          "annotations": [ { "node": "wa", "text": "crashed, no heartbeat" } ],
+          "source": "questions-2"
+        },
+        {
+          "title": "Resume from a checkpoint",
+          "tag": "solution",
+          "text": "Persist a checkpoint per chunk so a retry resumes from the last completed unit.",
+          "keyIdea": "Deterministic chunks that each fit in one lease make a retry cheap.",
+          "focus": ["wa", "jobs"],
+          "flow": [ { "edge": "wa-jobs", "dir": "fwd", "kind": "request", "label": "checkpoint" } ],
+          "source": "s8"
+        },
+        {
+          "title": "First completion wins",
+          "tag": "key",
+          "text": "The practical recipe: idempotency key per job plus a conditional state transition so only the first completion wins.",
+          "keyIdea": "Duplicates are normal under at-least-once; a conditional update lets only one finish.",
+          "focus": ["wb", "jobs"],
+          "flow": [ { "edge": "wb-jobs", "dir": "fwd", "kind": "request", "label": "running → succeeded" } ],
+          "annotations": [ { "node": "jobs", "text": "conditional transition" } ],
+          "source": "s11"
+        },
+        {
+          "title": "Side effects need dedupe",
+          "tag": "key",
+          "text": "External side effects (email, payment, third-party API) need their own idempotency or dedupe layer.",
+          "keyIdea": "Email, payments, and third-party calls must tolerate the job running twice.",
+          "focus": ["wb", "ext"],
+          "flow": [ { "edge": "wb-ext", "dir": "fwd", "kind": "request", "label": "idempotency key" } ],
+          "source": "s11"
+        },
+        {
+          "title": "Cap retries, dead-letter",
+          "tag": "solution",
+          "text": "After the cap, move the job to a **dead-letter queue** with full context for inspection and replay.",
+          "keyIdea": "Retry transient errors with backoff and jitter; fail permanent ones fast; park the rest.",
+          "focus": ["queue", "dlq"],
+          "flow": [ { "edge": "q-dlq", "dir": "fwd", "kind": "async", "label": "cap reached" } ],
+          "annotations": [ { "node": "dlq", "text": "alert on growth" } ],
+          "source": "s7"
+        }
+      ]
+    }
+  ]
+}

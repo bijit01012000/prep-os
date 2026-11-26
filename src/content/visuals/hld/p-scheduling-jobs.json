@@ -1,0 +1,184 @@
+{
+  "topicId": "hld/p-scheduling-jobs",
+  "hook": "A durable store of due times, a scheduler that decides what is due, and workers that run each job exactly once in practice.",
+  "mentalModel": {
+    "analogy": "A hospital's medication chart: the doses live on the chart, any nurse on shift can pick up the next one, and each dose is ticked off once.",
+    "chunks": [
+      "Time is the trigger",
+      "Due times in a durable store",
+      "Scheduler decides, workers do",
+      "Atomic claim, idempotent occurrence key",
+      "Misfire: skip, once, or every",
+      "UTC instants; DST is a test case"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "core",
+      "title": "Deciding apart from doing",
+      "kind": "flow",
+      "source": "s5",
+      "legend": ["request", "async", "error"],
+      "nodes": [
+        { "id": "svc", "label": "Orders", "icon": "server", "shape": "box", "x": 0, "y": 2, "tier": "app" },
+        { "id": "sa", "label": "Scheduler A", "icon": "clock", "shape": "hex", "x": 2, "y": 0, "tier": "app" },
+        { "id": "store", "label": "Job store", "icon": "db", "shape": "cylinder", "x": 2, "y": 2, "tier": "data" },
+        { "id": "sb", "label": "Scheduler B", "icon": "clock", "shape": "hex", "x": 2, "y": 4, "tier": "app" },
+        { "id": "queue", "label": "Queue", "icon": "queue", "shape": "box", "x": 4, "y": 2, "tier": "async" },
+        { "id": "cron", "label": "Cron per server", "icon": "gear", "shape": "box", "x": 4, "y": 4, "tier": "ext", "rejected": true },
+        { "id": "worker", "label": "Workers", "icon": "worker", "shape": "stack", "x": 6, "y": 2, "tier": "async" }
+      ],
+      "edges": [
+        { "id": "svc-store", "from": "svc", "to": "store", "label": "run_at, UTC" },
+        { "id": "sa-store", "from": "sa", "to": "store", "label": "claim due rows" },
+        { "id": "sb-store", "from": "sb", "to": "store", "label": "claim" },
+        { "id": "sa-q", "from": "sa", "to": "queue", "label": "dispatch", "style": "dashed" },
+        { "id": "q-w", "from": "queue", "to": "worker", "style": "dashed" },
+        { "id": "cron-w", "from": "cron", "to": "worker", "label": "fires per instance", "style": "dashed", "rejected": true }
+      ],
+      "steps": [
+        {
+          "title": "Time is the trigger",
+          "tag": "problem",
+          "text": "Time is the trigger. Nothing in the request path asks for this work; a clock does.",
+          "keyIdea": "Delayed and recurring work must survive restarts, fire once, and handle missed moments.",
+          "show": ["svc", "sa", "store", "sb", "queue", "cron", "worker"],
+          "focus": ["store", "sa", "sb"],
+          "source": "s1"
+        },
+        {
+          "title": "Due times in a store",
+          "tag": "solution",
+          "text": "Each delayed job is a durable record with a **run-at timestamp**, payload, and status.",
+          "keyIdea": "The due time lives in durable storage in UTC, so it outlives every server and can be cancelled.",
+          "focus": ["svc", "store"],
+          "flow": [ { "edge": "svc-store", "dir": "fwd", "kind": "request", "label": "run_at, UTC" } ],
+          "annotations": [ { "node": "store", "text": "indexed next_run_at" } ],
+          "source": "s2"
+        },
+        {
+          "title": "Claim atomically, then dispatch",
+          "tag": "solution",
+          "text": "Alternatively, skip the single leader and make claiming atomic per job with a conditional update; this scales better.",
+          "keyIdea": "The scheduler only claims and dispatches; workers run the job, and the queue gives retries.",
+          "focus": ["sa", "store", "queue", "worker"],
+          "flow": [
+            { "edge": "sa-store", "dir": "fwd", "kind": "request", "label": "claim due rows" },
+            { "edge": "sa-q", "dir": "fwd", "kind": "async", "label": "dispatch" },
+            { "edge": "q-w", "dir": "fwd", "kind": "async" }
+          ],
+          "source": "s6"
+        },
+        {
+          "title": "Two schedulers, one row",
+          "tag": "trap",
+          "text": "Dispatching due rows without an atomic claim, so two schedulers pick the same job.",
+          "keyIdea": "Without a conditional claim or lease, every scheduler instance fires the same due job.",
+          "focus": ["sa", "sb", "store"],
+          "flow": [
+            { "edge": "sa-store", "dir": "fwd", "kind": "request", "label": "claim" },
+            { "edge": "sb-store", "dir": "fwd", "kind": "error", "label": "same job" }
+          ],
+          "source": "traps"
+        },
+        {
+          "title": "Cron on every server",
+          "tag": "trap",
+          "text": "Running cron on every application server and multiplying side effects by fleet size.",
+          "keyIdea": "Cron per instance multiplies side effects; cron on one server has no failover.",
+          "focus": ["cron", "worker"],
+          "flow": [ { "edge": "cron-w", "dir": "fwd", "kind": "error", "label": "fires per instance" } ],
+          "source": "traps"
+        },
+        {
+          "title": "One key per occurrence",
+          "tag": "key",
+          "text": "Give each occurrence a deterministic key such as `jobId:scheduledTime`.",
+          "keyIdea": "Duplicates still happen; a unique key on the side effect turns the second run into a no-op.",
+          "focus": ["worker"],
+          "annotations": [ { "node": "worker", "text": "jobId:scheduledTime unique" } ],
+          "source": "s8"
+        }
+      ]
+    },
+    {
+      "id": "misfire",
+      "title": "Missed runs and local time",
+      "kind": "flow",
+      "source": "s9",
+      "legend": ["request", "error"],
+      "nodes": [
+        { "id": "tz", "label": "Zone + DST", "icon": "globe", "shape": "note", "x": 0, "y": 0, "tier": "ext" },
+        { "id": "def", "label": "Schedule def", "icon": "file", "shape": "box", "x": 0, "y": 2, "tier": "app" },
+        { "id": "sched", "label": "Scheduler", "icon": "clock", "shape": "hex", "x": 2, "y": 2, "tier": "app" },
+        { "id": "skip", "label": "Skip", "icon": "gear", "shape": "box", "x": 4, "y": 0, "tier": "async" },
+        { "id": "once", "label": "Run once now", "icon": "gear", "shape": "box", "x": 4, "y": 2, "tier": "async" },
+        { "id": "every", "label": "Run every missed", "icon": "gear", "shape": "box", "x": 4, "y": 4, "tier": "async" },
+        { "id": "down", "label": "Downstream", "icon": "db", "shape": "cylinder", "x": 6, "y": 4, "tier": "data" }
+      ],
+      "edges": [
+        { "id": "tz-def", "from": "tz", "to": "def", "label": "9am local" },
+        { "id": "def-s", "from": "def", "to": "sched", "label": "next occurrence" },
+        { "id": "s-skip", "from": "sched", "to": "skip", "label": "cleanup" },
+        { "id": "s-once", "from": "sched", "to": "once", "label": "reports" },
+        { "id": "s-every", "from": "sched", "to": "every", "label": "billing" },
+        { "id": "every-down", "from": "every", "to": "down", "label": "replay burst" }
+      ],
+      "steps": [
+        {
+          "title": "Choose a misfire policy",
+          "tag": "key",
+          "text": "Define the policy explicitly per job: **skip**, **run once now**, or **run every missed occurrence**.",
+          "keyIdea": "After an outage each job needs a stated rule; it is a product decision as much as an engineering one.",
+          "show": ["tz", "def", "sched", "skip", "once", "every", "down"],
+          "focus": ["sched", "skip", "once", "every"],
+          "flow": [ { "edge": "def-s", "dir": "fwd", "kind": "request", "label": "missed occurrence" } ],
+          "source": "s9"
+        },
+        {
+          "title": "Skip for housekeeping",
+          "tag": "solution",
+          "text": "Skip is right for cleanup and idempotent housekeeping where only the latest state matters.",
+          "focus": ["sched", "skip"],
+          "flow": [ { "edge": "s-skip", "dir": "fwd", "kind": "request", "label": "cleanup" } ],
+          "source": "s9"
+        },
+        {
+          "title": "Once for reports",
+          "tag": "solution",
+          "text": "Run-once-now is right for reports and reconciliations that summarize a period.",
+          "focus": ["sched", "once"],
+          "flow": [ { "edge": "s-once", "dir": "fwd", "kind": "request", "label": "reports" } ],
+          "source": "s9"
+        },
+        {
+          "title": "Every run for billing",
+          "tag": "solution",
+          "text": "Run-every-missed is right for billing or event processing where each interval carries unique work.",
+          "focus": ["sched", "every"],
+          "flow": [ { "edge": "s-every", "dir": "fwd", "kind": "request", "label": "billing" } ],
+          "source": "s9"
+        },
+        {
+          "title": "Catch-up floods downstream",
+          "tag": "tradeoff",
+          "text": "**Run-every-missed catch-up** preserves per-interval semantics but can flood downstream systems after an outage.",
+          "keyIdea": "Bound and rate-limit the replay of missed runs.",
+          "focus": ["every", "down"],
+          "flow": [ { "edge": "every-down", "dir": "fwd", "kind": "error", "label": "replay burst" } ],
+          "annotations": [ { "node": "down", "text": "cap dispatch rate" } ],
+          "source": "tradeoffs"
+        },
+        {
+          "title": "DST holes and repeats",
+          "tag": "trap",
+          "text": "**Daylight-saving transitions** create missing and duplicated local hours; define behavior for both.",
+          "keyIdea": "Attach the zone to the schedule, store instants in UTC, and test transition dates.",
+          "focus": ["tz", "def"],
+          "flow": [ { "edge": "tz-def", "dir": "fwd", "kind": "error", "label": "hour missing" } ],
+          "source": "s10"
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,195 @@
+{
+  "topicId": "hld/p-preventing-double-booking",
+  "hook": "Double booking is a correctness problem disguised as a performance problem: one unit, at most one active owner.",
+  "mentalModel": {
+    "analogy": "A cloakroom peg: whoever hangs a coat first owns it, the second coat simply does not fit, and a ticket stub stops you hanging the same coat twice.",
+    "chunks": [
+      "Check-then-act is a race",
+      "One row per unit, unique",
+      "Conditional update; count affected rows",
+      "Hold with TTL during payment",
+      "Idempotency key per attempt",
+      "Waiting room for flash crowds"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "claim",
+      "title": "Atomic claim on one row",
+      "kind": "flow",
+      "source": "s4",
+      "legend": ["request", "response", "error"],
+      "nodes": [
+        { "id": "ua", "label": "User A", "icon": "user", "shape": "actor", "x": 0, "y": 1, "tier": "edge" },
+        { "id": "ub", "label": "User B", "icon": "user", "shape": "actor", "x": 0, "y": 3, "tier": "edge" },
+        { "id": "pre", "label": "Pre-check read", "icon": "magnifier", "shape": "box", "x": 2, "y": 0, "tier": "ext", "rejected": true },
+        { "id": "svc", "label": "Booking service", "icon": "server", "shape": "box", "x": 2, "y": 2, "tier": "app" },
+        { "id": "keys", "label": "Idempotency keys", "icon": "key", "shape": "cylinder", "x": 2, "y": 4, "tier": "data" },
+        { "id": "db", "label": "Inventory DB", "icon": "db", "shape": "cylinder", "x": 4, "y": 2, "tier": "data" }
+      ],
+      "edges": [
+        { "id": "a-s", "from": "ua", "to": "svc", "label": "book 14A" },
+        { "id": "b-s", "from": "ub", "to": "svc", "label": "book 14A" },
+        { "id": "s-db", "from": "svc", "to": "db", "label": "conditional UPDATE" },
+        { "id": "s-k", "from": "svc", "to": "keys", "label": "store key" },
+        { "id": "p-db", "from": "pre", "to": "db", "label": "seat free?", "style": "dashed", "rejected": true }
+      ],
+      "steps": [
+        {
+          "title": "Both see it free",
+          "tag": "problem",
+          "text": "Two users read the same availability, both see the seat free, both write, and both think they succeeded.",
+          "keyIdea": "Not slowness: a lost update that breaks a uniqueness rule.",
+          "show": ["ua", "ub", "pre", "svc", "keys", "db"],
+          "focus": ["ua", "ub", "db"],
+          "source": "s1"
+        },
+        {
+          "title": "Check, then act",
+          "tag": "trap",
+          "text": "Reading availability, then inserting the booking, and treating that as atomic.",
+          "keyIdea": "Any check before the write is advisory unless the write itself is conditional.",
+          "focus": ["pre", "db"],
+          "flow": [ { "edge": "p-db", "dir": "fwd", "kind": "error", "label": "seat free?" } ],
+          "source": "traps"
+        },
+        {
+          "title": "Claim only if still free",
+          "tag": "solution",
+          "text": "Use a conditional update: claim only if the row is still free, and inspect the affected-row count.",
+          "keyIdea": "The database picks one winner; the other request sees zero rows and gets a conflict.",
+          "focus": ["ua", "ub", "svc", "db"],
+          "flow": [
+            { "edge": "a-s", "dir": "fwd", "kind": "request", "label": "book 14A" },
+            { "edge": "b-s", "dir": "fwd", "kind": "request", "label": "book 14A" },
+            { "edge": "s-db", "dir": "fwd", "kind": "request", "label": "conditional UPDATE" },
+            { "edge": "a-s", "dir": "back", "kind": "response", "label": "booked" },
+            { "edge": "b-s", "dir": "back", "kind": "response", "label": "conflict" }
+          ],
+          "source": "s4"
+        },
+        {
+          "title": "200 with zero rows",
+          "tag": "trap",
+          "text": "Returning HTTP 200 without checking how many rows the conditional update affected.",
+          "keyIdea": "The affected-row count is the correctness signal; ignoring it is a double booking.",
+          "focus": ["svc", "db", "ub"],
+          "flow": [
+            { "edge": "s-db", "dir": "back", "kind": "response", "label": "zero rows" },
+            { "edge": "b-s", "dir": "back", "kind": "error", "label": "200 anyway" }
+          ],
+          "source": "traps"
+        },
+        {
+          "title": "Retries reuse the key",
+          "tag": "solution",
+          "text": "A retry with the same key returns the original result instead of claiming a second unit.",
+          "keyIdea": "Timeouts are ambiguous, so retries are normal; store the key in the booking transaction.",
+          "focus": ["ua", "svc", "keys"],
+          "flow": [
+            { "edge": "a-s", "dir": "fwd", "kind": "request", "label": "retry, same key" },
+            { "edge": "s-k", "dir": "fwd", "kind": "request", "label": "store key" },
+            { "edge": "a-s", "dir": "back", "kind": "response", "label": "original result" }
+          ],
+          "source": "s10"
+        },
+        {
+          "title": "One row per unit",
+          "tag": "key",
+          "text": "Convert a slotted resource into **individually identified units** (seat 14A, room 302 on a given night) and give each a uniqueness constraint.",
+          "keyIdea": "Model what is scarce; interchangeable capacity uses a counter that cannot go below zero.",
+          "focus": ["db"],
+          "annotations": [ { "node": "db", "text": "unique seat + event ID" } ],
+          "source": "s3"
+        }
+      ]
+    },
+    {
+      "id": "holds",
+      "title": "Holds, payment, flash crowds",
+      "kind": "flow",
+      "source": "s8",
+      "legend": ["request", "response", "error"],
+      "nodes": [
+        { "id": "crowd", "label": "Flash crowd", "icon": "people", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "room", "label": "Waiting room", "icon": "clock", "shape": "hex", "x": 2, "y": 2, "tier": "edge" },
+        { "id": "pay", "label": "Payment provider", "icon": "money", "shape": "box", "x": 4, "y": 0, "tier": "ext" },
+        { "id": "svc", "label": "Bookings", "icon": "server", "shape": "box", "x": 4, "y": 2, "tier": "app" },
+        { "id": "lock", "label": "Long DB lock", "icon": "lock", "shape": "box", "x": 4, "y": 4, "tier": "ext", "rejected": true },
+        { "id": "sweep", "label": "Hold sweeper", "icon": "worker", "shape": "box", "x": 6, "y": 0, "tier": "async" },
+        { "id": "db", "label": "Inventory DB", "icon": "db", "shape": "cylinder", "x": 6, "y": 2, "tier": "data" }
+      ],
+      "edges": [
+        { "id": "c-r", "from": "crowd", "to": "room", "label": "join queue" },
+        { "id": "r-s", "from": "room", "to": "svc", "label": "token" },
+        { "id": "s-db", "from": "svc", "to": "db", "label": "hold, TTL" },
+        { "id": "s-p", "from": "svc", "to": "pay", "label": "charge + key" },
+        { "id": "sw-db", "from": "sweep", "to": "db", "label": "release expired", "style": "dashed" },
+        { "id": "l-db", "from": "lock", "to": "db", "label": "open transaction", "style": "dashed", "rejected": true }
+      ],
+      "steps": [
+        {
+          "title": "Hold with an expiry",
+          "tag": "solution",
+          "text": "The claim creates a **hold with an expiry**, owned by one user or session.",
+          "keyIdea": "Held seats are unavailable but not sold, so payment never needs a database lock.",
+          "show": ["crowd", "room", "pay", "svc", "lock", "sweep", "db"],
+          "focus": ["svc", "db"],
+          "flow": [ { "edge": "s-db", "dir": "fwd", "kind": "request", "label": "hold, TTL" } ],
+          "source": "s8"
+        },
+        {
+          "title": "Confirm converts the hold",
+          "tag": "key",
+          "text": "Payment confirmation converts the hold to a confirmed booking in one conditional update.",
+          "keyIdea": "A late payment on an expired hold fails cleanly instead of double-selling.",
+          "focus": ["svc", "pay", "db"],
+          "flow": [
+            { "edge": "s-p", "dir": "fwd", "kind": "request", "label": "charge + key" },
+            { "edge": "s-p", "dir": "back", "kind": "response", "label": "paid" },
+            { "edge": "s-db", "dir": "fwd", "kind": "request", "label": "held → confirmed" }
+          ],
+          "source": "s8"
+        },
+        {
+          "title": "Lock held during payment",
+          "tag": "trap",
+          "text": "Holding a database transaction open while calling the payment provider.",
+          "keyIdea": "Lock duration becomes the throughput limit for that unit.",
+          "focus": ["lock", "db"],
+          "flow": [ { "edge": "l-db", "dir": "fwd", "kind": "error", "label": "open transaction" } ],
+          "source": "traps"
+        },
+        {
+          "title": "Sweeper releases holds",
+          "tag": "solution",
+          "text": "Expiry must be enforced by the **database or a sweeper**, never by a client-side timer.",
+          "keyIdea": "A crashed client must not strand inventory; monitor hold age.",
+          "focus": ["sweep", "db"],
+          "flow": [ { "edge": "sw-db", "dir": "fwd", "kind": "request", "label": "release expired" } ],
+          "source": "s8"
+        },
+        {
+          "title": "Admit through a waiting room",
+          "tag": "solution",
+          "text": "Admit users through a **virtual waiting room** or queue, issuing a token that grants a time-limited right to book.",
+          "keyIdea": "The bottleneck is a few hot rows; bound the crowd by real inventory, not request volume.",
+          "focus": ["crowd", "room", "svc"],
+          "flow": [
+            { "edge": "c-r", "dir": "fwd", "kind": "request", "label": "join queue" },
+            { "edge": "r-s", "dir": "fwd", "kind": "request", "label": "token" }
+          ],
+          "source": "s9"
+        },
+        {
+          "title": "Queue protects, adds a system",
+          "tag": "tradeoff",
+          "text": "**Virtual waiting rooms** protect the database during flash crowds but add latency and a second system to operate and get right.",
+          "keyIdea": "Everyone gets a fast, honest answer, at the cost of another component.",
+          "focus": ["room"],
+          "source": "tradeoffs"
+        }
+      ]
+    }
+  ]
+}

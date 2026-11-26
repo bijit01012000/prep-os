@@ -1,0 +1,200 @@
+{
+  "topicId": "hld/p-finding-tracking-locations",
+  "hook": "The core move is to map two-dimensional geography onto cells or tree nodes so the database can prune most of the world before computing exact distances.",
+  "mentalModel": {
+    "analogy": "Find a friend at a stadium by section first — check your section and the eight around it — then walk the rows to measure who is actually closest.",
+    "chunks": [
+      "Heartbeat overwrites latest position, TTL",
+      "Raw trail goes to a stream",
+      "Cell plus eight neighbours",
+      "Prune, exact distance, then rank",
+      "Shard by city; hot cells split"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "live-updates",
+      "title": "Live location write path",
+      "kind": "flow",
+      "source": "s8",
+      "legend": ["request", "response", "async", "error"],
+      "nodes": [
+        { "id": "driver", "label": "Driver app", "icon": "phone", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "ingest", "label": "Ingest", "icon": "server", "shape": "box", "x": 2, "y": 2, "tier": "app" },
+        { "id": "chan", "label": "Trip channel", "icon": "queue", "shape": "box", "x": 4, "y": 0, "tier": "async" },
+        { "id": "rider", "label": "Rider app", "icon": "phone", "shape": "actor", "x": 6, "y": 0, "tier": "edge" },
+        { "id": "geo", "label": "Latest positions", "icon": "cache", "shape": "cylinder", "x": 4, "y": 2, "tier": "data" },
+        { "id": "ghost", "label": "Ghost driver", "icon": "warning", "shape": "box", "x": 6, "y": 2, "tier": "ext", "rejected": true },
+        { "id": "stream", "label": "Event stream", "icon": "queue", "shape": "box", "x": 4, "y": 4, "tier": "async" },
+        { "id": "trail", "label": "Trail store", "icon": "db", "shape": "cylinder", "x": 6, "y": 4, "tier": "data" }
+      ],
+      "edges": [
+        { "id": "d-ingest", "from": "driver", "to": "ingest", "label": "heartbeat" },
+        { "id": "ingest-geo", "from": "ingest", "to": "geo", "label": "overwrite" },
+        { "id": "ingest-chan", "from": "ingest", "to": "chan", "label": "publish" },
+        { "id": "chan-rider", "from": "chan", "to": "rider", "label": "WebSocket" },
+        { "id": "ingest-stream", "from": "ingest", "to": "stream", "label": "raw trail", "style": "dashed" },
+        { "id": "stream-trail", "from": "stream", "to": "trail", "style": "dashed" },
+        { "id": "geo-ghost", "from": "geo", "to": "ghost", "label": "no cleanup", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "Heartbeat overwrites the position",
+          "tag": "solution",
+          "text": "Driver and courier apps send periodic heartbeats; each update overwrites the previous position rather than appending an unbounded history in the hot path.",
+          "keyIdea": "The hot path keeps only the latest point per driver, in memory, with a TTL.",
+          "show": ["driver", "ingest", "chan", "rider", "geo", "ghost", "stream", "trail"],
+          "focus": ["driver", "ingest", "geo"],
+          "flow": [
+            { "edge": "d-ingest", "dir": "fwd", "kind": "request", "label": "heartbeat" },
+            { "edge": "ingest-geo", "dir": "fwd", "kind": "request", "label": "overwrite" }
+          ],
+          "annotations": [ { "node": "geo", "text": "in memory + TTL" } ],
+          "source": "s8"
+        },
+        {
+          "title": "Out-of-order and duplicate pings",
+          "tag": "key",
+          "text": "Updates should carry a device timestamp and a sequence number so out-of-order or duplicated pings can be ignored.",
+          "keyIdea": "Batch and coalesce pings per device; drop any with an older sequence number.",
+          "focus": ["driver", "ingest"],
+          "flow": [ { "edge": "d-ingest", "dir": "fwd", "kind": "error", "label": "stale ping dropped" } ],
+          "annotations": [ { "node": "ingest", "text": "coalesce per device" } ],
+          "source": "s8"
+        },
+        {
+          "title": "History off the hot path",
+          "tag": "solution",
+          "text": "A durable event stream can retain the raw trail for auditing, ETA models, and replay without making every read hit it.",
+          "keyIdea": "The raw trail goes to a durable stream and a time-partitioned store, never the live index.",
+          "focus": ["ingest", "stream", "trail"],
+          "flow": [
+            { "edge": "ingest-stream", "dir": "fwd", "kind": "async", "label": "raw trail" },
+            { "edge": "stream-trail", "dir": "fwd", "kind": "async" }
+          ],
+          "source": "s8"
+        },
+        {
+          "title": "Driver left, still visible",
+          "tag": "trap",
+          "text": "When a driver goes offline, explicitly remove or mark the record rather than waiting for expiry, so riders do not see a ghost.",
+          "keyIdea": "TTL catches silent drivers; explicit removal on disconnect catches the rest.",
+          "focus": ["geo", "ghost"],
+          "flow": [ { "edge": "geo-ghost", "dir": "fwd", "kind": "error", "label": "no cleanup" } ],
+          "source": "s8"
+        },
+        {
+          "title": "Snapshot, then incremental updates",
+          "tag": "solution",
+          "text": "On connect, send a snapshot of the latest position and then incremental updates with sequence numbers.",
+          "keyIdea": "Subscribers get a snapshot on connect, then sequenced updates over a WebSocket; resnapshot on reconnect.",
+          "focus": ["ingest", "chan", "rider"],
+          "flow": [
+            { "edge": "ingest-chan", "dir": "fwd", "kind": "async", "label": "publish" },
+            { "edge": "chan-rider", "dir": "fwd", "kind": "response", "label": "snapshot" },
+            { "edge": "chan-rider", "dir": "fwd", "kind": "async", "label": "updates" }
+          ],
+          "source": "s10"
+        },
+        {
+          "title": "Every raw ping to every viewer",
+          "tag": "trap",
+          "text": "Throttle and sample updates for display; sending every raw ping to every viewer wastes bandwidth and can make the marker jitter.",
+          "keyIdea": "Throttle on the server, interpolate on the client, so the marker moves smoothly.",
+          "focus": ["chan", "rider"],
+          "flow": [ { "edge": "chan-rider", "dir": "fwd", "kind": "error", "label": "every raw ping" } ],
+          "source": "s10"
+        }
+      ]
+    },
+    {
+      "id": "nearby-query",
+      "title": "Nearby query funnel",
+      "kind": "flow",
+      "source": "s9",
+      "legend": ["request", "response", "error"],
+      "nodes": [
+        { "id": "user", "label": "User", "icon": "user", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "api", "label": "Nearby API", "icon": "server", "shape": "box", "x": 2, "y": 2, "tier": "app" },
+        { "id": "btree", "label": "B-tree", "icon": "db", "shape": "box", "x": 2, "y": 4, "tier": "ext", "rejected": true },
+        { "id": "idx", "label": "Spatial index", "icon": "map", "shape": "cylinder", "x": 4, "y": 2, "tier": "data" },
+        { "id": "scan", "label": "Full scan", "icon": "warning", "shape": "box", "x": 4, "y": 4, "tier": "ext", "rejected": true },
+        { "id": "exact", "label": "Haversine", "icon": "target", "shape": "hex", "x": 4, "y": 0, "tier": "app" },
+        { "id": "rank", "label": "Rank + limit", "icon": "star", "shape": "box", "x": 6, "y": 0, "tier": "app" }
+      ],
+      "edges": [
+        { "id": "u-api", "from": "user", "to": "api", "label": "nearby?" },
+        { "id": "api-idx", "from": "api", "to": "idx", "label": "cell + neighbours" },
+        { "id": "idx-exact", "from": "idx", "to": "exact", "label": "candidates" },
+        { "id": "exact-rank", "from": "exact", "to": "rank", "label": "in radius" },
+        { "id": "btree-api", "from": "btree", "to": "api", "style": "dashed" },
+        { "id": "scan-idx", "from": "scan", "to": "idx", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "Proximity is two-dimensional",
+          "tag": "problem",
+          "text": "The query is inherently two-dimensional, while ordinary indexes are built for one-dimensional ordering.",
+          "keyIdea": "Distance to every row is correct but does not scale; the index must prune in both dimensions.",
+          "show": ["user", "api", "btree", "idx", "scan", "exact", "rank"],
+          "focus": ["user", "api", "scan"],
+          "flow": [
+            { "edge": "u-api", "dir": "fwd", "kind": "request", "label": "nearby?" },
+            { "edge": "scan-idx", "dir": "fwd", "kind": "error", "label": "every row" }
+          ],
+          "source": "s1"
+        },
+        {
+          "title": "✗ B-tree on latitude",
+          "tag": "trap",
+          "text": "A B-tree orders one dimension. A radius predicate constrains both latitude and longitude, and the matching longitude values are scattered across the latitude ordering.",
+          "keyIdea": "Even a composite (lat, lng) index cannot prune a radius; the longitude matches are scattered.",
+          "focus": ["btree", "api"],
+          "flow": [ { "edge": "btree-api", "dir": "fwd", "kind": "error", "label": "lng scattered" } ],
+          "source": "questions-2"
+        },
+        {
+          "title": "Own cell plus neighbours",
+          "tag": "solution",
+          "text": "A radius is a circle, while a geohash is a rectangle. Points within the radius can fall just outside the user's cell, so the eight adjacent cells must be included before applying an exact distance filter.",
+          "keyIdea": "Geohash prefix = cell; query the user's cell and its eight neighbours to cover the circle.",
+          "focus": ["api", "idx"],
+          "flow": [ { "edge": "api-idx", "dir": "fwd", "kind": "request", "label": "cell + neighbours" } ],
+          "annotations": [ { "node": "idx", "text": "prefix range scan" } ],
+          "source": "questions-2"
+        },
+        {
+          "title": "Prune, measure, then rank",
+          "tag": "key",
+          "text": "The fast path is a funnel: cheap spatial pruning first, exact geometry second, expensive business ranking last.",
+          "keyIdea": "Cells prune the world, haversine removes false positives, then rank by distance, ETA or rating.",
+          "focus": ["idx", "exact", "rank"],
+          "flow": [
+            { "edge": "idx-exact", "dir": "fwd", "kind": "response", "label": "candidate IDs" },
+            { "edge": "exact-rank", "dir": "fwd", "kind": "request", "label": "in radius" },
+            { "edge": "u-api", "dir": "back", "kind": "response", "label": "top results" }
+          ],
+          "annotations": [ { "node": "exact", "text": "not a flat grid" } ],
+          "source": "s9"
+        },
+        {
+          "title": "Choosing cell precision",
+          "tag": "tradeoff",
+          "text": "Match cell size to the query radius and the local density. Too coarse returns too many candidates; too fine requires many cell lookups.",
+          "keyIdea": "Coarse cells explode the candidate set; fine cells multiply lookups. Dense cities may need a quadtree.",
+          "focus": ["api", "idx"],
+          "source": "questions-2"
+        },
+        {
+          "title": "Hot cities and stadiums",
+          "tag": "trap",
+          "text": "Hot cities and stadiums concentrate both reads and writes; split dense cells or add replicas for those partitions.",
+          "keyIdea": "Shard by city or cell to keep queries local, then split or replicate the hot ones.",
+          "focus": ["idx"],
+          "annotations": [ { "node": "idx", "text": "shard by city or cell" } ],
+          "source": "s12"
+        }
+      ]
+    }
+  ]
+}

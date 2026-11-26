@@ -19,14 +19,14 @@ export interface MapSceneT {
 }
 
 const GAP = 34;
-const chipW = (q: MapQuestion) => Math.max(textW(q.label, 13.6) + (q.n ? textW(q.n, 10.5, true) + 18 : 0) + (q.href ? 22 : 0) + 26, 90);
+const chipW = (q: MapQuestion) => Math.max(textW(q.label, 14.2) + (q.n ? textW(q.n, 11.5, true) + 18 : 0) + (q.href ? 22 : 0) + 26, 90);
 const hexBase = (r: number): Pt[] => Array.from({ length: 6 }, (_, i) => [r * Math.cos((i * Math.PI) / 3 + Math.PI / 6), r * Math.sin((i * Math.PI) / 3 + Math.PI / 6)] as Pt);
 const rect = (x0: number, x1: number, y0: number, y1: number): Pt[] => [[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
 
 /** Groups = a cluster platform + its question chips hanging off a spine (file-tree style). Rows of groups around
  *  the hub: ≤ 4 clusters → one row under the hub; more → a row above (chips stacked upward) and a row below.
  *  `ks` scales chips (and the room they take) so they stay ≥ 11 px on screen once the camera fits the map. */
-function layout(sc: MapSceneT, ks: number) {
+function layout(sc: MapSceneT, ks: number, twoRows = sc.clusters.length > 4) {
   const CH = 38 * ks, PL = 104 + 42 * ks;
   const qs = new Map<string, MapQuestion[]>(sc.clusters.map((c) => [c.id, []]));
   for (const q of sc.questions) qs.get(q.cluster)?.push(q);
@@ -40,7 +40,9 @@ function layout(sc: MapSceneT, ks: number) {
     const spineX = gx0 + 14, x0 = gx0 + 32;
     const ys = items.map((_, i) => (dir > 0 ? edge + PL + i * CH : edge - PL - (items.length - 1 - i) * CH));
     items.forEach((q, i) => chip.set(q.id, { x: x0, y: ys[i], w: chipW(q) }));
-    const box: Box = dir > 0 ? [gx0 - 14, edge - 4, gx0 + gw + 6, edge + gh] : [gx0 - 14, edge - gh, gx0 + gw + 6, edge + 4];
+    const pillHalf = ((textW(c.label, 13) + 22) / 2) * ks;   // the platform's label pill is scaled by ks around x = gx0 + 56
+    const left = Math.min(gx0 - 14, gx0 + 56 - pillHalf - 6);
+    const box: Box = dir > 0 ? [left, edge - 4, gx0 + gw + 6, edge + gh] : [left, edge - gh, gx0 + gw + 6, edge + 4];
     const far = ys.length ? (dir > 0 ? Math.max(...ys) : Math.min(...ys)) : py;
     cl.set(c.id, { x: gx0 + 56, y: py, dir, spineX, box, spine: [py + dir * 26, far] });
   };
@@ -49,7 +51,7 @@ function layout(sc: MapSceneT, ks: number) {
     let x = -total / 2;
     list.forEach((c, i) => { put(c, x, edge, dir); x += ws[i] + GAP; });
   };
-  if (sc.clusters.length <= 4) row(sc.clusters, 104, 1);
+  if (!twoRows || sc.clusters.length < 2) row(sc.clusters, 104, 1);
   else {
     const half = Math.floor(sc.clusters.length / 2);
     row(sc.clusters.slice(0, half), -78, -1);
@@ -59,13 +61,13 @@ function layout(sc: MapSceneT, ks: number) {
   return { cl, chip, qs, all, ks };
 }
 
-/** Phones (< 640 px): the map as real HTML — cluster cards with their question chips as lists (legible, scrollable). */
+/** Phones (< 640 px), or any canvas too small for ≥ 11 px chips: the map as real HTML — cluster cards with their question chips as lists (legible, scrollable). */
 function MapList({ sc, st, onC, qLit, qDim, cDim, hrefOf }: { sc: MapSceneT; st?: MapStep; onC: Set<string>; qLit: (q: MapQuestion) => boolean; qDim: (q: MapQuestion) => boolean; cDim: (id: string) => boolean; hrefOf: (h: string) => string }) {
   const ref = useRef<HTMLDivElement>(null);
   useEffect(() => {
     const el = ref.current; if (!el) return;
     const first = st ? el.querySelector<HTMLElement>('.vk-mapl-cl.is-on') : null;
-    const top = first ? first.offsetTop - 8 : 0;
+    const top = first ? Math.max(0, el.scrollTop + first.getBoundingClientRect().top - el.getBoundingClientRect().top - 8) : 0;
     try { el.scrollTo({ top, behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' }); } catch { el.scrollTop = top; }
   }, [st]);
   return (
@@ -106,14 +108,23 @@ export default function MapScene({ scene: raw, active, replay, label }: ScenePro
   const narrow = w < 640;
   // legibility floor: re-lay the map until chips land at ≥ 11 px (12.5 px design size × chip scale × camera)
   const L = useMemo(() => {
-    let lay = layout(sc, 1);
-    for (let i = 0; i < 4; i++) {
-      const s = camera(w, h, lay.all, null, 0, 1.1).s;
-      const ks = Math.round(Math.min(2.2, Math.max(1, 11 / (12.5 * s))) * 100) / 100;
-      if (Math.abs(ks - lay.ks) < 0.03) break;
-      lay = layout(sc, ks);
-    }
-    return lay;
+    // effective chip px = 11.5 (smallest chip text, the Q badge) × chip scale × camera scale; it rises monotonically with
+    // the chip scale, so binary-search the smallest scale that reaches 11 px. If even the cap can't, use the HTML list.
+    const eff = (lay: ReturnType<typeof layout>) => 11.5 * lay.ks * camera(w, h, lay.all, null, 0, 1.1).s;
+    // try one row and two rows (above + below the hub); keep the arrangement that needs the smallest chip scale
+    const fit = (two: boolean) => {
+      const one = layout(sc, 1, two);
+      if (eff(one) >= 11.05) return one;
+      if (eff(layout(sc, 2.6, two)) < 10.95) return null;
+      let lo = 1, hi = 2.6;
+      for (let i = 0; i < 9; i++) { const mid = (lo + hi) / 2; if (eff(layout(sc, mid, two)) >= 11.05) hi = mid; else lo = mid; }
+      return layout(sc, Math.ceil(hi * 100) / 100, two);
+    };
+    const pref = sc.clusters.length > 4;
+    const cands = [fit(pref), sc.clusters.length >= 3 ? fit(!pref) : null].filter((x): x is ReturnType<typeof layout> => !!x);
+    if (!cands.length) return { ...layout(sc, 2.6, pref), tooSmall: true };
+    const best = cands.reduce((a, b) => (b.ks < a.ks - 0.05 ? b : a));
+    return { ...best, tooSmall: false };
   }, [sc, w, h]);
   const [mounted, setMounted] = useState(false);
   useEffect(() => setMounted(true), []); // "#anchor" hrefs need the lesson URL from the page, known after hydration
@@ -126,7 +137,7 @@ export default function MapScene({ scene: raw, active, replay, label }: ScenePro
   const qDim = (q: MapQuestion) => !!st && !qLit(q);
   const cDim = (id: string) => !!st && !onC.has(id);
 
-  if (narrow) {
+  if (narrow || L.tooSmall) {
     return (
       <div class={`vz-canvas-svg vk-map vk-map--list${st ? ' has-focus' : ''}`} ref={wrapRef} role="group" aria-label={label}>
         <MapList sc={sc} st={st} onC={onC} qLit={qLit} qDim={qDim} cDim={cDim} hrefOf={hrefOf} />
@@ -212,15 +223,15 @@ export default function MapScene({ scene: raw, active, replay, label }: ScenePro
             const p = L.chip.get(q.id); if (!p) return null;
             const x0 = p.x;
             const tier = sc.clusters.find((x) => x.id === q.cluster)?.tier ?? 'app';
-            const nW = q.n ? textW(q.n, 10.5, true) + 12 : 0;
+            const nW = q.n ? textW(q.n, 11.5, true) + 12 : 0;
             const body = (
-              <g class="vk-qchip-in" transform={scaleAt(x0, p.y, ks)}>
+              <g transform={scaleAt(x0, p.y, ks)}><g class="vk-qchip-in">
                 <rect class="vk-qchip-sh" x={x0} y={p.y - 13} width={p.w} height="28" rx="14" />
                 <rect class="vk-qchip-bg" x={x0} y={p.y - 15} width={p.w} height="28" rx="14" />
                 {q.n && <><rect class="vk-qn" x={x0 + 5} y={p.y - 10} width={nW} height="18" rx="9" /><text class="vk-qn-t" x={x0 + 5 + nW / 2} y={p.y + 3} text-anchor="middle">{q.n}</text></>}
                 <text class="vk-q-t" x={x0 + 12 + (q.n ? nW + 2 : 0)} y={p.y + 3.5}>{q.label}</text>
                 {q.href && <g class="vk-q-go" transform={`translate(${x0 + p.w - 16} ${p.y - 1})`}><circle r="8" /><path d="M-3 3L3 -3M-1.5 -3H3V1.5" /></g>}
-              </g>
+              </g></g>
             );
             const cls = `vk-qchip vz-tier-${tier}${qLit(q) ? ' is-on' : ''}${qDim(q) ? ' is-dim' : ''}${q.href ? ' is-link' : ''}`;
             const title = q.q ?? q.label;

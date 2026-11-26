@@ -1,0 +1,587 @@
+{
+  "topicId": "hld/p-coordinating-transactions",
+  "hook": "A local transaction cannot span services, so relax atomicity into a business process with explicit intermediate states and recovery.",
+  "mentalModel": {
+    "analogy": "Booking a holiday piece by piece: if the hotel falls through, you cancel the flight you already booked rather than pretend it never happened.",
+    "chunks": [
+      "ACID stops at the service boundary",
+      "2PC: short, internal, locks held",
+      "Saga: local steps plus compensations",
+      "Irreversible step goes last",
+      "Outbox: event in the same transaction",
+      "Idempotent consumers, stuck-saga alerts"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "saga",
+      "title": "Order saga, orchestrated",
+      "kind": "flow",
+      "source": "s4",
+      "legend": [
+        "request",
+        "response",
+        "error"
+      ],
+      "nodes": [
+        {
+          "id": "twopc",
+          "label": "2PC coordinator",
+          "icon": "lock",
+          "shape": "hex",
+          "x": 0,
+          "y": 0,
+          "tier": "ext",
+          "rejected": true
+        },
+        {
+          "id": "client",
+          "label": "Client",
+          "icon": "browser",
+          "shape": "actor",
+          "x": 0,
+          "y": 2,
+          "tier": "edge"
+        },
+        {
+          "id": "orch",
+          "label": "Orchestrator",
+          "icon": "gear",
+          "shape": "hex",
+          "x": 2,
+          "y": 2,
+          "tier": "app"
+        },
+        {
+          "id": "state",
+          "label": "Saga state",
+          "icon": "db",
+          "shape": "cylinder",
+          "x": 2,
+          "y": 4,
+          "tier": "data"
+        },
+        {
+          "id": "orders",
+          "label": "Orders",
+          "icon": "server",
+          "shape": "box",
+          "x": 4,
+          "y": 0,
+          "tier": "app"
+        },
+        {
+          "id": "inv",
+          "label": "Inventory",
+          "icon": "server",
+          "shape": "box",
+          "x": 5,
+          "y": 2,
+          "tier": "app"
+        },
+        {
+          "id": "pay",
+          "label": "Payments",
+          "icon": "money",
+          "shape": "box",
+          "x": 4,
+          "y": 4,
+          "tier": "app"
+        },
+        {
+          "id": "ship",
+          "label": "Shipping",
+          "icon": "server",
+          "shape": "box",
+          "x": 6,
+          "y": 4,
+          "tier": "app"
+        }
+      ],
+      "edges": [
+        {
+          "id": "c-o",
+          "from": "client",
+          "to": "orch",
+          "label": "place order"
+        },
+        {
+          "id": "o-orders",
+          "from": "orch",
+          "to": "orders",
+          "label": "create"
+        },
+        {
+          "id": "o-inv",
+          "from": "orch",
+          "to": "inv",
+          "label": "reserve"
+        },
+        {
+          "id": "o-pay",
+          "from": "orch",
+          "to": "pay",
+          "label": "charge"
+        },
+        {
+          "id": "o-ship",
+          "from": "orch",
+          "to": "ship",
+          "label": "ship"
+        },
+        {
+          "id": "o-state",
+          "from": "orch",
+          "to": "state",
+          "label": "current step"
+        },
+        {
+          "id": "p-o",
+          "from": "twopc",
+          "to": "orch",
+          "label": "locks held",
+          "style": "dashed",
+          "rejected": true
+        }
+      ],
+      "steps": [
+        {
+          "title": "No commit spans services",
+          "tag": "problem",
+          "text": "A local transaction cannot span services, so there is no single commit that makes all three changes at once.",
+          "keyIdea": "Order, charge, and inventory live in different databases; a partial failure leaves a stuck order.",
+          "show": [
+            "twopc",
+            "client",
+            "orch",
+            "state",
+            "orders",
+            "inv",
+            "pay",
+            "ship"
+          ],
+          "focus": [
+            "orders",
+            "inv",
+            "pay"
+          ],
+          "source": "s1"
+        },
+        {
+          "title": "2PC with an external provider",
+          "tag": "trap",
+          "text": "Proposing 2PC for a workflow that involves an external payment provider or spans regions.",
+          "keyIdea": "2PC holds locks between phases and blocks if the coordinator dies; external providers have no prepare phase.",
+          "focus": [
+            "twopc",
+            "orch"
+          ],
+          "flow": [
+            {
+              "edge": "p-o",
+              "dir": "fwd",
+              "kind": "error",
+              "label": "locks held"
+            }
+          ],
+          "source": "traps"
+        },
+        {
+          "title": "A chain of local steps",
+          "tag": "solution",
+          "text": "Each step is a real local transaction in one service, so no distributed locks are held.",
+          "keyIdea": "The saga is eventually consistent; between steps other readers can see intermediate state.",
+          "focus": [
+            "client",
+            "orch",
+            "orders",
+            "inv",
+            "pay"
+          ],
+          "flow": [
+            {
+              "edge": "c-o",
+              "dir": "fwd",
+              "kind": "request",
+              "label": "place order"
+            },
+            {
+              "edge": "o-orders",
+              "dir": "fwd",
+              "kind": "request",
+              "label": "create"
+            },
+            {
+              "edge": "o-inv",
+              "dir": "fwd",
+              "kind": "request",
+              "label": "reserve"
+            },
+            {
+              "edge": "o-pay",
+              "dir": "fwd",
+              "kind": "request",
+              "label": "charge"
+            }
+          ],
+          "source": "s4"
+        },
+        {
+          "title": "Compensate in reverse",
+          "tag": "solution",
+          "text": "On failure, the saga runs compensating actions in reverse order for the steps that already completed.",
+          "keyIdea": "Compensations are business operations, a release or a cancellation, and must be idempotent.",
+          "focus": [
+            "orch",
+            "pay",
+            "inv",
+            "orders"
+          ],
+          "flow": [
+            {
+              "edge": "o-pay",
+              "dir": "fwd",
+              "kind": "error",
+              "label": "charge fails"
+            },
+            {
+              "edge": "o-inv",
+              "dir": "fwd",
+              "kind": "request",
+              "label": "release stock"
+            },
+            {
+              "edge": "o-orders",
+              "dir": "fwd",
+              "kind": "request",
+              "label": "cancel order"
+            }
+          ],
+          "source": "s4"
+        },
+        {
+          "title": "Irreversible step last",
+          "tag": "key",
+          "text": "Order steps so the least reversible actions come after all fallible checks have passed.",
+          "keyIdea": "A shipped package cannot be unshipped, so shipping waits until every check has passed.",
+          "focus": [
+            "orch",
+            "ship"
+          ],
+          "flow": [
+            {
+              "edge": "o-ship",
+              "dir": "fwd",
+              "kind": "request",
+              "label": "ship"
+            }
+          ],
+          "annotations": [
+            {
+              "node": "ship",
+              "text": "cannot be undone"
+            }
+          ],
+          "source": "s6"
+        },
+        {
+          "title": "Orchestrator: visible but central",
+          "tag": "tradeoff",
+          "text": "**Orchestration** makes complex flows visible and testable but centralizes control and becomes a dependency.",
+          "keyIdea": "Persist saga state so a crash resumes at the current step; alert on sagas that never finish.",
+          "focus": [
+            "orch",
+            "state"
+          ],
+          "flow": [
+            {
+              "edge": "o-state",
+              "dir": "fwd",
+              "kind": "request",
+              "label": "current step"
+            }
+          ],
+          "source": "tradeoffs"
+        }
+      ]
+    },
+    {
+      "id": "outbox",
+      "title": "Outbox and idempotent consumers",
+      "kind": "flow",
+      "source": "s8",
+      "legend": [
+        "request",
+        "async",
+        "error"
+      ],
+      "nodes": [
+        {
+          "id": "svc",
+          "label": "Order service",
+          "icon": "server",
+          "shape": "box",
+          "x": 0,
+          "y": 2,
+          "tier": "app"
+        },
+        {
+          "id": "biz",
+          "label": "Orders table",
+          "icon": "db",
+          "shape": "cylinder",
+          "x": 2,
+          "y": 0,
+          "tier": "data"
+        },
+        {
+          "id": "outbox",
+          "label": "Outbox table",
+          "icon": "db",
+          "shape": "cylinder",
+          "x": 2,
+          "y": 2,
+          "tier": "data"
+        },
+        {
+          "id": "dual",
+          "label": "Dual write",
+          "icon": "warning",
+          "shape": "box",
+          "x": 4,
+          "y": 0,
+          "tier": "ext",
+          "rejected": true
+        },
+        {
+          "id": "relay",
+          "label": "Relay / CDC",
+          "icon": "worker",
+          "shape": "box",
+          "x": 4,
+          "y": 2,
+          "tier": "async"
+        },
+        {
+          "id": "seen",
+          "label": "Processed IDs",
+          "icon": "db",
+          "shape": "cylinder",
+          "x": 4,
+          "y": 4,
+          "tier": "data"
+        },
+        {
+          "id": "broker",
+          "label": "Broker",
+          "icon": "queue",
+          "shape": "box",
+          "x": 6,
+          "y": 2,
+          "tier": "async"
+        },
+        {
+          "id": "consumer",
+          "label": "Consumer",
+          "icon": "server",
+          "shape": "box",
+          "x": 6,
+          "y": 4,
+          "tier": "app"
+        }
+      ],
+      "edges": [
+        {
+          "id": "s-biz",
+          "from": "svc",
+          "to": "biz",
+          "label": "update"
+        },
+        {
+          "id": "s-ob",
+          "from": "svc",
+          "to": "outbox",
+          "label": "insert event"
+        },
+        {
+          "id": "ob-r",
+          "from": "outbox",
+          "to": "relay",
+          "label": "unsent rows",
+          "style": "dashed"
+        },
+        {
+          "id": "r-b",
+          "from": "relay",
+          "to": "broker",
+          "label": "publish",
+          "style": "dashed"
+        },
+        {
+          "id": "b-c",
+          "from": "broker",
+          "to": "consumer",
+          "label": "event",
+          "style": "dashed"
+        },
+        {
+          "id": "c-seen",
+          "from": "consumer",
+          "to": "seen",
+          "label": "record ID"
+        },
+        {
+          "id": "d-b",
+          "from": "dual",
+          "to": "broker",
+          "label": "after commit",
+          "style": "dashed",
+          "rejected": true
+        }
+      ],
+      "steps": [
+        {
+          "title": "Two systems, two outcomes",
+          "tag": "problem",
+          "text": "Writing the database change and publishing the event are two systems, so one can succeed while the other fails.",
+          "keyIdea": "Saga steps hand off through events; a lost event silently stops the workflow.",
+          "show": [
+            "svc",
+            "biz",
+            "outbox",
+            "dual",
+            "relay",
+            "seen",
+            "broker",
+            "consumer"
+          ],
+          "focus": [
+            "svc",
+            "biz",
+            "broker"
+          ],
+          "source": "s8"
+        },
+        {
+          "title": "Event in the same transaction",
+          "tag": "solution",
+          "text": "The **outbox** writes the event into a table in the same local transaction as the state change.",
+          "keyIdea": "If the transaction fails the event never exists; if it commits, the event is safe.",
+          "focus": [
+            "svc",
+            "biz",
+            "outbox"
+          ],
+          "flow": [
+            {
+              "edge": "s-biz",
+              "dir": "fwd",
+              "kind": "request",
+              "label": "update"
+            },
+            {
+              "edge": "s-ob",
+              "dir": "fwd",
+              "kind": "request",
+              "label": "insert event"
+            }
+          ],
+          "annotations": [
+            {
+              "node": "outbox",
+              "text": "one local commit"
+            }
+          ],
+          "source": "s8"
+        },
+        {
+          "title": "Relay publishes, marks sent",
+          "tag": "solution",
+          "text": "A relay process, or change data capture on the outbox table, publishes events and marks them sent.",
+          "keyIdea": "Failed publishes stay in the outbox and retry; purge sent rows.",
+          "focus": [
+            "outbox",
+            "relay",
+            "broker"
+          ],
+          "flow": [
+            {
+              "edge": "ob-r",
+              "dir": "fwd",
+              "kind": "async",
+              "label": "unsent rows"
+            },
+            {
+              "edge": "r-b",
+              "dir": "fwd",
+              "kind": "async",
+              "label": "publish"
+            }
+          ],
+          "source": "s8"
+        },
+        {
+          "title": "Consumers dedupe by ID",
+          "tag": "key",
+          "text": "Give each command or event a stable ID and record processed IDs in the same transaction as the effect.",
+          "keyIdea": "The outbox is at-least-once; a retry must never refund or reserve twice.",
+          "focus": [
+            "broker",
+            "consumer",
+            "seen"
+          ],
+          "flow": [
+            {
+              "edge": "b-c",
+              "dir": "fwd",
+              "kind": "async",
+              "label": "event"
+            },
+            {
+              "edge": "c-seen",
+              "dir": "fwd",
+              "kind": "request",
+              "label": "record ID"
+            }
+          ],
+          "source": "s9"
+        },
+        {
+          "title": "Publish after commit",
+          "tag": "trap",
+          "text": "Publishing events after the database commit without an outbox, then losing events on a crash.",
+          "keyIdea": "A crash between commit and publish loses the event for good.",
+          "focus": [
+            "dual",
+            "broker"
+          ],
+          "flow": [
+            {
+              "edge": "d-b",
+              "dir": "fwd",
+              "kind": "error",
+              "label": "after commit"
+            }
+          ],
+          "source": "traps"
+        },
+        {
+          "title": "CDC adds lag",
+          "tag": "tradeoff",
+          "text": "**Change data capture** avoids application polling but introduces pipeline lag and a new failure domain.",
+          "keyIdea": "Monitor outbox lag, publish failures, and dead-letter depth.",
+          "focus": [
+            "relay"
+          ],
+          "annotations": [
+            {
+              "node": "relay",
+              "text": "watch outbox lag"
+            }
+          ],
+          "source": "tradeoffs"
+        }
+      ]
+    }
+  ]
+}

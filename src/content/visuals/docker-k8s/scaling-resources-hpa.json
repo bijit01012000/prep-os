@@ -1,0 +1,764 @@
+{
+  "topicId": "docker-k8s/scaling-resources-hpa",
+  "hook": "Requests drive scheduling and HPA percentages, limits drive throttling and OOMKills.",
+  "mentalModel": {
+    "analogy": "Requests are the reserved table, limits are the fire-code cap, and the HPA is the host adding tables as the queue grows.",
+    "chunks": [
+      "Requests: guaranteed, drive scheduling",
+      "Limits: throttle CPU, kill memory",
+      "HPA scales on percent of requests",
+      "Cluster Autoscaler adds nodes",
+      "Rollouts stall, PDBs guard drains"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "hpa",
+      "title": "HPA decides replicas",
+      "kind": "flow",
+      "source": "hpa",
+      "legend": [
+        "request",
+        "response",
+        "async",
+        "error"
+      ],
+      "nodes": [
+        {
+          "id": "ms",
+          "label": "metrics-server",
+          "icon": "chart",
+          "shape": "box",
+          "x": 0,
+          "y": 2,
+          "tier": "data"
+        },
+        {
+          "id": "hpa",
+          "label": "HPA",
+          "icon": "gear",
+          "shape": "hex",
+          "x": 3,
+          "y": 2,
+          "tier": "app"
+        },
+        {
+          "id": "deploy",
+          "label": "Deployment",
+          "icon": "server",
+          "shape": "stack",
+          "x": 6,
+          "y": 2,
+          "tier": "app"
+        },
+        {
+          "id": "ca",
+          "label": "Cluster Autoscaler",
+          "icon": "cloud",
+          "shape": "box",
+          "x": 6,
+          "y": 4,
+          "tier": "ext"
+        },
+        {
+          "id": "db",
+          "label": "Database",
+          "icon": "db",
+          "shape": "cylinder",
+          "x": 3,
+          "y": 0,
+          "tier": "data"
+        }
+      ],
+      "edges": [
+        {
+          "id": "m-h",
+          "from": "ms",
+          "to": "hpa",
+          "label": "CPU, memory"
+        },
+        {
+          "id": "h-d",
+          "from": "hpa",
+          "to": "deploy",
+          "label": "sets replicas"
+        },
+        {
+          "id": "d-c",
+          "from": "deploy",
+          "to": "ca",
+          "label": "Pending Pods",
+          "style": "dashed"
+        },
+        {
+          "id": "d-db",
+          "from": "deploy",
+          "to": "db",
+          "label": "connections",
+          "style": "dashed"
+        }
+      ],
+      "steps": [
+        {
+          "title": "The scaling formula",
+          "tag": "key",
+          "text": "Every ~15 s it computes **desiredReplicas = ceil(currentReplicas × currentMetric / targetMetric)**, clamped to min/max — e.g. 4 Pods at 90% CPU with a 60% target → ceil(4 × 90 / 60) = **6**.",
+          "keyIdea": "Every 15 s the HPA turns the metric ratio into a replica count: 4 Pods become 6.",
+          "show": [
+            "ms",
+            "hpa",
+            "deploy",
+            "ca",
+            "db"
+          ],
+          "focus": [
+            "hpa",
+            "deploy"
+          ],
+          "flow": [
+            {
+              "edge": "m-h",
+              "dir": "fwd",
+              "kind": "response",
+              "label": "CPU, memory"
+            },
+            {
+              "edge": "h-d",
+              "dir": "fwd",
+              "kind": "request",
+              "label": "sets replicas"
+            }
+          ],
+          "annotations": [
+            {
+              "node": "hpa",
+              "text": "4 Pods → 6 Pods"
+            }
+          ],
+          "source": "questions"
+        },
+        {
+          "title": "Utilisation is relative to requests",
+          "tag": "key",
+          "text": "CPU utilisation is measured **relative to the Pods' requests** via metrics-server; custom or external metrics (RPS, Kafka lag) come through an adapter or KEDA.",
+          "keyIdea": "No request means no CPU percentage; custom metrics arrive via an adapter or KEDA.",
+          "focus": [
+            "ms",
+            "hpa"
+          ],
+          "flow": [
+            {
+              "edge": "m-h",
+              "dir": "fwd",
+              "kind": "response",
+              "label": "CPU, memory"
+            }
+          ],
+          "annotations": [
+            {
+              "node": "ms",
+              "text": "vs requests"
+            }
+          ],
+          "source": "questions"
+        },
+        {
+          "title": "Stabilisation prevents flapping",
+          "tag": "tradeoff",
+          "text": "A tolerance band and the **scale-down stabilisation window** (default 300 s) prevent flapping.",
+          "keyIdea": "A tolerance band and a 300 s scale-down window keep replicas from flapping.",
+          "focus": [
+            "hpa"
+          ],
+          "flow": [
+            {
+              "edge": "h-d",
+              "dir": "fwd",
+              "kind": "async",
+              "label": "scale down slowly"
+            }
+          ],
+          "annotations": [
+            {
+              "node": "hpa",
+              "text": "300 s window"
+            }
+          ],
+          "source": "questions"
+        },
+        {
+          "title": "JVM start-up fools CPU",
+          "tag": "trap",
+          "text": "A JVM burns CPU at **start-up** (JIT, class loading), so new Pods look busy and trigger **more scale-up**;",
+          "keyIdea": "New JVM Pods look busy at start-up and trigger even more scale-up.",
+          "focus": [
+            "deploy",
+            "hpa"
+          ],
+          "flow": [
+            {
+              "edge": "m-h",
+              "dir": "fwd",
+              "kind": "error",
+              "label": "busy at start-up"
+            },
+            {
+              "edge": "h-d",
+              "dir": "fwd",
+              "kind": "error",
+              "label": "more scale-up"
+            }
+          ],
+          "source": "questions"
+        },
+        {
+          "title": "Cap by database connections",
+          "tag": "trap",
+          "text": "Also cap maxReplicas by the **database connection** budget.",
+          "keyIdea": "More Pods means more DB connections, so maxReplicas must fit the database budget.",
+          "focus": [
+            "deploy",
+            "db"
+          ],
+          "flow": [
+            {
+              "edge": "d-db",
+              "dir": "fwd",
+              "kind": "error",
+              "label": "connections"
+            }
+          ],
+          "annotations": [
+            {
+              "node": "db",
+              "text": "max_connections budget"
+            }
+          ],
+          "source": "questions"
+        },
+        {
+          "title": "Nodes need their own scaler",
+          "tag": "solution",
+          "text": "**Cluster Autoscaler** (or Karpenter) changes the **number of nodes**: it adds nodes when Pods are Pending for lack of capacity and removes under-used ones.",
+          "keyIdea": "HPA adds Pods; Cluster Autoscaler adds nodes when Pods are Pending.",
+          "focus": [
+            "ca",
+            "deploy"
+          ],
+          "flow": [
+            {
+              "edge": "d-c",
+              "dir": "fwd",
+              "kind": "async",
+              "label": "Pending Pods"
+            }
+          ],
+          "annotations": [
+            {
+              "node": "ca",
+              "text": "adds or removes nodes"
+            }
+          ],
+          "source": "questions"
+        }
+      ]
+    },
+    {
+      "id": "resources",
+      "title": "Requests, limits and QoS",
+      "kind": "flow",
+      "source": "requests-limits",
+      "legend": [
+        "request",
+        "error",
+        "response"
+      ],
+      "nodes": [
+        {
+          "id": "req",
+          "label": "Requests",
+          "icon": "target",
+          "shape": "box",
+          "x": 0,
+          "y": 0,
+          "tier": "app"
+        },
+        {
+          "id": "sched",
+          "label": "Scheduler",
+          "icon": "magnifier",
+          "shape": "box",
+          "x": 3,
+          "y": 0,
+          "tier": "app"
+        },
+        {
+          "id": "be",
+          "label": "BestEffort",
+          "icon": "warning",
+          "shape": "box",
+          "x": 6,
+          "y": 0,
+          "tier": "ext"
+        },
+        {
+          "id": "lim",
+          "label": "Limits",
+          "icon": "lock",
+          "shape": "box",
+          "x": 0,
+          "y": 4,
+          "tier": "app"
+        },
+        {
+          "id": "thr",
+          "label": "CPU throttled",
+          "icon": "clock",
+          "shape": "box",
+          "x": 3,
+          "y": 2,
+          "tier": "async"
+        },
+        {
+          "id": "oom",
+          "label": "OOMKilled",
+          "icon": "fire",
+          "shape": "box",
+          "x": 6,
+          "y": 4,
+          "tier": "ext"
+        }
+      ],
+      "edges": [
+        {
+          "id": "r-s",
+          "from": "req",
+          "to": "sched",
+          "label": "sum must fit"
+        },
+        {
+          "id": "s-b",
+          "from": "sched",
+          "to": "be",
+          "label": "no requests",
+          "style": "dashed"
+        },
+        {
+          "id": "l-t",
+          "from": "lim",
+          "to": "thr",
+          "label": "over CPU limit"
+        },
+        {
+          "id": "l-o",
+          "from": "lim",
+          "to": "oom",
+          "label": "over memory limit"
+        }
+      ],
+      "steps": [
+        {
+          "title": "Requests drive scheduling",
+          "tag": "key",
+          "text": "**Requests** are what a container is guaranteed: the **scheduler** only places a Pod on a node whose allocatable capacity covers the sum of requests, CPU requests set the share under contention, and HPA utilisation is computed against them.",
+          "keyIdea": "Requests are guaranteed capacity: they drive placement, CPU share and HPA percentages.",
+          "show": [
+            "req",
+            "sched",
+            "be",
+            "lim",
+            "thr",
+            "oom"
+          ],
+          "focus": [
+            "req",
+            "sched"
+          ],
+          "flow": [
+            {
+              "edge": "r-s",
+              "dir": "fwd",
+              "kind": "request",
+              "label": "sum must fit"
+            }
+          ],
+          "source": "questions"
+        },
+        {
+          "title": "CPU over limit: throttled",
+          "tag": "solution",
+          "text": "CPU is **compressible**: the CFS bandwidth controller **throttles** the container for the rest of each 100 ms period, so it runs slower (latency spikes) but keeps running.",
+          "keyIdea": "Exceeding the CPU limit slows the container for the rest of a 100 ms period.",
+          "focus": [
+            "lim",
+            "thr"
+          ],
+          "flow": [
+            {
+              "edge": "l-t",
+              "dir": "fwd",
+              "kind": "error",
+              "label": "over CPU limit"
+            }
+          ],
+          "annotations": [
+            {
+              "node": "thr",
+              "text": "slower, still running"
+            }
+          ],
+          "source": "questions"
+        },
+        {
+          "title": "Memory over limit: killed",
+          "tag": "trap",
+          "text": "Memory is **incompressible**: when usage exceeds the limit the kernel OOM killer terminates the process — status **OOMKilled**, exit code **137** — and the kubelet restarts it (eventually CrashLoopBackOff if it repeats).",
+          "keyIdea": "Exceeding the memory limit is fatal: OOMKilled with exit code 137, then a restart.",
+          "focus": [
+            "lim",
+            "oom"
+          ],
+          "flow": [
+            {
+              "edge": "l-o",
+              "dir": "fwd",
+              "kind": "error",
+              "label": "over memory limit"
+            }
+          ],
+          "annotations": [
+            {
+              "node": "oom",
+              "text": "exit code 137"
+            }
+          ],
+          "source": "questions"
+        },
+        {
+          "title": "No requests: evicted first",
+          "tag": "trap",
+          "text": "**BestEffort**: no requests or limits — evicted **first** under node memory pressure.",
+          "keyIdea": "BestEffort Pods, with no requests or limits, are evicted first.",
+          "focus": [
+            "sched",
+            "be"
+          ],
+          "flow": [
+            {
+              "edge": "s-b",
+              "dir": "fwd",
+              "kind": "error",
+              "label": "no requests"
+            }
+          ],
+          "annotations": [
+            {
+              "node": "be",
+              "text": "evicted first"
+            }
+          ],
+          "source": "questions"
+        },
+        {
+          "title": "Memory: request equals limit",
+          "tag": "solution",
+          "text": "**Memory: request = limit** (e.g. 1Gi) with `-XX:MaxRAMPercentage=75`, leaving room for non-heap, so the Pod is predictable and not evicted.",
+          "keyIdea": "Set memory request equal to limit and heap to 75% so the Pod is predictable.",
+          "focus": [
+            "req",
+            "lim"
+          ],
+          "flow": [
+            {
+              "edge": "r-s",
+              "dir": "fwd",
+              "kind": "response",
+              "label": "request = limit"
+            }
+          ],
+          "annotations": [
+            {
+              "node": "lim",
+              "text": "MaxRAMPercentage=75"
+            }
+          ],
+          "source": "questions"
+        },
+        {
+          "title": "CPU: skip a tight limit",
+          "tag": "tradeoff",
+          "text": "**CPU: request** = measured steady state (e.g. 500m) and either **no CPU limit** or a generous one, because tight limits throttle JIT/GC and slow start-up.",
+          "keyIdea": "Request the measured CPU and use no limit or a generous one.",
+          "focus": [
+            "req",
+            "thr"
+          ],
+          "flow": [
+            {
+              "edge": "l-t",
+              "dir": "fwd",
+              "kind": "error",
+              "label": "tight limit"
+            }
+          ],
+          "annotations": [
+            {
+              "node": "req",
+              "text": "500m measured"
+            }
+          ],
+          "source": "questions"
+        }
+      ]
+    },
+    {
+      "id": "rollout-guard",
+      "title": "Rollouts and disruption",
+      "kind": "flow",
+      "source": "rollouts",
+      "legend": [
+        "request",
+        "error",
+        "response"
+      ],
+      "nodes": [
+        {
+          "id": "ci",
+          "label": "CI pipeline",
+          "icon": "code",
+          "shape": "actor",
+          "x": 0,
+          "y": 2,
+          "tier": "edge"
+        },
+        {
+          "id": "deploy",
+          "label": "Deployment",
+          "icon": "gear",
+          "shape": "box",
+          "x": 3,
+          "y": 2,
+          "tier": "app"
+        },
+        {
+          "id": "new",
+          "label": "New Pods",
+          "icon": "worker",
+          "shape": "stack",
+          "x": 6,
+          "y": 0,
+          "tier": "app"
+        },
+        {
+          "id": "old",
+          "label": "Old Pods",
+          "icon": "worker",
+          "shape": "stack",
+          "x": 6,
+          "y": 4,
+          "tier": "app"
+        },
+        {
+          "id": "pdb",
+          "label": "PDB",
+          "icon": "shield",
+          "shape": "hex",
+          "x": 3,
+          "y": 4,
+          "tier": "ext"
+        }
+      ],
+      "edges": [
+        {
+          "id": "c-d",
+          "from": "ci",
+          "to": "deploy",
+          "label": "rollout status"
+        },
+        {
+          "id": "d-n",
+          "from": "deploy",
+          "to": "new",
+          "label": "surge"
+        },
+        {
+          "id": "d-o",
+          "from": "deploy",
+          "to": "old",
+          "label": "keep available"
+        },
+        {
+          "id": "p-o",
+          "from": "pdb",
+          "to": "old",
+          "label": "minAvailable",
+          "style": "dashed"
+        }
+      ],
+      "steps": [
+        {
+          "title": "Surge rounds up, floor down",
+          "tag": "key",
+          "text": "maxSurge rounds **up**: ceil(2.5) = 3 → at most **13** Pods. maxUnavailable rounds **down**: floor(2.5) = 2 → at least **8** available.",
+          "keyIdea": "With 10 replicas and 25% settings, up to 13 Pods exist and 8 stay available.",
+          "show": [
+            "ci",
+            "deploy",
+            "new",
+            "old",
+            "pdb"
+          ],
+          "focus": [
+            "deploy",
+            "new",
+            "old"
+          ],
+          "flow": [
+            {
+              "edge": "d-n",
+              "dir": "fwd",
+              "kind": "request",
+              "label": "surge"
+            },
+            {
+              "edge": "d-o",
+              "dir": "fwd",
+              "kind": "request",
+              "label": "keep available"
+            }
+          ],
+          "annotations": [
+            {
+              "node": "new",
+              "text": "at most 13 Pods"
+            },
+            {
+              "node": "old",
+              "text": "at least 8 available"
+            }
+          ],
+          "source": "questions"
+        },
+        {
+          "title": "Bad version: rollout stalls",
+          "tag": "trap",
+          "text": "The rollout **stalls**: maxUnavailable keeps enough old Pods serving, new Pods sit not-Ready (or in CrashLoopBackOff).",
+          "keyIdea": "New Pods never become Ready; old Pods keep serving.",
+          "focus": [
+            "deploy",
+            "new",
+            "old"
+          ],
+          "flow": [
+            {
+              "edge": "d-n",
+              "dir": "fwd",
+              "kind": "error",
+              "label": "not Ready"
+            }
+          ],
+          "source": "questions"
+        },
+        {
+          "title": "No automatic rollback",
+          "tag": "trap",
+          "text": "After **progressDeadlineSeconds** the Deployment reports `Progressing=False` / `ProgressDeadlineExceeded`, but **nothing is rolled back automatically**.",
+          "keyIdea": "Kubernetes only marks the rollout failed after 600 s; it never undoes it.",
+          "focus": [
+            "deploy"
+          ],
+          "flow": [
+            {
+              "edge": "d-n",
+              "dir": "fwd",
+              "kind": "error",
+              "label": "600 s deadline"
+            }
+          ],
+          "annotations": [
+            {
+              "node": "deploy",
+              "text": "no auto rollback"
+            }
+          ],
+          "source": "questions"
+        },
+        {
+          "title": "CI gates and undoes",
+          "tag": "solution",
+          "text": "Gate the pipeline on `kubectl rollout status --timeout` and run `rollout undo` on failure, or use **Argo Rollouts/Flagger** for automated canary analysis and rollback.",
+          "keyIdea": "The pipeline waits on rollout status and runs undo on failure.",
+          "focus": [
+            "ci",
+            "deploy"
+          ],
+          "flow": [
+            {
+              "edge": "c-d",
+              "dir": "fwd",
+              "kind": "request",
+              "label": "rollout status"
+            },
+            {
+              "edge": "c-d",
+              "dir": "back",
+              "kind": "response",
+              "label": "rollout undo"
+            }
+          ],
+          "annotations": [
+            {
+              "node": "ci",
+              "text": "or Argo Rollouts"
+            }
+          ],
+          "source": "questions"
+        },
+        {
+          "title": "PDB protects drains",
+          "tag": "solution",
+          "text": "A PDB limits how many Pods of an app may be down at once due to **voluntary disruptions** — node drains, cluster upgrades, autoscaler scale-down — via `minAvailable` or `maxUnavailable`.",
+          "keyIdea": "A PDB caps voluntary disruptions such as drains and upgrades.",
+          "focus": [
+            "pdb",
+            "old"
+          ],
+          "flow": [
+            {
+              "edge": "p-o",
+              "dir": "fwd",
+              "kind": "response",
+              "label": "minAvailable"
+            }
+          ],
+          "source": "questions"
+        },
+        {
+          "title": "minAvailable equals replicas",
+          "tag": "trap",
+          "text": "Setting `minAvailable` equal to the replica count **blocks drains** forever.",
+          "keyIdea": "A PDB that allows zero disruptions blocks node drains forever.",
+          "focus": [
+            "pdb",
+            "old"
+          ],
+          "flow": [
+            {
+              "edge": "p-o",
+              "dir": "fwd",
+              "kind": "error",
+              "label": "blocks drains"
+            }
+          ],
+          "annotations": [
+            {
+              "node": "pdb",
+              "text": "drains blocked"
+            }
+          ],
+          "source": "questions"
+        }
+      ]
+    }
+  ]
+}

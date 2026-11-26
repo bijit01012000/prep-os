@@ -1,0 +1,199 @@
+{
+  "topicId": "hld/p-fanning-out-updates",
+  "hook": "The design question is not whether to fan out, but when and how much to fan out.",
+  "mentalModel": {
+    "analogy": "A newspaper: most stories are delivered to every doorstep overnight, but the celebrity column waits at the newsstand for readers to pick up.",
+    "chunks": [
+      "Push: pay at publish time",
+      "Pull: pay at every read",
+      "Celebrities stored once, merged on read",
+      "Async queue, paged followers, checkpoints",
+      "Idempotent insert by item id",
+      "Feeds: ids only, capped, cursor pages"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "hybrid",
+      "title": "Push, pull, and hybrid",
+      "kind": "flow",
+      "source": "s7",
+      "legend": ["request", "response", "async", "error"],
+      "nodes": [
+        { "id": "celeb", "label": "Celebrity", "icon": "user", "shape": "actor", "x": 0, "y": 0, "tier": "edge" },
+        { "id": "author", "label": "Author", "icon": "user", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "items", "label": "Item store", "icon": "db", "shape": "cylinder", "x": 2, "y": 0, "tier": "data" },
+        { "id": "api", "label": "Publish API", "icon": "server", "shape": "box", "x": 2, "y": 2, "tier": "app" },
+        { "id": "inline", "label": "Sync fan-out", "icon": "clock", "shape": "box", "x": 2, "y": 4, "tier": "ext", "rejected": true },
+        { "id": "reader", "label": "Reader", "icon": "phone", "shape": "actor", "x": 4, "y": 0, "tier": "edge" },
+        { "id": "queue", "label": "Fan-out queue", "icon": "queue", "shape": "box", "x": 4, "y": 2, "tier": "async" },
+        { "id": "feeds", "label": "Feed store", "icon": "cache", "shape": "cylinder", "x": 6, "y": 0, "tier": "data" },
+        { "id": "workers", "label": "Workers", "icon": "worker", "shape": "stack", "x": 6, "y": 2, "tier": "async" }
+      ],
+      "edges": [
+        { "id": "a-api", "from": "author", "to": "api", "label": "post" },
+        { "id": "api-items", "from": "api", "to": "items", "label": "save" },
+        { "id": "api-q", "from": "api", "to": "queue", "label": "event", "style": "dashed" },
+        { "id": "q-w", "from": "queue", "to": "workers", "style": "dashed" },
+        { "id": "w-feeds", "from": "workers", "to": "feeds", "label": "append id" },
+        { "id": "c-items", "from": "celeb", "to": "items", "label": "store once" },
+        { "id": "r-feeds", "from": "reader", "to": "feeds", "label": "read list" },
+        { "id": "r-items", "from": "reader", "to": "items", "label": "pull celeb posts" },
+        { "id": "i-api", "from": "inline", "to": "api", "label": "write every feed", "style": "dashed", "rejected": true }
+      ],
+      "steps": [
+        {
+          "title": "When and how much",
+          "tag": "problem",
+          "text": "The design question is not whether to fan out, but **when** and **how much** to fan out.",
+          "keyIdea": "One post may reach hundreds of followers or tens of millions; that work lands on writes or on reads.",
+          "show": ["celeb", "author", "items", "api", "inline", "reader", "queue", "feeds", "workers"],
+          "focus": ["author", "api", "reader"],
+          "source": "s1"
+        },
+        {
+          "title": "Push into follower feeds",
+          "tag": "solution",
+          "text": "Workers read the follower list, often in pages, and append the item id to each follower's feed cache or table.",
+          "keyIdea": "Publish saves once and enqueues; workers append the id to every follower's precomputed feed.",
+          "focus": ["author", "api", "items", "queue", "workers", "feeds"],
+          "flow": [
+            { "edge": "a-api", "dir": "fwd", "kind": "request", "label": "post" },
+            { "edge": "api-items", "dir": "fwd", "kind": "request", "label": "save" },
+            { "edge": "api-q", "dir": "fwd", "kind": "async", "label": "event" },
+            { "edge": "q-w", "dir": "fwd", "kind": "async" },
+            { "edge": "w-feeds", "dir": "fwd", "kind": "request", "label": "append id" }
+          ],
+          "source": "s4"
+        },
+        {
+          "title": "Writes amplify",
+          "tag": "tradeoff",
+          "text": "Writes amplify: one post becomes as many writes as there are followers, plus index and cache updates.",
+          "keyIdea": "Reads become one lookup, but each post costs one write per follower.",
+          "focus": ["workers", "feeds"],
+          "annotations": [ { "node": "workers", "text": "followers × publish rate" } ],
+          "source": "s4"
+        },
+        {
+          "title": "Celebrities are not pushed",
+          "tag": "solution",
+          "text": "Mark accounts above a follower threshold as **high-fan-out** and do not push their posts into follower feeds.",
+          "keyIdea": "Above a tunable threshold, the post is stored once and skips the fan-out pipeline.",
+          "focus": ["celeb", "items"],
+          "flow": [ { "edge": "c-items", "dir": "fwd", "kind": "request", "label": "store once" } ],
+          "source": "s7"
+        },
+        {
+          "title": "Merge at read time",
+          "tag": "key",
+          "text": "At read time, merge the precomputed feed with recent posts pulled from the high-fan-out accounts the user follows.",
+          "keyIdea": "The reader combines its pushed list with pulled celebrity posts, then dedupes and ranks.",
+          "focus": ["reader", "feeds", "items"],
+          "flow": [
+            { "edge": "r-feeds", "dir": "fwd", "kind": "request", "label": "read list" },
+            { "edge": "r-items", "dir": "fwd", "kind": "request", "label": "pull celeb posts" },
+            { "edge": "r-items", "dir": "back", "kind": "response", "label": "recent posts" }
+          ],
+          "annotations": [ { "node": "reader", "text": "dedupe by item id" } ],
+          "source": "s7"
+        },
+        {
+          "title": "Fan-out inside the request",
+          "tag": "trap",
+          "text": "Doing fan-out synchronously inside the publish request so posting latency scales with follower count.",
+          "keyIdea": "Publishing must return after saving and enqueuing, not after writing every feed.",
+          "focus": ["inline", "api"],
+          "flow": [ { "edge": "i-api", "dir": "fwd", "kind": "error", "label": "write every feed" } ],
+          "source": "traps"
+        }
+      ]
+    },
+    {
+      "id": "pipeline",
+      "title": "Pipeline and feed store",
+      "kind": "flow",
+      "source": "s8",
+      "legend": ["request", "async", "error"],
+      "nodes": [
+        { "id": "log", "label": "Event log", "icon": "file", "shape": "box", "x": 0, "y": 2, "tier": "async" },
+        { "id": "queue", "label": "Fan-out queue", "icon": "queue", "shape": "box", "x": 2, "y": 2, "tier": "async" },
+        { "id": "ckpt", "label": "Checkpoint", "icon": "counter", "shape": "note", "x": 4, "y": 0, "tier": "data" },
+        { "id": "worker", "label": "Worker", "icon": "worker", "shape": "stack", "x": 4, "y": 2, "tier": "async" },
+        { "id": "dlq", "label": "Dead letters", "icon": "queue", "shape": "box", "x": 4, "y": 4, "tier": "async" },
+        { "id": "shards", "label": "Feed shards", "icon": "db", "shape": "cylinder", "x": 6, "y": 2, "tier": "data" },
+        { "id": "reader", "label": "Feed read", "icon": "phone", "shape": "actor", "x": 6, "y": 4, "tier": "edge" }
+      ],
+      "edges": [
+        { "id": "log-q", "from": "log", "to": "queue", "label": "event", "style": "dashed" },
+        { "id": "q-w", "from": "queue", "to": "worker", "label": "job", "style": "dashed" },
+        { "id": "w-ck", "from": "worker", "to": "ckpt", "label": "follower page" },
+        { "id": "w-dlq", "from": "worker", "to": "dlq", "label": "repeated failure", "style": "dashed" },
+        { "id": "w-sh", "from": "worker", "to": "shards", "label": "batched writes" },
+        { "id": "r-sh", "from": "reader", "to": "shards", "label": "cursor page" }
+      ],
+      "steps": [
+        {
+          "title": "Publish returns, fan-out follows",
+          "tag": "solution",
+          "text": "The publish request persists the item and publishes an event, then returns; it does not wait for fan-out.",
+          "keyIdea": "A durable event and a queue absorb bursts; partitioned workers scale apart from the API.",
+          "show": ["log", "queue", "ckpt", "worker", "dlq", "shards", "reader"],
+          "focus": ["log", "queue", "worker", "shards"],
+          "flow": [
+            { "edge": "log-q", "dir": "fwd", "kind": "async", "label": "event" },
+            { "edge": "q-w", "dir": "fwd", "kind": "async", "label": "job" },
+            { "edge": "w-sh", "dir": "fwd", "kind": "request", "label": "batched writes" }
+          ],
+          "source": "s8"
+        },
+        {
+          "title": "Retries duplicate posts",
+          "tag": "trap",
+          "text": "Making feed insertion non-idempotent, so retries duplicate posts in timelines.",
+          "keyIdea": "Queues deliver at least once; insert by item id so a retry is harmless.",
+          "focus": ["worker", "shards"],
+          "flow": [ { "edge": "w-sh", "dir": "fwd", "kind": "error", "label": "same id twice" } ],
+          "source": "traps"
+        },
+        {
+          "title": "Resume from a checkpoint",
+          "tag": "solution",
+          "text": "Progress should be checkpointed so a failed job resumes instead of restarting from the first follower.",
+          "keyIdea": "Workers page through followers and record progress, bounding memory and retry cost.",
+          "focus": ["worker", "ckpt"],
+          "flow": [ { "edge": "w-ck", "dir": "fwd", "kind": "request", "label": "follower page" } ],
+          "source": "s8"
+        },
+        {
+          "title": "Dead letters plus repair",
+          "tag": "solution",
+          "text": "A dead-letter queue plus a repair job handles followers whose feed write repeatedly failed.",
+          "focus": ["worker", "dlq"],
+          "flow": [ { "edge": "w-dlq", "dir": "fwd", "kind": "async", "label": "repeated failure" } ],
+          "annotations": [ { "node": "dlq", "text": "alert, repair job" } ],
+          "source": "s8"
+        },
+        {
+          "title": "Cursor pages, not offsets",
+          "tag": "key",
+          "text": "Use **cursor pagination** anchored to the last item seen, because offsets shift as new items arrive.",
+          "keyIdea": "Feeds hold item ids per user shard; bodies are hydrated with one batched multi-get.",
+          "focus": ["reader", "shards"],
+          "flow": [ { "edge": "r-sh", "dir": "fwd", "kind": "request", "label": "cursor page" } ],
+          "annotations": [ { "node": "shards", "text": "ids only, sharded by user" } ],
+          "source": "s9"
+        },
+        {
+          "title": "Capped feeds lose history",
+          "tag": "tradeoff",
+          "text": "**Capped feed length** bounds storage and read cost, but users lose access to older items through the feed.",
+          "keyIdea": "A feed is a recent window; trimming is a capacity decision.",
+          "focus": ["shards"],
+          "annotations": [ { "node": "shards", "text": "capped length" } ],
+          "source": "tradeoffs"
+        }
+      ]
+    }
+  ]
+}

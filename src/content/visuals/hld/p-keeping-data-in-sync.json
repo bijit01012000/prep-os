@@ -1,0 +1,190 @@
+{
+  "topicId": "hld/p-keeping-data-in-sync",
+  "hook": "One fact, several representations: write once, then propagate, and make every copy rebuildable.",
+  "mentalModel": {
+    "analogy": "A master recipe card with photocopies in every kitchen: you only ever edit the master, and a runner re-copies it in order.",
+    "chunks": [
+      "One source of truth per fact",
+      "Never dual-write: write once, propagate",
+      "Outbox or CDC carries changes",
+      "Idempotent, versioned, per-entity order",
+      "Tombstones for deletes",
+      "Reconcile and rebuild; watch lag"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "propagate",
+      "title": "Write once, then propagate",
+      "kind": "flow",
+      "source": "s4",
+      "legend": ["request", "async", "error"],
+      "nodes": [
+        { "id": "app", "label": "Product service", "icon": "server", "shape": "box", "x": 0, "y": 2, "tier": "app" },
+        { "id": "dual", "label": "Dual write", "icon": "warning", "shape": "box", "x": 2, "y": 0, "tier": "ext", "rejected": true },
+        { "id": "primary", "label": "Primary DB", "icon": "db", "shape": "cylinder", "x": 2, "y": 2, "tier": "data" },
+        { "id": "log", "label": "Change stream", "icon": "queue", "shape": "box", "x": 4, "y": 2, "tier": "async" },
+        { "id": "search", "label": "Search index", "icon": "magnifier", "shape": "cylinder", "x": 6, "y": 0, "tier": "data" },
+        { "id": "cache", "label": "Cache", "icon": "cache", "shape": "cylinder", "x": 6, "y": 2, "tier": "data" },
+        { "id": "wh", "label": "Warehouse", "icon": "chart", "shape": "cylinder", "x": 6, "y": 4, "tier": "data" }
+      ],
+      "edges": [
+        { "id": "a-p", "from": "app", "to": "primary", "label": "row + outbox" },
+        { "id": "p-l", "from": "primary", "to": "log", "label": "committed changes", "style": "dashed" },
+        { "id": "l-s", "from": "log", "to": "search", "label": "index doc", "style": "dashed" },
+        { "id": "l-c", "from": "log", "to": "cache", "label": "delete key", "style": "dashed" },
+        { "id": "l-w", "from": "log", "to": "wh", "label": "batch load", "style": "dashed" },
+        { "id": "d-s", "from": "dual", "to": "search", "label": "second write", "style": "dashed", "rejected": true }
+      ],
+      "steps": [
+        {
+          "title": "One fact, many stores",
+          "tag": "problem",
+          "text": "So the system **denormalizes**: the same fact is materialized into stores shaped for each query.",
+          "keyIdea": "Search, cache, and analytics each hold a copy; every update path can fail independently.",
+          "show": ["app", "dual", "primary", "log", "search", "cache", "wh"],
+          "focus": ["primary", "search", "cache", "wh"],
+          "source": "s1"
+        },
+        {
+          "title": "Dual writes drift",
+          "tag": "trap",
+          "text": "If the second write fails, the request may still return success, leaving the copies divergent until someone notices.",
+          "keyIdea": "Two writes with no shared commit: do not dual-write to systems you cannot commit atomically.",
+          "focus": ["dual", "search"],
+          "flow": [ { "edge": "d-s", "dir": "fwd", "kind": "error", "label": "second write" } ],
+          "source": "s4"
+        },
+        {
+          "title": "Outbox in the same transaction",
+          "tag": "solution",
+          "text": "The business write and an `outbox` row are inserted in **one database transaction**; either both commit or neither does.",
+          "keyIdea": "A relay publishes unsent outbox rows in order; consumers must tolerate a re-publish.",
+          "focus": ["app", "primary"],
+          "flow": [ { "edge": "a-p", "dir": "fwd", "kind": "request", "label": "row + outbox" } ],
+          "source": "s5"
+        },
+        {
+          "title": "CDC tails the log",
+          "tag": "solution",
+          "text": "Reads the **replication log** (binlog, WAL, oplog), so it captures changes made by any writer, including migrations and admin scripts.",
+          "keyIdea": "Commit-ordered changes fan out to every derived store with no extra write in the request.",
+          "focus": ["primary", "log", "search", "cache", "wh"],
+          "flow": [
+            { "edge": "p-l", "dir": "fwd", "kind": "async", "label": "committed changes" },
+            { "edge": "l-s", "dir": "fwd", "kind": "async", "label": "index doc" },
+            { "edge": "l-c", "dir": "fwd", "kind": "async", "label": "delete key" },
+            { "edge": "l-w", "dir": "fwd", "kind": "async", "label": "batch load" }
+          ],
+          "source": "s6"
+        },
+        {
+          "title": "Copies must be rebuildable",
+          "tag": "key",
+          "text": "Derived stores should be **rebuildable**: given the source and the event history, you can recreate them from scratch.",
+          "keyIdea": "Strong for the primary, eventual for search and analytics, bounded staleness for the cache.",
+          "focus": ["primary", "search"],
+          "annotations": [ { "node": "primary", "text": "single source of truth" } ],
+          "source": "s3"
+        },
+        {
+          "title": "CDC leaks table schema",
+          "tag": "tradeoff",
+          "text": "Row-level events are schema-coupled: a column rename must be handled by consumers, and raw events leak internal table structure.",
+          "keyIdea": "CDC captures every writer, but needs log retention and couples consumers to tables.",
+          "focus": ["log"],
+          "annotations": [ { "node": "log", "text": "needs log retention" } ],
+          "source": "s6"
+        }
+      ]
+    },
+    {
+      "id": "consumers",
+      "title": "Consumers, ordering, repair",
+      "kind": "flow",
+      "source": "s8",
+      "legend": ["request", "async", "error"],
+      "nodes": [
+        { "id": "stream", "label": "Event log", "icon": "queue", "shape": "box", "x": 0, "y": 2, "tier": "async" },
+        { "id": "ckpt", "label": "Offset", "icon": "counter", "shape": "note", "x": 2, "y": 0, "tier": "data" },
+        { "id": "consumer", "label": "Index consumer", "icon": "worker", "shape": "box", "x": 2, "y": 2, "tier": "async" },
+        { "id": "dlq", "label": "Dead letters", "icon": "queue", "shape": "box", "x": 2, "y": 4, "tier": "async" },
+        { "id": "recon", "label": "Reconciler", "icon": "gear", "shape": "hex", "x": 4, "y": 0, "tier": "app" },
+        { "id": "index", "label": "Search index", "icon": "magnifier", "shape": "cylinder", "x": 4, "y": 2, "tier": "data" },
+        { "id": "primary", "label": "Primary DB", "icon": "db", "shape": "cylinder", "x": 6, "y": 0, "tier": "data" }
+      ],
+      "edges": [
+        { "id": "s-c", "from": "stream", "to": "consumer", "label": "by entity ID", "style": "dashed" },
+        { "id": "c-i", "from": "consumer", "to": "index", "label": "upsert by version" },
+        { "id": "c-k", "from": "consumer", "to": "ckpt", "label": "checkpoint" },
+        { "id": "c-d", "from": "consumer", "to": "dlq", "label": "poison event", "style": "dashed" },
+        { "id": "r-i", "from": "recon", "to": "index", "label": "compare checksums" },
+        { "id": "r-p", "from": "recon", "to": "primary", "label": "re-emit record" }
+      ],
+      "steps": [
+        {
+          "title": "Idempotent consumers",
+          "tag": "key",
+          "text": "Consumers must be **idempotent** because delivery is usually at-least-once.",
+          "keyIdea": "Partition by entity ID for per-entity order; checkpoint with the write so restarts neither skip nor repeat.",
+          "show": ["stream", "ckpt", "consumer", "dlq", "recon", "index", "primary"],
+          "focus": ["stream", "consumer", "index", "ckpt"],
+          "flow": [
+            { "edge": "s-c", "dir": "fwd", "kind": "async", "label": "by entity ID" },
+            { "edge": "c-i", "dir": "fwd", "kind": "request", "label": "upsert by version" },
+            { "edge": "c-k", "dir": "fwd", "kind": "request", "label": "checkpoint" }
+          ],
+          "source": "s7"
+        },
+        {
+          "title": "Newer version wins",
+          "tag": "solution",
+          "text": "Prefer **last-writer-wins by version** over blind overwrite; a late older event must not clobber a newer value.",
+          "keyIdea": "Compare versions on apply, so out-of-order delivery cannot roll a record back.",
+          "focus": ["consumer", "index"],
+          "flow": [ { "edge": "c-i", "dir": "fwd", "kind": "error", "label": "older version" } ],
+          "annotations": [ { "node": "index", "text": "apply only if newer" } ],
+          "source": "s8"
+        },
+        {
+          "title": "Deletes need tombstones",
+          "tag": "trap",
+          "text": "Forgetting tombstones, so replayed updates resurrect deleted records.",
+          "keyIdea": "A delete must stay in the stream, or a replay brings the old record back.",
+          "focus": ["stream", "index"],
+          "annotations": [ { "node": "stream", "text": "keep the tombstone" } ],
+          "source": "traps"
+        },
+        {
+          "title": "Park poison events",
+          "tag": "solution",
+          "text": "**Poison event:** one record fails forever and blocks the partition; route it to a dead-letter path with the original payload.",
+          "focus": ["consumer", "dlq"],
+          "flow": [ { "edge": "c-d", "dir": "fwd", "kind": "async", "label": "poison event" } ],
+          "source": "s11"
+        },
+        {
+          "title": "Reconcile from the source",
+          "tag": "solution",
+          "text": "Repair by re-emitting the authoritative record for the mismatched keys, not by patching the copy directly.",
+          "keyIdea": "Compare counts and checksums per window; re-emit the truth; keep a full rebuild path.",
+          "focus": ["recon", "index", "primary"],
+          "flow": [
+            { "edge": "r-i", "dir": "fwd", "kind": "request", "label": "compare checksums" },
+            { "edge": "r-p", "dir": "fwd", "kind": "request", "label": "re-emit record" }
+          ],
+          "source": "s9"
+        },
+        {
+          "title": "Stuck relay looks healthy",
+          "tag": "trap",
+          "text": "Monitoring publish errors but not consumer lag, so a silently stuck relay looks healthy.",
+          "keyIdea": "Track lag per partition in time, plus outbox depth and oldest unsent age.",
+          "focus": ["stream", "consumer"],
+          "annotations": [ { "node": "consumer", "text": "lag in time" } ],
+          "source": "traps"
+        }
+      ]
+    }
+  ]
+}

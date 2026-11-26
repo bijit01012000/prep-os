@@ -1,0 +1,196 @@
+{
+  "topicId": "hld/p-surviving-component-failures",
+  "hook": "Every dependency will fail eventually, so design for partial failure: detect it quickly, contain the blast radius, retry only what is safe, and degrade in a planned order instead of cascading.",
+  "mentalModel": {
+    "analogy": "A ship with watertight compartments and a fuse box: a leak floods one compartment, a short trips one fuse, and the captain already knows which lights to switch off first.",
+    "chunks": [
+      "Slow is worse than dead",
+      "Timeouts, backoff with jitter, budgets",
+      "Breaker fails fast, needs fallback",
+      "Bulkhead: one pool per dependency",
+      "Quorum + fencing for failover"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "contain-slow-dependency",
+      "title": "Contain a slow dependency",
+      "kind": "flow",
+      "source": "s10",
+      "legend": ["request", "response", "error"],
+      "nodes": [
+        { "id": "clients", "label": "Clients", "icon": "user", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "svc", "label": "Service", "icon": "server", "shape": "stack", "x": 2, "y": 2, "tier": "app" },
+        { "id": "other", "label": "Search API", "icon": "magnifier", "shape": "box", "x": 4, "y": 0, "tier": "ext" },
+        { "id": "breaker", "label": "Breaker", "icon": "bolt", "shape": "hex", "x": 4, "y": 2, "tier": "app" },
+        { "id": "fallback", "label": "Cached fallback", "icon": "cache", "shape": "cylinder", "x": 4, "y": 4, "tier": "data" },
+        { "id": "dep", "label": "Dependency", "icon": "warning", "shape": "box", "x": 6, "y": 2, "tier": "ext" }
+      ],
+      "edges": [
+        { "id": "c-svc", "from": "clients", "to": "svc", "label": "requests" },
+        { "id": "svc-breaker", "from": "svc", "to": "breaker", "label": "call + timeout" },
+        { "id": "breaker-dep", "from": "breaker", "to": "dep" },
+        { "id": "svc-other", "from": "svc", "to": "other", "label": "own pool" },
+        { "id": "breaker-fb", "from": "breaker", "to": "fallback", "label": "open", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "Slow is worse than dead",
+          "tag": "problem",
+          "text": "Failures are often **slow** rather than binary; an instance that answers after many seconds holds threads and connections hostage, which is worse than one that refuses immediately.",
+          "keyIdea": "A slow dependency pins threads and connections in a healthy caller and takes it down indirectly.",
+          "show": ["clients", "svc", "other", "breaker", "fallback", "dep"],
+          "focus": ["svc", "dep"],
+          "flow": [
+            { "edge": "svc-breaker", "dir": "fwd", "kind": "request", "label": "call" },
+            { "edge": "breaker-dep", "dir": "fwd", "kind": "error", "label": "many seconds" }
+          ],
+          "source": "s1"
+        },
+        {
+          "title": "Retries feed the fire",
+          "tag": "trap",
+          "text": "A slow dependency fills queues, which increases latency, which triggers more retries, which increases load further — a self-sustaining loop.",
+          "keyIdea": "Retries at every layer multiply load exactly when the system is struggling.",
+          "focus": ["clients", "svc", "dep"],
+          "flow": [
+            { "edge": "c-svc", "dir": "fwd", "kind": "error", "label": "retry storm" },
+            { "edge": "breaker-dep", "dir": "fwd", "kind": "error", "label": "more load" }
+          ],
+          "annotations": [ { "node": "svc", "text": "watch in-flight + queue age" } ],
+          "source": "s10"
+        },
+        {
+          "title": "Backoff, jitter, retry budget",
+          "tag": "solution",
+          "text": "Use **exponential backoff with jitter** so retries spread out instead of arriving in synchronized waves.",
+          "keyIdea": "Every call has a deadline; retry only idempotent calls, at one layer, within a retry budget.",
+          "focus": ["clients", "svc"],
+          "flow": [ { "edge": "c-svc", "dir": "fwd", "kind": "request", "label": "backoff + jitter" } ],
+          "annotations": [ { "node": "svc", "text": "deadline propagated" } ],
+          "source": "s5"
+        },
+        {
+          "title": "Breaker trips, fails fast",
+          "tag": "solution",
+          "text": "While open it fails fast, returning a fallback or an error instead of consuming threads on a dead dependency.",
+          "keyIdea": "Closed → open on errors or slow calls → half-open probes after a cool-down.",
+          "focus": ["breaker", "dep", "fallback"],
+          "flow": [
+            { "edge": "svc-breaker", "dir": "fwd", "kind": "request", "label": "call + timeout" },
+            { "edge": "breaker-fb", "dir": "fwd", "kind": "response", "label": "fallback" }
+          ],
+          "annotations": [ { "node": "breaker", "text": "half-open probes" } ],
+          "source": "s6"
+        },
+        {
+          "title": "Breaker with no fallback",
+          "tag": "trap",
+          "text": "A breaker without a fallback only converts a timeout into an error; the user-visible behavior still has to be designed.",
+          "keyIdea": "Design what the user sees: stale cache, previous results, or a clear error.",
+          "focus": ["breaker", "svc", "clients"],
+          "flow": [ { "edge": "c-svc", "dir": "back", "kind": "error", "label": "hard error" } ],
+          "source": "s6"
+        },
+        {
+          "title": "One pool per dependency",
+          "tag": "solution",
+          "text": "Give each downstream dependency its own **connection and thread pool** so a slow one cannot starve the others.",
+          "keyIdea": "Bulkheads keep search working while the slow dependency's pool is exhausted.",
+          "focus": ["svc", "other"],
+          "flow": [ { "edge": "svc-other", "dir": "fwd", "kind": "request", "label": "own pool" } ],
+          "annotations": [ { "node": "other", "text": "still served" } ],
+          "source": "s7"
+        }
+      ]
+    },
+    {
+      "id": "detect-and-failover",
+      "title": "Detect and fail over",
+      "kind": "flow",
+      "source": "s9",
+      "legend": ["request", "response", "async", "error"],
+      "nodes": [
+        { "id": "lb", "label": "Load balancer", "icon": "lb", "shape": "hex", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "appa", "label": "App zone A", "icon": "server", "shape": "stack", "x": 2, "y": 1, "tier": "app" },
+        { "id": "appb", "label": "App zone B", "icon": "server", "shape": "stack", "x": 2, "y": 3, "tier": "app" },
+        { "id": "primary", "label": "Primary", "icon": "db", "shape": "cylinder", "x": 4, "y": 1, "tier": "data" },
+        { "id": "replica", "label": "Replica", "icon": "db", "shape": "cylinder", "x": 4, "y": 3, "tier": "data" },
+        { "id": "elect", "label": "Consensus", "icon": "gear", "shape": "hex", "x": 6, "y": 2, "tier": "app" }
+      ],
+      "edges": [
+        { "id": "lb-a", "from": "lb", "to": "appa" },
+        { "id": "lb-b", "from": "lb", "to": "appb" },
+        { "id": "a-primary", "from": "appa", "to": "primary", "label": "writes" },
+        { "id": "primary-replica", "from": "primary", "to": "replica", "label": "replicate", "style": "dashed" },
+        { "id": "elect-replica", "from": "elect", "to": "replica", "label": "promote" },
+        { "id": "elect-primary", "from": "elect", "to": "primary", "label": "fence", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "N+1 across zones",
+          "tag": "key",
+          "text": "Spread replicas across **availability zones**, racks, and power domains so one physical event cannot take all copies.",
+          "keyIdea": "Stateless app copies in several zones, N+1 capacity, and a replicated database with an explicit failover path.",
+          "show": ["lb", "appa", "appb", "primary", "replica", "elect"],
+          "focus": ["lb", "appa", "appb"],
+          "flow": [
+            { "edge": "lb-a", "dir": "fwd", "kind": "request" },
+            { "edge": "lb-b", "dir": "fwd", "kind": "request" },
+            { "edge": "a-primary", "dir": "fwd", "kind": "request", "label": "writes" }
+          ],
+          "annotations": [ { "node": "appb", "text": "same image = one replica" } ],
+          "source": "s3"
+        },
+        {
+          "title": "Liveness is not readiness",
+          "tag": "trap",
+          "text": "**Liveness** asks whether the process should be restarted; **readiness** asks whether it should receive traffic. Conflating them restarts healthy-but-warming instances or routes traffic to broken ones.",
+          "keyIdea": "Readiness gates traffic, liveness gates restarts; a process check alone is not proof it can serve.",
+          "focus": ["lb", "appb"],
+          "flow": [ { "edge": "lb-b", "dir": "fwd", "kind": "error", "label": "not ready" } ],
+          "source": "s4"
+        },
+        {
+          "title": "Quorum before new writes",
+          "tag": "solution",
+          "text": "Require a **quorum** before a new leader accepts writes; a minority partition must stop writing rather than diverge.",
+          "keyIdea": "Consensus promotes the replica only with a majority; clients must reconnect to the new primary.",
+          "focus": ["elect", "replica"],
+          "flow": [ { "edge": "elect-replica", "dir": "fwd", "kind": "request", "label": "promote" } ],
+          "source": "s9"
+        },
+        {
+          "title": "Old leader still writing",
+          "tag": "trap",
+          "text": "Use **fencing tokens** so an old leader that has not noticed its demotion cannot overwrite newer data.",
+          "keyIdea": "A demoted primary that missed the memo is rejected by its stale fencing token.",
+          "focus": ["elect", "primary"],
+          "flow": [
+            { "edge": "a-primary", "dir": "fwd", "kind": "error", "label": "stale token" },
+            { "edge": "elect-primary", "dir": "fwd", "kind": "error", "label": "fence" }
+          ],
+          "source": "s9"
+        },
+        {
+          "title": "Sync or async replication",
+          "tag": "tradeoff",
+          "text": "State the trade-off explicitly: synchronous replication reduces data loss and increases write latency; asynchronous replication is faster but can lose recent writes.",
+          "keyIdea": "Sync: less loss, slower writes. Async: faster, may lose recent writes on failover.",
+          "focus": ["primary", "replica"],
+          "flow": [ { "edge": "primary-replica", "dir": "fwd", "kind": "async", "label": "replicate" } ],
+          "source": "s9"
+        },
+        {
+          "title": "Never-rehearsed failover",
+          "tag": "trap",
+          "text": "A failover you have never rehearsed is a hypothesis, not a mechanism.",
+          "keyIdea": "Game days and fault injection prove the failover; measure detection and recovery time.",
+          "focus": ["elect", "replica", "primary"],
+          "annotations": [ { "node": "elect", "text": "game day it" } ],
+          "source": "s9"
+        }
+      ]
+    }
+  ]
+}

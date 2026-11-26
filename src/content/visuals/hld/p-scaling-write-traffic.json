@@ -1,0 +1,208 @@
+{
+  "topicId": "hld/p-scaling-write-traffic",
+  "hook": "Every write carries new data that must be stored: make writes cheaper, fewer, smoother, then spread them.",
+  "mentalModel": {
+    "analogy": "A post office at rush hour: letters queue in bins, clerks bundle them per route, and each route has its own sorting desk.",
+    "chunks": [
+      "Caches and replicas do not help",
+      "Fewer indexes; LSM for append volume",
+      "Batch: size or time limit",
+      "Queue absorbs spikes; idempotent consumers",
+      "Shard by an even key",
+      "Aggregate, overwrite, or sample"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "pipeline",
+      "title": "The Uber location pipeline",
+      "kind": "flow",
+      "source": "s10",
+      "metrics": [
+        { "id": "rate", "label": "Updates", "unit": "/s" },
+        { "id": "every", "label": "Per driver" }
+      ],
+      "legend": ["request", "async", "error"],
+      "nodes": [
+        { "id": "rep", "label": "Add replicas", "icon": "db", "shape": "box", "x": 2, "y": 0, "tier": "ext", "rejected": true },
+        { "id": "phones", "label": "Driver phones", "icon": "phone", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "api", "label": "API servers", "icon": "server", "shape": "stack", "x": 2, "y": 2, "tier": "app" },
+        { "id": "kafka", "label": "Kafka", "icon": "queue", "shape": "box", "x": 3, "y": 2, "tier": "async" },
+        { "id": "cl", "label": "Overwrite group", "icon": "worker", "shape": "box", "x": 4, "y": 0, "tier": "async" },
+        { "id": "cb", "label": "Batch group", "icon": "worker", "shape": "box", "x": 4, "y": 4, "tier": "async" },
+        { "id": "redis", "label": "Redis", "icon": "cache", "shape": "cylinder", "x": 6, "y": 0, "tier": "data" },
+        { "id": "match", "label": "Matching", "icon": "server", "shape": "box", "x": 6, "y": 2, "tier": "app" },
+        { "id": "cass", "label": "Cassandra shards", "icon": "db", "shape": "stack", "x": 6, "y": 4, "tier": "data" }
+      ],
+      "edges": [
+        { "id": "p-a", "from": "phones", "to": "api", "label": "location" },
+        { "id": "a-k", "from": "api", "to": "kafka", "label": "by driver ID", "style": "dashed" },
+        { "id": "k-cl", "from": "kafka", "to": "cl", "style": "dashed" },
+        { "id": "k-cb", "from": "kafka", "to": "cb", "style": "dashed" },
+        { "id": "cl-r", "from": "cl", "to": "redis", "label": "overwrite latest" },
+        { "id": "cb-c", "from": "cb", "to": "cass", "label": "batched writes" },
+        { "id": "m-r", "from": "match", "to": "redis", "label": "nearby drivers" },
+        { "id": "rep-a", "from": "rep", "to": "api", "label": "more read capacity", "style": "dashed", "rejected": true }
+      ],
+      "steps": [
+        {
+          "title": "Every write is new data",
+          "tag": "problem",
+          "text": "A cache can serve the same result to many readers, but **every write carries new data** that must be stored.",
+          "keyIdea": "Each write also updates every index and replica: write amplification.",
+          "show": ["rep", "phones", "api", "kafka", "cl", "cb", "redis", "match", "cass"],
+          "focus": ["phones", "api"],
+          "flow": [ { "edge": "p-a", "dir": "fwd", "kind": "request", "label": "location" } ],
+          "metrics": { "rate": "~1.25M", "every": "4 s" },
+          "source": "s2"
+        },
+        {
+          "title": "Replicas for write load",
+          "tag": "trap",
+          "text": "Trying to fix write throughput by adding read replicas or caches.",
+          "keyIdea": "Every write still goes to the primary and then to every replica.",
+          "focus": ["rep", "api"],
+          "flow": [ { "edge": "rep-a", "dir": "fwd", "kind": "error", "label": "more read capacity" } ],
+          "metrics": { "rate": "~1.25M", "every": "4 s" },
+          "source": "traps"
+        },
+        {
+          "title": "Kafka absorbs the spike",
+          "tag": "solution",
+          "text": "During a spike the queue grows, and consumers catch up once traffic falls.",
+          "keyIdea": "Same driver ID, same partition, so each driver's updates stay in order; consumers must be idempotent.",
+          "focus": ["api", "kafka", "cl", "cb"],
+          "flow": [
+            { "edge": "a-k", "dir": "fwd", "kind": "async", "label": "by driver ID" },
+            { "edge": "k-cl", "dir": "fwd", "kind": "async" },
+            { "edge": "k-cb", "dir": "fwd", "kind": "async" }
+          ],
+          "annotations": [ { "node": "kafka", "text": "watch consumer lag" } ],
+          "metrics": { "rate": "~1.25M", "every": "4 s" },
+          "source": "s5"
+        },
+        {
+          "title": "Overwrite, don't append",
+          "tag": "solution",
+          "text": "**Overwrite instead of adding rows**: keep only a driver's latest location in Redis, replacing the previous value.",
+          "keyIdea": "1.25 million updates per second overwrite 5 million entries instead of adding rows.",
+          "focus": ["cl", "redis", "match"],
+          "flow": [
+            { "edge": "cl-r", "dir": "fwd", "kind": "request", "label": "overwrite latest" },
+            { "edge": "m-r", "dir": "fwd", "kind": "request", "label": "nearby drivers" }
+          ],
+          "metrics": { "rate": "~1.25M", "every": "4 s" },
+          "source": "s8"
+        },
+        {
+          "title": "Batch on size or time",
+          "tag": "solution",
+          "text": "A batch buffer flushes on whichever comes first: the batch reaching a **size limit** or a **time limit** passing.",
+          "keyIdea": "One round trip and one commit for many rows, into an LSM store sharded for history.",
+          "focus": ["cb", "cass"],
+          "flow": [ { "edge": "cb-c", "dir": "fwd", "kind": "request", "label": "batched writes" } ],
+          "annotations": [ { "node": "cass", "text": "LSM, appends sequentially" } ],
+          "metrics": { "rate": "~1.25M", "every": "4 s" },
+          "source": "s4"
+        },
+        {
+          "title": "Which writes may be lost",
+          "tag": "tradeoff",
+          "text": "Writes where small loss is acceptable, such as view counts, analytics events, and replaceable location pings, can use faster techniques.",
+          "keyIdea": "Payments, orders, and messages confirm only after a durable, replicated write.",
+          "focus": ["cb", "cl"],
+          "metrics": { "rate": "~1.25M", "every": "4 s" },
+          "source": "s9"
+        }
+      ]
+    },
+    {
+      "id": "sharding",
+      "title": "Sharding and hot spots",
+      "kind": "flow",
+      "source": "s6",
+      "legend": ["request", "error"],
+      "nodes": [
+        { "id": "ts", "label": "Timestamp key", "icon": "clock", "shape": "box", "x": 0, "y": 0, "tier": "ext", "rejected": true },
+        { "id": "writes", "label": "Writes", "icon": "bolt", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "router", "label": "Shard router", "icon": "lb", "shape": "hex", "x": 2, "y": 2, "tier": "app" },
+        { "id": "s1", "label": "Shard 1", "icon": "db", "shape": "cylinder", "x": 4, "y": 0, "tier": "data" },
+        { "id": "s2", "label": "Shard 2", "icon": "db", "shape": "cylinder", "x": 4, "y": 2, "tier": "data" },
+        { "id": "s3", "label": "Shard 3", "icon": "db", "shape": "cylinder", "x": 4, "y": 4, "tier": "data" }
+      ],
+      "edges": [
+        { "id": "w-r", "from": "writes", "to": "router", "label": "driver ID" },
+        { "id": "r-1", "from": "router", "to": "s1" },
+        { "id": "r-2", "from": "router", "to": "s2" },
+        { "id": "r-3", "from": "router", "to": "s3" },
+        { "id": "ts-1", "from": "ts", "to": "s1", "label": "newest shard only", "style": "dashed", "rejected": true }
+      ],
+      "steps": [
+        {
+          "title": "Shard by hashed driver ID",
+          "tag": "solution",
+          "text": "In the Uber example, location data can be sharded by **driver ID**, with a hash deciding the shard.",
+          "keyIdea": "Writes spread across millions of drivers, and one driver's history stays on one shard.",
+          "show": ["ts", "writes", "router", "s1", "s2", "s3"],
+          "focus": ["writes", "router", "s1", "s2", "s3"],
+          "flow": [
+            { "edge": "w-r", "dir": "fwd", "kind": "request", "label": "driver ID" },
+            { "edge": "r-1", "dir": "fwd", "kind": "request" },
+            { "edge": "r-2", "dir": "fwd", "kind": "request" },
+            { "edge": "r-3", "dir": "fwd", "kind": "request" }
+          ],
+          "source": "s6"
+        },
+        {
+          "title": "Size the shard count",
+          "tag": "key",
+          "text": "If one shard handles 50,000 writes per second, 1.25 million writes per second needs at least **25 shards**, and in practice more for growth and spikes.",
+          "keyIdea": "Peak writes divided by per-shard capacity, plus headroom.",
+          "focus": ["router"],
+          "annotations": [ { "node": "router", "text": "at least 25 shards" } ],
+          "source": "s6"
+        },
+        {
+          "title": "Timestamp as shard key",
+          "tag": "trap",
+          "text": "Choosing a timestamp or auto-increment column as a range shard key.",
+          "keyIdea": "Every new write has the latest value, so the newest shard burns while the rest idle.",
+          "focus": ["ts", "s1"],
+          "flow": [ { "edge": "ts-1", "dir": "fwd", "kind": "error", "label": "newest shard only" } ],
+          "source": "traps"
+        },
+        {
+          "title": "Consistent hashing for growth",
+          "tag": "solution",
+          "text": "Adding a shard then moves only the keys in its new range, roughly **1/N** of the data.",
+          "keyIdea": "With hash(key) % N almost every key moves when N changes; a ring limits the move.",
+          "focus": ["router", "s3"],
+          "annotations": [ { "node": "router", "text": "ring, not modulo" } ],
+          "source": "s6"
+        },
+        {
+          "title": "Split a hot counter",
+          "tag": "solution",
+          "text": "Split the counter into several smaller counters and have each like update one at random.",
+          "keyIdea": "Sharding does not split one row; 100,000 likes/s need several counter rows, summed on read.",
+          "focus": ["router", "s1", "s2", "s3"],
+          "flow": [
+            { "edge": "r-1", "dir": "fwd", "kind": "request", "label": "like +1" },
+            { "edge": "r-2", "dir": "fwd", "kind": "request", "label": "like +1" },
+            { "edge": "r-3", "dir": "fwd", "kind": "request", "label": "like +1" }
+          ],
+          "annotations": [ { "node": "s2", "text": "100,000 likes per second" } ],
+          "source": "s7"
+        },
+        {
+          "title": "Cross-shard work gets hard",
+          "tag": "tradeoff",
+          "text": "**Sharding** spreads writes but makes cross-shard queries, transactions, and resharding substantially harder.",
+          "keyIdea": "Model data so the common write touches one shard; use it after cheaper techniques.",
+          "focus": ["s1", "s2"],
+          "source": "tradeoffs"
+        }
+      ]
+    }
+  ]
+}

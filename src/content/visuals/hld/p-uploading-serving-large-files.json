@@ -1,0 +1,204 @@
+{
+  "topicId": "hld/p-uploading-serving-large-files",
+  "hook": "Move bytes on a path optimized for bytes and keep application logic on the metadata path.",
+  "mentalModel": {
+    "analogy": "A freight depot: the office stamps the paperwork, but the trucks unload at the warehouse dock, never through the office.",
+    "chunks": [
+      "API authorizes, storage takes bytes",
+      "Presigned URL: short, scoped, server key",
+      "Multipart: retry only failed parts",
+      "Verify checksum before ready",
+      "Process async: scan, derive, mark ready",
+      "Serve via CDN with range requests"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "upload",
+      "title": "Keep bytes off the app tier",
+      "kind": "flow",
+      "source": "s4",
+      "legend": ["request", "response", "error"],
+      "nodes": [
+        { "id": "client", "label": "Client", "icon": "phone", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "api", "label": "API", "icon": "server", "shape": "box", "x": 2, "y": 0, "tier": "app" },
+        { "id": "proxy", "label": "Bytes via app", "icon": "server", "shape": "box", "x": 2, "y": 4, "tier": "ext", "rejected": true },
+        { "id": "meta", "label": "Metadata DB", "icon": "db", "shape": "cylinder", "x": 4, "y": 0, "tier": "data" },
+        { "id": "obj", "label": "Object store", "icon": "cloud", "shape": "cylinder", "x": 4, "y": 2, "tier": "data" }
+      ],
+      "edges": [
+        { "id": "c-api", "from": "client", "to": "api", "label": "request upload" },
+        { "id": "api-meta", "from": "api", "to": "meta", "label": "upload session" },
+        { "id": "api-obj", "from": "api", "to": "obj", "label": "verify object", "style": "dashed" },
+        { "id": "c-obj", "from": "client", "to": "obj", "label": "PUT parts" },
+        { "id": "p-obj", "from": "proxy", "to": "obj", "label": "buffer whole file", "style": "dashed", "rejected": true }
+      ],
+      "steps": [
+        {
+          "title": "Files dwarf API requests",
+          "tag": "problem",
+          "text": "Sending the file through the same application servers that handle API traffic ties up those servers for the entire transfer.",
+          "keyIdea": "Kilobytes of JSON versus gigabytes of video: memory, timeouts, retries, and cost all break.",
+          "show": ["client", "api", "proxy", "meta", "obj"],
+          "focus": ["client", "api"],
+          "source": "s1"
+        },
+        {
+          "title": "API authorizes, returns a URL",
+          "tag": "solution",
+          "text": "The API authenticates the user, checks quotas and permissions, and returns a **presigned URL** or temporary credentials.",
+          "keyIdea": "The app handles only small JSON: auth, quota, a session record, and a signed URL.",
+          "focus": ["client", "api", "meta"],
+          "flow": [
+            { "edge": "c-api", "dir": "fwd", "kind": "request", "label": "request upload" },
+            { "edge": "api-meta", "dir": "fwd", "kind": "request", "label": "upload session" },
+            { "edge": "c-api", "dir": "back", "kind": "response", "label": "presigned URL" }
+          ],
+          "source": "s4"
+        },
+        {
+          "title": "Scope the signature tightly",
+          "tag": "key",
+          "text": "Scope the signature tightly: a specific key, a specific method, a short expiry, and a maximum size where supported.",
+          "keyIdea": "The URL is a bearer capability; the server, not the client, chooses the object key.",
+          "focus": ["api"],
+          "annotations": [ { "node": "api", "text": "server generates the key" } ],
+          "source": "s5"
+        },
+        {
+          "title": "Retry only failed parts",
+          "tag": "solution",
+          "text": "Each part is acknowledged separately, so only failed parts are retried.",
+          "keyIdea": "Multipart upload splits the file; a dropped connection costs one part, not the whole file.",
+          "focus": ["client", "obj"],
+          "flow": [
+            { "edge": "c-obj", "dir": "fwd", "kind": "request", "label": "PUT part" },
+            { "edge": "c-obj", "dir": "fwd", "kind": "error", "label": "part fails" },
+            { "edge": "c-obj", "dir": "fwd", "kind": "request", "label": "retry part" },
+            { "edge": "c-obj", "dir": "back", "kind": "response", "label": "ETag" }
+          ],
+          "annotations": [ { "node": "obj", "text": "checksum per part" } ],
+          "source": "s6"
+        },
+        {
+          "title": "Verify, then record",
+          "tag": "key",
+          "text": "The API verifies the object exists and matches expectations, then records the file in its metadata store.",
+          "keyIdea": "Size and checksum are checked against the declaration before the file record exists.",
+          "focus": ["client", "api", "obj", "meta"],
+          "flow": [
+            { "edge": "c-api", "dir": "fwd", "kind": "request", "label": "complete + ETag" },
+            { "edge": "api-obj", "dir": "fwd", "kind": "request", "label": "verify object" },
+            { "edge": "api-meta", "dir": "fwd", "kind": "request", "label": "file record" }
+          ],
+          "source": "s4"
+        },
+        {
+          "title": "Proxying bytes through the app",
+          "tag": "trap",
+          "text": "Proxying file bytes through the application tier and then wondering why memory and timeouts spike.",
+          "keyIdea": "Buffered uploads exhaust memory and hit gateway timeouts under concurrency.",
+          "focus": ["proxy", "obj"],
+          "flow": [ { "edge": "p-obj", "dir": "fwd", "kind": "error", "label": "buffer whole file" } ],
+          "source": "traps"
+        }
+      ]
+    },
+    {
+      "id": "process-serve",
+      "title": "Process, then serve via CDN",
+      "kind": "flow",
+      "source": "s8",
+      "legend": ["request", "response", "async", "error"],
+      "nodes": [
+        { "id": "obj", "label": "Object store", "icon": "cloud", "shape": "cylinder", "x": 0, "y": 2, "tier": "data" },
+        { "id": "queue", "label": "Queue", "icon": "queue", "shape": "box", "x": 0, "y": 4, "tier": "async" },
+        { "id": "worker", "label": "Workers", "icon": "worker", "shape": "stack", "x": 2, "y": 4, "tier": "async" },
+        { "id": "cdn", "label": "CDN", "icon": "cdn", "shape": "hex", "x": 2, "y": 2, "tier": "edge" },
+        { "id": "public", "label": "Public cache", "icon": "globe", "shape": "box", "x": 4, "y": 0, "tier": "ext", "rejected": true },
+        { "id": "viewer", "label": "Viewer", "icon": "browser", "shape": "actor", "x": 4, "y": 2, "tier": "edge" },
+        { "id": "meta", "label": "Metadata DB", "icon": "db", "shape": "cylinder", "x": 4, "y": 4, "tier": "data" }
+      ],
+      "edges": [
+        { "id": "obj-q", "from": "obj", "to": "queue", "label": "upload event", "style": "dashed" },
+        { "id": "q-w", "from": "queue", "to": "worker", "label": "job", "style": "dashed" },
+        { "id": "w-obj", "from": "worker", "to": "obj", "label": "variants" },
+        { "id": "w-meta", "from": "worker", "to": "meta", "label": "mark ready" },
+        { "id": "v-cdn", "from": "viewer", "to": "cdn", "label": "GET file" },
+        { "id": "cdn-obj", "from": "cdn", "to": "obj", "label": "miss → origin" },
+        { "id": "pub-cdn", "from": "public", "to": "cdn", "label": "unversioned keys", "style": "dashed", "rejected": true }
+      ],
+      "steps": [
+        {
+          "title": "Process in the background",
+          "tag": "solution",
+          "text": "The upload completion event enqueues a processing job and returns immediately to the client.",
+          "keyIdea": "Scanning, thumbnails, and transcoding happen after the upload call has already returned.",
+          "show": ["obj", "queue", "worker", "cdn", "public", "viewer", "meta"],
+          "focus": ["obj", "queue", "worker"],
+          "flow": [
+            { "edge": "obj-q", "dir": "fwd", "kind": "async", "label": "upload event" },
+            { "edge": "q-w", "dir": "fwd", "kind": "async", "label": "job" }
+          ],
+          "source": "s8"
+        },
+        {
+          "title": "Derive variants, mark ready",
+          "tag": "solution",
+          "text": "Workers read from storage, write derived artifacts back to storage, and update the metadata record.",
+          "keyIdea": "Idempotent by object key and version, so a retry overwrites variants instead of duplicating them.",
+          "focus": ["worker", "obj", "meta"],
+          "flow": [
+            { "edge": "w-obj", "dir": "fwd", "kind": "request", "label": "variants" },
+            { "edge": "w-meta", "dir": "fwd", "kind": "request", "label": "mark ready" }
+          ],
+          "source": "s8"
+        },
+        {
+          "title": "Ready before verified",
+          "tag": "trap",
+          "text": "Marking a file ready before checksum verification and processing complete.",
+          "keyIdea": "Readers must never see a partial or unscanned file; gate visibility on state.",
+          "focus": ["worker", "meta"],
+          "flow": [ { "edge": "w-meta", "dir": "fwd", "kind": "error", "label": "ready too early" } ],
+          "source": "traps"
+        },
+        {
+          "title": "CDN in front of storage",
+          "tag": "solution",
+          "text": "The CDN caches popular objects at edge locations, reducing latency and origin egress.",
+          "keyIdea": "Most downloads hit the edge; signed URLs or cookies keep private files private.",
+          "focus": ["viewer", "cdn", "obj"],
+          "flow": [
+            { "edge": "v-cdn", "dir": "fwd", "kind": "request", "label": "GET file" },
+            { "edge": "cdn-obj", "dir": "fwd", "kind": "request", "label": "miss → origin" },
+            { "edge": "v-cdn", "dir": "back", "kind": "response", "label": "bytes" }
+          ],
+          "annotations": [ { "node": "cdn", "text": "signed URLs" } ],
+          "source": "s9"
+        },
+        {
+          "title": "Range requests",
+          "tag": "key",
+          "text": "This enables video seeking, resumable downloads, and parallel downloads of different ranges.",
+          "keyIdea": "Clients fetch byte ranges, which CDNs and object storage support natively.",
+          "focus": ["viewer", "cdn"],
+          "flow": [
+            { "edge": "v-cdn", "dir": "fwd", "kind": "request", "label": "GET range" },
+            { "edge": "v-cdn", "dir": "back", "kind": "response", "label": "partial content" }
+          ],
+          "source": "s10"
+        },
+        {
+          "title": "Public cache, stale keys",
+          "tag": "trap",
+          "text": "Caching private objects publicly or using unversioned keys that serve stale bytes.",
+          "keyIdea": "Use versioned or content-addressed keys and never cache private content publicly.",
+          "focus": ["public", "cdn"],
+          "flow": [ { "edge": "pub-cdn", "dir": "fwd", "kind": "error", "label": "unversioned keys" } ],
+          "source": "traps"
+        }
+      ]
+    }
+  ]
+}

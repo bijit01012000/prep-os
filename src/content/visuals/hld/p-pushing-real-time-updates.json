@@ -1,0 +1,206 @@
+{
+  "topicId": "hld/p-pushing-real-time-updates",
+  "hook": "The requirement is not really real-time delivery, it is server-initiated delivery with an acceptable delay.",
+  "mentalModel": {
+    "analogy": "A switchboard: each operator holds some callers' lines, and a message is useful only if it reaches the operator holding the right line.",
+    "chunks": [
+      "Transport: polling, SSE, or WebSocket",
+      "Routing: find the recipient's server",
+      "Pub/sub or connection registry",
+      "Save first, then send",
+      "Reconnect with last sequence number",
+      "Backoff plus jitter on reconnect"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "routing",
+      "title": "Transport and routing",
+      "kind": "flow",
+      "source": "s12",
+      "legend": ["request", "async", "error"],
+      "nodes": [
+        { "id": "usera", "label": "User A", "icon": "phone", "shape": "actor", "x": 0, "y": 0, "tier": "edge" },
+        { "id": "gw1", "label": "Gateway 1", "icon": "server", "shape": "box", "x": 2, "y": 0, "tier": "edge" },
+        { "id": "app", "label": "Chat service", "icon": "server", "shape": "box", "x": 4, "y": 0, "tier": "app" },
+        { "id": "db", "label": "Messages DB", "icon": "db", "shape": "cylinder", "x": 6, "y": 0, "tier": "data" },
+        { "id": "ps", "label": "Pub/sub", "icon": "queue", "shape": "hex", "x": 4, "y": 2, "tier": "async" },
+        { "id": "reg", "label": "Registry", "icon": "cache", "shape": "cylinder", "x": 6, "y": 2, "tier": "data" },
+        { "id": "gw7", "label": "Gateway 7", "icon": "server", "shape": "box", "x": 2, "y": 4, "tier": "edge" },
+        { "id": "userb", "label": "User B", "icon": "phone", "shape": "actor", "x": 0, "y": 4, "tier": "edge" }
+      ],
+      "edges": [
+        { "id": "a-gw1", "from": "usera", "to": "gw1", "label": "send" },
+        { "id": "gw1-app", "from": "gw1", "to": "app", "label": "write" },
+        { "id": "app-db", "from": "app", "to": "db", "label": "persist" },
+        { "id": "app-ps", "from": "app", "to": "ps", "label": "publish", "style": "dashed" },
+        { "id": "app-reg", "from": "app", "to": "reg", "label": "lookup user", "style": "dashed" },
+        { "id": "ps-gw7", "from": "ps", "to": "gw7", "label": "room channel", "style": "dashed" },
+        { "id": "gw7-b", "from": "gw7", "to": "userb", "label": "push" }
+      ],
+      "steps": [
+        {
+          "title": "HTTP cannot push",
+          "tag": "problem",
+          "text": "A client that already received its response has **no open request**, so the server cannot deliver a new message to it.",
+          "keyIdea": "Every technique keeps a delivery path open between updates: polling, long polling, SSE, or WebSockets.",
+          "show": ["usera", "gw1", "app", "db", "ps", "reg", "gw7", "userb"],
+          "focus": ["gw7", "userb"],
+          "source": "s1"
+        },
+        {
+          "title": "The routing half",
+          "tag": "key",
+          "text": "**Part 2, routing:** given a new update, how the backend finds the server that holds the recipient's connection.",
+          "keyIdea": "Transport is half the answer; with hundreds of gateways the backend must find the recipient's one.",
+          "focus": ["usera", "gw1", "gw7", "userb"],
+          "flow": [
+            { "edge": "a-gw1", "dir": "fwd", "kind": "request", "label": "send" },
+            { "edge": "gw1-app", "dir": "fwd", "kind": "request", "label": "write" }
+          ],
+          "source": "s3"
+        },
+        {
+          "title": "Pub/sub reaches the gateway",
+          "tag": "solution",
+          "text": "A **pub/sub** system instead has each connection server subscribe to channels for its connected users or rooms.",
+          "keyIdea": "The sender publishes once; every gateway with a subscribed member pushes it down its socket.",
+          "focus": ["app", "db", "ps", "gw7", "userb"],
+          "flow": [
+            { "edge": "app-db", "dir": "fwd", "kind": "request", "label": "persist" },
+            { "edge": "app-ps", "dir": "fwd", "kind": "async", "label": "publish" },
+            { "edge": "ps-gw7", "dir": "fwd", "kind": "async", "label": "room channel" },
+            { "edge": "gw7-b", "dir": "fwd", "kind": "request", "label": "push" }
+          ],
+          "source": "s12"
+        },
+        {
+          "title": "Registry: precise, but maintained",
+          "tag": "tradeoff",
+          "text": "Registry routing sends each message only where it is needed, but the mapping must be maintained on every connect, disconnect, and move.",
+          "keyIdea": "A user-to-server map in Redis targets exactly; TTLs expire a crashed server's entries.",
+          "focus": ["app", "reg"],
+          "flow": [ { "edge": "app-reg", "dir": "fwd", "kind": "request", "label": "lookup user" } ],
+          "annotations": [ { "node": "reg", "text": "TTL refreshed by gateway" } ],
+          "source": "s12"
+        },
+        {
+          "title": "Size gateways by connections",
+          "tag": "key",
+          "text": "The limit is usually **memory and open file handles**, not CPU, since each connection holds a socket and buffers.",
+          "keyIdea": "A gateway holds tens of thousands of sockets; size the tier by concurrent connections, not requests.",
+          "focus": ["gw1", "gw7"],
+          "annotations": [ { "node": "gw7", "text": "raise 1,024 fd limit" } ],
+          "source": "s11"
+        },
+        {
+          "title": "WebSockets for everything",
+          "tag": "trap",
+          "text": "Saying WebSockets are required for real-time when updates are one-way and SSE would be simpler.",
+          "keyIdea": "One-way server-to-client updates fit SSE; WebSockets earn their cost when both sides send often.",
+          "focus": ["gw1", "usera"],
+          "annotations": [ { "node": "gw1", "text": "SSE if one-way" } ],
+          "source": "traps"
+        }
+      ]
+    },
+    {
+      "id": "recovery",
+      "title": "Save first, recover after",
+      "kind": "flow",
+      "source": "s13",
+      "legend": ["request", "response", "async", "error"],
+      "nodes": [
+        { "id": "herd", "label": "Reconnect herd", "icon": "people", "shape": "actor", "x": 0, "y": 0, "tier": "ext", "rejected": true },
+        { "id": "userb", "label": "User B", "icon": "phone", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "push", "label": "APNs / FCM", "icon": "bolt", "shape": "hex", "x": 0, "y": 4, "tier": "ext" },
+        { "id": "ps", "label": "Pub/sub", "icon": "queue", "shape": "hex", "x": 2, "y": 0, "tier": "async" },
+        { "id": "gw", "label": "Gateway", "icon": "server", "shape": "box", "x": 2, "y": 2, "tier": "edge" },
+        { "id": "app", "label": "Chat service", "icon": "server", "shape": "box", "x": 4, "y": 0, "tier": "app" },
+        { "id": "db", "label": "Messages DB", "icon": "db", "shape": "cylinder", "x": 4, "y": 2, "tier": "data" }
+      ],
+      "edges": [
+        { "id": "app-db", "from": "app", "to": "db", "label": "persist seq 902" },
+        { "id": "app-ps", "from": "app", "to": "ps", "label": "publish 902", "style": "dashed" },
+        { "id": "ps-gw", "from": "ps", "to": "gw", "label": "deliver", "style": "dashed" },
+        { "id": "gw-b", "from": "gw", "to": "userb", "label": "push" },
+        { "id": "gw-db", "from": "gw", "to": "db", "label": "seq > 901" },
+        { "id": "push-b", "from": "push", "to": "userb", "label": "wake app" },
+        { "id": "herd-gw", "from": "herd", "to": "gw", "label": "reconnect at once", "style": "dashed", "rejected": true }
+      ],
+      "steps": [
+        {
+          "title": "Pub/sub keeps nothing",
+          "tag": "problem",
+          "text": "Redis Pub/Sub does not store messages; if no server is subscribed when a message is published, it is lost.",
+          "keyIdea": "Phones switch networks and servers redeploy; an offline client misses fire-and-forget messages.",
+          "show": ["herd", "userb", "push", "ps", "gw", "app", "db"],
+          "focus": ["ps", "gw", "userb"],
+          "flow": [
+            { "edge": "app-ps", "dir": "fwd", "kind": "async", "label": "publish 902" },
+            { "edge": "ps-gw", "dir": "fwd", "kind": "async", "label": "deliver" },
+            { "edge": "gw-b", "dir": "fwd", "kind": "error", "label": "offline" }
+          ],
+          "source": "s13"
+        },
+        {
+          "title": "Save first, then send",
+          "tag": "solution",
+          "text": "The fix is **save first, then send**: persist the update with a sequence number before attempting real-time delivery.",
+          "keyIdea": "The database copy with seq 902 exists before any live delivery is tried.",
+          "focus": ["app", "db", "ps"],
+          "flow": [
+            { "edge": "app-db", "dir": "fwd", "kind": "request", "label": "persist seq 902" },
+            { "edge": "app-ps", "dir": "fwd", "kind": "async", "label": "publish 902" }
+          ],
+          "source": "s13"
+        },
+        {
+          "title": "Catch up by sequence",
+          "tag": "solution",
+          "text": "On reconnect the client sends its last sequence number and the server returns everything after it from the database.",
+          "keyIdea": "One mechanism covers dropped connections, crashed servers, and long offline periods.",
+          "focus": ["userb", "gw", "db"],
+          "flow": [
+            { "edge": "gw-b", "dir": "back", "kind": "request", "label": "after 901" },
+            { "edge": "gw-db", "dir": "fwd", "kind": "request", "label": "seq > 901" },
+            { "edge": "gw-db", "dir": "back", "kind": "response", "label": "seq 902" },
+            { "edge": "gw-b", "dir": "fwd", "kind": "response", "label": "missed updates" }
+          ],
+          "source": "s13"
+        },
+        {
+          "title": "Deduplicate by sequence",
+          "tag": "key",
+          "text": "Because an update can arrive both live and from the catch-up query, the client must **deduplicate by sequence number**.",
+          "keyIdea": "The same seq can arrive twice; heartbeats roughly every 30 seconds spot dead connections.",
+          "focus": ["userb"],
+          "annotations": [ { "node": "userb", "text": "dedupe by seq" } ],
+          "source": "s13"
+        },
+        {
+          "title": "Background phones need push",
+          "tag": "key",
+          "text": "Mobile operating systems close background connections to save battery, so those users are reached through APNs or FCM and fetch missed data when the app opens.",
+          "keyIdea": "A notification wakes the app; the app then catches up from the database.",
+          "focus": ["push", "userb"],
+          "flow": [ { "edge": "push-b", "dir": "fwd", "kind": "async", "label": "wake app" } ],
+          "source": "s13"
+        },
+        {
+          "title": "Reconnection storm",
+          "tag": "trap",
+          "text": "Letting all clients retry immediately after a failure and causing a cascading reconnection storm.",
+          "keyIdea": "When 50,000 users reconnect together, add exponential backoff plus random jitter to spread them out.",
+          "focus": ["herd", "gw", "db"],
+          "flow": [
+            { "edge": "herd-gw", "dir": "fwd", "kind": "error", "label": "reconnect at once" },
+            { "edge": "gw-db", "dir": "fwd", "kind": "error", "label": "catch-up burst" }
+          ],
+          "annotations": [ { "node": "herd", "text": "50,000 at once" } ],
+          "source": "traps"
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,286 @@
+{
+  "topicId": "hld/book-12-specialised-building-blocks",
+  "hook": "Many designs hinge on one specialised component: Snowflake IDs for tweets, geohash for Uber, a trie for typeahead, a Bloom filter for a crawler, pre-signed uploads for YouTube.",
+  "mentalModel": {
+    "analogy": "A toolbox of special parts: a loading dock that bypasses the office, a library card index fed by the archive, and a ticket printer that never asks anyone for permission.",
+    "chunks": [
+      "Pre-signed URL: bytes skip your servers",
+      "Multipart: retry only failed parts",
+      "DB is truth; CDC feeds search",
+      "Search returns ids; hydrate from DB",
+      "Snowflake: timestamp | worker | sequence"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "upload-and-serve",
+      "title": "Upload and serve media",
+      "kind": "flow",
+      "source": "1-object-storage-and-uploads",
+      "legend": ["request", "response", "async", "error"],
+      "nodes": [
+        { "id": "client", "label": "Client", "icon": "browser", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "api", "label": "Upload API", "icon": "server", "shape": "box", "x": 2, "y": 1, "tier": "app" },
+        { "id": "meta", "label": "Metadata DB", "icon": "db", "shape": "cylinder", "x": 4, "y": 0, "tier": "data" },
+        { "id": "s3", "label": "Object storage", "icon": "cloud", "shape": "cylinder", "x": 4, "y": 2, "tier": "data" },
+        { "id": "cdn", "label": "CDN", "icon": "cdn", "shape": "hex", "x": 2, "y": 3, "tier": "edge" },
+        { "id": "queue", "label": "S3 event", "icon": "queue", "shape": "box", "x": 5, "y": 3, "tier": "async" },
+        { "id": "worker", "label": "Processing", "icon": "worker", "shape": "box", "x": 6, "y": 3, "tier": "async" }
+      ],
+      "edges": [
+        { "id": "c-api", "from": "client", "to": "api", "label": "start upload" },
+        { "id": "api-meta", "from": "api", "to": "meta", "label": "metadata record" },
+        { "id": "c-s3", "from": "client", "to": "s3", "label": "PUT parts" },
+        { "id": "s3-q", "from": "s3", "to": "queue", "label": "completed", "style": "dashed" },
+        { "id": "q-w", "from": "queue", "to": "worker", "style": "dashed" },
+        { "id": "c-cdn", "from": "client", "to": "cdn", "label": "download" },
+        { "id": "cdn-s3", "from": "cdn", "to": "s3", "label": "miss", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "Pre-signed URL, direct upload",
+          "tag": "solution",
+          "text": "**Uploads:** client asks your API for a **pre-signed URL** (time-limited, scoped to one key) and uploads directly to S3 → your servers never carry bytes.",
+          "keyIdea": "The API only signs a time-limited URL; the bytes go straight from the client to object storage.",
+          "show": ["client", "api", "meta", "s3", "cdn", "queue", "worker"],
+          "focus": ["client", "api", "s3"],
+          "flow": [
+            { "edge": "c-api", "dir": "fwd", "kind": "request", "label": "start upload" },
+            { "edge": "api-meta", "dir": "fwd", "kind": "request", "label": "UPLOADING" },
+            { "edge": "c-api", "dir": "back", "kind": "response", "label": "pre-signed URLs" },
+            { "edge": "c-s3", "dir": "fwd", "kind": "request", "label": "PUT parts" }
+          ],
+          "annotations": [ { "node": "api", "text": "never handles the bytes" } ],
+          "source": "1-object-storage-and-uploads"
+        },
+        {
+          "title": "Flaky network mid-upload",
+          "tag": "trap",
+          "text": "The client uploads parts in parallel and retries only failed parts, so it’s resumable on flaky networks.",
+          "keyIdea": "Multipart upload: a failed part is retried alone, so a 2 GB upload never restarts from zero.",
+          "focus": ["client", "s3"],
+          "flow": [
+            { "edge": "c-s3", "dir": "fwd", "kind": "request", "label": "parts in parallel" },
+            { "edge": "c-s3", "dir": "fwd", "kind": "error", "label": "part fails" },
+            { "edge": "c-s3", "dir": "fwd", "kind": "request", "label": "retry that part" }
+          ],
+          "source": "8-interviewer-probes"
+        },
+        {
+          "title": "Completion event drives processing",
+          "tag": "key",
+          "text": "When it completes, S3 emits an event that triggers processing — transcoding, thumbnails, scanning — and the metadata status moves from UPLOADING to PROCESSING to READY.",
+          "keyIdea": "Upload done → S3 event → workers transcode and scan; status moves UPLOADING → PROCESSING → READY.",
+          "focus": ["s3", "queue", "worker", "meta"],
+          "flow": [
+            { "edge": "s3-q", "dir": "fwd", "kind": "async", "label": "completed" },
+            { "edge": "q-w", "dir": "fwd", "kind": "async", "label": "transcode" }
+          ],
+          "annotations": [ { "node": "meta", "text": "UPLOADING → READY" } ],
+          "source": "8-interviewer-probes"
+        },
+        {
+          "title": "Downloads go through a CDN",
+          "tag": "solution",
+          "text": "**Downloads:** through a **CDN**; private content via signed URLs/cookies.",
+          "keyIdea": "Reads come from CDN edges; private files need signed URLs or cookies.",
+          "focus": ["client", "cdn", "s3"],
+          "flow": [
+            { "edge": "c-cdn", "dir": "fwd", "kind": "request", "label": "signed URL" },
+            { "edge": "cdn-s3", "dir": "fwd", "kind": "request", "label": "miss" },
+            { "edge": "c-cdn", "dir": "back", "kind": "response", "label": "segment" }
+          ],
+          "annotations": [ { "node": "cdn", "text": "origin shield collapses misses" } ],
+          "source": "2-cdn-in-depth"
+        },
+        {
+          "title": "Erasure coding vs 3 copies",
+          "tag": "tradeoff",
+          "text": "~11 nines durability via replication or **erasure coding** (split into k data + m parity shards across devices/AZs — less overhead than 3× copies)",
+          "keyIdea": "Erasure coding keeps 11 nines durability with less storage overhead than 3 full copies.",
+          "focus": ["s3"],
+          "annotations": [ { "node": "s3", "text": "k data + m parity" } ],
+          "source": "1-object-storage-and-uploads"
+        }
+      ]
+    },
+    {
+      "id": "search-in-sync",
+      "title": "Search kept in sync",
+      "kind": "flow",
+      "source": "3-search-engines",
+      "legend": ["request", "response", "async", "error"],
+      "nodes": [
+        { "id": "user", "label": "User", "icon": "user", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "app", "label": "App service", "icon": "server", "shape": "box", "x": 2, "y": 2, "tier": "app" },
+        { "id": "db", "label": "Primary DB", "icon": "db", "shape": "cylinder", "x": 4, "y": 0, "tier": "data" },
+        { "id": "cdc", "label": "Outbox / CDC", "icon": "queue", "shape": "box", "x": 6, "y": 0, "tier": "async" },
+        { "id": "indexer", "label": "Indexer", "icon": "worker", "shape": "box", "x": 6, "y": 3, "tier": "async" },
+        { "id": "es", "label": "Elasticsearch", "icon": "magnifier", "shape": "stack", "x": 4, "y": 3, "tier": "data" }
+      ],
+      "edges": [
+        { "id": "u-app", "from": "user", "to": "app", "label": "search" },
+        { "id": "app-db", "from": "app", "to": "db", "label": "write / hydrate" },
+        { "id": "db-cdc", "from": "db", "to": "cdc", "label": "change event", "style": "dashed" },
+        { "id": "cdc-idx", "from": "cdc", "to": "indexer", "style": "dashed" },
+        { "id": "idx-es", "from": "indexer", "to": "es", "label": "update index", "style": "dashed" },
+        { "id": "app-es", "from": "app", "to": "es", "label": "query" }
+      ],
+      "steps": [
+        {
+          "title": "DB is the source of truth",
+          "tag": "key",
+          "text": "**In designs:** the DB is the source of truth; changes stream to the search cluster via events/CDC; search returns ids; hydrate from DB/cache.",
+          "keyIdea": "Search is a secondary read store: fed by change events, it returns ids that you hydrate from the DB.",
+          "show": ["user", "app", "db", "cdc", "indexer", "es"],
+          "focus": ["db", "es"],
+          "source": "3-search-engines"
+        },
+        {
+          "title": "Writes flow to the index",
+          "tag": "solution",
+          "text": "Writes go to the primary database; a change event — via an outbox or CDC with Debezium — is consumed by an indexer that updates the search index, so search lags by around a second.",
+          "keyIdea": "Write the DB, emit a change event, let an indexer update the search index about a second later.",
+          "focus": ["app", "db", "cdc", "indexer", "es"],
+          "flow": [
+            { "edge": "app-db", "dir": "fwd", "kind": "request", "label": "write" },
+            { "edge": "db-cdc", "dir": "fwd", "kind": "async", "label": "change event" },
+            { "edge": "cdc-idx", "dir": "fwd", "kind": "async" },
+            { "edge": "idx-es", "dir": "fwd", "kind": "async", "label": "update index" }
+          ],
+          "annotations": [ { "node": "es", "text": "lags ~1 s" } ],
+          "source": "8-interviewer-probes"
+        },
+        {
+          "title": "Inverted index, analysed text",
+          "tag": "key",
+          "text": "**Inverted index:** term → postings list (doc ids, positions, frequencies). Documents are **analysed** (tokenise, lowercase, stem, synonyms) at index time; queries are analysed the same way.",
+          "keyIdea": "Each term points to its postings list; documents and queries pass through the same analyser.",
+          "focus": ["indexer", "es"],
+          "annotations": [ { "node": "indexer", "text": "tokenise, lowercase, stem" } ],
+          "source": "3-search-engines"
+        },
+        {
+          "title": "Scatter, gather, hydrate",
+          "tag": "solution",
+          "text": "Queries hit Elasticsearch, which scatters to shards and returns ranked ids with highlights, and details come from the database or cache.",
+          "keyIdea": "The query fans out to shards, ranked ids come back, and the app fetches details from the DB or cache.",
+          "focus": ["user", "app", "es", "db"],
+          "flow": [
+            { "edge": "u-app", "dir": "fwd", "kind": "request", "label": "search" },
+            { "edge": "app-es", "dir": "fwd", "kind": "request", "label": "query" },
+            { "edge": "app-es", "dir": "back", "kind": "response", "label": "ranked ids" },
+            { "edge": "app-db", "dir": "fwd", "kind": "request", "label": "hydrate" },
+            { "edge": "u-app", "dir": "back", "kind": "response", "label": "results" }
+          ],
+          "annotations": [ { "node": "es", "text": "BM25 + popularity, recency" } ],
+          "source": "8-interviewer-probes"
+        },
+        {
+          "title": "Corrupted index or new mapping",
+          "tag": "trap",
+          "text": "If the index is corrupted or the mapping changes, I rebuild it from the source of truth into a new index and switch an alias.",
+          "keyIdea": "Never repair search in place: rebuild a new index from the DB, then switch the alias.",
+          "focus": ["db", "indexer", "es"],
+          "flow": [
+            { "edge": "idx-es", "dir": "fwd", "kind": "error", "label": "corrupted index" },
+            { "edge": "db-cdc", "dir": "fwd", "kind": "async", "label": "rebuild from DB" },
+            { "edge": "idx-es", "dir": "fwd", "kind": "async", "label": "new index + alias" }
+          ],
+          "source": "8-interviewer-probes"
+        }
+      ]
+    },
+    {
+      "id": "snowflake-ids",
+      "title": "Snowflake IDs for tweets",
+      "kind": "flow",
+      "source": "4-unique-id-generation",
+      "metrics": [
+        { "id": "size", "label": "ID size" },
+        { "id": "rate", "label": "Per worker", "unit": "/ms" },
+        { "id": "workers", "label": "Workers" },
+        { "id": "life", "label": "Timestamp range" }
+      ],
+      "legend": ["request", "response", "error"],
+      "nodes": [
+        { "id": "app", "label": "Tweet API", "icon": "server", "shape": "box", "x": 0, "y": 2, "tier": "app" },
+        { "id": "zk", "label": "ZooKeeper", "icon": "gear", "shape": "hex", "x": 2, "y": 0, "tier": "app" },
+        { "id": "svc", "label": "ID service", "icon": "counter", "shape": "stack", "x": 2, "y": 1, "tier": "app" },
+        { "id": "store", "label": "Timeline store", "icon": "db", "shape": "cylinder", "x": 4, "y": 2, "tier": "data" },
+        { "id": "autoinc", "label": "Auto-increment", "icon": "db", "shape": "box", "x": 1, "y": 4, "tier": "ext", "rejected": true },
+        { "id": "uuid", "label": "UUIDv4", "icon": "key", "shape": "box", "x": 3, "y": 4, "tier": "ext", "rejected": true }
+      ],
+      "edges": [
+        { "id": "app-svc", "from": "app", "to": "svc", "label": "next id" },
+        { "id": "zk-svc", "from": "zk", "to": "svc", "label": "worker id" },
+        { "id": "app-store", "from": "app", "to": "store", "label": "write by id" },
+        { "id": "ai-app", "from": "autoinc", "to": "app", "style": "dashed" },
+        { "id": "uuid-store", "from": "uuid", "to": "store", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "41 | 10 | 12 bits",
+          "tag": "solution",
+          "text": "I’d use Snowflake-style 64-bit IDs: 41 bits of milliseconds since a custom epoch, 10 bits of worker id and 12 bits of sequence.",
+          "keyIdea": "A 64-bit ID = 41 bits of ms timestamp, 10 bits of worker id, 12 bits of sequence.",
+          "show": ["app", "zk", "svc", "store", "autoinc", "uuid"],
+          "focus": ["svc"],
+          "metrics": { "size": "64-bit", "rate": "4,096", "workers": "1,024", "life": "~69 years" },
+          "annotations": [ { "node": "svc", "text": "41/10/12 bits" } ],
+          "source": "8-interviewer-probes"
+        },
+        {
+          "title": "Local generation, no coordination",
+          "tag": "key",
+          "text": "Each ID service instance generates them locally — up to 4,096 per millisecond — with no coordination except getting its worker id from ZooKeeper at startup.",
+          "keyIdea": "ZooKeeper is asked once, at startup, for a worker id; every ID after that is made locally.",
+          "focus": ["zk", "svc", "app"],
+          "flow": [
+            { "edge": "zk-svc", "dir": "fwd", "kind": "response", "label": "worker id" },
+            { "edge": "app-svc", "dir": "fwd", "kind": "request", "label": "next id" },
+            { "edge": "app-svc", "dir": "back", "kind": "response", "label": "64-bit id" }
+          ],
+          "source": "8-interviewer-probes"
+        },
+        {
+          "title": "Time-ordered clustering keys",
+          "tag": "solution",
+          "text": "They fit in a long, and they’re roughly time-ordered, so I can use them as clustering keys and paginate timelines by id.",
+          "keyIdea": "k-sortable IDs double as clustering keys, so timelines paginate by id.",
+          "focus": ["app", "store"],
+          "flow": [ { "edge": "app-store", "dir": "fwd", "kind": "request", "label": "write by id" } ],
+          "source": "8-interviewer-probes"
+        },
+        {
+          "title": "Clock moves backwards",
+          "tag": "trap",
+          "text": "If the clock goes backwards I’d make the generator wait until it catches up rather than risk duplicates.",
+          "keyIdea": "A clock that jumps back could repeat IDs, so the generator waits instead.",
+          "focus": ["svc"],
+          "flow": [ { "edge": "app-svc", "dir": "fwd", "kind": "error", "label": "clock went back" } ],
+          "annotations": [ { "node": "svc", "text": "wait, don't issue" } ],
+          "source": "8-interviewer-probes"
+        },
+        {
+          "title": "✗ Central auto-increment",
+          "tag": "trap",
+          "text": "Bottleneck, reveals volume; multi-master with offsets (1,3,5 / 2,4,6) is fragile",
+          "keyIdea": "One DB counter is a bottleneck and leaks volume; offset tricks across masters are fragile.",
+          "focus": ["autoinc", "app"],
+          "flow": [ { "edge": "ai-app", "dir": "fwd", "kind": "error", "label": "bottleneck" } ],
+          "source": "4-unique-id-generation"
+        },
+        {
+          "title": "✗ Random UUIDv4 keys",
+          "tag": "trap",
+          "text": "Random inserts hurt B-tree locality",
+          "keyIdea": "UUIDv4 is 128-bit and unsorted, so random inserts scatter across the B-tree.",
+          "focus": ["uuid", "store"],
+          "flow": [ { "edge": "uuid-store", "dir": "fwd", "kind": "error", "label": "random inserts" } ],
+          "source": "4-unique-id-generation"
+        }
+      ]
+    }
+  ]
+}

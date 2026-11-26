@@ -1,0 +1,208 @@
+{
+  "topicId": "hld/p-running-across-regions",
+  "hook": "Multi-region buys latency and regional fault tolerance by paying for it twice: every extra region must be provisioned, and every write across regions becomes a consistency decision.",
+  "mentalModel": {
+    "analogy": "Branch libraries everywhere for reading, but each book has one home branch that may change its catalogue entry — and moving that home is a formal handover, not a sign on the door.",
+    "chunks": [
+      "Speed of light sets the cost",
+      "GeoDNS to the nearest region",
+      "Read local, write to home",
+      "Async replication: fast, may lose writes",
+      "Fence the old primary on failover"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "route-and-replicate",
+      "title": "Route, read local, replicate",
+      "kind": "flow",
+      "source": "s5",
+      "metrics": [
+        { "id": "fiber", "label": "Light in fiber" },
+        { "id": "rpo", "label": "Async RPO" }
+      ],
+      "legend": ["request", "response", "async", "error"],
+      "nodes": [
+        { "id": "eu", "label": "EU user", "icon": "user", "shape": "actor", "x": 0, "y": 1, "tier": "edge" },
+        { "id": "us", "label": "US user", "icon": "user", "shape": "actor", "x": 0, "y": 3, "tier": "edge" },
+        { "id": "dns", "label": "GeoDNS", "icon": "dns", "shape": "hex", "x": 1, "y": 2, "tier": "edge" },
+        { "id": "reu", "label": "EU region", "icon": "server", "shape": "stack", "x": 3, "y": 1, "tier": "app" },
+        { "id": "rus", "label": "US region", "icon": "server", "shape": "stack", "x": 3, "y": 3, "tier": "app" },
+        { "id": "dbeu", "label": "EU primary", "icon": "db", "shape": "cylinder", "x": 5, "y": 1, "tier": "data" },
+        { "id": "dbus", "label": "US replica", "icon": "db", "shape": "cylinder", "x": 5, "y": 3, "tier": "data" }
+      ],
+      "edges": [
+        { "id": "eu-dns", "from": "eu", "to": "dns" },
+        { "id": "us-dns", "from": "us", "to": "dns" },
+        { "id": "dns-reu", "from": "dns", "to": "reu", "label": "nearest" },
+        { "id": "dns-rus", "from": "dns", "to": "rus", "label": "nearest" },
+        { "id": "reu-db", "from": "reu", "to": "dbeu", "label": "writes" },
+        { "id": "rus-db", "from": "rus", "to": "dbus", "label": "local reads" },
+        { "id": "rus-dbeu", "from": "rus", "to": "dbeu", "label": "write to home" },
+        { "id": "repl", "from": "dbeu", "to": "dbus", "label": "change stream", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "Distance is the cost",
+          "tag": "problem",
+          "text": "Light in fiber travels roughly 200 km per millisecond, so a cross-continent round trip costs tens to hundreds of milliseconds before any processing.",
+          "keyIdea": "The speed of light cannot be engineered away; decide which operations may be stale.",
+          "show": ["eu", "us", "dns", "reu", "rus", "dbeu", "dbus"],
+          "focus": ["rus", "dbeu"],
+          "flow": [ { "edge": "rus-dbeu", "dir": "fwd", "kind": "request", "label": "cross-continent" } ],
+          "metrics": { "fiber": "~200 km/ms", "rpo": "above zero" },
+          "source": "s2"
+        },
+        {
+          "title": "GeoDNS picks a region",
+          "tag": "tradeoff",
+          "text": "**GeoDNS** resolves a hostname to a nearby region; simple, but clients and resolvers cache the answer, slowing failover.",
+          "keyIdea": "Short TTLs help failover, but cached DNS answers still delay some clients.",
+          "focus": ["eu", "us", "dns", "reu", "rus"],
+          "flow": [
+            { "edge": "eu-dns", "dir": "fwd", "kind": "request" },
+            { "edge": "dns-reu", "dir": "fwd", "kind": "request", "label": "nearest" },
+            { "edge": "us-dns", "dir": "fwd", "kind": "request" },
+            { "edge": "dns-rus", "dir": "fwd", "kind": "request", "label": "nearest" }
+          ],
+          "annotations": [ { "node": "dns", "text": "answers cached past TTL" } ],
+          "source": "s4"
+        },
+        {
+          "title": "Read local, write global",
+          "tag": "solution",
+          "text": "**Read-local, write-global:** reads served nearby, writes routed to a primary region; good latency for read-heavy products.",
+          "keyIdea": "Reads stay in the user's region; writes cross to the primary region.",
+          "focus": ["rus", "dbus", "dbeu"],
+          "flow": [
+            { "edge": "rus-db", "dir": "fwd", "kind": "request", "label": "local reads" },
+            { "edge": "rus-dbeu", "dir": "fwd", "kind": "request", "label": "write to home" }
+          ],
+          "source": "s3"
+        },
+        {
+          "title": "Async replication loses writes",
+          "tag": "tradeoff",
+          "text": "**Asynchronous replication** keeps writes local and fast but allows recent writes to be lost on failover.",
+          "keyIdea": "Sync across an ocean slows every write; async is fast but RPO is greater than zero.",
+          "focus": ["dbeu", "dbus"],
+          "flow": [ { "edge": "repl", "dir": "fwd", "kind": "async", "label": "change stream" } ],
+          "annotations": [ { "node": "dbus", "text": "lag = staleness" } ],
+          "source": "s5"
+        },
+        {
+          "title": "User can't see own write",
+          "tag": "key",
+          "text": "**Read-your-writes** can be preserved per user by routing their reads to the region that accepted their write, or by tracking a version.",
+          "keyIdea": "Route the writer's reads to the accepting region, or check a version token before serving locally.",
+          "focus": ["rus", "dbus", "dbeu"],
+          "flow": [
+            { "edge": "rus-db", "dir": "fwd", "kind": "error", "label": "stale read" },
+            { "edge": "rus-dbeu", "dir": "fwd", "kind": "request", "label": "read at home" }
+          ],
+          "source": "s6"
+        },
+        {
+          "title": "✗ Dual-write from the app",
+          "tag": "trap",
+          "text": "Replicate the write-ahead log or change stream rather than dual-writing from the application, which can diverge.",
+          "keyIdea": "Ship the database's log or change stream; application dual-writes drift apart.",
+          "focus": ["reu", "dbeu", "dbus"],
+          "flow": [ { "edge": "repl", "dir": "fwd", "kind": "error", "label": "dual-write diverges" } ],
+          "source": "s5"
+        }
+      ]
+    },
+    {
+      "id": "active-active-failover",
+      "title": "Home regions and failover",
+      "kind": "flow",
+      "source": "s8",
+      "legend": ["request", "response", "async", "error"],
+      "nodes": [
+        { "id": "monitor", "label": "Outside monitor", "icon": "chart", "shape": "hex", "x": 2, "y": 0, "tier": "ext" },
+        { "id": "user", "label": "User", "icon": "user", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "glb", "label": "Global LB", "icon": "lb", "shape": "hex", "x": 2, "y": 2, "tier": "edge" },
+        { "id": "home", "label": "Home region", "icon": "server", "shape": "stack", "x": 4, "y": 1, "tier": "app" },
+        { "id": "other", "label": "Other region", "icon": "server", "shape": "stack", "x": 4, "y": 3, "tier": "app" },
+        { "id": "lww", "label": "Last-write-wins", "icon": "clock", "shape": "box", "x": 6, "y": 3, "tier": "ext", "rejected": true }
+      ],
+      "edges": [
+        { "id": "u-glb", "from": "user", "to": "glb" },
+        { "id": "mon-glb", "from": "monitor", "to": "glb", "label": "region health" },
+        { "id": "glb-home", "from": "glb", "to": "home", "label": "by user ID" },
+        { "id": "glb-other", "from": "glb", "to": "other", "label": "failover" },
+        { "id": "home-other", "from": "home", "to": "other", "label": "replicate", "style": "dashed" },
+        { "id": "lww-other", "from": "lww", "to": "other", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "Each user has a home",
+          "tag": "solution",
+          "text": "Use **home region** assignment by user ID so a user's writes stay ordered and conflict-free.",
+          "keyIdea": "Each key is writable in exactly one region at a time — the simplest conflict resolution.",
+          "show": ["monitor", "user", "glb", "home", "other", "lww"],
+          "focus": ["user", "glb", "home"],
+          "flow": [
+            { "edge": "u-glb", "dir": "fwd", "kind": "request" },
+            { "edge": "glb-home", "dir": "fwd", "kind": "request", "label": "by user ID" },
+            { "edge": "home-other", "dir": "fwd", "kind": "async", "label": "replicate" }
+          ],
+          "source": "s8"
+        },
+        {
+          "title": "✗ Last-write-wins on valuable data",
+          "tag": "trap",
+          "text": "**Last-write-wins** by timestamp is simple but silently loses updates and depends on synchronized clocks.",
+          "keyIdea": "For multi-writer data use version vectors, CRDTs or an application merge rule instead.",
+          "focus": ["lww", "other"],
+          "flow": [ { "edge": "lww-other", "dir": "fwd", "kind": "error", "label": "update lost" } ],
+          "source": "s7"
+        },
+        {
+          "title": "Detect from outside",
+          "tag": "key",
+          "text": "Detect regional failure from outside the region; a region's own monitoring cannot report its own outage.",
+          "keyIdea": "An external coordinator or quorum decides promotion, so two regions never both become primary.",
+          "focus": ["monitor", "glb", "home"],
+          "flow": [
+            { "edge": "mon-glb", "dir": "fwd", "kind": "error", "label": "home region down" },
+            { "edge": "glb-other", "dir": "fwd", "kind": "request", "label": "failover" }
+          ],
+          "source": "s9"
+        },
+        {
+          "title": "Redirect is not ownership",
+          "tag": "trap",
+          "text": "Failover of a home region requires transferring ownership, not just redirecting traffic, or writes will land in two places.",
+          "keyIdea": "Move the home, then fence the old primary so it cannot keep accepting writes.",
+          "focus": ["home", "other", "glb"],
+          "flow": [ { "edge": "glb-home", "dir": "fwd", "kind": "error", "label": "writes in two places" } ],
+          "annotations": [ { "node": "home", "text": "fence the old primary" } ],
+          "source": "s8"
+        },
+        {
+          "title": "Standby sized for normal load",
+          "tag": "trap",
+          "text": "If traffic must survive losing a region, the remaining regions need enough headroom to absorb it, which means paying for idle capacity.",
+          "keyIdea": "Size survivors for failover peak, warm caches and pools first, and test at the busiest hour.",
+          "focus": ["other"],
+          "annotations": [ { "node": "other", "text": "N+1 region capacity" } ],
+          "source": "s10"
+        },
+        {
+          "title": "Failback is a migration",
+          "tag": "tradeoff",
+          "text": "Failback is a second migration: re-establish replication, reconcile divergent writes, and shift traffic gradually.",
+          "keyIdea": "Rehearse failover and failback as runbooks; record the achieved RTO and RPO.",
+          "focus": ["home", "other", "glb"],
+          "flow": [
+            { "edge": "home-other", "dir": "back", "kind": "async", "label": "catch up" },
+            { "edge": "glb-home", "dir": "fwd", "kind": "request", "label": "shift gradually" }
+          ],
+          "source": "s9"
+        }
+      ]
+    }
+  ]
+}

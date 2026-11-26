@@ -1,0 +1,187 @@
+{
+  "topicId": "hld/connection-pooling",
+  "hook": "A connection pool keeps a set of already-open database connections and lends them to requests, so the application pays the TCP, TLS, and authentication cost once instead of on every query.",
+  "mentalModel": {
+    "analogy": "A library of pre-charged phones: borrow one, make your call, hand it back wiped clean — and if every phone is out, you queue at the desk instead of building a new phone.",
+    "chunks": [
+      "Setup cost: TCP, TLS, auth",
+      "Borrow, use, return in finally",
+      "Exhausted pool shows as queue time",
+      "Total = instances × pool size",
+      "External pooler multiplexes many clients"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "borrow-use-return",
+      "title": "Borrow, use, return",
+      "kind": "flow",
+      "source": "s2",
+      "legend": ["request", "response", "async", "error"],
+      "nodes": [
+        { "id": "req", "label": "Request", "icon": "user", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "idle", "label": "Idle list", "icon": "key", "shape": "stack", "x": 2, "y": 0, "tier": "app" },
+        { "id": "pool", "label": "Pool", "icon": "gear", "shape": "hex", "x": 2, "y": 2, "tier": "app" },
+        { "id": "reaper", "label": "Reaper", "icon": "clock", "shape": "box", "x": 2, "y": 4, "tier": "async" },
+        { "id": "wait", "label": "Wait queue", "icon": "queue", "shape": "box", "x": 1, "y": 4, "tier": "async" },
+        { "id": "fresh", "label": "Open per request", "icon": "bolt", "shape": "box", "x": 4, "y": 0, "tier": "ext", "rejected": true },
+        { "id": "db", "label": "Database", "icon": "db", "shape": "cylinder", "x": 5, "y": 2, "tier": "data" }
+      ],
+      "edges": [
+        { "id": "req-pool", "from": "req", "to": "pool", "label": "borrow" },
+        { "id": "idle-pool", "from": "idle", "to": "pool", "label": "hand over" },
+        { "id": "pool-db", "from": "pool", "to": "db", "label": "queries" },
+        { "id": "req-wait", "from": "req", "to": "wait", "label": "none free", "style": "dashed" },
+        { "id": "reaper-pool", "from": "reaper", "to": "pool", "label": "close stale", "style": "dashed" },
+        { "id": "fresh-db", "from": "fresh", "to": "db", "label": "TCP+TLS+auth", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "Setup costs more than the query",
+          "tag": "problem",
+          "text": "For a small query, setup can easily take longer than the query itself.",
+          "keyIdea": "TCP handshake, TLS handshake, authentication and server-side allocation happen before any query runs.",
+          "show": ["req", "idle", "pool", "reaper", "wait", "fresh", "db"],
+          "focus": ["fresh", "db"],
+          "flow": [ { "edge": "fresh-db", "dir": "fwd", "kind": "error", "label": "TCP+TLS+auth" } ],
+          "annotations": [ { "node": "db", "text": "backend memory per connection" } ],
+          "source": "s1"
+        },
+        {
+          "title": "Borrow, run, return",
+          "tag": "solution",
+          "text": "A request **borrows** a connection, runs its work, and **returns** it instead of closing it.",
+          "keyIdea": "The next request reuses the same open connection and skips setup entirely.",
+          "focus": ["req", "idle", "pool", "db"],
+          "flow": [
+            { "edge": "req-pool", "dir": "fwd", "kind": "request", "label": "borrow" },
+            { "edge": "idle-pool", "dir": "fwd", "kind": "response", "label": "hand over" },
+            { "edge": "pool-db", "dir": "fwd", "kind": "request", "label": "queries" },
+            { "edge": "idle-pool", "dir": "back", "kind": "response", "label": "return" }
+          ],
+          "annotations": [ { "node": "pool", "text": "close() just returns it" } ],
+          "source": "s2"
+        },
+        {
+          "title": "Housekeeping keeps it healthy",
+          "tag": "key",
+          "text": "**Reaper:** a background task that closes stale, expired, or unhealthy connections.",
+          "keyIdea": "A reaper retires stale connections; a validator pings before lending; requests wait in the queue when none is free.",
+          "focus": ["reaper", "pool", "wait"],
+          "flow": [
+            { "edge": "reaper-pool", "dir": "fwd", "kind": "async", "label": "close stale" },
+            { "edge": "req-wait", "dir": "fwd", "kind": "async", "label": "none free" }
+          ],
+          "annotations": [ { "node": "idle", "text": "ping before lending" } ],
+          "source": "s3"
+        },
+        {
+          "title": "Exception skips the return",
+          "tag": "trap",
+          "text": "Always return connections in a `finally` or equivalent scope so exceptions cannot leak them.",
+          "keyIdea": "A connection never returned is leaked and permanently shrinks the pool.",
+          "focus": ["req", "pool"],
+          "flow": [ { "edge": "req-pool", "dir": "back", "kind": "error", "label": "leaked on exception" } ],
+          "source": "s6"
+        },
+        {
+          "title": "Last borrower's state leaks",
+          "tag": "trap",
+          "text": "Session state set by one borrower, such as a temporary table or altered setting, can leak into the next.",
+          "keyIdea": "Pools should roll back open transactions and reset session settings on return.",
+          "focus": ["pool", "idle"],
+          "flow": [ { "edge": "idle-pool", "dir": "fwd", "kind": "error", "label": "temp table left" } ],
+          "source": "s6"
+        }
+      ]
+    },
+    {
+      "id": "exhaustion-and-scale",
+      "title": "Exhaustion and scale-out",
+      "kind": "flow",
+      "source": "s7",
+      "legend": ["request", "response", "async", "error"],
+      "nodes": [
+        { "id": "req", "label": "Requests", "icon": "user", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "app", "label": "App instances", "icon": "server", "shape": "stack", "x": 2, "y": 2, "tier": "app" },
+        { "id": "wait", "label": "Wait queue", "icon": "queue", "shape": "box", "x": 2, "y": 4, "tier": "async" },
+        { "id": "big", "label": "Bigger pool", "icon": "warning", "shape": "box", "x": 4, "y": 0, "tier": "ext", "rejected": true },
+        { "id": "pooler", "label": "PgBouncer", "icon": "lb", "shape": "hex", "x": 4, "y": 2, "tier": "app" },
+        { "id": "db", "label": "Database", "icon": "db", "shape": "cylinder", "x": 6, "y": 2, "tier": "data" }
+      ],
+      "edges": [
+        { "id": "req-app", "from": "req", "to": "app", "label": "requests" },
+        { "id": "app-wait", "from": "app", "to": "wait", "label": "pool exhausted", "style": "dashed" },
+        { "id": "app-pooler", "from": "app", "to": "pooler", "label": "many clients" },
+        { "id": "pooler-db", "from": "pooler", "to": "db", "label": "few backends" },
+        { "id": "big-db", "from": "big", "to": "db", "label": "contention", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "Fast queries, slow requests",
+          "tag": "problem",
+          "text": "Requests then wait in the queue, so latency rises even though each individual query is fast.",
+          "keyIdea": "Exhaustion looks like a latency spike with a healthy database and a saturated pool.",
+          "show": ["req", "app", "wait", "big", "pooler", "db"],
+          "focus": ["req", "app", "wait"],
+          "flow": [
+            { "edge": "req-app", "dir": "fwd", "kind": "request", "label": "requests" },
+            { "edge": "app-wait", "dir": "fwd", "kind": "async", "label": "pool exhausted" }
+          ],
+          "annotations": [ { "node": "wait", "text": "queue time: the missing metric" } ],
+          "source": "s7"
+        },
+        {
+          "title": "Borrow timeout fails fast",
+          "tag": "tradeoff",
+          "text": "A borrow timeout converts waiting into a fast failure, which protects the rest of the system.",
+          "keyIdea": "Without a timeout, requests pile up until upstream threads or memory run out; with one, they fail visibly.",
+          "focus": ["req", "app", "wait"],
+          "flow": [ { "edge": "req-app", "dir": "back", "kind": "error", "label": "borrow timeout" } ],
+          "source": "s7"
+        },
+        {
+          "title": "Size by real parallelism",
+          "tag": "key",
+          "text": "Estimate concurrency as *queries per second × average hold time*; that is the number of connections actually needed in parallel.",
+          "keyIdea": "Pool size = QPS × hold time, plus headroom; total across instances stays under the DB limit.",
+          "focus": ["app", "db"],
+          "annotations": [ { "node": "app", "text": "QPS × hold time" } ],
+          "source": "s5"
+        },
+        {
+          "title": "Scale-out multiplies connections",
+          "tag": "trap",
+          "text": "Autoscaling multiplies pool size with instance count, which can overwhelm the database during a scale-out event.",
+          "keyIdea": "Total connections = instances × pool size, so a rapid scale-out can exceed the database limit.",
+          "focus": ["app", "db"],
+          "flow": [ { "edge": "app-pooler", "dir": "fwd", "kind": "error", "label": "instances × pool" } ],
+          "annotations": [ { "node": "db", "text": "connection limit" } ],
+          "source": "s9"
+        },
+        {
+          "title": "External pooler multiplexes",
+          "tag": "tradeoff",
+          "text": "**Transaction mode** returns the backend connection to the pool at commit, giving much higher sharing.",
+          "keyIdea": "A pooler shares few backend connections across many clients; transaction mode breaks prepared statements and advisory locks.",
+          "focus": ["app", "pooler", "db"],
+          "flow": [
+            { "edge": "app-pooler", "dir": "fwd", "kind": "request", "label": "many clients" },
+            { "edge": "pooler-db", "dir": "fwd", "kind": "request", "label": "few backends" }
+          ],
+          "annotations": [ { "node": "pooler", "text": "session · transaction · statement" } ],
+          "source": "s8"
+        },
+        {
+          "title": "✗ Just make the pool bigger",
+          "tag": "trap",
+          "text": "Too large a pool pushes contention into the database, where it becomes lock waits, context switching, and memory pressure.",
+          "keyIdea": "Fix in order: shorter transactions, fewer round trips, then a bigger pool.",
+          "focus": ["big", "db"],
+          "flow": [ { "edge": "big-db", "dir": "fwd", "kind": "error", "label": "lock waits" } ],
+          "source": "s5"
+        }
+      ]
+    }
+  ]
+}

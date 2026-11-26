@@ -1,0 +1,586 @@
+{
+  "topicId": "hld/handling-hot-keys",
+  "hook": "A hot key is a concentration problem: total capacity is irrelevant if one node owns the traffic.",
+  "mentalModel": {
+    "analogy": "One checkout lane with a celebrity signing autographs: opening more lanes does nothing until you clone the celebrity or hand out pre-signed cards.",
+    "chunks": [
+      "Hashing never splits one key",
+      "Detect per key, not averages",
+      "Reads: local cache, key copies",
+      "Coalesce misses, jitter TTLs",
+      "Writes: split counter, aggregate",
+      "Fix a bad partition key"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "read-hot",
+      "title": "Hot key on reads",
+      "kind": "flow",
+      "source": "s2",
+      "legend": [
+        "request",
+        "error"
+      ],
+      "nodes": [
+        {
+          "id": "users",
+          "label": "Viewers",
+          "icon": "people",
+          "shape": "actor",
+          "x": 0,
+          "y": 2,
+          "tier": "edge"
+        },
+        {
+          "id": "local",
+          "label": "Local LRU",
+          "icon": "cache",
+          "shape": "box",
+          "x": 2,
+          "y": 0,
+          "tier": "app"
+        },
+        {
+          "id": "app",
+          "label": "App servers",
+          "icon": "server",
+          "shape": "stack",
+          "x": 2,
+          "y": 2,
+          "tier": "app"
+        },
+        {
+          "id": "db",
+          "label": "Database",
+          "icon": "db",
+          "shape": "cylinder",
+          "x": 2,
+          "y": 4,
+          "tier": "data"
+        },
+        {
+          "id": "na",
+          "label": "Cache node A",
+          "icon": "cache",
+          "shape": "cylinder",
+          "x": 4,
+          "y": 0,
+          "tier": "data"
+        },
+        {
+          "id": "nb",
+          "label": "Cache node B",
+          "icon": "cache",
+          "shape": "cylinder",
+          "x": 4,
+          "y": 2,
+          "tier": "data"
+        },
+        {
+          "id": "nc",
+          "label": "Cache node C",
+          "icon": "cache",
+          "shape": "cylinder",
+          "x": 4,
+          "y": 4,
+          "tier": "data"
+        }
+      ],
+      "edges": [
+        {
+          "id": "u-app",
+          "from": "users",
+          "to": "app",
+          "label": "viral post"
+        },
+        {
+          "id": "app-local",
+          "from": "app",
+          "to": "local",
+          "label": "in-process"
+        },
+        {
+          "id": "app-db",
+          "from": "app",
+          "to": "db",
+          "label": "rebuild"
+        },
+        {
+          "id": "app-na",
+          "from": "app",
+          "to": "na"
+        },
+        {
+          "id": "app-nb",
+          "from": "app",
+          "to": "nb"
+        },
+        {
+          "id": "app-nc",
+          "from": "app",
+          "to": "nc"
+        }
+      ],
+      "steps": [
+        {
+          "title": "One node owns the key",
+          "tag": "problem",
+          "text": "A distributed cache stores each key on one node, so every request for that key goes to the same machine.",
+          "keyIdea": "The system looks underloaded on average while one node saturates.",
+          "show": [
+            "users",
+            "local",
+            "app",
+            "db",
+            "na",
+            "nb",
+            "nc"
+          ],
+          "focus": [
+            "users",
+            "app",
+            "nb"
+          ],
+          "flow": [
+            {
+              "edge": "u-app",
+              "dir": "fwd",
+              "kind": "request",
+              "label": "viral post"
+            },
+            {
+              "edge": "app-nb",
+              "dir": "fwd",
+              "kind": "request",
+              "label": "post:123"
+            }
+          ],
+          "annotations": [
+            {
+              "node": "nb",
+              "text": "saturated"
+            },
+            {
+              "node": "na",
+              "text": "almost idle"
+            }
+          ],
+          "source": "s2"
+        },
+        {
+          "title": "More cache servers",
+          "tag": "trap",
+          "text": "Responding to a hot key by adding more cache servers or shards.",
+          "keyIdea": "New nodes take other keys; the hot key stays exactly where it was.",
+          "focus": [
+            "app",
+            "nb"
+          ],
+          "flow": [
+            {
+              "edge": "app-nb",
+              "dir": "fwd",
+              "kind": "error",
+              "label": "still one node"
+            }
+          ],
+          "source": "traps"
+        },
+        {
+          "title": "Detect it per key",
+          "tag": "key",
+          "text": "Alert on the ratio between the hottest key and the median key, not only on absolute traffic.",
+          "keyIdea": "Per-key and per-node metrics, sampled, show one busy node beside idle peers.",
+          "focus": [
+            "app",
+            "nb"
+          ],
+          "annotations": [
+            {
+              "node": "app",
+              "text": "sample top keys"
+            }
+          ],
+          "source": "s4"
+        },
+        {
+          "title": "Serve it from process memory",
+          "tag": "solution",
+          "text": "Most reads for the hot key are served locally, so the shared cache and database see far less traffic.",
+          "keyIdea": "A small LRU per app server with a very short TTL absorbs most reads.",
+          "focus": [
+            "app",
+            "local"
+          ],
+          "flow": [
+            {
+              "edge": "app-local",
+              "dir": "fwd",
+              "kind": "request",
+              "label": "in-process"
+            }
+          ],
+          "annotations": [
+            {
+              "node": "local",
+              "text": "very short TTL"
+            }
+          ],
+          "source": "s5"
+        },
+        {
+          "title": "Replicate under suffixed keys",
+          "tag": "solution",
+          "text": "On a write or invalidation, **every copy must be updated or deleted**; missing one leaves stale data.",
+          "keyIdea": "Copies hash to different nodes and readers pick one at random; writes clear them all.",
+          "focus": [
+            "app",
+            "na",
+            "nb",
+            "nc"
+          ],
+          "flow": [
+            {
+              "edge": "app-na",
+              "dir": "fwd",
+              "kind": "request",
+              "label": "post:123:copy1"
+            },
+            {
+              "edge": "app-nb",
+              "dir": "fwd",
+              "kind": "request",
+              "label": "post:123:copy2"
+            },
+            {
+              "edge": "app-nc",
+              "dir": "fwd",
+              "kind": "request",
+              "label": "post:123:copy3"
+            }
+          ],
+          "source": "s6"
+        },
+        {
+          "title": "Coalesce the rebuild",
+          "tag": "solution",
+          "text": "**Request coalescing** lets one request load the value while concurrent requests for the same key wait for that result.",
+          "keyIdea": "One rebuild per key; add TTL jitter and negative caching to protect the origin.",
+          "focus": [
+            "app",
+            "db"
+          ],
+          "flow": [
+            {
+              "edge": "app-db",
+              "dir": "fwd",
+              "kind": "request",
+              "label": "single flight"
+            }
+          ],
+          "source": "s7"
+        }
+      ]
+    },
+    {
+      "id": "write-hot",
+      "title": "Hot row on writes",
+      "kind": "flow",
+      "source": "s8",
+      "legend": [
+        "request",
+        "async",
+        "error"
+      ],
+      "nodes": [
+        {
+          "id": "likes",
+          "label": "Likes",
+          "icon": "people",
+          "shape": "actor",
+          "x": 0,
+          "y": 2,
+          "tier": "edge"
+        },
+        {
+          "id": "agg",
+          "label": "Aggregator",
+          "icon": "worker",
+          "shape": "box",
+          "x": 2,
+          "y": 0,
+          "tier": "async"
+        },
+        {
+          "id": "svc",
+          "label": "Like service",
+          "icon": "server",
+          "shape": "box",
+          "x": 2,
+          "y": 2,
+          "tier": "app"
+        },
+        {
+          "id": "c0",
+          "label": "Counter 0",
+          "icon": "counter",
+          "shape": "cylinder",
+          "x": 4,
+          "y": 0,
+          "tier": "data"
+        },
+        {
+          "id": "c1",
+          "label": "Counter 1",
+          "icon": "counter",
+          "shape": "cylinder",
+          "x": 4,
+          "y": 2,
+          "tier": "data"
+        },
+        {
+          "id": "c9",
+          "label": "Counter 9",
+          "icon": "counter",
+          "shape": "cylinder",
+          "x": 4,
+          "y": 4,
+          "tier": "data"
+        },
+        {
+          "id": "total",
+          "label": "Total cache",
+          "icon": "cache",
+          "shape": "cylinder",
+          "x": 6,
+          "y": 2,
+          "tier": "data"
+        }
+      ],
+      "edges": [
+        {
+          "id": "l-s",
+          "from": "likes",
+          "to": "svc",
+          "label": "like video42"
+        },
+        {
+          "id": "s-agg",
+          "from": "svc",
+          "to": "agg",
+          "label": "buffer",
+          "style": "dashed"
+        },
+        {
+          "id": "agg-c0",
+          "from": "agg",
+          "to": "c0",
+          "label": "add delta"
+        },
+        {
+          "id": "s-c0",
+          "from": "svc",
+          "to": "c0"
+        },
+        {
+          "id": "s-c1",
+          "from": "svc",
+          "to": "c1"
+        },
+        {
+          "id": "s-c9",
+          "from": "svc",
+          "to": "c9"
+        },
+        {
+          "id": "c0-t",
+          "from": "c0",
+          "to": "total",
+          "style": "dashed"
+        },
+        {
+          "id": "c1-t",
+          "from": "c1",
+          "to": "total",
+          "label": "sum",
+          "style": "dashed"
+        },
+        {
+          "id": "c9-t",
+          "from": "c9",
+          "to": "total",
+          "style": "dashed"
+        }
+      ],
+      "steps": [
+        {
+          "title": "One row, no parallelism",
+          "tag": "problem",
+          "text": "For a hot write, the bottleneck is one row that cannot be updated in parallel.",
+          "keyIdea": "Sharding spreads rows, but every update to this one row serializes on one shard.",
+          "show": [
+            "likes",
+            "agg",
+            "svc",
+            "c0",
+            "c1",
+            "c9",
+            "total"
+          ],
+          "focus": [
+            "likes",
+            "svc",
+            "c1"
+          ],
+          "flow": [
+            {
+              "edge": "l-s",
+              "dir": "fwd",
+              "kind": "request",
+              "label": "like video42"
+            },
+            {
+              "edge": "s-c1",
+              "dir": "fwd",
+              "kind": "error",
+              "label": "row lock queue"
+            }
+          ],
+          "source": "s8"
+        },
+        {
+          "title": "Update a random sub-counter",
+          "tag": "solution",
+          "text": "Each write updates one sub-counter chosen at random, so writes spread across rows and potentially shards.",
+          "keyIdea": "likes:video42:0 through likes:video42:9 absorb writes in parallel.",
+          "focus": [
+            "svc",
+            "c0",
+            "c1",
+            "c9"
+          ],
+          "flow": [
+            {
+              "edge": "s-c0",
+              "dir": "fwd",
+              "kind": "request",
+              "label": "+1"
+            },
+            {
+              "edge": "s-c1",
+              "dir": "fwd",
+              "kind": "request",
+              "label": "+1"
+            },
+            {
+              "edge": "s-c9",
+              "dir": "fwd",
+              "kind": "request",
+              "label": "+1"
+            }
+          ],
+          "source": "s8"
+        },
+        {
+          "title": "Total is the sum",
+          "tag": "key",
+          "text": "The logical total is the sum of all sub-counters, computed on read.",
+          "keyIdea": "Reads cost a little more, so cache the popular total.",
+          "focus": [
+            "c0",
+            "c1",
+            "c9",
+            "total"
+          ],
+          "flow": [
+            {
+              "edge": "c0-t",
+              "dir": "fwd",
+              "kind": "async"
+            },
+            {
+              "edge": "c1-t",
+              "dir": "fwd",
+              "kind": "async",
+              "label": "sum"
+            },
+            {
+              "edge": "c9-t",
+              "dir": "fwd",
+              "kind": "async"
+            }
+          ],
+          "annotations": [
+            {
+              "node": "total",
+              "text": "sum, then cache"
+            }
+          ],
+          "source": "s8"
+        },
+        {
+          "title": "Reading one sub-counter",
+          "tag": "trap",
+          "text": "Splitting a counter and then reading only one sub-counter.",
+          "keyIdea": "Any single sub-counter is a fraction of the real count.",
+          "focus": [
+            "c1",
+            "total"
+          ],
+          "flow": [
+            {
+              "edge": "c1-t",
+              "dir": "fwd",
+              "kind": "error",
+              "label": "partial count"
+            }
+          ],
+          "source": "traps"
+        },
+        {
+          "title": "Aggregate before writing",
+          "tag": "solution",
+          "text": "For a counter, write \"add the accumulated amount\" instead of one update per event.",
+          "keyIdea": "Buffer events and write one delta; make the consumer idempotent so retries do not double-count.",
+          "focus": [
+            "svc",
+            "agg",
+            "c0"
+          ],
+          "flow": [
+            {
+              "edge": "s-agg",
+              "dir": "fwd",
+              "kind": "async",
+              "label": "buffer"
+            },
+            {
+              "edge": "agg-c0",
+              "dir": "fwd",
+              "kind": "request",
+              "label": "add delta"
+            }
+          ],
+          "source": "s9"
+        },
+        {
+          "title": "Fewer writes, later visibility",
+          "tag": "tradeoff",
+          "text": "**Batching and aggregation** cut write volume but delay visibility and can lose recent updates.",
+          "keyIdea": "Freshness and completeness are traded for much less write pressure.",
+          "focus": [
+            "agg"
+          ],
+          "annotations": [
+            {
+              "node": "agg",
+              "text": "buffered updates at risk"
+            }
+          ],
+          "source": "tradeoffs"
+        }
+      ]
+    }
+  ]
+}

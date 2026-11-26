@@ -1,0 +1,183 @@
+{
+  "topicId": "lld/enterprise-reliability",
+  "hook": "How do you stop a payment being charged twice when the client retries?",
+  "mentalModel": {
+    "analogy": "Retry, Break, Key: retry small failures, break the circuit like a home fuse on big outages, and use an idempotency key so retries never double-charge.",
+    "chunks": ["Retry with backoff, up to a limit", "Idempotency key: same key, same answer", "Circuit breaker: CLOSED → OPEN → HALF_OPEN", "Outbox: event in the same transaction", "Fallback: a safe default"]
+  },
+  "scenes": [
+    {
+      "id": "idempotent-retry",
+      "title": "Same key, same answer",
+      "kind": "sequence",
+      "source": "3-reliability-patterns-asked-in-payment-and-notification",
+      "legend": ["request", "response", "error"],
+      "actors": [
+        { "id": "client", "label": "client", "icon": "phone", "shape": "actor", "tier": "edge" },
+        { "id": "svc", "label": "PaymentService", "icon": "server", "tier": "app" },
+        { "id": "keys", "label": "key → result", "icon": "key", "shape": "cylinder", "tier": "data" },
+        { "id": "gw", "label": "payment gateway", "icon": "money", "tier": "ext" }
+      ],
+      "messages": [
+        { "id": "pay1", "from": "client", "to": "svc", "label": "pay(key)" },
+        { "id": "put1", "from": "svc", "to": "keys", "label": "putIfAbsent(key)" },
+        { "id": "put1r", "from": "keys", "to": "svc", "label": "first time", "reply": true },
+        { "id": "chg", "from": "svc", "to": "gw", "label": "charge" },
+        { "id": "chgr", "from": "gw", "to": "svc", "label": "charged", "reply": true },
+        { "id": "save", "from": "svc", "to": "keys", "label": "store result" },
+        { "id": "pay1r", "from": "svc", "to": "client", "label": "response lost", "reply": true, "kind": "error" },
+        { "id": "pay2", "from": "client", "to": "svc", "label": "pay(same key)" },
+        { "id": "put2", "from": "svc", "to": "keys", "label": "putIfAbsent(key)" },
+        { "id": "put2r", "from": "keys", "to": "svc", "label": "stored result", "reply": true },
+        { "id": "nochg", "from": "svc", "to": "gw", "label": "charge again", "rejected": true },
+        { "id": "pay2r", "from": "svc", "to": "client", "label": "same result", "reply": true }
+      ],
+      "activations": [
+        { "actor": "svc", "from": "pay1", "to": "pay1r" },
+        { "actor": "keys", "from": "put1", "to": "put1r" },
+        { "actor": "gw", "from": "chg", "to": "chgr" },
+        { "actor": "keys", "from": "save", "to": "save" },
+        { "actor": "svc", "from": "pay2", "to": "pay2r" },
+        { "actor": "keys", "from": "put2", "to": "put2r" }
+      ],
+      "steps": [
+        {
+          "title": "The client retries a payment",
+          "tag": "problem",
+          "text": "How do you stop a payment being charged twice when the client retries?",
+          "keyIdea": "The client creates one unique key per logical payment and sends it with every attempt.",
+          "msgs": ["pay1", "pay2"],
+          "focus": ["client", "svc", "keys", "gw"],
+          "source": "questions"
+        },
+        {
+          "title": "Store the key atomically first",
+          "tag": "solution",
+          "text": "The server atomically stores key → payment the first time ( `putIfAbsent` or a unique DB constraint); any repeat with the same key gets the stored result back instead of charging again.",
+          "keyIdea": "Only the first attempt finds the key absent, so only it charges the gateway and records the result.",
+          "msgs": ["put1", "put1r", "chg", "chgr", "save"],
+          "source": "questions"
+        },
+        {
+          "title": "Response lost, client retries",
+          "tag": "key",
+          "text": "If a call fails temporarily, try again after 100 ms, then 200, 400… (plus a little randomness), up to a limit.",
+          "keyIdea": "The charge succeeded but the reply never arrived; the client backs off and retries with the same key.",
+          "msgs": ["pay1r", "pay2"],
+          "annotations": [{ "msg": "pay2", "text": "100 ms, 200, 400…" }],
+          "source": "3-reliability-patterns-asked-in-payment-and-notification"
+        },
+        {
+          "title": "Repeat gets the stored result",
+          "tag": "solution",
+          "text": "The client sends a unique key with a request; the server remembers key → result and returns the same result for repeats instead of doing the work again.",
+          "keyIdea": "The second `putIfAbsent` finds the key, so the service returns the stored result without new work.",
+          "msgs": ["put2", "put2r", "pay2r"],
+          "source": "3-reliability-patterns-asked-in-payment-and-notification"
+        },
+        {
+          "title": "Never charge twice",
+          "tag": "trap",
+          "text": "use an idempotency Key so retries never double-charge.",
+          "keyIdea": "Without the key a double-click or client retry would charge the gateway a second time.",
+          "msgs": ["nochg"],
+          "annotations": [{ "msg": "nochg", "text": "user double-clicked Pay" }],
+          "source": "3-reliability-patterns-asked-in-payment-and-notification"
+        },
+        {
+          "title": "Add a payment state machine",
+          "tag": "tradeoff",
+          "text": "Combine it with a payment state machine so only valid transitions happen.",
+          "keyIdea": "The key stops duplicates; the state machine stops invalid moves such as refunding an unpaid payment.",
+          "msgs": ["save"],
+          "focus": ["svc"],
+          "source": "questions"
+        }
+      ]
+    },
+    {
+      "id": "circuit-breaker",
+      "title": "Circuit breaker states",
+      "kind": "sequence",
+      "source": "3-reliability-patterns-asked-in-payment-and-notification",
+      "legend": ["request", "response", "error"],
+      "actors": [
+        { "id": "svc", "label": "caller service", "icon": "server", "shape": "actor", "tier": "app" },
+        { "id": "br", "label": "CircuitBreaker", "icon": "shield", "tier": "app" },
+        { "id": "vendor", "label": "SMS vendor", "icon": "phone", "tier": "ext" }
+      ],
+      "messages": [
+        { "id": "c1", "from": "svc", "to": "br", "label": "send()" },
+        { "id": "c1v", "from": "br", "to": "vendor", "label": "call" },
+        { "id": "c1vr", "from": "vendor", "to": "br", "label": "failure", "reply": true, "kind": "error" },
+        { "id": "c1r", "from": "br", "to": "svc", "label": "error", "reply": true, "kind": "error" },
+        { "id": "trip", "from": "br", "to": "br", "label": "trip: OPEN" },
+        { "id": "c2", "from": "svc", "to": "br", "label": "send()" },
+        { "id": "c2v", "from": "br", "to": "vendor", "label": "no call", "rejected": true },
+        { "id": "c2r", "from": "br", "to": "svc", "label": "fail fast", "reply": true, "kind": "error" },
+        { "id": "half", "from": "br", "to": "br", "label": "HALF_OPEN" },
+        { "id": "c3", "from": "svc", "to": "br", "label": "send()" },
+        { "id": "c3v", "from": "br", "to": "vendor", "label": "trial call" },
+        { "id": "c3vr", "from": "vendor", "to": "br", "label": "success", "reply": true },
+        { "id": "close", "from": "br", "to": "br", "label": "CLOSED" },
+        { "id": "c3r", "from": "br", "to": "svc", "label": "result", "reply": true }
+      ],
+      "frames": [
+        { "from": "c1", "to": "c1r", "kind": "loop", "label": "many failures" }
+      ],
+      "activations": [
+        { "actor": "br", "from": "c1", "to": "c1r" },
+        { "actor": "vendor", "from": "c1v", "to": "c1vr" },
+        { "actor": "br", "from": "c2", "to": "c2r" },
+        { "actor": "br", "from": "c3", "to": "c3r" },
+        { "actor": "vendor", "from": "c3v", "to": "c3vr" }
+      ],
+      "steps": [
+        {
+          "title": "Wrap the call, count failures",
+          "tag": "key",
+          "text": "It wraps calls to a remote dependency and counts failures.",
+          "keyIdea": "CLOSED: calls go through to the vendor; each failure is counted.",
+          "msgs": ["c1", "c1v", "c1vr", "c1r"],
+          "focus": ["svc", "br", "vendor"],
+          "annotations": [{ "node": "br", "text": "CLOSED = power on" }],
+          "source": "questions"
+        },
+        {
+          "title": "An outage must not hang threads",
+          "tag": "trap",
+          "text": "A vendor outage must not hang all your threads.",
+          "keyIdea": "Without a breaker every request waits on a dead vendor until your threads run out.",
+          "msgs": ["c1v", "c1vr"],
+          "source": "3-reliability-patterns-asked-in-payment-and-notification"
+        },
+        {
+          "title": "OPEN: fail fast, no call",
+          "tag": "solution",
+          "text": "After too many failures it trips to OPEN and fails fast without calling, protecting your threads and the struggling service.",
+          "keyIdea": "Once tripped, the breaker answers at once and the vendor gets no traffic while it recovers.",
+          "msgs": ["trip", "c2", "c2v", "c2r"],
+          "source": "questions"
+        },
+        {
+          "title": "HALF_OPEN tries one call",
+          "tag": "solution",
+          "text": "After a cool-down it goes HALF_OPEN and lets a trial call through: success closes it, failure opens it again.",
+          "keyIdea": "One trial call tests the vendor; success moves back to CLOSED and normal traffic resumes.",
+          "msgs": ["half", "c3", "c3v", "c3vr", "close", "c3r"],
+          "annotations": [{ "msg": "half", "text": "after a cool-down" }],
+          "source": "questions"
+        },
+        {
+          "title": "Fallback while it is open",
+          "tag": "tradeoff",
+          "text": "Use a safe default when a non-critical dependency fails (cached value, no-op).",
+          "keyIdea": "Failing fast still fails; for non-critical calls return a cached value or do nothing instead.",
+          "msgs": ["c2r"],
+          "annotations": [{ "msg": "c2r", "text": "show bestsellers" }],
+          "source": "3-reliability-patterns-asked-in-payment-and-notification"
+        }
+      ]
+    }
+  ]
+}

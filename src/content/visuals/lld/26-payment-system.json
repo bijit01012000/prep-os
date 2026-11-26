@@ -1,0 +1,163 @@
+{
+  "topicId": "lld/26-payment-system",
+  "hook": "Same idempotency key must never charge twice.",
+  "mentalModel": {
+    "analogy": "A shop receipt number: show the same receipt twice and the cashier hands back the same receipt — she never rings it up again.",
+    "chunks": ["Idempotency key → one logical payment", "putIfAbsent: first caller wins", "Repeats return the stored result", "State machine: CREATED → SUCCESS / FAILED", "Refunds never exceed what was paid"]
+  },
+  "scenes": [
+    {
+      "id": "idempotent-pay",
+      "title": "Pay once, retry safely",
+      "kind": "sequence",
+      "source": "3-code",
+      "legend": ["request", "response", "error"],
+      "actors": [
+        { "id": "client", "label": "Client", "icon": "phone", "shape": "actor", "tier": "edge" },
+        { "id": "svc", "label": "PaymentService", "icon": "server", "tier": "app" },
+        { "id": "keys", "label": "idempotency map", "icon": "key", "shape": "cylinder", "tier": "data" },
+        { "id": "gw", "label": "UPI gateway", "icon": "cloud", "tier": "ext" },
+        { "id": "pay", "label": "Payment P-1", "icon": "money", "tier": "data" }
+      ],
+      "messages": [
+        { "id": "i-pay", "from": "client", "to": "svc", "label": "pay(key-1, 500_00)" },
+        { "id": "i-put", "from": "svc", "to": "keys", "label": "putIfAbsent(key)" },
+        { "id": "i-putr", "from": "keys", "to": "svc", "label": "null (first)", "reply": true },
+        { "id": "i-ch", "from": "svc", "to": "gw", "label": "charge(P-1)" },
+        { "id": "i-chr", "from": "gw", "to": "svc", "label": "true", "reply": true },
+        { "id": "i-mark", "from": "svc", "to": "pay", "label": "markResult(true)" },
+        { "id": "i-res", "from": "svc", "to": "client", "label": "P-1 SUCCESS", "reply": true },
+        { "id": "i-again", "from": "client", "to": "svc", "label": "retry pay(key-1)" },
+        { "id": "i-put2", "from": "svc", "to": "keys", "label": "putIfAbsent(key)" },
+        { "id": "i-put2r", "from": "keys", "to": "svc", "label": "existing P-1", "reply": true },
+        { "id": "i-same", "from": "svc", "to": "client", "label": "same P-1", "reply": true },
+        { "id": "i-bad", "from": "client", "to": "svc", "label": "pay(key-1, 700_00)" },
+        { "id": "i-badr", "from": "svc", "to": "client", "label": "key reused", "rejected": true, "kind": "error" }
+      ],
+      "activations": [
+        { "actor": "svc", "from": "i-pay", "to": "i-res" },
+        { "actor": "keys", "from": "i-put", "to": "i-putr" },
+        { "actor": "gw", "from": "i-ch", "to": "i-chr" },
+        { "actor": "svc", "from": "i-again", "to": "i-same" },
+        { "actor": "keys", "from": "i-put2", "to": "i-put2r" },
+        { "actor": "svc", "from": "i-bad", "to": "i-badr" }
+      ],
+      "steps": [
+        {
+          "title": "Same key, never twice",
+          "tag": "key",
+          "text": "Same idempotency key must never charge twice",
+          "keyIdea": "`pay` first inserts the key; only the caller whose insert succeeds goes on to charge.",
+          "msgs": ["i-pay", "i-put", "i-putr"],
+          "focus": ["client", "svc", "keys"],
+          "annotations": [{ "node": "keys", "text": "putIfAbsent is atomic" }],
+          "source": "1-clarify"
+        },
+        {
+          "title": "The first caller charges",
+          "tag": "solution",
+          "text": "atomic: first caller wins",
+          "keyIdea": "The gateway is charged once and the payment moves CREATED → SUCCESS.",
+          "msgs": ["i-ch", "i-chr", "i-mark", "i-res"],
+          "source": "3-code"
+        },
+        {
+          "title": "Repeats get the stored result",
+          "tag": "solution",
+          "text": "Clients retry on timeouts and users double-click; the key identifies one logical payment so repeats return the stored result instead of charging again.",
+          "keyIdea": "The retry finds P-1 under key-1 and returns it — 20 concurrent retries still mean 1 charge.",
+          "msgs": ["i-again", "i-put2", "i-put2r", "i-same"],
+          "annotations": [{ "msg": "i-same", "text": "no second charge" }],
+          "source": "questions"
+        },
+        {
+          "title": "Same key, other amount",
+          "tag": "trap",
+          "text": "**Same key, same answer.** Same key + different amount = client bug → reject.",
+          "keyIdea": "A reused key with a different amount or order throws instead of silently returning P-1.",
+          "msgs": ["i-bad", "i-badr"],
+          "source": "questions"
+        },
+        {
+          "title": "A timeout is unknown",
+          "tag": "tradeoff",
+          "text": "**Timeout = unknown, not failed.** Mark PENDING and reconcile by your own reference.",
+          "keyIdea": "If `charge` times out, don't mark FAILED or retry with a new reference — query the gateway by payment id.",
+          "msgs": ["i-ch", "i-chr"],
+          "focus": ["gw"],
+          "source": "questions"
+        }
+      ]
+    },
+    {
+      "id": "refunds",
+      "title": "Refunds never exceed paid",
+      "kind": "sequence",
+      "source": "4-tests",
+      "legend": ["request", "response", "error"],
+      "actors": [
+        { "id": "client2", "label": "Client", "icon": "phone", "shape": "actor", "tier": "edge" },
+        { "id": "svc2", "label": "PaymentService", "icon": "server", "tier": "app" },
+        { "id": "pay2", "label": "Payment", "icon": "money", "tier": "data" },
+        { "id": "gw2", "label": "Card gateway", "icon": "cloud", "tier": "ext" }
+      ],
+      "messages": [
+        { "id": "f-r1", "from": "client2", "to": "svc2", "label": "refund(400_00)" },
+        { "id": "f-chk1", "from": "svc2", "to": "pay2", "label": "checkRefundable" },
+        { "id": "f-gw", "from": "svc2", "to": "gw2", "label": "refund(400_00)" },
+        { "id": "f-gwr", "from": "gw2", "to": "svc2", "label": "true", "reply": true },
+        { "id": "f-rec1", "from": "svc2", "to": "pay2", "label": "recordRefund" },
+        { "id": "f-r2", "from": "client2", "to": "svc2", "label": "refund(700_00)" },
+        { "id": "f-chk2", "from": "svc2", "to": "pay2", "label": "checkRefundable" },
+        { "id": "f-x", "from": "pay2", "to": "svc2", "label": "exceeds paid", "rejected": true, "kind": "error" },
+        { "id": "f-thr", "from": "svc2", "to": "client2", "label": "throws", "reply": true, "kind": "error" },
+        { "id": "f-r3", "from": "client2", "to": "svc2", "label": "refund(600_00)" },
+        { "id": "f-rec3", "from": "svc2", "to": "pay2", "label": "→ REFUNDED" }
+      ],
+      "activations": [
+        { "actor": "svc2", "from": "f-r1", "to": "f-rec1" },
+        { "actor": "gw2", "from": "f-gw", "to": "f-gwr" },
+        { "actor": "svc2", "from": "f-r2", "to": "f-thr" },
+        { "actor": "pay2", "from": "f-chk2", "to": "f-x" },
+        { "actor": "svc2", "from": "f-r3", "to": "f-rec3" }
+      ],
+      "steps": [
+        {
+          "title": "Lock, check, refund, record",
+          "tag": "key",
+          "text": "serialise refunds per payment",
+          "keyIdea": "Under the payment's lock: check it is refundable, call the gateway, then record the refunded total.",
+          "msgs": ["f-r1", "f-chk1", "f-gw", "f-gwr", "f-rec1"],
+          "focus": ["client2", "svc2", "pay2"],
+          "annotations": [{ "msg": "f-rec1", "text": "PARTIALLY_REFUNDED" }],
+          "source": "3-code"
+        },
+        {
+          "title": "Refund beyond what was paid",
+          "tag": "trap",
+          "text": "if (paise <= 0 || refundedPaise + paise > amountPaise) throw new IllegalArgumentException(\"refund exceeds paid amount\");",
+          "keyIdea": "400_00 already refunded plus 700_00 is more than 1_000_00 paid, so the check throws before the gateway.",
+          "msgs": ["f-r2", "f-chk2", "f-x", "f-thr"],
+          "source": "3-code"
+        },
+        {
+          "title": "The rest is allowed",
+          "tag": "solution",
+          "text": "Partial allowed, total ≤ paid",
+          "keyIdea": "Refunding the remaining 600_00 brings the total to the amount paid, so the status becomes REFUNDED.",
+          "msgs": ["f-r3", "f-rec3"],
+          "source": "1-clarify"
+        },
+        {
+          "title": "Adapter per provider",
+          "tag": "tradeoff",
+          "text": "**Adapter per provider, Strategy to route, Decorators for retry/circuit breaker.**",
+          "keyIdea": "Each provider is a `PaymentGateway` adapter; a routing strategy picks one and decorators add retry.",
+          "msgs": ["f-gw", "f-gwr"],
+          "focus": ["gw2"],
+          "source": "questions"
+        }
+      ]
+    }
+  ]
+}

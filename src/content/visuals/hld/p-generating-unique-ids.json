@@ -1,0 +1,186 @@
+{
+  "topicId": "hld/p-generating-unique-ids",
+  "hook": "Distributed ID generation trades coordination for uniqueness, and the right design depends on whether you need sortability, compactness, unpredictability, or offline generation.",
+  "mentalModel": {
+    "analogy": "Each cashier gets a sealed roll of numbered tickets from the back office, which writes down the last roll it handed out before giving the next one away.",
+    "chunks": [
+      "One sequence: bottleneck and SPOF",
+      "Allocator leases disjoint blocks",
+      "Persist high-water mark first",
+      "Snowflake: timestamp, worker, sequence",
+      "Lease worker IDs; respect clock rollback"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "segment-allocation",
+      "title": "Ticket and segment allocation",
+      "kind": "flow",
+      "source": "s6",
+      "legend": ["request", "response", "error"],
+      "nodes": [
+        { "id": "writes", "label": "Writes", "icon": "user", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "alloc", "label": "Allocator", "icon": "counter", "shape": "hex", "x": 2, "y": 0, "tier": "app" },
+        { "id": "node", "label": "App node", "icon": "server", "shape": "stack", "x": 2, "y": 2, "tier": "app" },
+        { "id": "seq", "label": "Central sequence", "icon": "warning", "shape": "box", "x": 2, "y": 4, "tier": "ext", "rejected": true },
+        { "id": "hwm", "label": "High-water mark", "icon": "file", "shape": "cylinder", "x": 4, "y": 0, "tier": "data" },
+        { "id": "db", "label": "Orders DB", "icon": "db", "shape": "cylinder", "x": 4, "y": 2, "tier": "data" }
+      ],
+      "edges": [
+        { "id": "w-node", "from": "writes", "to": "node", "label": "create" },
+        { "id": "alloc-node", "from": "alloc", "to": "node", "label": "disjoint block" },
+        { "id": "alloc-hwm", "from": "alloc", "to": "hwm", "label": "persist" },
+        { "id": "node-db", "from": "node", "to": "db", "label": "insert with ID" },
+        { "id": "seq-db", "from": "seq", "to": "db", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "One sequence, one writer",
+          "tag": "problem",
+          "text": "Every write depends on one primary, so the sequence becomes a throughput bottleneck and a single point of failure.",
+          "keyIdea": "Auto-increment is compact and ordered, but every insert waits on one primary.",
+          "show": ["writes", "alloc", "node", "seq", "hwm", "db"],
+          "focus": ["seq", "db"],
+          "flow": [ { "edge": "seq-db", "dir": "fwd", "kind": "error", "label": "bottleneck + SPOF" } ],
+          "source": "s4"
+        },
+        {
+          "title": "Lease a disjoint block",
+          "tag": "solution",
+          "text": "The allocator reserves a range, for example a start and a step, and gives each node a disjoint block.",
+          "keyIdea": "One allocator call buys a whole range, so nodes never ask per ID.",
+          "focus": ["alloc", "node", "hwm"],
+          "flow": [
+            { "edge": "alloc-hwm", "dir": "fwd", "kind": "request", "label": "persist" },
+            { "edge": "alloc-node", "dir": "fwd", "kind": "response", "label": "disjoint block" }
+          ],
+          "source": "s6"
+        },
+        {
+          "title": "Issue locally until exhausted",
+          "tag": "solution",
+          "text": "Nodes generate IDs in memory until the block is exhausted, then request another block.",
+          "keyIdea": "IDs come from memory: compact, roughly ordered, no round trip on the write path.",
+          "focus": ["writes", "node", "db"],
+          "flow": [
+            { "edge": "w-node", "dir": "fwd", "kind": "request", "label": "create" },
+            { "edge": "node-db", "dir": "fwd", "kind": "request", "label": "insert with ID" }
+          ],
+          "source": "s6"
+        },
+        {
+          "title": "Restart reissues a block",
+          "tag": "trap",
+          "text": "The allocator must persist the high-water mark durably before returning a block, or a restart can reissue IDs.",
+          "keyIdea": "Write the high-water mark first, hand out the block second.",
+          "focus": ["alloc", "hwm"],
+          "flow": [ { "edge": "alloc-hwm", "dir": "fwd", "kind": "error", "label": "not persisted" } ],
+          "source": "s6"
+        },
+        {
+          "title": "Crash leaves gaps",
+          "tag": "tradeoff",
+          "text": "If a node crashes, the unused tail of its block is lost; that is usually acceptable because gaps do not break uniqueness.",
+          "keyIdea": "Bigger ranges mean fewer allocator calls but bigger gaps after a crash.",
+          "focus": ["node"],
+          "annotations": [ { "node": "node", "text": "unused tail lost" } ],
+          "source": "s6"
+        },
+        {
+          "title": "Simple is not highly available",
+          "tag": "trap",
+          "text": "A single allocator is still a failure domain, so use replication, multiple allocators with disjoint ranges, or a consensus-backed store.",
+          "keyIdea": "Replicate the allocator and keep enough reserve on nodes to ride out a short outage.",
+          "focus": ["alloc"],
+          "flow": [ { "edge": "alloc-node", "dir": "fwd", "kind": "error", "label": "allocator down" } ],
+          "source": "s6"
+        }
+      ]
+    },
+    {
+      "id": "snowflake-workers",
+      "title": "Snowflake workers and clocks",
+      "kind": "flow",
+      "source": "s7",
+      "legend": ["request", "response", "error"],
+      "nodes": [
+        { "id": "app", "label": "Service", "icon": "server", "shape": "box", "x": 0, "y": 2, "tier": "app" },
+        { "id": "reg", "label": "Lease registry", "icon": "key", "shape": "hex", "x": 2, "y": 0, "tier": "app" },
+        { "id": "gen", "label": "Generator A", "icon": "counter", "shape": "box", "x": 2, "y": 2, "tier": "app" },
+        { "id": "clone", "label": "Cloned node", "icon": "warning", "shape": "box", "x": 2, "y": 4, "tier": "ext", "rejected": true },
+        { "id": "idx", "label": "B-tree index", "icon": "db", "shape": "cylinder", "x": 5, "y": 2, "tier": "data" },
+        { "id": "uuid", "label": "UUID v4", "icon": "bolt", "shape": "box", "x": 5, "y": 4, "tier": "ext", "rejected": true }
+      ],
+      "edges": [
+        { "id": "app-gen", "from": "app", "to": "gen", "label": "next ID" },
+        { "id": "reg-gen", "from": "reg", "to": "gen", "label": "worker ID lease" },
+        { "id": "gen-idx", "from": "gen", "to": "idx", "label": "time-ordered" },
+        { "id": "clone-idx", "from": "clone", "to": "idx", "label": "same worker ID", "style": "dashed" },
+        { "id": "uuid-idx", "from": "uuid", "to": "idx", "label": "random inserts", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "Timestamp, worker, sequence",
+          "tag": "solution",
+          "text": "It packs a timestamp, a worker identifier, and a per-tick sequence into a 64-bit integer. Each worker generates locally, the timestamp gives rough ordering, and the worker ID prevents collisions between nodes.",
+          "keyIdea": "64-bit, locally generated, roughly time-sorted; uniqueness rests on distinct worker IDs and sane clocks.",
+          "show": ["app", "reg", "gen", "clone", "idx", "uuid"],
+          "focus": ["app", "gen", "idx"],
+          "flow": [
+            { "edge": "app-gen", "dir": "fwd", "kind": "request", "label": "next ID" },
+            { "edge": "app-gen", "dir": "back", "kind": "response", "label": "64-bit ID" },
+            { "edge": "gen-idx", "dir": "fwd", "kind": "request", "label": "time-ordered" }
+          ],
+          "annotations": [ { "node": "gen", "text": "timestamp | worker | sequence" } ],
+          "source": "questions-2"
+        },
+        {
+          "title": "Lease worker IDs",
+          "tag": "key",
+          "text": "Use a registry or lease service such as etcd or ZooKeeper, assign a unique ID per live generator, and reclaim it only after the lease expires.",
+          "keyIdea": "Worker IDs are leased and reclaimed only after expiry; static config breaks under cloning.",
+          "focus": ["reg", "gen"],
+          "flow": [ { "edge": "reg-gen", "dir": "fwd", "kind": "response", "label": "worker ID lease" } ],
+          "annotations": [ { "node": "reg", "text": "fencing on lost lease" } ],
+          "source": "questions-2"
+        },
+        {
+          "title": "Two nodes, one worker ID",
+          "tag": "trap",
+          "text": "Worker ID collision happens when an instance is cloned, a lease is reclaimed too early, or configuration is copied.",
+          "keyIdea": "A cloned instance with a copied worker ID produces the same IDs as the original.",
+          "focus": ["clone", "idx"],
+          "flow": [ { "edge": "clone-idx", "dir": "fwd", "kind": "error", "label": "duplicate key" } ],
+          "source": "s12"
+        },
+        {
+          "title": "Clock moves backwards",
+          "tag": "trap",
+          "text": "The node may reissue timestamps it already used. It should wait for the clock to catch up if the drift is small, or refuse to issue and alert if the drift is large.",
+          "keyIdea": "Small drift → wait; large drift → refuse and alert; never reset the sequence on an old timestamp.",
+          "focus": ["gen"],
+          "flow": [ { "edge": "app-gen", "dir": "back", "kind": "error", "label": "refuse + alert" } ],
+          "source": "questions-2"
+        },
+        {
+          "title": "Sequence overflows in a tick",
+          "tag": "key",
+          "text": "When the sequence overflows, the generator waits for the next timestamp tick rather than reusing values.",
+          "keyIdea": "Out of sequence numbers this tick → wait for the next tick.",
+          "focus": ["gen"],
+          "annotations": [ { "node": "gen", "text": "wait for next tick" } ],
+          "source": "s7"
+        },
+        {
+          "title": "UUID v4 as primary key",
+          "tag": "tradeoff",
+          "text": "Random inserts scatter across the B-tree, causing page splits, cache misses, and write amplification.",
+          "keyIdea": "UUID v4 needs no coordination, but 128-bit random keys bloat and scatter every index.",
+          "focus": ["uuid", "idx"],
+          "flow": [ { "edge": "uuid-idx", "dir": "fwd", "kind": "error", "label": "page splits" } ],
+          "source": "questions-2"
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,171 @@
+{
+  "topicId": "lld/28-rate-limiter",
+  "hook": "Token bucket vs sliding window — which do you pick?",
+  "mentalModel": {
+    "analogy": "A sweet jar that refills one sweet a second: grab a handful at once if it's full, but an empty jar means wait.",
+    "chunks": ["One RateLimiter interface, algorithm strategies", "Per-client bucket in a ConcurrentHashMap", "Inject the clock to test time", "Bucket: bursts OK, O(1) memory", "Log: exact, more memory"]
+  },
+  "scenes": [
+    {
+      "id": "token-bucket",
+      "title": "Token bucket: burst, refill",
+      "kind": "sequence",
+      "source": "3-code",
+      "legend": ["request", "response", "error"],
+      "actors": [
+        { "id": "u", "label": "Client u", "icon": "user", "shape": "actor", "tier": "edge" },
+        { "id": "lim", "label": "TokenBucketLimiter", "icon": "shield", "tier": "app" },
+        { "id": "clock", "label": "clockMs", "icon": "clock", "tier": "ext" },
+        { "id": "bucket", "label": "Bucket (u)", "icon": "counter", "tier": "data" }
+      ],
+      "messages": [
+        { "id": "k-a", "from": "u", "to": "lim", "label": "allow(u) × 3" },
+        { "id": "k-now", "from": "lim", "to": "clock", "label": "getAsLong()" },
+        { "id": "k-nowr", "from": "clock", "to": "lim", "label": "0 ms", "reply": true },
+        { "id": "k-take", "from": "lim", "to": "bucket", "label": "refill, take 1" },
+        { "id": "k-taker", "from": "bucket", "to": "lim", "label": "3 → 0 tokens", "reply": true },
+        { "id": "k-ok", "from": "lim", "to": "u", "label": "true × 3", "reply": true },
+        { "id": "k-4", "from": "u", "to": "lim", "label": "allow(u)" },
+        { "id": "k-chk", "from": "lim", "to": "bucket", "label": "tokens < 1 ?" },
+        { "id": "k-chkr", "from": "bucket", "to": "lim", "label": "empty", "reply": true },
+        { "id": "k-no", "from": "lim", "to": "u", "label": "false", "rejected": true, "kind": "error" },
+        { "id": "k-5", "from": "u", "to": "lim", "label": "allow(u) +1_000 ms" },
+        { "id": "k-ref", "from": "lim", "to": "bucket", "label": "refill +1 token" },
+        { "id": "k-yes", "from": "lim", "to": "u", "label": "true", "reply": true }
+      ],
+      "activations": [
+        { "actor": "lim", "from": "k-a", "to": "k-ok" },
+        { "actor": "clock", "from": "k-now", "to": "k-nowr" },
+        { "actor": "bucket", "from": "k-take", "to": "k-taker" },
+        { "actor": "lim", "from": "k-4", "to": "k-no" },
+        { "actor": "bucket", "from": "k-chk", "to": "k-chkr" },
+        { "actor": "lim", "from": "k-5", "to": "k-yes" }
+      ],
+      "steps": [
+        {
+          "title": "One interface, many algorithms",
+          "tag": "key",
+          "text": "Signature moves: one interface with algorithm strategies (token bucket, sliding window log), per-client state in a ConcurrentHashMap, an injected time source, and the algorithm trade-off table.",
+          "keyIdea": "`allow(clientId)` reads the injected clock and finds or creates that client's bucket.",
+          "msgs": ["k-a", "k-now", "k-nowr"],
+          "focus": ["u", "lim", "clock"],
+          "source": "1-clarify"
+        },
+        {
+          "title": "Burst up to capacity",
+          "tag": "solution",
+          "text": "Tokens refill at rate r up to capacity b; request takes one",
+          "keyIdea": "A full bucket of 3 lets three requests through at once, each taking one token.",
+          "msgs": ["k-take", "k-taker", "k-ok"],
+          "annotations": [{ "node": "bucket", "text": "burst 3, 1 per second" }],
+          "source": "2-algorithms"
+        },
+        {
+          "title": "Empty bucket says no",
+          "tag": "trap",
+          "text": "if (bucket.tokens < 1) return false;",
+          "keyIdea": "The fourth request finds no token and is refused — the edge turns that into HTTP 429.",
+          "msgs": ["k-4", "k-chk", "k-chkr", "k-no"],
+          "annotations": [{ "msg": "k-no", "text": "HTTP 429 at the edge" }],
+          "source": "3-code"
+        },
+        {
+          "title": "Time refills the bucket",
+          "tag": "solution",
+          "text": "now.addAndGet(1_000);",
+          "keyIdea": "After 1_000 ms one token has refilled, so exactly one more request passes.",
+          "msgs": ["k-5", "k-ref", "k-yes"],
+          "source": "4-tests"
+        },
+        {
+          "title": "Lock per client",
+          "tag": "tradeoff",
+          "text": "per-client lock: clients don't contend",
+          "keyIdea": "Each bucket is its own lock, so client `other` is never slowed by client `u`.",
+          "msgs": ["k-take", "k-chk"],
+          "focus": ["bucket"],
+          "source": "3-code"
+        }
+      ]
+    },
+    {
+      "id": "sliding-log",
+      "title": "Sliding log: no boundary burst",
+      "kind": "sequence",
+      "source": "4-tests",
+      "legend": ["request", "response", "error"],
+      "actors": [
+        { "id": "u2", "label": "Client u", "icon": "user", "shape": "actor", "tier": "edge" },
+        { "id": "slim", "label": "SlidingWindowLog", "icon": "shield", "tier": "app" },
+        { "id": "log", "label": "log (Deque)", "icon": "clock", "tier": "data" }
+      ],
+      "messages": [
+        { "id": "w-a", "from": "u2", "to": "slim", "label": "allow() × 2 @900" },
+        { "id": "w-add", "from": "slim", "to": "log", "label": "addLast(900) × 2" },
+        { "id": "w-ok", "from": "slim", "to": "u2", "label": "true, true", "reply": true },
+        { "id": "w-b", "from": "u2", "to": "slim", "label": "allow() @1_100" },
+        { "id": "w-drop", "from": "slim", "to": "log", "label": "drop ≤ 100" },
+        { "id": "w-size", "from": "log", "to": "slim", "label": "size 2", "reply": true },
+        { "id": "w-no", "from": "slim", "to": "u2", "label": "false", "rejected": true, "kind": "error" },
+        { "id": "w-c", "from": "u2", "to": "slim", "label": "allow() @1_901" },
+        { "id": "w-drop2", "from": "slim", "to": "log", "label": "drop ≤ 901" },
+        { "id": "w-size2", "from": "log", "to": "slim", "label": "size 0", "reply": true },
+        { "id": "w-yes", "from": "slim", "to": "u2", "label": "true", "reply": true }
+      ],
+      "activations": [
+        { "actor": "slim", "from": "w-a", "to": "w-ok" },
+        { "actor": "slim", "from": "w-b", "to": "w-no" },
+        { "actor": "log", "from": "w-drop", "to": "w-size" },
+        { "actor": "slim", "from": "w-c", "to": "w-yes" },
+        { "actor": "log", "from": "w-drop2", "to": "w-size2" }
+      ],
+      "steps": [
+        {
+          "title": "A log of timestamps",
+          "tag": "key",
+          "text": "Timestamps of recent requests",
+          "keyIdea": "Limit 2 per 1_000 ms: both requests at 900 are logged and allowed.",
+          "msgs": ["w-a", "w-add", "w-ok"],
+          "focus": ["u2", "slim", "log"],
+          "source": "2-algorithms"
+        },
+        {
+          "title": "No burst at the boundary",
+          "tag": "trap",
+          "text": "Burst of 2N at window boundary",
+          "keyIdea": "At 1_100 a fixed window has reset and would allow 2 more; the sliding log still holds 2, so it says no.",
+          "msgs": ["w-b", "w-drop", "w-size", "w-no"],
+          "annotations": [{ "msg": "w-no", "text": "fixed window would allow" }],
+          "source": "2-algorithms"
+        },
+        {
+          "title": "Old entries drop out",
+          "tag": "solution",
+          "text": "drop old",
+          "keyIdea": "At 1_901 both 900 entries are older than the window, so the request is allowed.",
+          "msgs": ["w-c", "w-drop2", "w-size2", "w-yes"],
+          "source": "3-code"
+        },
+        {
+          "title": "Bucket or log",
+          "tag": "tradeoff",
+          "text": "**Bucket = bursts OK, O(1) memory. Log = exact, more memory.**",
+          "keyIdea": "Token bucket for API limits; sliding log when the limit must be exact and N is small.",
+          "msgs": ["w-add"],
+          "focus": ["log"],
+          "source": "questions"
+        },
+        {
+          "title": "Across 20 servers",
+          "tag": "tradeoff",
+          "text": "**Shared counter in Redis, updated atomically (Lua script).**",
+          "keyIdea": "Per-node counters drift; keep the state in Redis per client and update it atomically.",
+          "msgs": ["w-a"],
+          "focus": ["slim"],
+          "annotations": [{ "node": "slim", "text": "one network hop per request" }],
+          "source": "questions"
+        }
+      ]
+    }
+  ]
+}

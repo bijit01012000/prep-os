@@ -234,7 +234,7 @@ Tapping a point animates pins sliding, cells lifting/sinking, values popping; re
 }
 ```
 Rendering: hex hub, cluster platforms with sticker icons, chips hanging off a spine per cluster (one row ≤ 4 clusters, two rows
-for 5–7). Phones (< 640 px) get the same map as HTML lists (cluster cards + chip lists).
+for 5–7; one or two rows, whichever keeps chips ≥ 11 px). Phones (< 640 px), and canvases too small for 11 px chips, get the same map as HTML lists.
 All three kinds keep text ≥ 11 px on screen (label scale k = max(1, 1/camera scale), capped at 2.2). Linked chips show ↗ and are real links (keyboard focusable).
 **Known validator limit:** the generic number check also scans `href`, so `#q-q07` style question anchors fail ("07" is not
 in the text) — link to section anchors (`#pre-2-factory-pattern`) or `/visualize/...` until `href` is exempted.

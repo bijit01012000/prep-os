@@ -1,0 +1,190 @@
+{
+  "topicId": "hld/p-counting-at-scale",
+  "hook": "A counter looks like a single increment, but one hot row serializes every write.",
+  "mentalModel": {
+    "analogy": "Instead of one turnstile clicker everyone queues for, give each gate its own clicker, write every click in a ledger, and add up the clickers when someone asks.",
+    "chunks": [
+      "Hot row serializes every write",
+      "Shard writes, sum on read",
+      "Log every event with an ID",
+      "Window, watermark, idempotent sink",
+      "Replay the log to repair"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "sharded-counter",
+      "title": "Hot row to sharded counter",
+      "kind": "flow",
+      "source": "s5",
+      "legend": ["request", "response", "async", "error"],
+      "nodes": [
+        { "id": "events", "label": "Events", "icon": "user", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "writer", "label": "Writer", "icon": "server", "shape": "box", "x": 2, "y": 2, "tier": "app" },
+        { "id": "hot", "label": "One hot row", "icon": "fire", "shape": "box", "x": 2, "y": 4, "tier": "ext", "rejected": true },
+        { "id": "cache", "label": "Read cache", "icon": "cache", "shape": "cylinder", "x": 4, "y": 0, "tier": "data" },
+        { "id": "shards", "label": "Counter shards", "icon": "db", "shape": "stack", "x": 4, "y": 2, "tier": "data" },
+        { "id": "compact", "label": "Compactor", "icon": "gear", "shape": "box", "x": 6, "y": 4, "tier": "async" }
+      ],
+      "edges": [
+        { "id": "e-writer", "from": "events", "to": "writer", "label": "+1" },
+        { "id": "writer-hot", "from": "writer", "to": "hot", "label": "row lock", "style": "dashed" },
+        { "id": "writer-shards", "from": "writer", "to": "shards", "label": "pick a shard" },
+        { "id": "shards-cache", "from": "shards", "to": "cache", "label": "sum shards" },
+        { "id": "compact-shards", "from": "compact", "to": "shards", "label": "fold into base", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "Writers queue on one row",
+          "tag": "problem",
+          "text": "Every increment takes a row lock, so concurrent writers queue behind each other.",
+          "keyIdea": "The arithmetic is trivial; the cost is every writer wanting the same record at once.",
+          "show": ["events", "writer", "hot", "cache", "shards", "compact"],
+          "focus": ["events", "writer", "hot"],
+          "flow": [
+            { "edge": "e-writer", "dir": "fwd", "kind": "request", "label": "+1" },
+            { "edge": "writer-hot", "dir": "fwd", "kind": "error", "label": "row lock" }
+          ],
+          "annotations": [ { "node": "hot", "text": "one page, one lock" } ],
+          "source": "s4"
+        },
+        {
+          "title": "Increment one shard",
+          "tag": "solution",
+          "text": "A writer picks a shard at random, by hash of user, or by node, and increments only that shard.",
+          "keyIdea": "One logical counter becomes many rows; write throughput scales with the shard count.",
+          "focus": ["writer", "shards"],
+          "flow": [ { "edge": "writer-shards", "dir": "fwd", "kind": "request", "label": "pick a shard" } ],
+          "source": "s5"
+        },
+        {
+          "title": "Read sums the shards",
+          "tag": "key",
+          "text": "A reader sums all shards, or sums a cached snapshot plus recent deltas.",
+          "keyIdea": "Readers add up shards, usually a cached snapshot plus deltas, and accept a short lag.",
+          "focus": ["shards", "cache"],
+          "flow": [ { "edge": "shards-cache", "dir": "fwd", "kind": "response", "label": "sum shards" } ],
+          "source": "s5"
+        },
+        {
+          "title": "More shards, costlier reads",
+          "tag": "tradeoff",
+          "text": "**Sharded counters** scale writes but multiply read cost and make shard resizing and per-user deduplication harder.",
+          "keyIdea": "Shard count is hard to change and multiplies every read.",
+          "focus": ["shards", "cache"],
+          "source": "tradeoffs"
+        },
+        {
+          "title": "Caching won't fix writes",
+          "tag": "trap",
+          "text": "Caching the read does not fix the write bottleneck; it only hides the symptom.",
+          "keyIdea": "A read cache in front of one hot row still leaves every write behind the same lock.",
+          "focus": ["cache", "hot"],
+          "flow": [ { "edge": "writer-hot", "dir": "fwd", "kind": "error", "label": "still serialized" } ],
+          "source": "s4"
+        },
+        {
+          "title": "Compact shards into a base",
+          "tag": "key",
+          "text": "Use a background job to compact shards into a base total and keep the number of live shards bounded.",
+          "keyIdea": "A background job folds shards into a base total so reads stay cheap.",
+          "focus": ["compact", "shards"],
+          "flow": [ { "edge": "compact-shards", "dir": "fwd", "kind": "async", "label": "fold into base" } ],
+          "source": "s5"
+        }
+      ]
+    },
+    {
+      "id": "stream-aggregation",
+      "title": "Log, aggregate, serve",
+      "kind": "flow",
+      "source": "s7",
+      "legend": ["request", "response", "async", "error"],
+      "nodes": [
+        { "id": "producer", "label": "Producer", "icon": "phone", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "log", "label": "Event log", "icon": "queue", "shape": "box", "x": 2, "y": 2, "tier": "async" },
+        { "id": "batch", "label": "Batch job", "icon": "clock", "shape": "box", "x": 4, "y": 0, "tier": "async" },
+        { "id": "agg", "label": "Aggregator", "icon": "worker", "shape": "box", "x": 4, "y": 2, "tier": "async" },
+        { "id": "dedupe", "label": "Dedupe table", "icon": "key", "shape": "cylinder", "x": 4, "y": 4, "tier": "data" },
+        { "id": "dash", "label": "Dashboard", "icon": "chart", "shape": "actor", "x": 6, "y": 0, "tier": "edge" },
+        { "id": "sink", "label": "Serving store", "icon": "db", "shape": "cylinder", "x": 6, "y": 2, "tier": "data" }
+      ],
+      "edges": [
+        { "id": "p-log", "from": "producer", "to": "log", "label": "event + ID" },
+        { "id": "log-agg", "from": "log", "to": "agg", "label": "per key" },
+        { "id": "agg-sink", "from": "agg", "to": "sink", "label": "window counts" },
+        { "id": "agg-dedupe", "from": "agg", "to": "dedupe", "label": "seen ID?", "style": "dashed" },
+        { "id": "log-batch", "from": "log", "to": "batch", "label": "replay", "style": "dashed" },
+        { "id": "batch-sink", "from": "batch", "to": "sink", "label": "correct", "style": "dashed" },
+        { "id": "sink-dash", "from": "sink", "to": "dash", "label": "read" }
+      ],
+      "steps": [
+        {
+          "title": "Every event into a log",
+          "tag": "solution",
+          "text": "Append each event to a durable, partitioned log keyed by the counter or entity.",
+          "keyIdea": "The durable, keyed event log is the source of truth every counter can be rebuilt from.",
+          "show": ["producer", "log", "batch", "agg", "dedupe", "dash", "sink"],
+          "focus": ["producer", "log"],
+          "flow": [ { "edge": "p-log", "dir": "fwd", "kind": "async", "label": "event + ID" } ],
+          "source": "s7"
+        },
+        {
+          "title": "Aggregate per key and window",
+          "tag": "solution",
+          "text": "A stream processor aggregates events per key and window, then writes results to a serving store.",
+          "keyIdea": "Tumbling, sliding or session windows per key, written to a serving store.",
+          "focus": ["log", "agg", "sink"],
+          "flow": [
+            { "edge": "log-agg", "dir": "fwd", "kind": "async", "label": "per key" },
+            { "edge": "agg-sink", "dir": "fwd", "kind": "request", "label": "window counts" }
+          ],
+          "annotations": [ { "node": "agg", "text": "tumbling · sliding · session" } ],
+          "source": "s7"
+        },
+        {
+          "title": "When is a window done?",
+          "tag": "tradeoff",
+          "text": "Watermarks decide when a window is complete enough to emit, balancing latency against late events.",
+          "keyIdea": "Emit early and late events need corrections; wait longer and the number is stale.",
+          "focus": ["agg"],
+          "annotations": [ { "node": "agg", "text": "late events: explicit policy" } ],
+          "source": "s7"
+        },
+        {
+          "title": "Retries count twice",
+          "tag": "trap",
+          "text": "Exactly-once effects require idempotent sinks, transactional writes, or deduplication, not just an exactly-once label on the framework.",
+          "keyIdea": "Delivery is at-least-once; a stable event ID checked at the sink makes each event count once.",
+          "focus": ["agg", "dedupe", "sink"],
+          "flow": [
+            { "edge": "agg-dedupe", "dir": "fwd", "kind": "request", "label": "seen ID?" },
+            { "edge": "agg-dedupe", "dir": "back", "kind": "error", "label": "duplicate → skip" }
+          ],
+          "source": "s7"
+        },
+        {
+          "title": "Replay the log to repair",
+          "tag": "solution",
+          "text": "Recomputation corrects drift, duplicate processing, and logic bugs that streaming alone cannot fix.",
+          "keyIdea": "Keep the raw events; batch replay produces authoritative totals and fixes drift.",
+          "focus": ["log", "batch", "sink"],
+          "flow": [
+            { "edge": "log-batch", "dir": "fwd", "kind": "async", "label": "replay" },
+            { "edge": "batch-sink", "dir": "fwd", "kind": "async", "label": "correct" }
+          ],
+          "source": "s8"
+        },
+        {
+          "title": "COUNT(*) on the request path",
+          "tag": "trap",
+          "text": "Serve counts from a cache or serving table; never run a `COUNT(*)` over a large event table on the request path.",
+          "keyIdea": "Reads come from the precomputed serving store, shown as a short-TTL snapshot.",
+          "focus": ["sink", "dash"],
+          "flow": [ { "edge": "sink-dash", "dir": "fwd", "kind": "response", "label": "cached snapshot" } ],
+          "source": "s12"
+        }
+      ]
+    }
+  ]
+}

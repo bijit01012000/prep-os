@@ -104,7 +104,9 @@ export default function SequenceScene({ scene: raw, active, replay, reduced, lab
   const kN = kOf(fitS);
 
   // pills: stagger every other actor when wrapped pills would still touch their neighbours
-  const kPill = narrow ? kN : 1.3;
+  // desktop pill scale comes from a rough overview estimate so it stays fixed while points zoom the camera
+  const sEst = Math.min(1.08, w / (worldW + 140), h / (scene.messages.length * L.ROW + 320));
+  const kPill = narrow ? kN : Math.round(Math.min(2.2, Math.max(1, 11.2 / (13 * sEst))) * 100) / 100;
   const stagger = scene.actors.some((a) => pillW(a.label, narrow ? undefined : a.icon) * kPill > L.COL - 10);
   const pillBottom = L.pillY + (stagger ? 34 * kPill : 0) + 40 * kPill;
   const lifeTop = pillBottom + 8;
@@ -132,7 +134,8 @@ export default function SequenceScene({ scene: raw, active, replay, reduced, lab
   const allAnn = scene.steps.flatMap((s: SeqStep) => s.annotations ?? []).filter((a, i, arr) => arr.findIndex((b) => b.text === a.text && b.msg === a.msg && b.node === a.node) === i);
   const hasSelf = scene.messages.some((m) => m.from === m.to);
   const annX = Math.max(...xs) + (hasSelf ? 100 : 76);          // desktop: message notes are parked right of every lifeline
-  const nodeAnnTop = allAnn.some((a) => a.node) ? 40 : 0;
+  const kTop = narrow ? kN : kPill;                     // node notes float above ALL heads (not over a neighbour's head)
+  const nodeAnnTop = allAnn.some((a) => a.node) ? 26 * kTop + 10 : 0;
 
   // world box + camera
   const base: Box = [Math.min(...xs) - 84, -L.headTop - nodeAnnTop, Math.max(...xs) + (hasSelf ? 120 : 84), G.bottom + 20];
@@ -266,7 +269,7 @@ export default function SequenceScene({ scene: raw, active, replay, reduced, lab
               <g key={m.id} class={cls}>
                 {on && <path class="vz-edge-glow" d={pathD(pts)} />}
                 <path class="vk-msg-line" d={pathD(pts)} marker-end={marker} />
-                <g class="vk-seqno" transform={`translate(${r1(no.x)} ${r1(no.y)}) scale(${k})`}><circle r="8.5" /><text y="3.8" text-anchor="middle">{i + 1}</text></g>
+                <g class="vk-seqno" transform={`translate(${r1(no.x)} ${r1(no.y)}) scale(${k})`}><circle r="9.5" /><text y="3.9" text-anchor="middle">{i + 1}</text></g>
                 {m.rejected && <XBadge x={end.x + (self ? 0 : dir * 14)} y={end.y - 14} k={k} />}
                 {!(on && !reduced && flows.length) && <Chip x={c.x} y={c.y} text={c.text} k={k} cls={`vk-msg-chip${m.rejected ? ' vz-chip--rejected' : ''}${on ? ' is-on' : ''}`} />}
               </g>
@@ -283,7 +286,8 @@ export default function SequenceScene({ scene: raw, active, replay, reduced, lab
                   <path class="vk-frame-tab" d={`M${b.x1} ${b.y0 + 12}a12 12 0 0 0 -12 -12H${b.x1 - tw}l0 12l10 10H${b.x1}Z`} />
                   <text class="vk-frame-t" x={b.x1 - tw + 10} y={b.y0 + 15}>{tag}</text>
                 </g>
-                {f.label && <text class="vk-frame-cap" x={b.x1 - 6} y={b.y1 + 13} text-anchor="end" transform={scaleAt(b.x1 - 6, b.y1 + 2, k)}>{f.label}</text>}
+                {f.label && narrow && <title>{`${tag} · ${f.label}`}</title>}
+                {f.label && !narrow && <text class="vk-frame-cap" x={b.x1 - 6} y={b.y1 + 13} text-anchor="end" transform={scaleAt(b.x1 - 6, b.y1 + 2, k)}>{f.label}</text>}
               </g>
             );
           })}
@@ -323,7 +327,7 @@ export default function SequenceScene({ scene: raw, active, replay, reduced, lab
               );
             }
             if (a.node && L.col.has(a.node)) {
-              const x = L.col.get(a.node)!, y = -ART_TOP[L.art.get(a.node)!] * L.HS - 20;
+              const x = L.col.get(a.node)!, y = -L.headTop - 4 - 11 * k;
               return <g key={`an-${active}-${i}-${replay}`} class={`vz-annot${dim ? ' is-dim' : ''}`}><Chip x={x} y={y} text={a.text} cls="vz-chip--annot" k={k} /></g>;
             }
             return null;

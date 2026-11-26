@@ -1,0 +1,732 @@
+{
+  "topicId": "docker-k8s/statefulsets-ingress-troubleshooting",
+  "hook": "For any \"the Pod is broken\" question, recite the flow: get, describe, logs --previous, exec or debug, endpoints.",
+  "mentalModel": {
+    "analogy": "Deployments are cattle in a herd; StatefulSets are named pets with their own bowl; Ingress is the front door; and the debug flow is the vet checklist.",
+    "chunks": [
+      "StatefulSet: stable name, DNS, own disk",
+      "Headless Service gives per-Pod DNS",
+      "Ingress routes host and path",
+      "Gateway API replaces ingress-nginx",
+      "Get, describe, logs, exec, endpoints"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "stateful",
+      "title": "StatefulSet identity",
+      "kind": "flow",
+      "source": "statefulsets",
+      "legend": [
+        "request",
+        "response",
+        "error"
+      ],
+      "nodes": [
+        {
+          "id": "hs",
+          "label": "Headless Service",
+          "icon": "dns",
+          "shape": "hex",
+          "x": 0,
+          "y": 2,
+          "tier": "app"
+        },
+        {
+          "id": "p0",
+          "label": "pg-0",
+          "icon": "db",
+          "shape": "box",
+          "x": 3,
+          "y": 0,
+          "tier": "app"
+        },
+        {
+          "id": "p1",
+          "label": "pg-1",
+          "icon": "db",
+          "shape": "box",
+          "x": 3,
+          "y": 4,
+          "tier": "app"
+        },
+        {
+          "id": "v0",
+          "label": "data-pg-0",
+          "icon": "file",
+          "shape": "cylinder",
+          "x": 6,
+          "y": 0,
+          "tier": "data"
+        },
+        {
+          "id": "v1",
+          "label": "data-pg-1",
+          "icon": "file",
+          "shape": "cylinder",
+          "x": 6,
+          "y": 4,
+          "tier": "data"
+        }
+      ],
+      "edges": [
+        {
+          "id": "h-0",
+          "from": "hs",
+          "to": "p0",
+          "label": "pg-0.pg.ns"
+        },
+        {
+          "id": "h-1",
+          "from": "hs",
+          "to": "p1",
+          "label": "pg-1.pg.ns"
+        },
+        {
+          "id": "p0-v0",
+          "from": "p0",
+          "to": "v0",
+          "label": "own PVC"
+        },
+        {
+          "id": "p1-v1",
+          "from": "p1",
+          "to": "v1",
+          "label": "own PVC"
+        }
+      ],
+      "steps": [
+        {
+          "title": "Name, DNS and disk per Pod",
+          "tag": "key",
+          "text": "A StatefulSet gives each Pod a **stable ordinal name** (`pg-0`), a **stable DNS name** through a headless Service, its **own PersistentVolumeClaim** that follows it across rescheduling, and **ordered** creation, scaling and updates.",
+          "keyIdea": "Each Pod keeps a stable name, DNS record and its own claim across rescheduling.",
+          "show": [
+            "hs",
+            "p0",
+            "p1",
+            "v0",
+            "v1"
+          ],
+          "focus": [
+            "p0",
+            "p1",
+            "v0",
+            "v1"
+          ],
+          "flow": [
+            {
+              "edge": "p0-v0",
+              "dir": "fwd",
+              "kind": "request",
+              "label": "own PVC"
+            },
+            {
+              "edge": "p1-v1",
+              "dir": "fwd",
+              "kind": "request",
+              "label": "own PVC"
+            }
+          ],
+          "source": "questions"
+        },
+        {
+          "title": "Headless Service per-Pod DNS",
+          "tag": "solution",
+          "text": "A Service with **`clusterIP: None`**: no virtual IP or load balancing; DNS returns the **individual Pod IPs**, and for StatefulSet Pods it creates per-Pod records like **`pg-0.pg.<ns>.svc.cluster.local`**.",
+          "keyIdea": "clusterIP None returns individual Pod IPs, so clients can address a specific member.",
+          "focus": [
+            "hs",
+            "p0",
+            "p1"
+          ],
+          "flow": [
+            {
+              "edge": "h-0",
+              "dir": "fwd",
+              "kind": "request",
+              "label": "pg-0.pg.ns"
+            },
+            {
+              "edge": "h-1",
+              "dir": "fwd",
+              "kind": "request",
+              "label": "pg-1.pg.ns"
+            }
+          ],
+          "source": "questions"
+        },
+        {
+          "title": "Scale-down keeps the data",
+          "tag": "tradeoff",
+          "text": "Scaling down or deleting the StatefulSet **does not delete the PVCs** by default, so scaling back up re-attaches the same data.",
+          "keyIdea": "The PVCs outlive the Pods on purpose, so scaling back up re-attaches the data.",
+          "focus": [
+            "p1",
+            "v1"
+          ],
+          "flow": [
+            {
+              "edge": "p1-v1",
+              "dir": "fwd",
+              "kind": "response",
+              "label": "re-attached"
+            }
+          ],
+          "annotations": [
+            {
+              "node": "v1",
+              "text": "PVC kept"
+            }
+          ],
+          "source": "questions"
+        },
+        {
+          "title": "Dead node: no replacement",
+          "tag": "trap",
+          "text": "If a node dies, the StatefulSet **won't start a replacement** until the old Pod is confirmed gone (to avoid two writers on one disk)",
+          "keyIdea": "It waits for the old Pod to be confirmed gone, to avoid two writers on one disk.",
+          "focus": [
+            "p0",
+            "v0"
+          ],
+          "flow": [
+            {
+              "edge": "p0-v0",
+              "dir": "fwd",
+              "kind": "error",
+              "label": "two writers?"
+            }
+          ],
+          "annotations": [
+            {
+              "node": "p0",
+              "text": "no auto replacement"
+            }
+          ],
+          "source": "statefulsets"
+        },
+        {
+          "title": "Identity is not replication",
+          "tag": "trap",
+          "text": "A StatefulSet gives identity and storage, **not** replication, failover or backups",
+          "keyIdea": "Replication, failover and backups still come from the database or an Operator.",
+          "focus": [
+            "p0",
+            "p1"
+          ],
+          "flow": [
+            {
+              "edge": "h-0",
+              "dir": "fwd",
+              "kind": "error",
+              "label": "no failover"
+            }
+          ],
+          "annotations": [
+            {
+              "node": "p1",
+              "text": "not a backup"
+            }
+          ],
+          "source": "statefulsets"
+        }
+      ]
+    },
+    {
+      "id": "ingress",
+      "title": "Ingress and TLS",
+      "kind": "flow",
+      "source": "ingress",
+      "legend": [
+        "request",
+        "response",
+        "error"
+      ],
+      "nodes": [
+        {
+          "id": "user",
+          "label": "Browser",
+          "icon": "browser",
+          "shape": "actor",
+          "x": 0,
+          "y": 2,
+          "tier": "edge"
+        },
+        {
+          "id": "ing",
+          "label": "Ingress controller",
+          "icon": "gateway",
+          "shape": "hex",
+          "x": 3,
+          "y": 2,
+          "tier": "app"
+        },
+        {
+          "id": "cm",
+          "label": "cert-manager",
+          "icon": "shield",
+          "shape": "box",
+          "x": 3,
+          "y": 0,
+          "tier": "ext"
+        },
+        {
+          "id": "orders",
+          "label": "orders",
+          "icon": "server",
+          "shape": "box",
+          "x": 6,
+          "y": 0,
+          "tier": "app"
+        },
+        {
+          "id": "pay",
+          "label": "payments",
+          "icon": "server",
+          "shape": "box",
+          "x": 6,
+          "y": 4,
+          "tier": "app"
+        }
+      ],
+      "edges": [
+        {
+          "id": "u-i",
+          "from": "user",
+          "to": "ing",
+          "label": "HTTPS"
+        },
+        {
+          "id": "i-o",
+          "from": "ing",
+          "to": "orders",
+          "label": "/orders"
+        },
+        {
+          "id": "i-p",
+          "from": "ing",
+          "to": "pay",
+          "label": "/payments"
+        },
+        {
+          "id": "c-i",
+          "from": "cm",
+          "to": "ing",
+          "label": "TLS cert",
+          "style": "dashed"
+        }
+      ],
+      "steps": [
+        {
+          "title": "One entry for many Services",
+          "tag": "key",
+          "text": "A `LoadBalancer` Service provisions **one L4 cloud load balancer per Service**. An **Ingress** defines **L7 HTTP(S) rules** — host and path → Service — so one entry point serves many Services, with centralised **TLS termination**.",
+          "keyIdea": "Ingress routes host and path to Services, so one load balancer fronts many.",
+          "show": [
+            "user",
+            "ing",
+            "cm",
+            "orders",
+            "pay"
+          ],
+          "focus": [
+            "user",
+            "ing",
+            "orders",
+            "pay"
+          ],
+          "flow": [
+            {
+              "edge": "u-i",
+              "dir": "fwd",
+              "kind": "request",
+              "label": "HTTPS"
+            },
+            {
+              "edge": "i-o",
+              "dir": "fwd",
+              "kind": "request",
+              "label": "/orders"
+            },
+            {
+              "edge": "i-p",
+              "dir": "fwd",
+              "kind": "request",
+              "label": "/payments"
+            }
+          ],
+          "source": "questions"
+        },
+        {
+          "title": "Ingress needs a controller",
+          "tag": "trap",
+          "text": "It needs an **Ingress controller** (Traefik, cloud controllers, NGINX-based ones) to do anything.",
+          "keyIdea": "The Ingress object alone does nothing; a controller implements it.",
+          "focus": [
+            "ing"
+          ],
+          "flow": [
+            {
+              "edge": "u-i",
+              "dir": "fwd",
+              "kind": "error",
+              "label": "HTTPS"
+            }
+          ],
+          "annotations": [
+            {
+              "node": "ing",
+              "text": "controller required"
+            }
+          ],
+          "source": "questions"
+        },
+        {
+          "title": "TLS ends at the edge",
+          "tag": "solution",
+          "text": "Terminate TLS at the **Ingress/Gateway**: reference a `kubernetes.io/tls` Secret in the `tls:` section and let **cert-manager** issue and renew it",
+          "keyIdea": "The Ingress holds a TLS Secret that cert-manager issues and renews.",
+          "focus": [
+            "cm",
+            "ing"
+          ],
+          "flow": [
+            {
+              "edge": "c-i",
+              "dir": "fwd",
+              "kind": "async",
+              "label": "TLS cert"
+            }
+          ],
+          "source": "questions"
+        },
+        {
+          "title": "Spring sees plain HTTP",
+          "tag": "trap",
+          "text": "The app then receives HTTP, so set **`server.forward-headers-strategy`** so Spring uses `X-Forwarded-Proto/Host` for redirects and OAuth2 callbacks.",
+          "keyIdea": "Set forward-headers-strategy so redirects and callbacks use the original https host.",
+          "focus": [
+            "ing",
+            "orders"
+          ],
+          "flow": [
+            {
+              "edge": "i-o",
+              "dir": "fwd",
+              "kind": "error",
+              "label": "plain HTTP"
+            }
+          ],
+          "annotations": [
+            {
+              "node": "orders",
+              "text": "X-Forwarded headers"
+            }
+          ],
+          "source": "questions"
+        },
+        {
+          "title": "Gateway API is the successor",
+          "tag": "tradeoff",
+          "text": "**Gateway API** (Gateway + HTTPRoute) is the newer standard: role-separated, portable, with header matching and weighted traffic splitting built in, and is recommended for new setups now that community ingress-nginx is retired.",
+          "keyIdea": "Gateway plus HTTPRoute is role-separated, portable and splits traffic by weight.",
+          "focus": [
+            "ing",
+            "orders",
+            "pay"
+          ],
+          "flow": [
+            {
+              "edge": "i-o",
+              "dir": "fwd",
+              "kind": "async",
+              "label": "weighted split"
+            }
+          ],
+          "annotations": [
+            {
+              "node": "ing",
+              "text": "ingress-nginx retired"
+            }
+          ],
+          "source": "questions"
+        },
+        {
+          "title": "503: check endpoints",
+          "tag": "trap",
+          "text": "Does the Service have endpoints — **`kubectl get endpointslices`**; zero endpoints means a **selector/label mismatch** or no Ready Pods.",
+          "keyIdea": "Zero endpoints means a selector mismatch or no Ready Pods, not an Ingress bug.",
+          "focus": [
+            "ing",
+            "orders"
+          ],
+          "flow": [
+            {
+              "edge": "i-o",
+              "dir": "fwd",
+              "kind": "error",
+              "label": "503"
+            }
+          ],
+          "annotations": [
+            {
+              "node": "orders",
+              "text": "zero endpoints?"
+            }
+          ],
+          "source": "questions"
+        }
+      ]
+    },
+    {
+      "id": "debug",
+      "title": "Debugging flow",
+      "kind": "flow",
+      "source": "troubleshooting",
+      "legend": [
+        "request",
+        "error",
+        "response"
+      ],
+      "nodes": [
+        {
+          "id": "get",
+          "label": "kubectl get",
+          "icon": "magnifier",
+          "shape": "box",
+          "x": 0,
+          "y": 0,
+          "tier": "edge"
+        },
+        {
+          "id": "desc",
+          "label": "describe",
+          "icon": "file",
+          "shape": "box",
+          "x": 3,
+          "y": 0,
+          "tier": "app"
+        },
+        {
+          "id": "logs",
+          "label": "logs --previous",
+          "icon": "book",
+          "shape": "box",
+          "x": 6,
+          "y": 0,
+          "tier": "app"
+        },
+        {
+          "id": "exec",
+          "label": "exec / debug",
+          "icon": "wrench",
+          "shape": "box",
+          "x": 6,
+          "y": 4,
+          "tier": "app"
+        },
+        {
+          "id": "ep",
+          "label": "endpoints",
+          "icon": "lb",
+          "shape": "box",
+          "x": 3,
+          "y": 4,
+          "tier": "data"
+        }
+      ],
+      "edges": [
+        {
+          "id": "g-d",
+          "from": "get",
+          "to": "desc",
+          "label": "status"
+        },
+        {
+          "id": "d-l",
+          "from": "desc",
+          "to": "logs",
+          "label": "events, exit code"
+        },
+        {
+          "id": "l-e",
+          "from": "logs",
+          "to": "exec",
+          "label": "still unclear"
+        },
+        {
+          "id": "e-p",
+          "from": "exec",
+          "to": "ep",
+          "label": "check wiring"
+        }
+      ],
+      "steps": [
+        {
+          "title": "Recite the flow",
+          "tag": "key",
+          "text": "recite the flow — **get → describe (events, exit code) → logs --previous → exec/debug → endpoints**",
+          "keyIdea": "Get, describe, previous logs, exec or debug, then endpoints.",
+          "show": [
+            "get",
+            "desc",
+            "logs",
+            "exec",
+            "ep"
+          ],
+          "focus": [
+            "get",
+            "desc",
+            "logs",
+            "exec",
+            "ep"
+          ],
+          "flow": [
+            {
+              "edge": "g-d",
+              "dir": "fwd",
+              "kind": "request",
+              "label": "status"
+            },
+            {
+              "edge": "d-l",
+              "dir": "fwd",
+              "kind": "request",
+              "label": "events, exit code"
+            },
+            {
+              "edge": "l-e",
+              "dir": "fwd",
+              "kind": "request",
+              "label": "still unclear"
+            },
+            {
+              "edge": "e-p",
+              "dir": "fwd",
+              "kind": "request",
+              "label": "check wiring"
+            }
+          ],
+          "source": "troubleshooting"
+        },
+        {
+          "title": "Events and exit code first",
+          "tag": "solution",
+          "text": "Run **`kubectl describe pod`** for events and the **last state / exit code**, then **`kubectl logs --previous`** for the crashed container's output.",
+          "keyIdea": "Describe shows events and the last exit code; previous logs show the crash.",
+          "focus": [
+            "desc",
+            "logs"
+          ],
+          "flow": [
+            {
+              "edge": "d-l",
+              "dir": "fwd",
+              "kind": "request",
+              "label": "events, exit code"
+            }
+          ],
+          "source": "questions"
+        },
+        {
+          "title": "Pending means scheduling",
+          "tag": "problem",
+          "text": "The scheduler can't place it.",
+          "keyIdea": "A Pending Pod was never placed on a node.",
+          "focus": [
+            "desc"
+          ],
+          "flow": [
+            {
+              "edge": "g-d",
+              "dir": "fwd",
+              "kind": "request",
+              "label": "Pending"
+            }
+          ],
+          "annotations": [
+            {
+              "node": "desc",
+              "text": "insufficient requests"
+            }
+          ],
+          "source": "questions"
+        },
+        {
+          "title": "Image pull failing",
+          "tag": "problem",
+          "text": "The kubelet couldn't pull the image and is backing off.",
+          "keyIdea": "ImagePullBackOff means a wrong tag, missing pull secret, or wrong architecture.",
+          "focus": [
+            "desc"
+          ],
+          "flow": [
+            {
+              "edge": "g-d",
+              "dir": "fwd",
+              "kind": "error",
+              "label": "ImagePullBackOff"
+            }
+          ],
+          "annotations": [
+            {
+              "node": "desc",
+              "text": "exact error shown"
+            }
+          ],
+          "source": "questions"
+        },
+        {
+          "title": "CrashLoopBackOff is the app",
+          "tag": "trap",
+          "text": "CrashLoopBackOff means the container **keeps exiting** and the kubelet restarts it with exponential back-off (10 s up to 5 min).",
+          "keyIdea": "The app keeps exiting; the previous logs and exit code explain why.",
+          "focus": [
+            "logs"
+          ],
+          "flow": [
+            {
+              "edge": "d-l",
+              "dir": "fwd",
+              "kind": "error",
+              "label": "keeps exiting"
+            }
+          ],
+          "annotations": [
+            {
+              "node": "logs",
+              "text": "back-off to 5 min"
+            }
+          ],
+          "source": "questions"
+        },
+        {
+          "title": "OOMKilled is 137",
+          "tag": "trap",
+          "text": "OOMKilled (exit **137**) means the container's total memory exceeded its **limit** and the kernel killed it — not necessarily a Java heap OOM.",
+          "keyIdea": "Exit 137 means total memory passed the limit, not necessarily the heap.",
+          "focus": [
+            "desc",
+            "logs"
+          ],
+          "flow": [
+            {
+              "edge": "d-l",
+              "dir": "fwd",
+              "kind": "error",
+              "label": "exit 137"
+            }
+          ],
+          "annotations": [
+            {
+              "node": "logs",
+              "text": "compare heap to limit"
+            }
+          ],
+          "source": "questions"
+        }
+      ]
+    }
+  ]
+}

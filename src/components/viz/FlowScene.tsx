@@ -184,7 +184,8 @@ export default function FlowScene({ scene, active, replay, reduced, label }: Sce
   const lk = Math.round(Math.min(2.4, Math.max(1, (narrow ? 11 : 12) / (13 * cam.s))) * 100) / 100;
   const dimN = (id: string) => (scope ? !scope.nodes.has(id) : false);
   const dimE = (id: string, from: string, to: string) => (scope ? !(scope.edges.has(id) || (scope.focus.size > 0 && scope.nodes.has(from) && scope.nodes.has(to) && (scope.focus.has(from) || scope.focus.has(to)))) : false);
-  const annots = st ? (st.annotations ?? []) : lk > 1.3 ? [] : scene.steps.flatMap((s) => s.annotations ?? []).filter((a, i, arr) => arr.findIndex((b) => b.node === a.node && b.text === a.text) === i);
+  // Overview annotations crowd small canvases → on phones (narrow) they appear only with their point.
+  const annots = st ? (st.annotations ?? []) : lk > 1.3 || narrow ? [] : scene.steps.flatMap((s) => s.annotations ?? []).filter((a, i, arr) => arr.findIndex((b) => b.node === a.node && b.text === a.text) === i);
   const order = [...scene.nodes].sort((a, b) => layout.pos.get(a.id)!.y - layout.pos.get(b.id)!.y || layout.pos.get(a.id)!.x - layout.pos.get(b.id)!.x);
 
   // edge-label placement: slide along the edge (and off it) until the chip clears node art, node pills and other chips;

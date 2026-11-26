@@ -1,0 +1,196 @@
+{
+  "topicId": "hld/distributed-tracing",
+  "hook": "Distributed tracing records the tree of work a single request triggers across services, so you can say exactly which hop consumed the six seconds.",
+  "mentalModel": {
+    "analogy": "A parcel tracking number: every depot scans the same number and notes who handed it over, so the whole journey can be replayed stop by stop.",
+    "chunks": [
+      "Trace = tree of spans, one ID",
+      "Parent span ID builds the tree",
+      "Propagate context across every hop",
+      "Queues copy context into attributes",
+      "Tail sampling keeps errors and slow",
+      "Self time finds the real culprit"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "propagation",
+      "title": "One request, one trace",
+      "kind": "flow",
+      "source": "s5",
+      "legend": ["request", "async", "error"],
+      "nodes": [
+        { "id": "gw", "label": "Gateway", "icon": "gateway", "shape": "hex", "x": 0, "y": 1, "tier": "edge" },
+        { "id": "order", "label": "Order service", "icon": "server", "shape": "box", "x": 2, "y": 1, "tier": "app" },
+        { "id": "pay", "label": "Payment", "icon": "money", "shape": "box", "x": 4, "y": 1, "tier": "app" },
+        { "id": "queue", "label": "Queue", "icon": "queue", "shape": "box", "x": 2, "y": 3, "tier": "async" },
+        { "id": "worker", "label": "Worker", "icon": "worker", "shape": "box", "x": 4, "y": 3, "tier": "app" },
+        { "id": "coll", "label": "Collector", "icon": "chart", "shape": "cylinder", "x": 6, "y": 2, "tier": "data" }
+      ],
+      "edges": [
+        { "id": "g-o", "from": "gw", "to": "order", "label": "traceparent" },
+        { "id": "o-p", "from": "order", "to": "pay", "label": "traceparent" },
+        { "id": "o-q", "from": "order", "to": "queue", "label": "message attributes" },
+        { "id": "q-w", "from": "queue", "to": "worker", "label": "context" },
+        { "id": "p-c", "from": "pay", "to": "coll", "label": "spans", "style": "dashed" },
+        { "id": "w-c", "from": "worker", "to": "coll", "label": "spans", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "Six seconds, no culprit",
+          "tag": "problem",
+          "text": "When the whole flow takes six seconds, per-service dashboards often show several services slightly elevated and none obviously guilty.",
+          "keyIdea": "Metrics aggregate and logs stay in one service; neither says which hop waited.",
+          "show": ["gw", "order", "pay", "queue", "worker", "coll"],
+          "focus": ["gw", "order", "pay"],
+          "source": "s1"
+        },
+        {
+          "title": "Trace ID born at the edge",
+          "tag": "solution",
+          "text": "The **W3C Trace Context** standard defines `traceparent`, carrying trace ID, parent span ID, and sampling flags.",
+          "keyIdea": "The entry service creates the trace ID; every hop forwards it.",
+          "focus": ["gw", "order", "pay"],
+          "flow": [
+            { "edge": "g-o", "dir": "fwd", "kind": "request", "label": "traceparent" },
+            { "edge": "o-p", "dir": "fwd", "kind": "request", "label": "traceparent" }
+          ],
+          "source": "s5"
+        },
+        {
+          "title": "Parent IDs build the tree",
+          "tag": "key",
+          "text": "Every span carries a **trace ID**, its own **span ID**, and the **parent span ID** that placed it in the tree.",
+          "keyIdea": "Causality, not just timing: the callee's span is a child of the caller's.",
+          "focus": ["order", "pay"],
+          "annotations": [ { "node": "pay", "text": "child of order span" } ],
+          "source": "s3"
+        },
+        {
+          "title": "Queues carry context too",
+          "tag": "solution",
+          "text": "HTTP and gRPC propagate via headers or metadata; message queues must copy context into message attributes, since there is no live call stack.",
+          "keyIdea": "The consumer span links to the producer, and queue wait becomes visible.",
+          "focus": ["order", "queue", "worker"],
+          "flow": [
+            { "edge": "o-q", "dir": "fwd", "kind": "async", "label": "message attributes" },
+            { "edge": "q-w", "dir": "fwd", "kind": "async", "label": "context" }
+          ],
+          "source": "s5"
+        },
+        {
+          "title": "One dropped header",
+          "tag": "trap",
+          "text": "If any single hop drops the header, the trace splits into disconnected fragments and causality is lost.",
+          "keyIdea": "Broken propagation shows up as single-span fragments; alert on propagation gaps.",
+          "focus": ["queue", "worker"],
+          "flow": [
+            { "edge": "q-w", "dir": "fwd", "kind": "error", "label": "no context" }
+          ],
+          "annotations": [ { "node": "worker", "text": "orphan fragment" } ],
+          "source": "s5"
+        },
+        {
+          "title": "Export to a collector",
+          "tag": "solution",
+          "text": "Applications export spans to a local collector, which batches, samples, and forwards them to the tracing backend.",
+          "keyIdea": "The collector is also where attributes are scrubbed and redacted.",
+          "focus": ["pay", "worker", "coll"],
+          "flow": [
+            { "edge": "p-c", "dir": "fwd", "kind": "async", "label": "spans" },
+            { "edge": "w-c", "dir": "fwd", "kind": "async", "label": "spans" }
+          ],
+          "source": "s8"
+        }
+      ]
+    },
+    {
+      "id": "sampling",
+      "title": "Sampling and reading traces",
+      "kind": "flow",
+      "source": "s7",
+      "legend": ["request", "async", "error"],
+      "nodes": [
+        { "id": "svc", "label": "Services", "icon": "server", "shape": "stack", "x": 0, "y": 2, "tier": "app" },
+        { "id": "head", "label": "Head sampler", "icon": "warning", "shape": "note", "x": 2, "y": 0, "tier": "ext", "rejected": true },
+        { "id": "tail", "label": "Tail collector", "icon": "gear", "shape": "hex", "x": 2, "y": 2, "tier": "async" },
+        { "id": "backend", "label": "Backend", "icon": "db", "shape": "cylinder", "x": 4, "y": 2, "tier": "data" },
+        { "id": "metrics", "label": "Metrics", "icon": "chart", "shape": "box", "x": 4, "y": 0, "tier": "ext" },
+        { "id": "logs", "label": "Log store", "icon": "file", "shape": "cylinder", "x": 4, "y": 4, "tier": "data" }
+      ],
+      "edges": [
+        { "id": "s-h", "from": "svc", "to": "head", "label": "decide at start", "style": "dashed" },
+        { "id": "s-t", "from": "svc", "to": "tail", "label": "all spans" },
+        { "id": "t-b", "from": "tail", "to": "backend", "label": "errors + slow" },
+        { "id": "m-b", "from": "metrics", "to": "backend", "label": "exemplar" },
+        { "id": "b-l", "from": "backend", "to": "logs", "label": "trace ID" }
+      ],
+      "steps": [
+        {
+          "title": "Head sampling is blind",
+          "tag": "trap",
+          "text": "**Head-based** sampling decides at the root, keeps a fixed fraction, and is trivially cheap but statistically blind.",
+          "keyIdea": "It can discard the rare failing request you need during the incident.",
+          "show": ["svc", "head", "tail", "backend", "metrics", "logs"],
+          "focus": ["svc", "head"],
+          "flow": [
+            { "edge": "s-h", "dir": "fwd", "kind": "error", "label": "error trace dropped" }
+          ],
+          "source": "s7"
+        },
+        {
+          "title": "Tail sampling keeps outliers",
+          "tag": "solution",
+          "text": "**Tail-based** sampling buffers complete traces and keeps all errors and outliers plus a small sample of normal traffic.",
+          "keyIdea": "Decide after the trace completes: every error and slow trace survives.",
+          "focus": ["svc", "tail", "backend"],
+          "flow": [
+            { "edge": "s-t", "dir": "fwd", "kind": "async", "label": "all spans" },
+            { "edge": "t-b", "dir": "fwd", "kind": "async", "label": "errors + slow" }
+          ],
+          "source": "s7"
+        },
+        {
+          "title": "Buffering has a cost",
+          "tag": "tradeoff",
+          "text": "Tail sampling needs a collector tier that groups spans by trace ID and holds them until the trace is complete or times out.",
+          "keyIdea": "Better samples, but buffering, memory pressure and another tier to run.",
+          "focus": ["tail"],
+          "annotations": [ { "node": "tail", "text": "group by trace ID" } ],
+          "source": "s7"
+        },
+        {
+          "title": "Longest span is not guilty",
+          "tag": "trap",
+          "text": "A span's duration includes time waiting on its children; **self time** subtracts children to show where the service actually worked.",
+          "keyIdea": "Follow long children down the waterfall; only the critical path matters.",
+          "focus": ["backend"],
+          "annotations": [ { "node": "backend", "text": "waterfall: self time" } ],
+          "source": "s3"
+        },
+        {
+          "title": "Metric spike to a trace",
+          "tag": "solution",
+          "text": "Attach **exemplars** to metric buckets so a latency spike links to a sampled trace from that bucket.",
+          "keyIdea": "A chart spike opens a real request that contributed to it.",
+          "focus": ["metrics", "backend"],
+          "flow": [
+            { "edge": "m-b", "dir": "fwd", "kind": "request", "label": "exemplar" }
+          ],
+          "source": "s9"
+        },
+        {
+          "title": "Trace to its logs",
+          "tag": "key",
+          "text": "Put the trace ID in every log line, so a slow trace leads directly to the entries that explain it.",
+          "keyIdea": "Correlation turns three tools into one investigation.",
+          "focus": ["backend", "logs"],
+          "flow": [
+            { "edge": "b-l", "dir": "fwd", "kind": "request", "label": "trace ID" }
+          ],
+          "source": "s9"
+        }
+      ]
+    }
+  ]
+}

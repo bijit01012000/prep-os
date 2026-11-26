@@ -1,0 +1,204 @@
+{
+  "topicId": "hld/book-07-replication-and-partitioning",
+  "hook": "Every “how does it scale?” and “what if a node dies?” question lands here. Seniors are expected to name the replication model, the partition key, what rebalancing costs, and what a failover can lose.",
+  "mentalModel": {
+    "analogy": "One head chef dictates every order to copy-cooks, a referee hands out numbered armbands so only the newest head chef is obeyed, and the pantry is split into many labelled bins that can be carried whole to a new shelf.",
+    "chunks": [
+      "Semi-sync: one follower in another AZ",
+      "Async crash loses the last writes",
+      "Consensus + fencing stop split brain",
+      "Partition key: cardinality, even load, locality",
+      "Move whole partitions, never rehash all"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "replication-failover",
+      "title": "Replication and failover",
+      "kind": "flow",
+      "source": "1-replication-models",
+      "legend": ["request", "response", "async", "error"],
+      "nodes": [
+        { "id": "client", "label": "Client", "icon": "user", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "zk", "label": "Consensus", "icon": "gear", "shape": "hex", "x": 2, "y": 0, "tier": "app" },
+        { "id": "leader", "label": "Leader", "icon": "db", "shape": "cylinder", "x": 2, "y": 2, "tier": "data" },
+        { "id": "f1", "label": "Sync follower", "icon": "db", "shape": "cylinder", "x": 4, "y": 1, "tier": "data" },
+        { "id": "f2", "label": "Async follower", "icon": "db", "shape": "cylinder", "x": 4, "y": 3, "tier": "data" },
+        { "id": "stale", "label": "Stale leader", "icon": "warning", "shape": "box", "x": 2, "y": 4, "tier": "ext", "rejected": true }
+      ],
+      "edges": [
+        { "id": "c-leader", "from": "client", "to": "leader", "label": "write" },
+        { "id": "leader-f1", "from": "leader", "to": "f1", "label": "wait for ack" },
+        { "id": "leader-f2", "from": "leader", "to": "f2", "label": "async", "style": "dashed" },
+        { "id": "zk-leader", "from": "zk", "to": "leader", "label": "elect" },
+        { "id": "zk-f1", "from": "zk", "to": "f1", "label": "promote", "style": "dashed" },
+        { "id": "stale-f2", "from": "stale", "to": "f2", "label": "old epoch", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "Semi-sync: one follower waits",
+          "tag": "tradeoff",
+          "text": "I’d use semi-synchronous — wait for one follower in another availability zone, async to the rest — so committed data survives a node or zone failure with modest latency.",
+          "keyIdea": "Sync = no loss but slow; async = fast but lossy; semi-sync waits for one follower in another AZ.",
+          "show": ["client", "zk", "leader", "f1", "f2", "stale"],
+          "focus": ["client", "leader", "f1", "f2"],
+          "flow": [
+            { "edge": "c-leader", "dir": "fwd", "kind": "request", "label": "write" },
+            { "edge": "leader-f1", "dir": "fwd", "kind": "request", "label": "wait for ack" },
+            { "edge": "leader-f2", "dir": "fwd", "kind": "async", "label": "async" },
+            { "edge": "c-leader", "dir": "back", "kind": "response", "label": "committed" }
+          ],
+          "annotations": [ { "node": "f2", "text": "cross-region: 100+ ms" } ],
+          "source": "8-interviewer-probes"
+        },
+        {
+          "title": "Async leader crash",
+          "tag": "trap",
+          "text": "Async gives the lowest write latency and keeps writes available if a follower is slow, but a leader crash can lose the last few writes.",
+          "keyIdea": "With async only, a leader crash loses whatever the followers had not yet received.",
+          "focus": ["leader", "f2"],
+          "flow": [ { "edge": "leader-f2", "dir": "fwd", "kind": "error", "label": "last writes lost" } ],
+          "source": "8-interviewer-probes"
+        },
+        {
+          "title": "Failover in four moves",
+          "tag": "solution",
+          "text": "Failover steps: detect leader failure (missed heartbeats, timeout) → choose the most up-to-date follower (consensus/coordinator) → reconfigure clients to the new leader → old leader rejoins as follower.",
+          "keyIdea": "Detect, pick the most up-to-date follower, repoint clients, demote the old leader to follower.",
+          "focus": ["zk", "leader", "f1"],
+          "flow": [
+            { "edge": "zk-leader", "dir": "fwd", "kind": "error", "label": "missed heartbeats" },
+            { "edge": "zk-f1", "dir": "fwd", "kind": "request", "label": "promote" }
+          ],
+          "annotations": [ { "node": "zk", "text": "too-short timeout → flapping" } ],
+          "source": "3-failover-and-split-brain"
+        },
+        {
+          "title": "Two leaders accept writes",
+          "tag": "trap",
+          "text": "Split brain is when a network partition or a slow leader leads two nodes to both believe they’re the leader and accept writes, so data diverges.",
+          "keyIdea": "A partition or slow leader can leave two nodes acting as leader, and their data diverges.",
+          "focus": ["stale", "f1", "f2"],
+          "flow": [ { "edge": "stale-f2", "dir": "fwd", "kind": "error", "label": "old epoch" } ],
+          "source": "8-interviewer-probes"
+        },
+        {
+          "title": "Fencing rejects the stale leader",
+          "tag": "solution",
+          "text": "Prevent split brain with a consensus service (etcd/ZooKeeper) electing the leader, **fencing tokens/epochs** (storage rejects writes from an old epoch) and STONITH (“shoot the other node”).",
+          "keyIdea": "Majority election + increasing epochs checked by storage + STONITH: only the newest leader's writes land.",
+          "focus": ["zk", "stale", "f2"],
+          "flow": [
+            { "edge": "zk-f1", "dir": "fwd", "kind": "response", "label": "new epoch" },
+            { "edge": "stale-f2", "dir": "fwd", "kind": "error", "label": "rejected" }
+          ],
+          "source": "3-failover-and-split-brain"
+        },
+        {
+          "title": "Saved, refreshed, change missing",
+          "tag": "trap",
+          "text": "Read from leader for N seconds after the user writes, or until the replica’s log position ≥ the write’s position",
+          "keyIdea": "Read-your-writes: after a write, read from the leader until the replica catches up.",
+          "focus": ["client", "leader", "f2"],
+          "flow": [
+            { "edge": "leader-f2", "dir": "fwd", "kind": "async", "label": "lagging" },
+            { "edge": "c-leader", "dir": "fwd", "kind": "request", "label": "read from leader" }
+          ],
+          "source": "2-replication-lag-anomalies"
+        }
+      ]
+    },
+    {
+      "id": "partition-and-route",
+      "title": "Partition, route, rebalance",
+      "kind": "flow",
+      "source": "4-partitioning-sharding-strategies",
+      "legend": ["request", "response", "async", "error"],
+      "nodes": [
+        { "id": "client", "label": "Client", "icon": "user", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "map", "label": "Shard map", "icon": "map", "shape": "hex", "x": 2, "y": 0, "tier": "app" },
+        { "id": "router", "label": "Router", "icon": "lb", "shape": "hex", "x": 2, "y": 2, "tier": "app" },
+        { "id": "modn", "label": "hash(k) % N", "icon": "warning", "shape": "box", "x": 2, "y": 4, "tier": "ext", "rejected": true },
+        { "id": "sa", "label": "Shard A", "icon": "db", "shape": "cylinder", "x": 4, "y": 1, "tier": "data" },
+        { "id": "sb", "label": "Shard B", "icon": "db", "shape": "cylinder", "x": 4, "y": 3, "tier": "data" },
+        { "id": "sn", "label": "New node", "icon": "db", "shape": "cylinder", "x": 6, "y": 1, "tier": "data" }
+      ],
+      "edges": [
+        { "id": "c-router", "from": "client", "to": "router", "label": "key" },
+        { "id": "map-router", "from": "map", "to": "router", "label": "lookup" },
+        { "id": "router-sa", "from": "router", "to": "sa" },
+        { "id": "router-sb", "from": "router", "to": "sb" },
+        { "id": "sa-sn", "from": "sa", "to": "sn", "label": "move partition", "style": "dashed" },
+        { "id": "modn-router", "from": "modn", "to": "router", "label": "remap", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "Pick the partition key",
+          "tag": "key",
+          "text": "Criteria: **high cardinality**, **even load** (no celebrity/today hotspot), **query locality** (the main query hits one partition), and **bounded partition size**.",
+          "keyIdea": "The dominant query should hit one shard: conversation_id for chat, user_id for feeds, customer_id for orders.",
+          "show": ["client", "map", "router", "modn", "sa", "sb", "sn"],
+          "focus": ["client", "router", "sa"],
+          "flow": [
+            { "edge": "c-router", "dir": "fwd", "kind": "request", "label": "customer id" },
+            { "edge": "map-router", "dir": "fwd", "kind": "response", "label": "lookup" },
+            { "edge": "router-sa", "dir": "fwd", "kind": "request", "label": "one shard" }
+          ],
+          "annotations": [ { "node": "map", "text": "stored in ZooKeeper/etcd" } ],
+          "source": "5-choosing-the-partition-key"
+        },
+        {
+          "title": "✗ Hash mod N",
+          "tag": "trap",
+          "text": "With hash-mod-N, changing the number of nodes changes almost every key’s location, causing a massive reshuffle.",
+          "keyIdea": "hash(k) % N spreads evenly, but adding one node remaps almost every key.",
+          "focus": ["modn", "router"],
+          "flow": [ { "edge": "modn-router", "dir": "fwd", "kind": "error", "label": "remap ~all keys" } ],
+          "source": "8-interviewer-probes"
+        },
+        {
+          "title": "Ring plus virtual nodes",
+          "tag": "solution",
+          "text": "Virtual nodes give each physical node many positions on the ring, so load is balanced, a failed node’s data spreads across many nodes, and bigger machines can take more positions.",
+          "keyIdea": "Keys go to the next node clockwise; adding a node takes ~1/N keys; vnodes even out the arcs.",
+          "focus": ["router", "sa", "sb"],
+          "annotations": [ { "node": "router", "text": "next node clockwise" } ],
+          "source": "8-interviewer-probes"
+        },
+        {
+          "title": "Move partitions, not keys",
+          "tag": "solution",
+          "text": "**Rebalancing:** move partitions (not keys) to new nodes, throttle transfer, keep serving during moves; avoid fully automatic rebalancing triggered by transient failures.",
+          "keyIdea": "Pre-split into many partitions (Kafka, Redis Cluster's 16,384 slots) and move whole ones to new nodes.",
+          "focus": ["sa", "sn", "map"],
+          "flow": [ { "edge": "sa-sn", "dir": "fwd", "kind": "async", "label": "move partition" } ],
+          "annotations": [ { "node": "sn", "text": "throttled, still serving" } ],
+          "source": "7-rebalancing-and-request-routing"
+        },
+        {
+          "title": "Celebrity key overloads a shard",
+          "tag": "trap",
+          "text": "**Hot keys:** salt the key ( `k#0..#N` ) for writes, aggregate on read; isolate whales on dedicated shards; cache.",
+          "keyIdea": "Salt hot keys across shards for writes and aggregate on read; give whales their own shard.",
+          "focus": ["router", "sb"],
+          "flow": [ { "edge": "router-sb", "dir": "fwd", "kind": "error", "label": "hot key" } ],
+          "annotations": [ { "node": "sb", "text": "salt k#0..#N" } ],
+          "source": "5-choosing-the-partition-key"
+        },
+        {
+          "title": "Query by a non-key attribute",
+          "tag": "tradeoff",
+          "text": "Either a local secondary index on every shard and a scatter-gather query across all shards — fine for occasional queries, costly at high QPS — or a global secondary index partitioned by the attribute, which makes reads a single-shard lookup but makes writes touch another shard, usually updated asynchronously so it’s eventually consistent.",
+          "keyIdea": "Local index: cheap writes, scatter-gather reads. Global index: one-shard reads, cross-shard async writes.",
+          "focus": ["router", "sa", "sb"],
+          "flow": [
+            { "edge": "router-sa", "dir": "fwd", "kind": "request", "label": "scatter" },
+            { "edge": "router-sb", "dir": "fwd", "kind": "request", "label": "scatter" },
+            { "edge": "router-sa", "dir": "back", "kind": "response", "label": "gather" }
+          ],
+          "source": "8-interviewer-probes"
+        }
+      ]
+    }
+  ]
+}

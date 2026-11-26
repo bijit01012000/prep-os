@@ -1,0 +1,211 @@
+{
+  "topicId": "hld/p-scaling-read-traffic",
+  "hook": "The goal is not to make the database generally faster, but to keep most reads away from it.",
+  "mentalModel": {
+    "analogy": "A library: the front desk answers most questions, a shelf of copies serves the rest, and only rare requests reach the archive vault.",
+    "chunks": [
+      "Indexes and query shape first",
+      "Cache-aside; hit ratio decides load",
+      "Replicas: more reads, lag included",
+      "CDN for identical responses",
+      "Funnel: CDN → local → Redis → DB",
+      "Stampedes and hot keys"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "funnel",
+      "title": "The read funnel",
+      "kind": "flow",
+      "source": "s12",
+      "metrics": [
+        { "id": "reads", "label": "Peak reads", "unit": "/s" },
+        { "id": "cdn", "label": "CDN serves" },
+        { "id": "redis", "label": "Redis hit" },
+        { "id": "db", "label": "Reach DB", "unit": "/s" }
+      ],
+      "legend": ["request", "response", "async", "error"],
+      "nodes": [
+        { "id": "user", "label": "Users", "icon": "browser", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "cdn", "label": "CDN", "icon": "cdn", "shape": "hex", "x": 1, "y": 2, "tier": "edge" },
+        { "id": "app", "label": "App server", "icon": "server", "shape": "stack", "x": 2, "y": 2, "tier": "app" },
+        { "id": "primary", "label": "Primary DB", "icon": "db", "shape": "cylinder", "x": 4, "y": 0, "tier": "data" },
+        { "id": "replica", "label": "Read replica", "icon": "db", "shape": "cylinder", "x": 4, "y": 2, "tier": "data" },
+        { "id": "redis", "label": "Redis", "icon": "cache", "shape": "cylinder", "x": 4, "y": 4, "tier": "data" }
+      ],
+      "edges": [
+        { "id": "u-cdn", "from": "user", "to": "cdn", "label": "GET" },
+        { "id": "cdn-app", "from": "cdn", "to": "app", "label": "CDN miss" },
+        { "id": "app-redis", "from": "app", "to": "redis", "label": "get key" },
+        { "id": "app-rep", "from": "app", "to": "replica", "label": "on miss" },
+        { "id": "app-pri", "from": "app", "to": "primary", "label": "fresh reads" },
+        { "id": "pri-rep", "from": "primary", "to": "replica", "label": "replicate", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "One database is not enough",
+          "tag": "problem",
+          "text": "At 35,000 reads per second, one database is not enough: queries queue, response times rise, and requests start timing out.",
+          "keyIdea": "1 billion redirects a day peak near 35,000 reads/s; one database handles thousands to tens of thousands.",
+          "show": ["user", "cdn", "app", "primary", "replica", "redis"],
+          "focus": ["user", "app", "primary"],
+          "metrics": { "reads": "~35,000" },
+          "source": "s2"
+        },
+        {
+          "title": "Cache before fixing queries",
+          "tag": "trap",
+          "text": "Adding a cache before checking for a missing index or an N+1 query pattern.",
+          "keyIdea": "A missing index turns a lookup into a full table scan; fix queries before adding layers.",
+          "focus": ["app", "primary"],
+          "flow": [ { "edge": "app-pri", "dir": "fwd", "kind": "error", "label": "full table scan" } ],
+          "annotations": [ { "node": "primary", "text": "check EXPLAIN ANALYZE" } ],
+          "source": "traps"
+        },
+        {
+          "title": "Cache-aside with a TTL",
+          "tag": "solution",
+          "text": "On a **miss**, read from the database, store the result in the cache with a TTL, then return it.",
+          "keyIdea": "At a 95% hit ratio only about 1,750 of 35,000 reads/s reach the database.",
+          "focus": ["app", "redis", "replica"],
+          "flow": [
+            { "edge": "app-redis", "dir": "fwd", "kind": "request", "label": "get key" },
+            { "edge": "app-rep", "dir": "fwd", "kind": "request", "label": "on miss" },
+            { "edge": "app-redis", "dir": "fwd", "kind": "request", "label": "store + TTL" }
+          ],
+          "metrics": { "reads": "~35,000", "redis": "95%" },
+          "annotations": [ { "node": "redis", "text": "delete on write + TTL" } ],
+          "source": "s6"
+        },
+        {
+          "title": "Each layer absorbs a share",
+          "tag": "solution",
+          "text": "In one worked example, a CDN serves 60% of 35,000 reads/sec, local caches 30% of the rest, and Redis 95% of what remains — leaving roughly 490 reads/sec for the database.",
+          "keyIdea": "Cheapest and closest first; each layer needs its own staleness budget.",
+          "focus": ["user", "cdn", "app", "redis", "replica"],
+          "flow": [
+            { "edge": "u-cdn", "dir": "fwd", "kind": "request", "label": "GET" },
+            { "edge": "cdn-app", "dir": "fwd", "kind": "request", "label": "CDN miss" },
+            { "edge": "app-redis", "dir": "fwd", "kind": "request", "label": "get key" },
+            { "edge": "app-rep", "dir": "fwd", "kind": "request", "label": "~490 reads/sec" }
+          ],
+          "metrics": { "reads": "~35,000", "cdn": "60%", "redis": "95%", "db": "~490" },
+          "source": "s12"
+        },
+        {
+          "title": "Replicas take the misses",
+          "tag": "solution",
+          "text": "All writes go to the **primary**, which streams changes to one or more replicas.",
+          "keyIdea": "Read capacity grows with replicas, sub-linearly; one hot row still hits every replica.",
+          "focus": ["primary", "replica"],
+          "flow": [ { "edge": "pri-rep", "dir": "fwd", "kind": "async", "label": "replicate" } ],
+          "metrics": { "reads": "~35,000", "cdn": "60%", "redis": "95%", "db": "~490" },
+          "source": "s4"
+        },
+        {
+          "title": "Read-your-own-writes",
+          "tag": "trap",
+          "text": "A user who updates a profile picture and immediately reloads may see the old picture and conclude the update failed.",
+          "keyIdea": "After a write, route that user's reads to the primary for a few seconds.",
+          "focus": ["app", "replica", "primary"],
+          "flow": [
+            { "edge": "app-rep", "dir": "fwd", "kind": "error", "label": "old picture" },
+            { "edge": "app-pri", "dir": "fwd", "kind": "request", "label": "after a write" }
+          ],
+          "metrics": { "reads": "~35,000", "cdn": "60%", "redis": "95%", "db": "~490" },
+          "source": "s5"
+        }
+      ]
+    },
+    {
+      "id": "popular",
+      "title": "Stampedes and hot keys",
+      "kind": "flow",
+      "source": "s9",
+      "legend": ["request", "error"],
+      "nodes": [
+        { "id": "users", "label": "Viewers", "icon": "people", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "local", "label": "Local cache", "icon": "cache", "shape": "box", "x": 2, "y": 0, "tier": "app" },
+        { "id": "app", "label": "App servers", "icon": "server", "shape": "stack", "x": 2, "y": 2, "tier": "app" },
+        { "id": "db", "label": "Database", "icon": "db", "shape": "cylinder", "x": 2, "y": 4, "tier": "data" },
+        { "id": "r1", "label": "Cache node 1", "icon": "cache", "shape": "cylinder", "x": 4, "y": 0, "tier": "data" },
+        { "id": "r2", "label": "Cache node 2", "icon": "cache", "shape": "cylinder", "x": 4, "y": 2, "tier": "data" },
+        { "id": "r3", "label": "Cache node 3", "icon": "cache", "shape": "cylinder", "x": 4, "y": 4, "tier": "data" }
+      ],
+      "edges": [
+        { "id": "u-app", "from": "users", "to": "app", "label": "trending page" },
+        { "id": "app-local", "from": "app", "to": "local", "label": "in-process" },
+        { "id": "app-db", "from": "app", "to": "db", "label": "rebuild" },
+        { "id": "app-r1", "from": "app", "to": "r1" },
+        { "id": "app-r2", "from": "app", "to": "r2" },
+        { "id": "app-r3", "from": "app", "to": "r3" }
+      ],
+      "steps": [
+        {
+          "title": "One expiry, many rebuilds",
+          "tag": "problem",
+          "text": "All of those misses hit the database **simultaneously** with the identical query.",
+          "keyIdea": "A popular entry expiring can be worse than a cold cache: a cache stampede.",
+          "show": ["users", "local", "app", "db", "r1", "r2", "r3"],
+          "focus": ["users", "app", "db"],
+          "flow": [
+            { "edge": "u-app", "dir": "fwd", "kind": "request", "label": "trending page" },
+            { "edge": "app-r2", "dir": "fwd", "kind": "error", "label": "expired" },
+            { "edge": "app-db", "dir": "fwd", "kind": "error", "label": "identical queries" }
+          ],
+          "source": "s8"
+        },
+        {
+          "title": "Lock on rebuild",
+          "tag": "solution",
+          "text": "One request reloads the entry; the rest wait or get the old value",
+          "keyIdea": "Allow only a small number of rebuilds; background refresh reloads hot entries before expiry.",
+          "focus": ["app", "db"],
+          "flow": [ { "edge": "app-db", "dir": "fwd", "kind": "request", "label": "one rebuild" } ],
+          "source": "s8"
+        },
+        {
+          "title": "Jitter is not enough",
+          "tag": "tradeoff",
+          "text": "Does not help a single hot key on its own",
+          "keyIdea": "TTL jitter spreads expirations across many keys but cannot rescue one hot key.",
+          "focus": ["r2"],
+          "source": "s8"
+        },
+        {
+          "title": "More cache servers",
+          "tag": "trap",
+          "text": "Trying to fix a single hot key by adding more cache servers.",
+          "keyIdea": "Each key lives on one node; extra nodes sit idle while that one burns.",
+          "focus": ["app", "r1"],
+          "flow": [ { "edge": "app-r1", "dir": "fwd", "kind": "error", "label": "all on one node" } ],
+          "annotations": [ { "node": "r1", "text": "post:123 lives here" } ],
+          "source": "traps"
+        },
+        {
+          "title": "Copies under suffixed keys",
+          "tag": "solution",
+          "text": "The suffixed keys hash to different servers, splitting the load; on a write, every copy must be deleted.",
+          "keyIdea": "Pick a random copy per read; delete every copy on write.",
+          "focus": ["app", "r1", "r2", "r3"],
+          "flow": [
+            { "edge": "app-r1", "dir": "fwd", "kind": "request", "label": "post:123:copy1" },
+            { "edge": "app-r2", "dir": "fwd", "kind": "request", "label": "post:123:copy2" },
+            { "edge": "app-r3", "dir": "fwd", "kind": "request", "label": "post:123:copy3" }
+          ],
+          "source": "s9"
+        },
+        {
+          "title": "In-process cache",
+          "tag": "solution",
+          "text": "Another fix is a small **in-process cache** on each application server, so most reads never reach the cache cluster.",
+          "keyIdea": "Local copies can be slightly stale, so give them a very short TTL.",
+          "focus": ["app", "local"],
+          "flow": [ { "edge": "app-local", "dir": "fwd", "kind": "request", "label": "in-process" } ],
+          "annotations": [ { "node": "local", "text": "very short TTL" } ],
+          "source": "s9"
+        }
+      ]
+    }
+  ]
+}

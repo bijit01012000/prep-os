@@ -1,0 +1,194 @@
+{
+  "topicId": "hld/delivery-semantics",
+  "hook": "Delivery semantics describe what a messaging system promises about loss and duplication — and every promise is really a choice about when to retry and when to acknowledge.",
+  "mentalModel": {
+    "analogy": "A registered letter with no receipt: send it again and they may get two; don't and they may get none — so number your letters and let them throw away repeats.",
+    "chunks": [
+      "Silence is ambiguous: lost, done, slow",
+      "Ack before work: at-most-once",
+      "Ack after work: at-least-once",
+      "Exactly-once = at-least-once plus dedup",
+      "Effect and ID commit together",
+      "Pick per message type"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "ack-timing",
+      "title": "Retry and ack timing",
+      "kind": "flow",
+      "source": "s6",
+      "legend": ["request", "response", "error"],
+      "nodes": [
+        { "id": "order", "label": "Order service", "icon": "server", "shape": "box", "x": 0, "y": 2, "tier": "app" },
+        { "id": "broker", "label": "Broker", "icon": "queue", "shape": "hex", "x": 2, "y": 2, "tier": "async" },
+        { "id": "pay", "label": "Payment consumer", "icon": "worker", "shape": "box", "x": 4, "y": 2, "tier": "app" },
+        { "id": "db", "label": "Payments DB", "icon": "db", "shape": "cylinder", "x": 6, "y": 2, "tier": "data" }
+      ],
+      "edges": [
+        { "id": "o-b", "from": "order", "to": "broker", "label": "charge $50" },
+        { "id": "b-p", "from": "broker", "to": "pay", "label": "deliver" },
+        { "id": "p-db", "from": "pay", "to": "db", "label": "apply charge" }
+      ],
+      "steps": [
+        {
+          "title": "Silence is ambiguous",
+          "tag": "problem",
+          "text": "From the sender's view these three cases are indistinguishable — all it observes is silence.",
+          "keyIdea": "Lost before delivery, processed with the reply lost, or just slow — all look the same.",
+          "show": ["order", "broker", "pay", "db"],
+          "focus": ["order", "broker"],
+          "flow": [
+            { "edge": "o-b", "dir": "fwd", "kind": "request", "label": "charge $50" },
+            { "edge": "o-b", "dir": "back", "kind": "error", "label": "no reply" }
+          ],
+          "source": "s1"
+        },
+        {
+          "title": "Retry or not?",
+          "tag": "tradeoff",
+          "text": "Not retrying risks a payment that never happens; retrying risks charging the customer twice.",
+          "keyIdea": "Every system must pick a behavior for this exact moment.",
+          "focus": ["order"],
+          "annotations": [ { "node": "order", "text": "loss vs double charge" } ],
+          "source": "s1"
+        },
+        {
+          "title": "Ack first: at-most-once",
+          "tag": "trap",
+          "text": "The consumer acknowledges, or the broker deletes, the message **before** the work is done.",
+          "keyIdea": "A crash mid-work leaves nothing to redeliver: silent loss. Fine for telemetry, never payments.",
+          "focus": ["broker", "pay", "db"],
+          "flow": [
+            { "edge": "b-p", "dir": "back", "kind": "response", "label": "ack" },
+            { "edge": "p-db", "dir": "fwd", "kind": "error", "label": "crash, lost" }
+          ],
+          "source": "s3"
+        },
+        {
+          "title": "Ack after: at-least-once",
+          "tag": "solution",
+          "text": "The consumer acknowledges only **after** successfully processing, so an unacknowledged message is redelivered.",
+          "keyIdea": "Nothing disappears, which is why it is the common production default.",
+          "focus": ["pay", "db", "broker"],
+          "flow": [
+            { "edge": "p-db", "dir": "fwd", "kind": "request", "label": "apply charge" },
+            { "edge": "b-p", "dir": "back", "kind": "response", "label": "ack" }
+          ],
+          "source": "s4"
+        },
+        {
+          "title": "Crash before ack duplicates",
+          "tag": "trap",
+          "text": "The cost is duplicates: a crash after the effect but before the acknowledgment replays the message.",
+          "keyIdea": "Without idempotent consumers, at-least-once becomes at least one bad outcome.",
+          "focus": ["broker", "pay", "db"],
+          "flow": [
+            { "edge": "b-p", "dir": "fwd", "kind": "error", "label": "redelivered" },
+            { "edge": "p-db", "dir": "fwd", "kind": "error", "label": "charged twice" }
+          ],
+          "source": "s4"
+        },
+        {
+          "title": "Ack at the commit boundary",
+          "tag": "key",
+          "text": "The ack boundary must match the transaction boundary of the work being done, not an arbitrary point in the handler.",
+          "keyIdea": "Earlier ack trades duplicates for loss; later ack trades loss for duplicates.",
+          "focus": ["pay", "db"],
+          "annotations": [ { "node": "pay", "text": "ack after commit" } ],
+          "source": "s6"
+        }
+      ]
+    },
+    {
+      "id": "exactly-once",
+      "title": "Exactly-once is deduplication",
+      "kind": "flow",
+      "source": "s5",
+      "legend": ["request", "response", "error"],
+      "nodes": [
+        { "id": "broker", "label": "Broker", "icon": "queue", "shape": "hex", "x": 0, "y": 2, "tier": "async" },
+        { "id": "cons", "label": "Consumer", "icon": "worker", "shape": "box", "x": 2, "y": 2, "tier": "app" },
+        { "id": "db", "label": "Orders DB", "icon": "db", "shape": "cylinder", "x": 4, "y": 2, "tier": "data" },
+        { "id": "sep", "label": "Separate dedup", "icon": "bolt", "shape": "note", "x": 4, "y": 0, "tier": "ext", "rejected": true },
+        { "id": "ext", "label": "Card provider", "icon": "money", "shape": "box", "x": 4, "y": 4, "tier": "ext" }
+      ],
+      "edges": [
+        { "id": "b-c", "from": "broker", "to": "cons", "label": "message + ID" },
+        { "id": "c-db", "from": "cons", "to": "db", "label": "one transaction" },
+        { "id": "c-sep", "from": "cons", "to": "sep", "label": "check elsewhere", "style": "dashed" },
+        { "id": "c-ext", "from": "cons", "to": "ext", "label": "idempotency key" }
+      ],
+      "steps": [
+        {
+          "title": "One effect, not one send",
+          "tag": "key",
+          "text": "Exactly-once means one *effect*, not one network transmission; the network may still carry a message twice.",
+          "keyIdea": "Duplicates may exist in transport but produce only one observable effect.",
+          "show": ["broker", "cons", "db", "sep", "ext"],
+          "focus": ["broker", "cons"],
+          "flow": [
+            { "edge": "b-c", "dir": "fwd", "kind": "request", "label": "copy 1" },
+            { "edge": "b-c", "dir": "fwd", "kind": "request", "label": "copy 2" }
+          ],
+          "source": "s5"
+        },
+        {
+          "title": "Stable ID, check first",
+          "tag": "solution",
+          "text": "Typical construction: at-least-once delivery, a stable message ID, and a deduplication store the consumer checks before acting.",
+          "keyIdea": "Seen the ID already? Commit and ack without acting.",
+          "focus": ["cons", "db"],
+          "flow": [
+            { "edge": "c-db", "dir": "fwd", "kind": "request", "label": "ID seen?" }
+          ],
+          "source": "s5"
+        },
+        {
+          "title": "Effect and ID commit together",
+          "tag": "solution",
+          "text": "The effect and the record of 'already processed' must commit together, usually in one local transaction.",
+          "keyIdea": "Apply the effect and insert the processed ID in one transaction, then ack.",
+          "focus": ["cons", "db", "broker"],
+          "flow": [
+            { "edge": "c-db", "dir": "fwd", "kind": "request", "label": "effect + ID" },
+            { "edge": "b-c", "dir": "back", "kind": "response", "label": "ack" }
+          ],
+          "annotations": [ { "node": "db", "text": "processed-ID table" } ],
+          "source": "s5"
+        },
+        {
+          "title": "Dedup in another transaction",
+          "tag": "trap",
+          "text": "**Non-transactional dedup** allows the effect to apply and the ID record to fail, defeating exactly-once.",
+          "keyIdea": "A failure between the check and the effect leaves state inconsistent.",
+          "focus": ["cons", "sep"],
+          "flow": [
+            { "edge": "c-sep", "dir": "fwd", "kind": "error", "label": "check elsewhere" }
+          ],
+          "source": "s10"
+        },
+        {
+          "title": "External effects need their key",
+          "tag": "key",
+          "text": "If the effect is an external side effect (an email, a card charge), you need that system's own idempotency mechanism.",
+          "keyIdea": "Pass an idempotency key the payment provider honors.",
+          "focus": ["cons", "ext"],
+          "flow": [
+            { "edge": "c-ext", "dir": "fwd", "kind": "request", "label": "idempotency key" }
+          ],
+          "source": "s5"
+        },
+        {
+          "title": "Retention silently downgrades",
+          "tag": "trap",
+          "text": "**Retention expiry** silently converts at-least-once into at-most-once for a consumer that fell too far behind.",
+          "keyIdea": "Monitor consumer lag, or unread messages expire with no warning.",
+          "focus": ["broker", "cons"],
+          "annotations": [ { "node": "broker", "text": "unread messages expire" } ],
+          "source": "s10"
+        }
+      ]
+    }
+  ]
+}

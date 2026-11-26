@@ -1,0 +1,196 @@
+{
+  "topicId": "hld/log-aggregation",
+  "hook": "Log aggregation ships logs from every instance into one searchable, time-ordered store, so an engineer can answer what happened to this request without logging into twenty machines.",
+  "mentalModel": {
+    "analogy": "A postal sorting centre: every street box is emptied on a schedule, letters are stamped and sorted, then filed so any one can be found fast.",
+    "chunks": [
+      "Collect, buffer, parse, index, query",
+      "Node agent tails every container",
+      "Disk buffer turns outages into delay",
+      "Redact and enrich at ingest",
+      "Hot index plus cheap archive",
+      "Monitor the pipeline itself"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "pipeline",
+      "title": "The pipeline end to end",
+      "kind": "flow",
+      "source": "s3",
+      "legend": ["request", "async", "error"],
+      "nodes": [
+        { "id": "app", "label": "App stdout", "icon": "code", "shape": "stack", "x": 0, "y": 1, "tier": "app" },
+        { "id": "agent", "label": "Node agent", "icon": "worker", "shape": "hex", "x": 2, "y": 1, "tier": "async" },
+        { "id": "queue", "label": "Buffer queue", "icon": "queue", "shape": "box", "x": 4, "y": 1, "tier": "async" },
+        { "id": "proc", "label": "Processor", "icon": "gear", "shape": "box", "x": 6, "y": 1, "tier": "app" },
+        { "id": "hot", "label": "Hot index", "icon": "magnifier", "shape": "cylinder", "x": 6, "y": 3, "tier": "data" },
+        { "id": "cold", "label": "Cold archive", "icon": "file", "shape": "cylinder", "x": 6, "y": 4, "tier": "data" }
+      ],
+      "edges": [
+        { "id": "a-ag", "from": "app", "to": "agent", "label": "tail stdout" },
+        { "id": "ag-q", "from": "agent", "to": "queue", "label": "batch + compress" },
+        { "id": "q-p", "from": "queue", "to": "proc", "label": "drain" },
+        { "id": "p-h", "from": "proc", "to": "hot", "label": "index fields" },
+        { "id": "h-c", "from": "hot", "to": "cold", "label": "age out" }
+      ],
+      "steps": [
+        {
+          "title": "Logs vanish with containers",
+          "tag": "problem",
+          "text": "Containers are ephemeral: when a container is replaced, its filesystem logs usually disappear with it.",
+          "keyIdea": "Grepping host by host does not scale, and replaced containers take their logs along.",
+          "show": ["app", "agent", "queue", "proc", "hot", "cold"],
+          "focus": ["app"],
+          "annotations": [ { "node": "app", "text": "dozens of instances" } ],
+          "source": "s1"
+        },
+        {
+          "title": "One agent per node",
+          "tag": "solution",
+          "text": "**Node agent (daemon per host):** one process reads every container's files on that node; efficient and independent of the application.",
+          "keyIdea": "Apps write to stdout; the agent tails it and attaches metadata.",
+          "focus": ["app", "agent"],
+          "flow": [
+            { "edge": "a-ag", "dir": "fwd", "kind": "request", "label": "tail stdout" }
+          ],
+          "source": "s4"
+        },
+        {
+          "title": "Buffer through outages",
+          "tag": "solution",
+          "text": "Agents keep an on-disk buffer so a backend outage becomes delayed delivery rather than data loss, bounded by disk size.",
+          "keyIdea": "Shipping is at-least-once: retries avoid loss but can duplicate entries.",
+          "focus": ["agent", "queue"],
+          "flow": [
+            { "edge": "ag-q", "dir": "fwd", "kind": "async", "label": "batch + compress" }
+          ],
+          "annotations": [ { "node": "queue", "text": "alert on lag" } ],
+          "source": "s5"
+        },
+        {
+          "title": "Buffer full: block or drop?",
+          "tag": "trap",
+          "text": "When the buffer fills, the agent must choose: block the application, throttle, or drop — and that choice must be explicit.",
+          "keyIdea": "Never let log delivery block requests; drop low-severity entries first and count drops.",
+          "focus": ["app", "agent"],
+          "flow": [
+            { "edge": "a-ag", "dir": "back", "kind": "error", "label": "blocked writer" }
+          ],
+          "source": "s5"
+        },
+        {
+          "title": "Parse, redact, enrich",
+          "tag": "key",
+          "text": "Redaction and dropping of sensitive fields belongs at ingest, before the data is indexed and retained.",
+          "keyIdea": "Add region, version and trace ID; quarantine parse failures instead of discarding.",
+          "focus": ["queue", "proc", "hot"],
+          "flow": [
+            { "edge": "q-p", "dir": "fwd", "kind": "async", "label": "drain" },
+            { "edge": "p-h", "dir": "fwd", "kind": "async", "label": "index fields" }
+          ],
+          "source": "s6"
+        },
+        {
+          "title": "Hot index, cold archive",
+          "tag": "tradeoff",
+          "text": "Most systems combine both: a searchable hot tier for recent data and cheap object storage for long-term retention.",
+          "keyIdea": "Full-text indexes are fast but costly; object storage is cheap but slow.",
+          "focus": ["hot", "cold"],
+          "flow": [
+            { "edge": "h-c", "dir": "fwd", "kind": "async", "label": "age out" }
+          ],
+          "source": "s7"
+        }
+      ]
+    },
+    {
+      "id": "query-and-operate",
+      "title": "Query and operate it",
+      "kind": "flow",
+      "source": "s8",
+      "legend": ["request", "response", "async", "error"],
+      "nodes": [
+        { "id": "eng", "label": "Engineer", "icon": "user", "shape": "actor", "x": 0, "y": 2, "tier": "edge" },
+        { "id": "trace", "label": "Trace", "icon": "chart", "shape": "box", "x": 2, "y": 0, "tier": "ext" },
+        { "id": "query", "label": "Query service", "icon": "magnifier", "shape": "box", "x": 2, "y": 2, "tier": "app" },
+        { "id": "store", "label": "Log store", "icon": "db", "shape": "cylinder", "x": 4, "y": 2, "tier": "data" },
+        { "id": "pipe", "label": "Pipeline", "icon": "gear", "shape": "hex", "x": 4, "y": 4, "tier": "async" }
+      ],
+      "edges": [
+        { "id": "e-q", "from": "eng", "to": "query", "label": "search" },
+        { "id": "t-q", "from": "trace", "to": "query", "label": "trace ID" },
+        { "id": "q-s", "from": "query", "to": "store", "label": "indexed filters" },
+        { "id": "p-s", "from": "pipe", "to": "store", "label": "ingest" }
+      ],
+      "steps": [
+        {
+          "title": "Time range first",
+          "tag": "key",
+          "text": "Always constrain the time range first; log queries without a narrow window are the main cause of slow dashboards and high query bills.",
+          "keyIdea": "Narrow the window, filter low-cardinality fields, then free-text search.",
+          "show": ["eng", "trace", "query", "store", "pipe"],
+          "focus": ["eng", "query", "store"],
+          "flow": [
+            { "edge": "e-q", "dir": "fwd", "kind": "request", "label": "narrow window" },
+            { "edge": "q-s", "dir": "fwd", "kind": "request", "label": "service + level" },
+            { "edge": "e-q", "dir": "back", "kind": "response", "label": "matching lines" }
+          ],
+          "source": "s8"
+        },
+        {
+          "title": "Jump from trace to logs",
+          "tag": "solution",
+          "text": "Include the trace ID in every log line so a trace can jump directly to the entries that explain it.",
+          "keyIdea": "Unique IDs find rare events better than message text.",
+          "focus": ["trace", "query", "store"],
+          "flow": [
+            { "edge": "t-q", "dir": "fwd", "kind": "request", "label": "trace ID" },
+            { "edge": "q-s", "dir": "fwd", "kind": "request", "label": "trace_id = …" }
+          ],
+          "source": "s12"
+        },
+        {
+          "title": "Clocks drift",
+          "tag": "trap",
+          "text": "Hosts drift, so sorting purely by timestamp can interleave events incorrectly across services.",
+          "keyIdea": "Keep event and ingest time; trust trace IDs and causal order over timestamps.",
+          "focus": ["store"],
+          "annotations": [ { "node": "store", "text": "event vs ingest time" } ],
+          "source": "s9"
+        },
+        {
+          "title": "Watch the pipeline itself",
+          "tag": "key",
+          "text": "Watch the pipeline itself: agent lag, queue depth, parse-failure rate, index write latency, and dropped-entry counters.",
+          "keyIdea": "Silent loss destroys trust; a synthetic canary entry proves the path works.",
+          "focus": ["pipe", "store"],
+          "flow": [
+            { "edge": "p-s", "dir": "fwd", "kind": "async", "label": "ingest" }
+          ],
+          "annotations": [ { "node": "pipe", "text": "lag, drops, parse failures" } ],
+          "source": "s12"
+        },
+        {
+          "title": "Mapping explosion",
+          "tag": "trap",
+          "text": "An index mapping explosion, caused by unbounded dynamic fields, can take the cluster down rather than just slow it.",
+          "keyIdea": "Index only fields you filter on; unbounded fields can take the store down.",
+          "focus": ["pipe", "store"],
+          "flow": [
+            { "edge": "p-s", "dir": "fwd", "kind": "error", "label": "dynamic fields" }
+          ],
+          "source": "s12"
+        },
+        {
+          "title": "Filtering away the evidence",
+          "tag": "tradeoff",
+          "text": "Filter at the agent when a source is known to be noise, but be careful — the line you filter is the line you will want during the next outage.",
+          "keyIdea": "Cut volume first, but keep errors and state transitions at full fidelity.",
+          "focus": ["pipe"],
+          "source": "s10"
+        }
+      ]
+    }
+  ]
+}

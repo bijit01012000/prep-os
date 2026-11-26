@@ -1,0 +1,256 @@
+{
+  "topicId": "hld/heartbeats",
+  "hook": "A heartbeat is a small periodic message that says I am still running; the engineering is in choosing an interval and timeout that catch real failures without turning a brief hiccup into a failover.",
+  "mentalModel": {
+    "analogy": "Like a night guard radioing in every few minutes: silence makes you suspicious first, and only a long silence sends the team out.",
+    "chunks": [
+      "Liveness becomes message arrival",
+      "Timeout = several intervals",
+      "Silence means suspicion, not death",
+      "Suspect before failed",
+      "Majority, lease and fencing token"
+    ]
+  },
+  "scenes": [
+    {
+      "id": "monitor",
+      "title": "Monitor and verdicts",
+      "kind": "flow",
+      "source": "s2",
+      "metrics": [
+        { "id": "interval", "label": "Interval", "icon": "clock" },
+        { "id": "timeout", "label": "Timeout", "icon": "clock" }
+      ],
+      "legend": ["request", "error"],
+      "nodes": [
+        { "id": "w1", "label": "Worker 1", "icon": "worker", "shape": "box", "x": 0, "y": 0, "tier": "app" },
+        { "id": "w2", "label": "Worker 2", "icon": "worker", "shape": "box", "x": 0, "y": 2, "tier": "app" },
+        { "id": "w3", "label": "Worker 3", "icon": "worker", "shape": "box", "x": 0, "y": 4, "tier": "app" },
+        { "id": "mon", "label": "Monitor", "icon": "pager", "shape": "hex", "x": 2, "y": 2, "tier": "app" },
+        { "id": "lb", "label": "Healthy set", "icon": "lb", "shape": "hex", "x": 4, "y": 1, "tier": "edge" },
+        { "id": "rec", "label": "Recovery", "icon": "wrench", "shape": "box", "x": 4, "y": 3, "tier": "async" }
+      ],
+      "edges": [
+        { "id": "w1-mon", "from": "w1", "to": "mon", "label": "heartbeat" },
+        { "id": "w2-mon", "from": "w2", "to": "mon", "label": "heartbeat" },
+        { "id": "w3-mon", "from": "w3", "to": "mon", "label": "silence", "style": "dashed" },
+        { "id": "mon-lb", "from": "mon", "to": "lb", "label": "keep routing" },
+        { "id": "mon-rec", "from": "mon", "to": "rec", "label": "failed" }
+      ],
+      "steps": [
+        {
+          "title": "A small scheduled message",
+          "tag": "key",
+          "text": "A heartbeat is a **small message sent on a fixed schedule** that says the sender is still running.",
+          "keyIdea": "Workers send a tiny message every interval; arrival is the only liveness signal.",
+          "show": ["w1", "w2", "w3", "mon", "lb", "rec"],
+          "focus": ["w1", "w2", "mon"],
+          "flow": [
+            { "edge": "w1-mon", "dir": "fwd", "kind": "request", "label": "heartbeat" },
+            { "edge": "w2-mon", "dir": "fwd", "kind": "request", "label": "heartbeat" },
+            { "edge": "mon-lb", "dir": "fwd", "kind": "request", "label": "keep routing" }
+          ],
+          "metrics": { "interval": "1 s", "timeout": "5 s" },
+          "annotations": [ { "node": "mon", "text": "5 s timeout" } ],
+          "source": "s1"
+        },
+        {
+          "title": "One row per node",
+          "tag": "solution",
+          "text": "A monitor keeps one row per node and compares `now - last_heartbeat` against its timeout on every evaluation tick.",
+          "keyIdea": "Store each node's last arrival time and compare its age to the timeout every tick.",
+          "focus": ["mon"],
+          "annotations": [ { "node": "mon", "text": "now - last_heartbeat" } ],
+          "source": "s2"
+        },
+        {
+          "title": "Silence → failed → recovery",
+          "tag": "solution",
+          "text": "A row whose age exceeds the timeout is marked failed and handed to the recovery path.",
+          "keyIdea": "A node silent past the timeout is marked failed and handed to recovery.",
+          "focus": ["w3", "mon", "rec"],
+          "flow": [
+            { "edge": "w3-mon", "dir": "fwd", "kind": "error", "label": "silence" },
+            { "edge": "mon-rec", "dir": "fwd", "kind": "request", "label": "failed" }
+          ],
+          "source": "s2"
+        },
+        {
+          "title": "Short timeout, false alarms",
+          "tag": "tradeoff",
+          "text": "The asymmetry matters: a false positive can trigger a failover that is far more damaging than a late detection.",
+          "keyIdea": "Short timeouts detect fast but false positives can trigger failovers worse than late detection.",
+          "focus": ["mon", "rec"],
+          "source": "s5"
+        },
+        {
+          "title": "✗ Silence is not death",
+          "tag": "trap",
+          "text": "From the receiver's side these are indistinguishable from a crash, which is why heartbeats produce suspicion, not certainty.",
+          "keyIdea": "GC pauses, packet loss or a paused VM look exactly like a crash to the monitor.",
+          "focus": ["w2", "mon"],
+          "flow": [ { "edge": "w2-mon", "dir": "fwd", "kind": "error", "label": "GC pause" } ],
+          "source": "s6"
+        },
+        {
+          "title": "✗ Beating but doing nothing",
+          "tag": "trap",
+          "text": "A separate background thread can keep sending heartbeats while the main processing thread is stuck in a loop or blocked on a dependency.",
+          "keyIdea": "A stuck node can still send heartbeats and keep attracting traffic; check real progress.",
+          "focus": ["w1", "mon", "lb"],
+          "flow": [
+            { "edge": "w1-mon", "dir": "fwd", "kind": "request", "label": "heartbeat" },
+            { "edge": "mon-lb", "dir": "fwd", "kind": "error", "label": "keep routing" }
+          ],
+          "annotations": [ { "node": "w1", "text": "main thread stuck" } ],
+          "source": "s10"
+        }
+      ]
+    },
+    {
+      "id": "suspect-state",
+      "title": "Suspect before failed",
+      "kind": "flow",
+      "source": "s7",
+      "legend": ["request", "response", "error"],
+      "nodes": [
+        { "id": "healthy", "label": "Healthy", "icon": "check", "shape": "box", "x": 0, "y": 1, "tier": "app" },
+        { "id": "suspect", "label": "Suspect", "icon": "warning", "shape": "box", "x": 2, "y": 1, "tier": "app" },
+        { "id": "failed", "label": "Failed", "icon": "fire", "shape": "box", "x": 4, "y": 1, "tier": "app" },
+        { "id": "recovering", "label": "Recovering", "icon": "wrench", "shape": "box", "x": 2, "y": 3, "tier": "async" }
+      ],
+      "edges": [
+        { "id": "h-s", "from": "healthy", "to": "suspect", "label": "threshold missed" },
+        { "id": "s-f", "from": "suspect", "to": "failed", "label": "outer deadline" },
+        { "id": "f-r", "from": "failed", "to": "recovering", "label": "node returns" },
+        { "id": "r-h", "from": "recovering", "to": "healthy", "label": "catch-up checks" }
+      ],
+      "steps": [
+        {
+          "title": "Suspect: stop new work",
+          "tag": "solution",
+          "text": "After a few missed heartbeats the node becomes **suspect**: stop assigning new work but do not start expensive recovery.",
+          "keyIdea": "A few misses make the node suspect: no new work, but no expensive recovery yet.",
+          "show": ["healthy", "suspect", "failed", "recovering"],
+          "focus": ["healthy", "suspect"],
+          "flow": [ { "edge": "h-s", "dir": "fwd", "kind": "error", "label": "threshold missed" } ],
+          "source": "s7"
+        },
+        {
+          "title": "Blip absorbed",
+          "tag": "solution",
+          "text": "If a heartbeat arrives before the longer deadline, the node returns to healthy with minimal disruption.",
+          "keyIdea": "A heartbeat before the outer deadline returns the node to healthy.",
+          "focus": ["suspect", "healthy"],
+          "flow": [ { "edge": "h-s", "dir": "back", "kind": "response", "label": "heartbeat back" } ],
+          "source": "s7"
+        },
+        {
+          "title": "Outer deadline: failed",
+          "tag": "key",
+          "text": "If silence continues past the outer timeout, the node is declared failed and recovery begins.",
+          "keyIdea": "Only silence past the outer timeout declares the node failed and starts recovery.",
+          "focus": ["suspect", "failed"],
+          "flow": [ { "edge": "s-f", "dir": "fwd", "kind": "error", "label": "outer deadline" } ],
+          "source": "s7"
+        },
+        {
+          "title": "✗ Trusting a returning node",
+          "tag": "trap",
+          "text": "When a failed node starts reporting again, do not trust it immediately: move it to a **recovering** state.",
+          "keyIdea": "A returning node goes to recovering: catch up, replay, warm caches, pass readiness first.",
+          "focus": ["failed", "recovering", "healthy"],
+          "flow": [
+            { "edge": "f-r", "dir": "fwd", "kind": "request", "label": "node returns" },
+            { "edge": "r-h", "dir": "fwd", "kind": "request", "label": "catch-up checks" }
+          ],
+          "source": "s7"
+        },
+        {
+          "title": "Fewer failovers, slower recovery",
+          "tag": "tradeoff",
+          "text": "**Suspect states** reduce unnecessary failovers at the cost of slower recovery and more state to reason about.",
+          "keyIdea": "Suspect states avoid needless failovers but slow recovery and add state.",
+          "focus": ["suspect"],
+          "source": "tradeoffs"
+        }
+      ]
+    },
+    {
+      "id": "split-brain",
+      "title": "Split-brain and fencing",
+      "kind": "flow",
+      "source": "s11",
+      "legend": ["request", "error"],
+      "nodes": [
+        { "id": "replicas", "label": "Replicas", "icon": "server", "shape": "stack", "x": 0, "y": 1, "tier": "app" },
+        { "id": "quorum", "label": "Majority", "icon": "people", "shape": "hex", "x": 2, "y": 1, "tier": "app" },
+        { "id": "newp", "label": "New primary", "icon": "server", "shape": "box", "x": 4, "y": 1, "tier": "app" },
+        { "id": "oldp", "label": "Old primary", "icon": "server", "shape": "box", "x": 0, "y": 3, "tier": "app", "rejected": true },
+        { "id": "store", "label": "Storage", "icon": "db", "shape": "cylinder", "x": 4, "y": 3, "tier": "data" }
+      ],
+      "edges": [
+        { "id": "rep-q", "from": "replicas", "to": "quorum", "label": "missed beats" },
+        { "id": "q-new", "from": "quorum", "to": "newp", "label": "promote + lease" },
+        { "id": "new-store", "from": "newp", "to": "store", "label": "new token" },
+        { "id": "old-store", "from": "oldp", "to": "store", "label": "stale token", "style": "dashed" }
+      ],
+      "steps": [
+        {
+          "title": "✗ Two primaries accept writes",
+          "tag": "trap",
+          "text": "If replicas stop hearing from a primary during a partition and promote a new one, the old primary may still accept writes — this is **split-brain**.",
+          "keyIdea": "After a partition the old primary may still accept writes next to the new one.",
+          "show": ["replicas", "quorum", "newp", "oldp", "store"],
+          "focus": ["oldp", "newp", "store"],
+          "flow": [
+            { "edge": "new-store", "dir": "fwd", "kind": "request", "label": "new token" },
+            { "edge": "old-store", "dir": "fwd", "kind": "error", "label": "stale token" }
+          ],
+          "source": "s11"
+        },
+        {
+          "title": "Promotion needs a majority",
+          "tag": "solution",
+          "text": "Missed heartbeats should only *start* the process; promotion needs agreement from a **majority**, not one observer's suspicion.",
+          "keyIdea": "Missed heartbeats only start the process; a majority must agree before promotion.",
+          "focus": ["replicas", "quorum", "newp"],
+          "flow": [
+            { "edge": "rep-q", "dir": "fwd", "kind": "request", "label": "missed beats" },
+            { "edge": "q-new", "dir": "fwd", "kind": "request", "label": "promote + lease" }
+          ],
+          "source": "s11"
+        },
+        {
+          "title": "Leases expire",
+          "tag": "solution",
+          "text": "A **lease** gives leadership a deadline: a node may act only while its lease is valid, so a paused node cannot act indefinitely.",
+          "keyIdea": "Leadership comes with a deadline, so a paused leader cannot act forever.",
+          "focus": ["quorum", "newp", "oldp"],
+          "flow": [ { "edge": "q-new", "dir": "fwd", "kind": "request", "label": "promote + lease" } ],
+          "source": "s11"
+        },
+        {
+          "title": "Fencing rejects the old leader",
+          "tag": "key",
+          "text": "A **fencing token** that increases with each leadership grant lets the storage layer reject writes from an old leader.",
+          "keyIdea": "Storage accepts only the highest token, so the old leader's writes bounce.",
+          "focus": ["newp", "oldp", "store"],
+          "flow": [
+            { "edge": "new-store", "dir": "fwd", "kind": "request", "label": "new token" },
+            { "edge": "old-store", "dir": "fwd", "kind": "error", "label": "rejected" }
+          ],
+          "source": "s11"
+        },
+        {
+          "title": "Reversible actions first",
+          "tag": "recap",
+          "text": "Prefer reversible actions first (drain traffic) and irreversible ones (data deletion, primary promotion) only with quorum-backed evidence.",
+          "keyIdea": "Drain traffic freely; promote or delete only with quorum-backed evidence.",
+          "focus": ["quorum"],
+          "source": "s11"
+        }
+      ]
+    }
+  ]
+}
