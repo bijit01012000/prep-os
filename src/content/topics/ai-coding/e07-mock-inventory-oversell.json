@@ -1,0 +1,682 @@
+{
+  "id": "ai-coding.e07-mock-inventory-oversell",
+  "subject": "ai-coding",
+  "slug": "e07-mock-inventory-oversell",
+  "title": "Mock: Inventory Oversell and Double Booking",
+  "summary": "60-minute mock: a flash sale sold 612 of 500 units and double-charged 23 customers. Reproduce the lost update and the double-decrementing retry with a latch test on real Postgres, then fix with a conditional UPDATE, idempotent reserve and a UNIQUE constraint.",
+  "difficulty": "advanced",
+  "estMinutes": {
+    "learn": 25,
+    "revise": 5
+  },
+  "origin": "authored",
+  "tags": [
+    "ai-coding",
+    "mock-interview",
+    "concurrency",
+    "transactions",
+    "postgresql",
+    "idempotency",
+    "locking"
+  ],
+  "group": "E · Mock Interviews",
+  "subgroup": "Timed full mocks",
+  "order": 506,
+  "sources": [],
+  "related": [
+    "hld.patterns.p-preventing-double-booking",
+    "spring.course.spring-33",
+    "spring.course.spring-34",
+    "cs-fundamentals.dbms.transactions-isolation",
+    "hld.questions.q-idempotency-retries",
+    "hld.book.34-design-e-commerce-checkout-and-a-flash",
+    "java.course.lecture-54",
+    "trending.backend-java-concurrency"
+  ],
+  "learn": [
+    {
+      "type": "markdown",
+      "md": "**Format:** debug a data-integrity bug in an existing repo, AI tool allowed (reported formats include repo-based debugging and fixing a failing behaviour). **Time:** 60 min. **What it tests:** can you turn a business symptom into a concurrency hypothesis, *reproduce* it with a real concurrent test before fixing, choose the right database guard and explain why, and handle retries without double effects.\n\nKnowledge links: [Preventing double booking](/learn/hld/p-preventing-double-booking/), [Transactions](/learn/spring/spring-33-transactions/), [Propagation and isolation](/learn/spring/spring-34-transactional-propagation-isolation/), [Isolation levels](/learn/cs-fundamentals/transactions-isolation/), [Idempotency and retries](/learn/hld/q-idempotency-retries/), [Flash-sale checkout](/learn/hld/book-34-design-e-commerce-checkout-and-a-flash/), [CAS and atomics](/learn/java/lecture-54-lock-free-atomic-cas/).",
+      "origin": "authored"
+    },
+    {
+      "type": "heading",
+      "text": "The brief",
+      "origin": "authored"
+    },
+    {
+      "type": "markdown",
+      "md": "> \"Last night's flash sale: SKU `PS6-BUNDLE` had **500** units. We confirmed **612** reservations, and when the sale ended `inventory.available` still said **37**. Separately, **23** customers have two reservations and two card charges from one click. Find out why, fix it, and show me it can't happen again. 60 minutes, your AI tool, the repo, and Postgres in docker compose.\"\n\nSpring Boot 3, Spring Data JPA, PostgreSQL 16 (default isolation READ COMMITTED), 6 instances behind a load balancer.",
+      "origin": "authored"
+    },
+    {
+      "type": "code",
+      "lang": "sql",
+      "code": "CREATE TABLE inventory (\n    sku        text PRIMARY KEY,\n    available  int  NOT NULL\n);\nCREATE TABLE reservation (\n    id          bigserial PRIMARY KEY,\n    sku         text   NOT NULL REFERENCES inventory(sku),\n    user_id     bigint NOT NULL,\n    qty         int    NOT NULL,\n    request_id  text,                       -- set by the client, one per checkout click\n    created_at  timestamptz NOT NULL DEFAULT now()\n);",
+      "origin": "authored",
+      "caption": "Schema (Flyway V1)"
+    },
+    {
+      "type": "code",
+      "lang": "java",
+      "code": "@Entity\nclass Inventory {\n    @Id String sku;\n    int available;\n    // getters/setters\n}\n\n@Service\nclass ReservationService {\n    private final InventoryRepository inventory;\n    private final ReservationRepository reservations;\n    // constructor omitted\n\n    @Transactional\n    public Reservation reserve(String sku, long userId, int qty, String requestId) {\n        Inventory inv = inventory.findById(sku).orElseThrow(() -> new UnknownSkuException(sku));\n        if (inv.getAvailable() < qty) {\n            throw new SoldOutException(sku);\n        }\n        inv.setAvailable(inv.getAvailable() - qty);          // written by dirty checking at commit\n        return reservations.save(new Reservation(sku, userId, qty, requestId));\n    }\n}",
+      "origin": "authored",
+      "caption": "ReservationService.java"
+    },
+    {
+      "type": "code",
+      "lang": "java",
+      "code": "@Service\nclass CheckoutService {\n    private final ReservationService reservationService;\n    private final PaymentClient paymentClient;               // HTTP, 2 s read timeout\n\n    public CheckoutResult checkout(CheckoutRequest req) {\n        for (int attempt = 1; attempt <= 3; attempt++) {\n            try {\n                Reservation r = reservationService.reserve(req.sku(), req.userId(), req.qty(), req.requestId());\n                paymentClient.charge(req.userId(), req.amount());\n                return CheckoutResult.confirmed(r.getId());\n            } catch (Exception e) {\n                log.warn(\"checkout attempt {} failed for {}\", attempt, req.requestId(), e);\n            }\n        }\n        throw new CheckoutFailedException(req.requestId());\n    }\n}",
+      "origin": "authored",
+      "caption": "CheckoutService.java"
+    },
+    {
+      "type": "code",
+      "lang": "text",
+      "code": "20:00:03.412 WARN  CheckoutService  checkout attempt 1 failed for 7f3c-…-a91 java.net.SocketTimeoutException: Read timed out\n20:00:03.988 INFO  PaymentClient    charge ok user=88412 amount=499.00\n20:00:03.990 INFO  CheckoutService  confirmed reservation=184227 request=7f3c-…-a91",
+      "origin": "authored",
+      "caption": "Log excerpt for one of the 23 customers"
+    },
+    {
+      "type": "heading",
+      "text": "Time plan",
+      "origin": "authored"
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Minutes",
+        "Phase",
+        "You must have at the end"
+      ],
+      "rows": [
+        [
+          "0–7",
+          "1 · Clarify and read the evidence",
+          "Two symptoms → two hypotheses, said out loud"
+        ],
+        [
+          "7–15",
+          "2 · Explore the write path",
+          "Transaction boundaries, isolation, constraints, retries mapped"
+        ],
+        [
+          "15–27",
+          "3 · Reproduce with failing tests",
+          "Latch concurrency test and retry test, both red"
+        ],
+        [
+          "27–40",
+          "4 · Fix the oversell",
+          "Guard chosen and justified; concurrency test green, repeated"
+        ],
+        [
+          "40–50",
+          "5 · Fix the double reservation and charge",
+          "Idempotent reserve, UNIQUE(request_id), retry only the charge"
+        ],
+        [
+          "50–60",
+          "6 · Migrate safely and deliver",
+          "Duplicate clean-up before the constraint; debrief"
+        ]
+      ],
+      "origin": "authored"
+    },
+    {
+      "type": "callout",
+      "variant": "tip",
+      "md": "If you have no red concurrency test by minute 27, stop exploring and write it. A fix without a reproduction is a guess, and in this round it is scored as one.",
+      "origin": "authored",
+      "title": "Checkpoint"
+    },
+    {
+      "type": "heading",
+      "text": "Phase 1 — Clarify and read the evidence (0–7 min)",
+      "origin": "authored"
+    },
+    {
+      "type": "markdown",
+      "md": "**Say:** \"Two symptoms, and I think two causes. 612 reservations for 500 units while the counter still says 37 means decrements were lost: two requests read the same value and both wrote back. I'd call that a lost update. The double charges with a timeout in the log suggest a retry that repeats work which already succeeded. I'll prove both before fixing anything.\"\n\nAsk: Is `request_id` really unique per click? Can a customer buy more than one unit? Is it OK to oversell by zero, i.e. is a hard guarantee required? Does the payment provider accept an idempotency key? (Assume: yes, yes up to 2, hard guarantee, yes.)\n\n**Prompt:**\n```text\nRead-only. Do not modify files.\nMap the checkout write path: CheckoutService.checkout → ReservationService.reserve → SQL.\nFor each step: transaction boundary (where it starts and commits), isolation level in effect,\nwhich rows are read and written, locks taken, DB constraints that protect it, and what is\nretried on failure. Output a table with file:line. Mark each cell VERIFIED or ASSUMED.\n```",
+      "origin": "authored"
+    },
+    {
+      "type": "heading",
+      "text": "Phase 2 — Explore the write path (7–15 min)",
+      "origin": "authored"
+    },
+    {
+      "type": "markdown",
+      "md": "**Say:** \"The transaction is per `reserve` call, READ COMMITTED, with no lock, no version and no constraint on `request_id`. The retry loop sits outside that transaction, so attempt 2 runs after attempt 1 has already committed.\"\n\n**Verify** the agent's table against the code yourself:\n- `@Transactional` on `reserve` is fine, and called from another bean, so the proxy applies. It still doesn't stop two transactions reading `available = 1` at the same time.\n- No `@Version` field, no `@Lock`, no conditional update: dirty checking runs `update inventory set available=? where sku=?` with a value computed in Java.\n- `reservation.request_id` has no UNIQUE constraint.\n- `catch (Exception e)` retries everything: the timeout, but also `SoldOutException`.\n- The charge has no idempotency key.",
+      "origin": "authored"
+    },
+    {
+      "type": "heading",
+      "text": "Phase 3 — Reproduce with failing tests (15–27 min)",
+      "origin": "authored"
+    },
+    {
+      "type": "markdown",
+      "md": "**Say:** \"I'll reproduce the oversell with threads released together by a latch against real Postgres, not H2 or mocks, because the bug lives in the database's concurrency behaviour. Then I'll reproduce the double reservation with a payment stub that times out once.\"\n\n**Prompt:**\n```text\nWrite an integration test ReservationConcurrencyIT (SpringBootTest + Testcontainers\nPostgreSQL 16, @ServiceConnection; do NOT annotate the test with @Transactional).\nSeed SKU-1 with available = 10. Start 40 threads that all wait on a CountDownLatch,\nrelease them together, each calls reservationService.reserve(\"SKU-1\", userN, 1, \"req-N\").\nCollect successes and SoldOutException. Assert: successes == 10, reservations == 10,\navailable == 0. Propagate any other exception via Future.get.\nSecond test: stub PaymentClient to throw SocketTimeoutException on the first call only,\ncall checkout once, assert exactly 1 reservation and available decreased by 1.\nDo not change production code. Run both and show me the output. I expect both to FAIL.\n```",
+      "origin": "authored"
+    },
+    {
+      "type": "code",
+      "lang": "java",
+      "code": "@SpringBootTest\n@Testcontainers\nclass ReservationConcurrencyIT {\n    @Container @ServiceConnection\n    static PostgreSQLContainer<?> pg = new PostgreSQLContainer<>(\"postgres:16-alpine\");\n\n    @Autowired ReservationService service;\n    @Autowired InventoryRepository inventory;\n    @Autowired ReservationRepository reservations;\n\n    @Test\n    void neverSellsMoreThanStock() throws Exception {\n        inventory.save(new Inventory(\"SKU-1\", 10));\n        int threads = 40;\n        ExecutorService pool = Executors.newFixedThreadPool(threads);\n        CountDownLatch ready = new CountDownLatch(threads);\n        CountDownLatch start = new CountDownLatch(1);\n        AtomicInteger ok = new AtomicInteger(), soldOut = new AtomicInteger();\n        List<Future<?>> futures = new ArrayList<>();\n        for (int i = 0; i < threads; i++) {\n            long user = i;\n            futures.add(pool.submit(() -> {\n                ready.countDown();\n                start.await();                                   // everyone waits at the gate\n                try { service.reserve(\"SKU-1\", user, 1, \"req-\" + user); ok.incrementAndGet(); }\n                catch (SoldOutException e) { soldOut.incrementAndGet(); }\n                return null;\n            }));\n        }\n        ready.await();                                           // all threads parked\n        start.countDown();                                       // release together\n        for (Future<?> f : futures) f.get(60, TimeUnit.SECONDS); // surfaces unexpected errors\n        pool.shutdown();\n\n        assertThat(ok.get()).isEqualTo(10);\n        assertThat(reservations.count()).isEqualTo(10);\n        assertThat(inventory.findById(\"SKU-1\").orElseThrow().getAvailable()).isZero();\n    }\n}",
+      "origin": "authored",
+      "caption": "The concurrency test (same structure verified against PostgreSQL 16 with Spring Boot 3.3)"
+    },
+    {
+      "type": "code",
+      "lang": "text",
+      "code": "buggy check-then-act : successes=40 soldOut=0  reservations=40 availableLeft=5   <- 40 sold of 10, and 5 \"left\"",
+      "origin": "authored",
+      "caption": "Real output on the original code: the same signature as the incident (sold > stock, counter not at 0)"
+    },
+    {
+      "type": "markdown",
+      "md": "**Verify:** both tests are red for the predicted reason: more successes than stock and `available` above 0; two reservations after one checkout. If the concurrency test passes, check that the threads really overlap (latch used, pool size ≥ threads, no `@Transactional` on the test, a real Postgres) before concluding anything.",
+      "origin": "authored"
+    },
+    {
+      "type": "heading",
+      "text": "Phase 4 — Fix the oversell (27–40 min)",
+      "origin": "authored"
+    },
+    {
+      "type": "markdown",
+      "md": "**Say:** \"For a counter, I want the check and the decrement in one atomic statement: a conditional UPDATE that only succeeds when stock is enough. The row count tells me if it worked. Postgres takes the row lock and re-checks the condition on the latest committed row, so no retry is needed.\"",
+      "origin": "authored"
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Option",
+        "How",
+        "When to pick",
+        "Cost"
+      ],
+      "rows": [
+        [
+          "Conditional `UPDATE`",
+          "`... set available = available - :qty where sku = :sku and available >= :qty`, check rows = 1",
+          "Counters, stock, balances: the default here",
+          "One statement, no retry; short row lock"
+        ],
+        [
+          "`SELECT ... FOR UPDATE`",
+          "`@Lock(PESSIMISTIC_WRITE)` then check and write",
+          "Check needs several reads or complex rules",
+          "Serialises buyers of the SKU; never hold it across an HTTP call"
+        ],
+        [
+          "Optimistic `@Version`",
+          "`where sku = ? and version = ?`, 0 rows → exception → retry in a **new** transaction",
+          "Low contention, edit-style entities",
+          "Retries under contention (54 conflicts for 40 threads in the reproduction)"
+        ],
+        [
+          "`SERIALIZABLE`",
+          "Isolation level on the transaction",
+          "Complex invariants across rows",
+          "Serialisation failures to retry everywhere"
+        ]
+      ],
+      "origin": "authored",
+      "title": "Pick one and say why"
+    },
+    {
+      "type": "markdown",
+      "md": "**Prompt:**\n```text\nFix the oversell in ReservationService.reserve only:\nadd InventoryRepository.decrementIfAvailable(sku, qty) as a @Modifying JPQL update\n\"set available = available - :qty where sku = :sku and available >= :qty\" returning the\nrow count; in reserve, throw SoldOutException when it returns 0, then save the reservation,\nall in the same transaction. Do not change CheckoutService yet. Do not edit the tests.\nRun ReservationConcurrencyIT 10 times in a row and show me the summary of all runs.\n```",
+      "origin": "authored"
+    },
+    {
+      "type": "code",
+      "lang": "java",
+      "code": "interface InventoryRepository extends JpaRepository<Inventory, String> {\n    @Modifying(flushAutomatically = true, clearAutomatically = true)\n    @Query(\"update Inventory i set i.available = i.available - :qty where i.sku = :sku and i.available >= :qty\")\n    int decrementIfAvailable(@Param(\"sku\") String sku, @Param(\"qty\") int qty);\n}\n\n@Transactional\npublic Reservation reserve(String sku, long userId, int qty, String requestId) {\n    if (inventory.decrementIfAvailable(sku, qty) == 0) {\n        throw new SoldOutException(sku);                    // not enough stock (or unknown SKU)\n    }\n    return reservations.save(new Reservation(sku, userId, qty, requestId));\n}",
+      "origin": "authored",
+      "caption": "Fix 1 (verified: 10 successes, 30 sold out, 10 reservations, 0 left)"
+    },
+    {
+      "type": "markdown",
+      "md": "**Verify:** green on **every** repeated run, not once. Read the diff: one repository method, three lines in `reserve`. Know the alternatives you rejected and why (the table above). The FOR UPDATE and `@Version` variants were also verified in the reproduction (10 of 10 each).",
+      "origin": "authored"
+    },
+    {
+      "type": "heading",
+      "text": "Phase 5 — Fix the double reservation and charge (40–50 min)",
+      "origin": "authored"
+    },
+    {
+      "type": "markdown",
+      "md": "**Say:** \"A timeout doesn't mean failure. The first reserve had committed, and the charge may have gone through too. So the retry must be safe to repeat: reserve is idempotent on `request_id`, backed by a UNIQUE constraint, and only the charge is retried, with the same idempotency key so the provider deduplicates.\"\n\n**Prompt:**\n```text\nMake checkout safe to retry:\n1. Flyway migration: UNIQUE constraint on reservation(request_id) (see Phase 6 for existing\n   duplicates; write the migration, don't run it against prod data).\n2. ReservationService.reserve: if a reservation with this requestId exists, return it and do\n   not decrement; otherwise decrement + saveAndFlush. In the caller, catch\n   DataIntegrityViolationException from a concurrent twin and return the existing reservation.\n3. CheckoutService: call reserve once; retry only paymentClient.charge, max 3, backoff,\n   only on timeouts/5xx, passing requestId as the provider's idempotency key; never retry\n   SoldOutException. If charging finally fails, release the reservation (increment stock,\n   mark it cancelled) in its own transaction.\nAdd a test: 20 concurrent calls with the same requestId → exactly 1 reservation, stock -1.\nRun all tests and show output.\n```",
+      "origin": "authored"
+    },
+    {
+      "type": "code",
+      "lang": "java",
+      "code": "@Transactional\npublic Reservation reserve(String sku, long userId, int qty, String requestId) {\n    Optional<Reservation> existing = reservations.findByRequestId(requestId);\n    if (existing.isPresent()) return existing.get();               // repeat of the same click\n    if (inventory.decrementIfAvailable(sku, qty) == 0) throw new SoldOutException(sku);\n    return reservations.saveAndFlush(new Reservation(sku, userId, qty, requestId));\n    // a concurrent twin fails here on UNIQUE(request_id); its decrement rolls back with it\n}\n\n// in the calling bean (outside the transaction)\nReservation reserveOnce(CheckoutRequest req) {\n    try {\n        return reservationService.reserve(req.sku(), req.userId(), req.qty(), req.requestId());\n    } catch (DataIntegrityViolationException twin) {\n        return reservations.findByRequestId(req.requestId()).orElseThrow();\n    }\n}",
+      "origin": "authored",
+      "caption": "Fix 2 (verified: 20 concurrent calls with one requestId → 1 reservation, stock 10 → 9)"
+    },
+    {
+      "type": "markdown",
+      "md": "**Verify:** the retry test is now green with exactly 1 reservation. The idempotency test passes repeatedly. In the diff, the charge call carries the idempotency key and `SoldOutException` is not retried. Be honest: if the provider doesn't support idempotency keys, a retried charge can still double-charge. Then you need a status lookup before retrying.",
+      "origin": "authored"
+    },
+    {
+      "type": "heading",
+      "text": "Phase 6 — Migrate safely and deliver (50–60 min)",
+      "origin": "authored"
+    },
+    {
+      "type": "markdown",
+      "md": "**Say:** \"Production already has duplicate `request_id`s from last night, so adding the UNIQUE constraint as-is would fail the migration. I'll find and resolve them first, and the refunds need a human decision, so I'll produce the list rather than auto-refund.\"",
+      "origin": "authored"
+    },
+    {
+      "type": "code",
+      "lang": "sql",
+      "code": "-- 1. What happened: duplicates and oversell per SKU\nSELECT request_id, count(*) AS n, min(id) AS keep_id\nFROM reservation WHERE request_id IS NOT NULL\nGROUP BY request_id HAVING count(*) > 1;\n\nSELECT r.sku, sum(r.qty) AS reserved, i.available\nFROM reservation r JOIN inventory i USING (sku)\nGROUP BY r.sku, i.available;\n\n-- 2. After duplicates are resolved (cancelled + refunded by the business), add the guard\nCREATE UNIQUE INDEX CONCURRENTLY uq_reservation_request ON reservation (request_id);",
+      "origin": "authored",
+      "caption": "Data checks and the safe constraint (run the index outside a transaction)"
+    },
+    {
+      "type": "markdown",
+      "md": "**Prompt:**\n```text\nShow git diff --stat and list changed files with one line each. Confirm: no test was\nweakened, the UNIQUE index migration is non-transactional and documented as \"run after\nduplicate clean-up\", and CheckoutService no longer retries reserve. Do not commit.\n```\n\n**Verify:** scope is the repository, the two services, the migration and the tests. Then give the debrief.",
+      "origin": "authored"
+    },
+    {
+      "type": "heading",
+      "text": "Planted traps",
+      "origin": "authored"
+    },
+    {
+      "type": "markdown",
+      "md": "Four planted traps (plus one bonus). All were reproduced against PostgreSQL 16, both with plain JDBC and with Spring Boot 3.3 / JPA.",
+      "origin": "authored"
+    },
+    {
+      "type": "expandable",
+      "title": "Trap 1 · Lost update from check-then-act — reveal",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "**The bug:** `findById` → `if (available < qty)` → `setAvailable(available - qty)`. Under READ COMMITTED, many transactions read `available = 7` at the same moment, all pass the check, and all write `6`. Decrements are lost while every reservation is inserted. That's why reservations exceed stock **and** the counter is above 0. Reproduced: 40 threads, stock 10 → **40 reservations, 5 left**. In a plain JDBC version: 80 threads, stock 30 → 80 sold, 29 left.\n\n**How to spot it:** read → decide in Java → write a computed value, with no lock, version or condition in the write. `@Transactional` doesn't help: a transaction is not a lock.\n\n**Correct fix:** make check-and-write one atomic statement, the conditional `UPDATE` with a row-count check (Phase 4).",
+          "origin": "authored"
+        }
+      ],
+      "origin": "authored"
+    },
+    {
+      "type": "expandable",
+      "title": "Trap 2 · Read-modify-write without a version — reveal",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "**The bug:** JPA dirty checking issues `update inventory set available=? where sku=?`. It overwrites whatever is there, blind to concurrent changes. With no `@Version`, Hibernate can't detect that the row changed since it was read.\n\n**How to spot it:** an entity that is updated concurrently but has no `@Version` field, and an update SQL in the log without `and version=?`.\n\n**Correct fix (if you want optimistic locking):** add `@Version long version;`. The update becomes `... where sku=? and version=?`, 0 rows → `ObjectOptimisticLockingFailureException`. Retry the whole unit of work in a **new transaction**, from a caller outside the `@Transactional` bean, bounded and with jitter. Reproduced: correct, 10 of 10, but with 54 conflicts for 40 threads. It's fine for low contention and costly for a flash sale.",
+          "origin": "authored"
+        },
+        {
+          "type": "code",
+          "lang": "java",
+          "code": "@Entity\nclass Inventory {\n    @Id String sku;\n    int available;\n    @Version long version;      // update ... where sku = ? and version = ?\n}",
+          "origin": "authored"
+        }
+      ],
+      "origin": "authored"
+    },
+    {
+      "type": "expandable",
+      "title": "Trap 3 · No unique constraint, no row lock — reveal",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "**The bug:** nothing in the database enforces the invariants. `reservation.request_id` has no UNIQUE constraint, so the same click can be stored twice. Nothing locks the inventory row, so concurrent buyers aren't serialised. Application checks alone can always be raced. Only the database can give a guarantee across 6 instances.\n\n**How to spot it:** an invariant (\"one reservation per click\", \"one booking per seat\") that exists only as an `if` in Java.\n\n**Correct fix:** constraints for uniqueness (`UNIQUE (request_id)`; for seats, a partial unique index on active bookings). Use a row lock (`@Lock(PESSIMISTIC_WRITE)` = `SELECT ... FOR UPDATE`) when the check needs more than one statement. Keep the lock short and never across a remote call. Reproduced: FOR UPDATE → 10 of 10.",
+          "origin": "authored"
+        },
+        {
+          "type": "code",
+          "lang": "java",
+          "code": "// pessimistic variant\n@Lock(LockModeType.PESSIMISTIC_WRITE)\n@Query(\"select i from Inventory i where i.sku = :sku\")\nOptional<Inventory> findForUpdate(@Param(\"sku\") String sku);\n\n-- seats: at most one active booking per seat\nCREATE UNIQUE INDEX uq_active_seat ON booking (event_id, seat_no) WHERE status <> 'CANCELLED';",
+          "origin": "authored"
+        }
+      ],
+      "origin": "authored"
+    },
+    {
+      "type": "expandable",
+      "title": "Trap 4 · The retry that double-decrements — reveal",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "**The bug:** `checkout` retries **reserve + charge** together. `reserve` commits in its own transaction; then `charge` times out. A timeout is an *unknown* outcome: the log shows the charge actually succeeded 0.5 s later. Attempt 2 reserves again (second decrement, second reservation) and charges again. Reproduced: one checkout, stock 10 → **8**, **2** reservations, **2** charge calls. The catch-all also retries `SoldOutException` three times for nothing.\n\n**How to spot it:** a retry loop around several side effects; `catch (Exception e)` driving retries; no idempotency key on a payment call; a timeout treated as failure.\n\n**Correct fix:** make each step idempotent and retry only the step that failed. `reserve` is keyed by `request_id` with a UNIQUE constraint (reproduced: 1 reservation, stock 10 → 9). The charge is retried with the same idempotency key, so the provider deduplicates. Never retry business errors. If payment finally fails, compensate by releasing the reservation.",
+          "origin": "authored"
+        }
+      ],
+      "origin": "authored"
+    },
+    {
+      "type": "expandable",
+      "title": "Bonus trap · Retrying inside the same transaction — reveal",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "If the agent \"fixes\" Trap 2 by catching `ObjectOptimisticLockingFailureException` **inside** the `@Transactional` method and looping, it doesn't work. The exception surfaces at flush or commit, the transaction is already marked rollback-only, and the persistence context holds the stale entity. The retry has to wrap the transactional call from outside: another bean, or a retry interceptor ordered outside the transaction interceptor.",
+          "origin": "authored"
+        }
+      ],
+      "origin": "authored"
+    },
+    {
+      "type": "heading",
+      "text": "Self-score",
+      "origin": "authored"
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Signal",
+        "0 · missing",
+        "1 · partial",
+        "2 · strong"
+      ],
+      "rows": [
+        [
+          "Clarify",
+          "No questions",
+          "Asked about volume",
+          "Asked about request_id semantics, hard guarantee, idempotency support, instances"
+        ],
+        [
+          "Explore",
+          "Read only the service",
+          "Found the check-then-act",
+          "Mapped tx boundaries, isolation, constraints and the retry scope"
+        ],
+        [
+          "Plan",
+          "Fixed first",
+          "Fix then test",
+          "Two hypotheses → two red tests → fix → green, repeated"
+        ],
+        [
+          "Prompting",
+          "\"Fix the oversell\"",
+          "Scoped fix prompt",
+          "Read-only mapping; test spec with latch, real Postgres, no @Transactional; one fix per prompt"
+        ],
+        [
+          "Review",
+          "Accepted `synchronized` or a retry inside the tx",
+          "Read the diff",
+          "Rejected in-JVM locks; checked tests unchanged; caught SoldOut retries"
+        ],
+        [
+          "Tests",
+          "None or H2/mocks",
+          "Sequential test",
+          "Latch concurrency test on real Postgres, red then green on every repeat; idempotency test"
+        ],
+        [
+          "Debugging",
+          "Guessed",
+          "Right cause, no proof",
+          "Read \"reservations > stock but counter > 0\" as lost update; reproduced both bugs"
+        ],
+        [
+          "Communication",
+          "Silent",
+          "Explained the fix",
+          "Explained why a transaction isn't a lock, the trade-off table, and that a timeout is unknown"
+        ],
+        [
+          "Delivery",
+          "No summary",
+          "Summary",
+          "Migration order (clean-up before UNIQUE), data report, follow-ups"
+        ]
+      ],
+      "origin": "authored"
+    },
+    {
+      "type": "markdown",
+      "md": "**Passing bar:** 13/18 or more, **and** Tests = 2. Shipping a concurrency fix without a red-then-green concurrent test against a real database fails the round on its own, and so does `synchronized` as the fix.",
+      "origin": "authored"
+    },
+    {
+      "type": "heading",
+      "text": "Interviewer follow-ups",
+      "origin": "authored"
+    },
+    {
+      "type": "markdown",
+      "md": "Each one is a card below. Answer aloud in under a minute:\n1. Reservations exceed stock, but `available` isn't 0. What does that tell you?\n2. Why doesn't `@Transactional` prevent this?\n3. Conditional UPDATE, `SELECT ... FOR UPDATE` or `@Version`: which, and why?\n4. How do you prove the fix works? Isn't a concurrency test flaky?\n5. Why not just make `reserve()` `synchronized`?\n6. The payment call timed out. Did it charge? What should the retry do?\n7. You add `UNIQUE(request_id)` and the migration fails in production. Why?\n8. How do you stop two people booking the same seat?\n9. Where does the retry for optimistic locking go?\n10. This is a flash sale at very high traffic on one SKU. Does your fix still hold?",
+      "origin": "authored"
+    },
+    {
+      "type": "heading",
+      "text": "Ideal debrief",
+      "origin": "authored"
+    },
+    {
+      "type": "markdown",
+      "md": "> \"There were two bugs. The oversell was a lost update: `reserve` read the stock, checked it in Java and wrote back a computed value, with no lock or version. Under READ COMMITTED, concurrent buyers read the same number and overwrote each other's decrements. That's why we had 612 reservations and still 37 'available'. I reproduced it with a latch test on real Postgres, 40 buyers for 10 units, and all 40 succeeded.\n> I fixed it with a conditional UPDATE that decrements only when stock is enough and checks the row count. It's atomic, so no retries are needed. The test is now green on every repeat. I considered FOR UPDATE and @Version too: both work, but they serialise or retry more under flash-sale contention.\n> The double charges came from a retry loop that repeated reserve and charge after a timeout, even though the first attempt had succeeded. Reserve is now idempotent on request_id, with a UNIQUE constraint behind it, and only the charge is retried, with the same idempotency key. The constraint can only go on after last night's duplicates are cleaned up, so I've produced that list for refunds. Next steps: a reconciliation alert for reserved versus stock, and a load test at sale traffic.\"",
+      "origin": "authored"
+    },
+    {
+      "type": "heading",
+      "text": "What fails you",
+      "origin": "authored"
+    },
+    {
+      "type": "markdown",
+      "md": "- \"Add `synchronized`\" or a Java lock: it doesn't work across 6 instances, and it hides the bug in tests.\n- Thinking `@Transactional` alone, or raising the isolation level without a retry plan, is the fix.\n- Fixing without a red concurrent test, or \"proving\" it with a sequential loop, H2, or mocks.\n- Retrying inside the transaction, or retrying the whole checkout after a timeout.\n- Treating a timeout as \"the charge failed\".\n- Adding the UNIQUE constraint without checking for existing duplicates, so the deploy breaks.\n- Holding a row lock across the payment HTTP call.",
+      "origin": "authored"
+    }
+  ],
+  "questions": [
+    {
+      "id": "q01",
+      "q": "Reservations exceed stock, but available isn't 0. What does that tell you?",
+      "a": "**Say:** That decrements were lost, not that stock was mis-loaded. Every reservation was inserted, but concurrent transactions overwrote each other's counter updates. That's the signature of a lost update from read-check-write.\n\n**Approach:**\n1. Compare: reservations inserted vs decrements applied.\n2. Look for read → Java check → write of a computed value.\n3. Check for a lock, version or conditional update. Here there is none.\n4. Reproduce with a latch test before fixing.\n\n**Verify:** The reproduction shows the same signature: 40 sold of 10, with 5 still \"available\".\n\n**Remember:** Sold more and stock left over means lost update.",
+      "difficulty": "advanced",
+      "tag": "P0 · Core",
+      "cue": {
+        "keywords": [
+          "lost update",
+          "overwrote"
+        ],
+        "hook": "Oversold yet stock left means lost update",
+        "icon": "warn"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q02",
+      "q": "Why doesn't @Transactional prevent this?",
+      "a": "**Say:** A transaction gives atomicity and isolation rules, not mutual exclusion. Under READ COMMITTED, two transactions can read the same row at once, and each writes its own computed value. Nothing makes the second one re-check the first one's change.\n\n**Approach:**\n1. Say what READ COMMITTED guarantees: no dirty reads, nothing more here.\n2. Name the missing piece: a lock, a version check or an atomic conditional write.\n3. Point to the fix: conditional UPDATE.\n\n**Verify:** The test is red with `@Transactional` present and green after the conditional update, with the same transaction settings.\n\n**Remember:** A transaction is not a lock.",
+      "difficulty": "advanced",
+      "tag": "P0 · Core",
+      "cue": {
+        "keywords": [
+          "not mutual exclusion",
+          "READ COMMITTED"
+        ],
+        "hook": "A transaction is not a lock",
+        "icon": "compare"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q03",
+      "q": "Conditional UPDATE, SELECT FOR UPDATE, or @Version: which one, and why?",
+      "a": "**Say:** For a stock counter, the conditional UPDATE: check and decrement in one atomic statement, no retries, and the lock is held only for that statement. I'd use FOR UPDATE when the decision needs several reads, and @Version when contention is low.\n\n**Approach:**\n1. Conditional UPDATE + row count: the default for counters.\n2. FOR UPDATE: complex checks; keep it short, never across HTTP.\n3. @Version: optimistic, retry in a new transaction; costly under contention.\n4. All three were verified 10 of 10 in my reproduction.\n\n**Verify:** Latch test green on repeated runs; for @Version, note the retry count (54 conflicts for 40 threads).\n\n**Remember:** Counter: let the database check and decrement at once.",
+      "difficulty": "advanced",
+      "tag": "P1 · Common",
+      "cue": {
+        "keywords": [
+          "conditional UPDATE",
+          "FOR UPDATE",
+          "@Version"
+        ],
+        "hook": "Counter: database checks and decrements at once",
+        "icon": "compare"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q04",
+      "q": "How do you prove the fix works? Isn't a concurrency test flaky?",
+      "a": "**Say:** It's only flaky if the threads don't really overlap. I park all threads on a latch and release them together, against real Postgres, with no test-level transaction. It was red on the old code every time, and I run it repeatedly on the new code.\n\n**Prompt:**\n```text\nWrite a SpringBootTest + Testcontainers Postgres test, no @Transactional on the test: 40 threads wait on a\nCountDownLatch, released together, each reserves 1 of stock 10. Assert successes == 10, rows == 10,\navailable == 0; propagate other exceptions via Future.get. Run it 10 times and show all results.\n```\n\n**Approach:**\n1. Latch: `ready.await()`, then `start.countDown()`.\n2. Real Postgres via Testcontainers; no H2, no mocks.\n3. Assert on the invariant: successes = stock, available = 0, rows = stock.\n4. Run 10–20 times; surface errors with `Future.get`.\n\n**Verify:** Red on the old code, green on all repeats on the new code; the output is shown, not summarised.\n\n**Remember:** Gate the threads, use a real DB, assert the invariant, repeat.",
+      "difficulty": "advanced",
+      "tag": "P1 · Common",
+      "cue": {
+        "keywords": [
+          "latch",
+          "real Postgres"
+        ],
+        "hook": "Gate threads, real DB, assert, repeat",
+        "icon": "flow"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q05",
+      "q": "Why not just make reserve() synchronized?",
+      "a": "**Say:** It only serialises threads in one JVM. We run 6 instances, so it doesn't stop the race, and a single-instance test would pass and hide that. It also blocks every SKU behind one lock. The guarantee has to come from the database.\n\n**Approach:**\n1. Point to the 6 instances behind the load balancer.\n2. Explain the false confidence in a single-JVM test.\n3. Use a DB-level guard: conditional update, row lock or constraint.\n\n**Verify:** Reject any diff with `synchronized` or a `ReentrantLock` around DB writes.\n\n**Remember:** Many instances, so the lock must live in the database.",
+      "difficulty": "advanced",
+      "tag": "P1 · Common",
+      "cue": {
+        "keywords": [
+          "6 instances",
+          "one JVM"
+        ],
+        "hook": "Many instances: the lock lives in the database",
+        "icon": "warn"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q06",
+      "q": "The payment call timed out. Did it charge? What should the retry do?",
+      "a": "**Say:** We don't know. A timeout is an unknown outcome, and here the log shows the charge succeeded half a second later. So the retry must be safe to repeat: same idempotency key to the provider, and only the charge is retried, never the reservation.\n\n**Approach:**\n1. Treat timeout as unknown, not as failure.\n2. Reserve once, idempotent on `request_id`.\n3. Retry only the charge, bounded, with the same idempotency key.\n4. On final failure: query the provider's status, then compensate.\n\n**Verify:** Test with a stub that times out once: 1 reservation, stock −1, the same key on both charge calls.\n\n**Remember:** Timeout = unknown; retry with the same key.",
+      "difficulty": "advanced",
+      "tag": "P1 · Common",
+      "cue": {
+        "keywords": [
+          "unknown outcome",
+          "idempotency key"
+        ],
+        "hook": "Timeout is unknown: retry with the same key",
+        "icon": "flow"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q07",
+      "q": "You add UNIQUE(request_id) and the migration fails in production. Why?",
+      "a": "**Say:** Because last night's duplicates are still in the table, so the constraint can't be created. I find them first, have the business cancel and refund them, and then create the unique index concurrently so writes keep going.\n\n**Approach:**\n1. Run the duplicates query (group by request_id having count > 1).\n2. Hand the list over for cancellation or refunds; don't auto-delete money records.\n3. Then `CREATE UNIQUE INDEX CONCURRENTLY` in a non-transactional migration.\n4. Check the index is valid.\n\n**Verify:** Duplicates query returns 0 rows before the migration; `\\d reservation` shows a valid unique index.\n\n**Remember:** Clean the data before you add the constraint.",
+      "difficulty": "advanced",
+      "tag": "P1 · Common",
+      "cue": {
+        "keywords": [
+          "duplicates",
+          "CONCURRENTLY"
+        ],
+        "hook": "Clean the data before the constraint",
+        "icon": "list"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q08",
+      "q": "How do you stop two people booking the same seat?",
+      "a": "**Say:** With the database: a unique index on (event_id, seat_no) for active bookings, so the second insert fails no matter which instance it comes from. I'd add a short hold with expiry for the checkout window.\n\n**Approach:**\n1. Partial unique index: `WHERE status <> 'CANCELLED'`.\n2. Catch the violation and return \"seat taken\".\n3. Hold: insert a HELD row with `expires_at`, and a job releases expired holds.\n4. A concurrency test with two buyers for one seat.\n\n**Verify:** Latch test with 20 buyers for one seat: exactly 1 success, 19 \"seat taken\".\n\n**Remember:** One seat, one row: a unique index decides.",
+      "difficulty": "advanced",
+      "tag": "P1 · Common",
+      "cue": {
+        "keywords": [
+          "unique index",
+          "expiry"
+        ],
+        "hook": "One seat, one row: unique index decides",
+        "icon": "number"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q09",
+      "q": "Where does the retry for optimistic locking go?",
+      "a": "**Say:** Outside the transaction. The conflict surfaces at flush or commit, and by then that transaction is rollback-only with stale entities. So a caller in another bean retries the whole transactional method: bounded, with jitter, only on the optimistic-lock exception.\n\n**Approach:**\n1. Transactional method does one attempt.\n2. Caller (another bean) catches `ObjectOptimisticLockingFailureException`.\n3. Retry N times with jitter, then fail clearly.\n4. Never retry business errors.\n\n**Verify:** Verified: a facade retrying the transactional bean reached 10 of 10 with 54 conflicts for 40 threads.\n\n**Remember:** Retry around the transaction, never inside it.",
+      "difficulty": "advanced",
+      "tag": "P1 · Common",
+      "cue": {
+        "keywords": [
+          "Outside the transaction",
+          "rollback-only"
+        ],
+        "hook": "Retry around the transaction, not inside",
+        "icon": "flow"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q10",
+      "q": "This is a flash sale at very high traffic on one SKU. Does your fix still hold?",
+      "a": "**Say:** Correctness holds: the conditional update can't oversell. But every buyer queues on one hot row, so throughput is limited by that row's lock. At that scale I'd add an admission layer in front: an atomic counter in Redis, or a queue, and keep the database as the final guard.\n\n**Approach:**\n1. Measure: load test at sale traffic, look at lock waits and p99.\n2. Options: split stock into N buckets, Redis atomic decrement, queue-based admission.\n3. Keep the DB conditional update as the source of truth.\n4. Reconcile: alert if reserved ≠ initial − available.\n\n**Verify:** Load-test numbers before and after; reconciliation query shows reserved + available = initial stock.\n\n**Remember:** Correct first, then remove the hot row.",
+      "difficulty": "advanced",
+      "tag": "P1 · Common",
+      "cue": {
+        "keywords": [
+          "hot row",
+          "final guard"
+        ],
+        "hook": "Correct first, then fix the hot row",
+        "icon": "number"
+      },
+      "origin": "authored"
+    }
+  ],
+  "revise": {
+    "mustKnow": [
+      "Reservations above stock while the counter is above 0 is the signature of a lost update.",
+      "A transaction is not a lock: READ COMMITTED lets concurrent transactions read the same row and overwrite each other.",
+      "Default fix for counters: conditional `UPDATE ... WHERE available >= :qty` and check the row count.",
+      "Alternatives: `SELECT ... FOR UPDATE` (short, never across HTTP) or `@Version` with a retry in a new transaction.",
+      "Prove it with a latch-released concurrent test on real Postgres, red before and green on repeats.",
+      "A timeout is an unknown outcome: make steps idempotent (UNIQUE request_id) and retry only the failed step with the same key.",
+      "Clean existing duplicates before adding a UNIQUE constraint; build it CONCURRENTLY."
+    ],
+    "traps": [
+      "`synchronized` with 6 instances.",
+      "Retrying inside the @Transactional method.",
+      "Retrying reserve + charge together after a timeout.",
+      "Sequential, H2 or mocked \"concurrency\" tests."
+    ],
+    "memoryCue": "LOST UPDATE → LATCH TEST (red) → CONDITIONAL UPDATE (green ×10) → IDEMPOTENT KEY + UNIQUE → retry ONLY the charge.",
+    "topQuestions": [
+      {
+        "q": "Why oversold with stock left?",
+        "a": "Lost update: concurrent read-check-write overwrote decrements."
+      },
+      {
+        "q": "Best fix for a stock counter?",
+        "a": "Conditional UPDATE with available >= qty and a row-count check."
+      },
+      {
+        "q": "Prove it?",
+        "a": "Latch-released threads on real Postgres; assert successes = stock, available = 0; repeat."
+      },
+      {
+        "q": "Timeout on charge?",
+        "a": "Unknown outcome; idempotent reserve, retry only the charge with the same idempotency key."
+      },
+      {
+        "q": "UNIQUE migration fails?",
+        "a": "Existing duplicates: clean them first, then CREATE UNIQUE INDEX CONCURRENTLY."
+      }
+    ]
+  }
+}

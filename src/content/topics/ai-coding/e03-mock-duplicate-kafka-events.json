@@ -1,0 +1,854 @@
+{
+  "id": "ai-coding.e03-mock-duplicate-kafka-events",
+  "subject": "ai-coding",
+  "slug": "e03-mock-duplicate-kafka-events",
+  "title": "Mock: Duplicate Kafka Events",
+  "summary": "A timed 60-minute debugging mock: double receipts and double points from a Spring Kafka consumer. Evidence first, reproduce with an embedded broker, then fix rebalance redelivery, a per-version group id, a non-idempotent handler, infinite poison retries, and reject the agent's thread-pool and retry-topic fixes.",
+  "difficulty": "advanced",
+  "estMinutes": {
+    "learn": 25,
+    "revise": 4
+  },
+  "origin": "authored",
+  "tags": [
+    "ai-coding",
+    "interview",
+    "mock",
+    "kafka",
+    "debugging",
+    "idempotency",
+    "exactly-once"
+  ],
+  "group": "E · Mock Interviews",
+  "subgroup": "Timed full mocks",
+  "order": 502,
+  "sources": [],
+  "related": [
+    "hld.fundamentals.delivery-semantics",
+    "hld.patterns.p-preventing-duplicate-processing",
+    "hld.fundamentals.dead-letter-queues",
+    "hld.fundamentals.outbox-pattern",
+    "hld.book.09-messaging-kafka-and-event-driven-architecture",
+    "hld.fundamentals.idempotency",
+    "interview-qa.step-17-kafka",
+    "trending.backend-kafka-events",
+    "spring.course.spring-33",
+    "ai-coding.a08-debugging-with-ai",
+    "ai-coding.c01-trusting-and-verifying-ai-output"
+  ],
+  "learn": [
+    {
+      "type": "markdown",
+      "origin": "authored",
+      "md": "**How to use this mock:** 60-minute timer, screen shared or recorded, your real agent setup. Treat the excerpt as the repo. Keep the **Planted traps** reveals closed until you have your own root-cause list.\n\nFormat: debug an unfamiliar codebase with AI allowed. Repo-based debugging rounds are described publicly by some companies and by prep sites; the scenario, code and timings here are illustrative practice material, not any company's real question.\n\nKnowledge lives elsewhere; this page is what to do and say. Background: [Delivery Semantics](/learn/hld/delivery-semantics/) · [Preventing Duplicate Processing](/learn/hld/p-preventing-duplicate-processing/) · [Kafka (Interview Q&A)](/learn/interview-qa/step-17-kafka/) · method: [Debugging with AI](/learn/ai-coding/a08-debugging-with-ai/)."
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "The brief"
+    },
+    {
+      "type": "callout",
+      "variant": "interview",
+      "title": "What the interviewer says",
+      "md": "\"Some customers get two receipt emails and double loyalty points for one order. It happens mostly during deploys and at evening traffic peaks. This is `loyalty-service`; it consumes `orders.events`. Find the cause and fix it. Use whatever AI tools you like, and explain as you go.\"",
+      "origin": "authored"
+    },
+    {
+      "type": "markdown",
+      "origin": "authored",
+      "md": "**You are given:** `loyalty-service` (Spring Boot 3, spring-kafka, PostgreSQL, Flyway), a test suite, logs from last night's peak, and read access to the topic config: `orders.events`, 3 partitions, key = `orderId`, events `PAID` and `REFUNDED`, each with an `eventId` set by the producer. Three pods in production, rolling deploys."
+    },
+    {
+      "type": "code",
+      "lang": "java",
+      "code": "@Component\n@RequiredArgsConstructor\n@Slf4j\npublic class OrderEventListener {\n    private final ObjectMapper mapper;\n    private final LoyaltyRepository loyalty;\n    private final ReceiptEmailClient email;      // external HTTP, p99 about 2 s, timeout 10 s\n\n    @KafkaListener(topics = \"orders.events\", groupId = \"loyalty-${app.version}\", concurrency = \"6\")\n    public void onMessage(String payload) throws JsonProcessingException {\n        OrderEvent evt = mapper.readValue(payload, OrderEvent.class);\n        switch (evt.type()) {\n            case PAID -> {\n                email.sendReceipt(evt.customerId(), evt.orderId());\n                loyalty.addPoints(evt.customerId(), evt.points());      // UPDATE ... SET points = points + :n\n            }\n            case REFUNDED -> loyalty.removePoints(evt.customerId(), evt.points());\n        }\n        log.info(\"processed {} for order {}\", evt.type(), evt.orderId());\n    }\n}\n\n@Configuration\nclass KafkaErrorConfig {\n    @Bean\n    DefaultErrorHandler kafkaErrorHandler() {\n        // \"never lose an event\"\n        return new DefaultErrorHandler(new FixedBackOff(1000L, FixedBackOff.UNLIMITED_ATTEMPTS));\n    }\n}",
+      "origin": "authored",
+      "caption": "Repo excerpt — the consumer"
+    },
+    {
+      "type": "code",
+      "lang": "yaml",
+      "code": "spring:\n  kafka:\n    consumer:\n      auto-offset-reset: latest\n      max-poll-records: 500            # client default\n      # max.poll.interval.ms not set -> client default 300000 (5 min)\napp:\n  version: 2.14.1                      # set by the build",
+      "origin": "authored",
+      "caption": "Repo excerpt — application.yml"
+    },
+    {
+      "type": "code",
+      "lang": "text",
+      "code": "19:02:11 WARN  Consumer clientId=consumer-loyalty-2.14.1-2 ... consumer poll timeout has expired.\n              This means the time between subsequent calls to poll() was longer than the configured\n              max.poll.interval.ms ... leaving the group.\n19:02:12 ERROR ... CommitFailedException: Offset commit cannot be completed since the consumer is not\n              part of an active group for auto partition assignment\n19:02:15 INFO  loyalty-2.14.1: partitions assigned: [orders.events-1]\n19:02:16 INFO  processed PAID for order 88213        <- second time",
+      "origin": "authored",
+      "caption": "Repo excerpt — last night's logs (trimmed)"
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Ask this",
+        "Why it matters",
+        "If they say \"you decide\""
+      ],
+      "rows": [
+        [
+          "Is it the same event twice, or two events?",
+          "Consumer redelivery vs producer publishing twice.",
+          "Check `eventId` and partition/offset in logs."
+        ],
+        [
+          "Do all duplicated orders share a time window?",
+          "Deploys and peaks point at group and rebalance problems.",
+          "Yes: deploy windows and 19:00–21:00."
+        ],
+        [
+          "Is `eventId` unique and stable per event?",
+          "It becomes the dedupe key.",
+          "Yes, set once by the producer."
+        ],
+        [
+          "Does order matter between PAID and REFUNDED for one order?",
+          "Decides which retry style is allowed.",
+          "Yes, per order."
+        ],
+        [
+          "Is a duplicate receipt as bad as double points?",
+          "Where to spend effort.",
+          "Points must be exact; a rare duplicate email is tolerable."
+        ]
+      ],
+      "origin": "authored",
+      "title": "Clarifying questions (no AI yet)"
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Time plan"
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Min",
+        "Phase",
+        "Checkpoint before moving on"
+      ],
+      "rows": [
+        [
+          "0–6",
+          "1 — Clarify the symptom",
+          "Same `eventId` twice confirmed (or not); time windows noted."
+        ],
+        [
+          "6–16",
+          "2 — Explore and read the evidence",
+          "Hypotheses list with file:line and log lines for each."
+        ],
+        [
+          "16–28",
+          "3 — Reproduce",
+          "A test that shows one event handled twice."
+        ],
+        [
+          "28–34",
+          "4 — Root causes, and review the agent's fix",
+          "Causes ranked; agent's first proposal accepted or rejected with reasons."
+        ],
+        [
+          "34–50",
+          "5 — Fix",
+          "Stable group, poll sizing, idempotent consumer, bounded retry + DLT."
+        ],
+        [
+          "50–55",
+          "6 — Verify",
+          "Repro tests green; redelivery test adds points once."
+        ],
+        [
+          "55–60",
+          "7 — Deliver",
+          "Debrief with causes, evidence, fix, residual risk."
+        ]
+      ],
+      "origin": "authored",
+      "title": "60 minutes, illustrative"
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Phase 1 — Clarify the symptom (0–6 min)"
+    },
+    {
+      "type": "markdown",
+      "origin": "authored",
+      "md": "**Say:** \"First I want to know whether this is one event delivered twice or the producer publishing twice. Those are different bugs in different services.\""
+    },
+    {
+      "type": "code",
+      "lang": "text",
+      "code": "Read-only. Do not modify files.\nIn logs/2026-*.log find every order processed more than once.\nFor each: orderId, eventId, partition, offset, pod, timestamps.\nGroup them: same eventId + same offset (redelivery) vs\ndifferent offsets (producer published twice).\nAlso list any rebalance, \"leaving the group\" or CommitFailedException\nlines within 60 s of a duplicate. Quote the log lines; don't summarise them.",
+      "origin": "authored",
+      "caption": "Prompt (copy-ready)"
+    },
+    {
+      "type": "markdown",
+      "origin": "authored",
+      "md": "**Verify:** open two of the quoted log lines yourself; check the offsets match. If duplicates share an offset, the producer is not the cause; say that out loud and move on."
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Phase 2 — Explore and read the evidence (6–16 min)"
+    },
+    {
+      "type": "markdown",
+      "origin": "authored",
+      "md": "**Say:** \"Now I'll map the consumer: group, concurrency, poll settings, error handling, and every side effect, and match each to the evidence.\""
+    },
+    {
+      "type": "code",
+      "lang": "text",
+      "code": "Read-only. Do not modify files.\nMap the consumer path for orders.events, with file:line:\n1. Every @KafkaListener: topic, groupId (resolved value), concurrency.\n2. Effective consumer settings: max.poll.records, max.poll.interval.ms,\n   auto-offset-reset, enable-auto-commit, ack mode (defaults if unset).\n3. Error handler bean(s) and their back-off.\n4. Each side effect in the handler, in order, and whether it is idempotent.\n5. Topic partition count vs listener concurrency.\nThen give hypotheses for duplicates, each with: evidence for, evidence\nagainst, and a test that would confirm it. Mark VERIFIED vs ASSUMED.",
+      "origin": "authored",
+      "caption": "Prompt (copy-ready)"
+    },
+    {
+      "type": "markdown",
+      "origin": "authored",
+      "md": "**Verify:** confirm the resolved group id yourself (`loyalty-${app.version}` changes on every release); check the agent used the real client defaults and say when it's guessing. Open `KafkaErrorConfig` and read the back-off."
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Phase 3 — Reproduce (16–28 min)"
+    },
+    {
+      "type": "markdown",
+      "origin": "authored",
+      "md": "**Say:** \"I want to see one event handled twice in a test before I change anything. The logs point at the consumer being kicked out of the group mid-batch.\""
+    },
+    {
+      "type": "code",
+      "lang": "text",
+      "code": "Write a test only; no production changes.\nUse @EmbeddedKafka (spring-kafka-test) or the Testcontainers Kafka module,\nwhichever the repo already uses. 1 partition.\nTest A: listener that takes 1.2 s per record, max.poll.records=5,\nmax.poll.interval.ms=3000. Send 5 events. Count handler calls per event.\nTest B: two containers with group ids loyalty-2.14.1 and loyalty-2.14.2\n(old and new pod during a deploy). Send 10 events. Count handler calls.\nRun both and paste the counts. Explain each number.",
+      "origin": "authored",
+      "caption": "Prompt (copy-ready)"
+    },
+    {
+      "type": "markdown",
+      "origin": "authored",
+      "md": "**Verify:** you see more handler calls than events in both tests, and a `CommitFailedException` in Test A's log. Then flip one setting (`max.poll.records=1`, or the same group id) and see the duplicates disappear, so you know the test is really about that cause."
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Phase 4 — Root causes, and review the agent's fix (28–34 min)"
+    },
+    {
+      "type": "markdown",
+      "origin": "authored",
+      "md": "**Say:** \"I have two confirmed causes and two design gaps. Before I accept the agent's fix I'll check it doesn't swap duplicates for lost or reordered events.\""
+    },
+    {
+      "type": "code",
+      "lang": "text",
+      "code": "Do not modify files. Propose the smallest fix for these confirmed causes:\n1. Batch processing time exceeds max.poll.interval.ms at peaks -> rebalance\n   -> uncommitted batch redelivered.\n2. Group id changes per release -> old and new pods both consume during deploy.\nConstraints: keep per-orderId ordering; no event may be lost; processing must\nbe safe to repeat (at-least-once delivery stays). For each change say what\nnew failure it could introduce.",
+      "origin": "authored",
+      "caption": "Prompt (copy-ready)"
+    },
+    {
+      "type": "markdown",
+      "origin": "authored",
+      "md": "**Verify:** the agent's typical first answer is under **Planted traps** (thread pool plus retry topic). Reject anything that commits the offset before the work is done, or moves failed events to another topic when order matters, and say why."
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Phase 5 — Fix (34–50 min)"
+    },
+    {
+      "type": "markdown",
+      "origin": "authored",
+      "md": "**Say:** \"Duplicates will still happen sometimes, because Kafka delivery is at-least-once. So the real fix is to make processing idempotent, then reduce how often redelivery happens.\""
+    },
+    {
+      "type": "code",
+      "lang": "text",
+      "code": "Implement in this order, running tests after each step:\n1. groupId = \"loyalty-service\" (stable); concurrency = 3 (= partitions).\n2. Migration: processed_event(event_id PK, processed_at). LoyaltyHandler.apply\n   in ONE @Transactional method on a separate bean:\n   INSERT ... ON CONFLICT (event_id) DO NOTHING; if 0 rows, return;\n   else update points and insert an email_outbox row.\n   The listener no longer calls the email client.\n3. max-poll-records: 50.\n4. Error handler: bounded exponential back-off (total well under\n   max.poll.interval.ms), DeadLetterPublishingRecoverer, and\n   JsonProcessingException not retryable.\nShow each diff before the next step.",
+      "origin": "authored",
+      "caption": "Prompt (copy-ready)"
+    },
+    {
+      "type": "markdown",
+      "origin": "authored",
+      "md": "**Verify:** after each step, run the repro tests yourself. Read the handler: dedupe insert, points update and outbox insert are in the same transaction; nothing external is called inside it. Links: [Outbox Pattern](/learn/hld/outbox-pattern/) · [Dead Letter Queues](/learn/hld/dead-letter-queues/)."
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Phase 6 — Verify (50–55 min)"
+    },
+    {
+      "type": "markdown",
+      "origin": "authored",
+      "md": "**Say:** \"Let me prove the fix holds when the same record arrives twice, which will keep happening in production.\""
+    },
+    {
+      "type": "code",
+      "lang": "text",
+      "code": "Add a test: deliver the same OrderEvent (same eventId) twice to\nLoyaltyHandler.apply, and once more after a simulated consumer restart.\nAssert points added once and exactly one email_outbox row.\nThen run the whole suite and paste the summary line. Do not modify other tests.",
+      "origin": "authored",
+      "caption": "Prompt (copy-ready)"
+    },
+    {
+      "type": "markdown",
+      "origin": "authored",
+      "md": "**Verify:** the redelivery test passes; Test A from Phase 3 still shows redelivery (that's expected) but the points are right; the full suite passes on your screen."
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Phase 7 — Deliver (55–60 min)"
+    },
+    {
+      "type": "markdown",
+      "origin": "authored",
+      "md": "**Say:** \"Here's what caused it, how I proved it, what I changed, and what can still happen.\""
+    },
+    {
+      "type": "code",
+      "lang": "text",
+      "code": "Draft a short incident-style summary (do not commit): symptom, evidence\n(log lines, test counts), root causes, fix, how verified, residual risk\n(rare duplicate receipt email), follow-ups (processed_event cleanup,\nDLT alerting, lag dashboard). Max 20 lines.",
+      "origin": "authored",
+      "caption": "Prompt (copy-ready)"
+    },
+    {
+      "type": "markdown",
+      "origin": "authored",
+      "md": "**Verify:** every number in the summary is one you saw in a test run or a log line."
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Planted traps"
+    },
+    {
+      "type": "markdown",
+      "origin": "authored",
+      "md": "Five problems are in the repo excerpt. Two more are in the fix an agent typically proposes first:"
+    },
+    {
+      "type": "code",
+      "lang": "java",
+      "code": "// Agent's first proposal: \"make the listener return fast so the consumer stops rebalancing\"\nprivate final ExecutorService workers = Executors.newFixedThreadPool(8);\n\n@RetryableTopic(attempts = \"4\", backoff = @Backoff(delay = 2000, multiplier = 2))\n@KafkaListener(topics = \"orders.events\", groupId = \"loyalty-service\")\npublic void onMessage(String payload) throws JsonProcessingException {\n    OrderEvent evt = mapper.readValue(payload, OrderEvent.class);\n    workers.submit(() -> handle(evt));    // returns at once\n}",
+      "origin": "authored",
+      "caption": "Agent's first fix proposal"
+    },
+    {
+      "type": "markdown",
+      "origin": "authored",
+      "md": "Reproductions ran in a scratch project (Spring Boot 3.5, spring-kafka 3.3.6 with an embedded broker, PostgreSQL 16 via Testcontainers) unless marked otherwise."
+    },
+    {
+      "type": "expandable",
+      "title": "Trap 1 — Slow side effect in the poll loop: rebalance and redelivery",
+      "blocks": [
+        {
+          "type": "markdown",
+          "origin": "authored",
+          "md": "**The bug:** the listener calls an external email service (about 2 s at p99) for every record. At quiet times a poll returns a few records. At peaks it returns up to 500, and 500 × up to 2 s can pass the 5-minute `max.poll.interval.ms`. The consumer is removed from the group, its offset commit fails, the partition goes to another consumer, and the whole uncommitted batch is processed again.\n\n**Verified:** 1.2 s per record, `max.poll.records=5`, `max.poll.interval.ms=3000`, 5 events: each event was handled 4 times in 20 s with `CommitFailedException` in the log. With `max.poll.records=1`: each handled once.\n\n**How to spot it:** \"leaving the group\" and `CommitFailedException` in the logs near duplicates; any slow I/O in a listener.\n\n**Fix:** take the slow call off the listener path (outbox, Trap 4); size `max-poll-records` so the worst-case batch time is far under `max.poll.interval.ms`; and make processing idempotent anyway (Trap 3), because rebalances also happen for other reasons."
+        }
+      ],
+      "origin": "authored"
+    },
+    {
+      "type": "expandable",
+      "title": "Trap 2 — Group id per release, and concurrency above partitions",
+      "blocks": [
+        {
+          "type": "markdown",
+          "origin": "authored",
+          "md": "**The bug:** `groupId = \"loyalty-${app.version}\"`. During a rolling deploy, old pods are in group `loyalty-2.14.1` and new pods in `loyalty-2.14.2`. Each group gets every event, so events published during the overlap are processed twice. With `auto-offset-reset: latest` the new group also starts at the end, so events the old pods hadn't finished can be skipped. With `earliest` every deploy would replay the whole retained topic.\n\n**Verified:** two consumers in different groups, 10 events: 20 handler calls. Same group: 10.\n\n**Also:** `concurrency = \"6\"` on 3 partitions leaves 3 consumers idle. Not a duplicate cause, just waste and confusing metrics.\n\n**Fix:** a stable group id from config (`loyalty-service`), the same for every version; concurrency ≤ partition count."
+        },
+        {
+          "type": "interactive",
+          "component": "KafkaConsumerGroups",
+          "props": {},
+          "caption": "One group shares the partitions; two groups each get every event.",
+          "origin": "authored"
+        }
+      ],
+      "origin": "authored"
+    },
+    {
+      "type": "expandable",
+      "title": "Trap 3 — No idempotent consumer",
+      "blocks": [
+        {
+          "type": "markdown",
+          "origin": "authored",
+          "md": "**The bug:** `points = points + :n` and \"send email\" run once per *delivery*, not once per *event*. Kafka consumers get at-least-once delivery in practice, so any redelivery (rebalance, crash, deploy) becomes a duplicate.\n\n**How to spot it:** a handler with no dedupe key and a non-idempotent update (`+=`, insert without a unique key, an outbound call).\n\n**Fix:** record the `eventId` in the same transaction as the business change, with a primary key so a repeat is a no-op. The `INSERT ... ON CONFLICT DO NOTHING` claim pattern was checked on PostgreSQL 16 with two racing threads: one got 1 row, the other 0."
+        },
+        {
+          "type": "code",
+          "lang": "java",
+          "code": "@Component\n@RequiredArgsConstructor\nclass LoyaltyHandler {\n    private final JdbcTemplate jdbc;\n\n    @Transactional\n    public void apply(OrderEvent evt) {\n        int fresh = jdbc.update(\"\"\"\n            INSERT INTO processed_event (event_id, processed_at) VALUES (?, now())\n            ON CONFLICT (event_id) DO NOTHING\"\"\", evt.eventId());\n        if (fresh == 0) return;                                   // seen before: skip everything\n\n        int delta = evt.type() == OrderEvent.Type.PAID ? evt.points() : -evt.points();\n        jdbc.update(\"UPDATE loyalty_account SET points = points + ? WHERE customer_id = ?\",\n                    delta, evt.customerId());\n        if (evt.type() == OrderEvent.Type.PAID) {\n            jdbc.update(\"INSERT INTO email_outbox (event_id, customer_id, order_id, kind) VALUES (?, ?, ?, 'RECEIPT')\",\n                        evt.eventId(), evt.customerId(), evt.orderId());\n        }\n    }\n}\n\n@Component\n@RequiredArgsConstructor\npublic class OrderEventListener {\n    private final ObjectMapper mapper;\n    private final LoyaltyHandler handler;                         // separate bean: real transaction\n\n    @KafkaListener(topics = \"orders.events\", groupId = \"loyalty-service\", concurrency = \"3\")\n    public void onMessage(String payload) throws JsonProcessingException {\n        handler.apply(mapper.readValue(payload, OrderEvent.class));   // fast, on the listener thread\n    }\n}",
+          "origin": "authored",
+          "caption": "Fix — idempotent consumer, side effects in one transaction"
+        },
+        {
+          "type": "markdown",
+          "origin": "authored",
+          "md": "Background: [Preventing Duplicate Processing](/learn/hld/p-preventing-duplicate-processing/) · [Idempotency](/learn/hld/idempotency/)."
+        }
+      ],
+      "origin": "authored"
+    },
+    {
+      "type": "expandable",
+      "title": "Trap 4 — Side effects not atomic with the offset commit",
+      "blocks": [
+        {
+          "type": "markdown",
+          "origin": "authored",
+          "md": "**The bug:** the order is: send email → update points → (later) commit offset. A crash or rebalance between any two steps repeats the earlier ones. The email can't be rolled back at all.\n\n**The myth to avoid:** Kafka transactions (\"exactly-once\") cover reading and writing *Kafka* records and offsets together. They do not make a PostgreSQL update or an HTTP email exactly-once.\n\n**Fix:** put the dedupe row, the points change and an `email_outbox` row in one database transaction (Trap 3's code). A separate relay sends outbox emails and marks them sent. That send is still at-least-once, so pass the `eventId` as a dedupe key if the email provider supports one, and accept a rare duplicate receipt otherwise. Points are now exact. Not executed end to end; the outbox relay is standard and out of scope for 60 minutes. Say so."
+        },
+        {
+          "type": "interactive",
+          "component": "OutboxAnimation",
+          "props": {},
+          "caption": "One DB transaction writes the change and the outbox row; a relay sends later.",
+          "origin": "authored"
+        }
+      ],
+      "origin": "authored"
+    },
+    {
+      "type": "expandable",
+      "title": "Trap 5 — Poison message, infinite retry, no DLQ",
+      "blocks": [
+        {
+          "type": "markdown",
+          "origin": "authored",
+          "md": "**The bug:** `FixedBackOff(1000L, UNLIMITED_ATTEMPTS)`. One malformed record (bad JSON, unknown enum) is retried forever. Kafka processes a partition in order, so every later event on that partition waits behind it: lag grows and orders get no points.\n\n**Verified:** a poison record followed by a good one, unlimited back-off: 8 failed attempts in 4 s and the good record never processed.\n\n**How to spot it:** `UNLIMITED_ATTEMPTS` or `Long.MAX_VALUE` in a back-off; no `DeadLetterPublishingRecoverer`. Note the opposite trap too: the no-argument `DefaultErrorHandler` gives up after a few quick attempts and only logs the record, which is silent loss without a DLT.\n\n**Fix:** bounded back-off, a dead-letter topic, and no retries for errors that can never succeed. **Verified:** with this setup the poison record went to the DLT after 1 attempt and the next record was processed. In spring-kafka 3.3.6 the default DLT name was `<topic>-dlt`; older docs show `.DLT`, so check your version or set the destination explicitly."
+        },
+        {
+          "type": "code",
+          "lang": "java",
+          "code": "@Bean\nDefaultErrorHandler kafkaErrorHandler(KafkaTemplate<String, String> template) {\n    var backOff = new ExponentialBackOffWithMaxRetries(4);   // 0.5 s, 1 s, 2 s, 4 s\n    backOff.setInitialInterval(500L);\n    backOff.setMultiplier(2.0);\n    backOff.setMaxInterval(4_000L);                           // total far below max.poll.interval.ms\n    var handler = new DefaultErrorHandler(new DeadLetterPublishingRecoverer(template), backOff);\n    handler.addNotRetryableExceptions(JsonProcessingException.class);   // bad JSON: straight to DLT\n    return handler;\n}",
+          "origin": "authored",
+          "caption": "Fix — bounded retry, DLT, non-retryable parse errors"
+        },
+        {
+          "type": "markdown",
+          "origin": "authored",
+          "md": "If the consumer uses a JSON value deserializer instead of `String`, wrap it in `ErrorHandlingDeserializer` so a bad record reaches this handler instead of failing inside `poll()`. Alert on DLT traffic; a DLT nobody watches is just slower loss."
+        }
+      ],
+      "origin": "authored"
+    },
+    {
+      "type": "expandable",
+      "title": "Trap 6 — Agent's fix: thread pool hand-off commits before processing",
+      "blocks": [
+        {
+          "type": "markdown",
+          "origin": "authored",
+          "md": "**The bug:** `workers.submit(...)` returns at once, so the listener method finishes and the container commits the offset while the work hasn't run yet. A crash or deploy then loses those events for good. Exceptions thrown inside the task go into an unread `Future`, so the error handler (and `@RetryableTopic`) never see them. Eight threads also break per-order ordering: a REFUNDED can run before its PAID.\n\n**Verified:** listener hands the record to an executor whose task is blocked: the group's committed offset was already 1 while `processed` was still false.\n\n**How to spot it:** `submit`, `execute`, `@Async` or `CompletableFuture.runAsync` inside a listener.\n\n**Fix:** reject it. Keep processing on the listener thread and make it fast (Traps 1 and 3). If you need more throughput, add partitions and consumers, or use a library built for per-key parallel processing, as a separate decision."
+        }
+      ],
+      "origin": "authored"
+    },
+    {
+      "type": "expandable",
+      "title": "Trap 7 — Agent's fix: retry topic breaks per-order ordering",
+      "blocks": [
+        {
+          "type": "markdown",
+          "origin": "authored",
+          "md": "**The bug:** `@RetryableTopic` gives *non-blocking* retries: a failing record is moved to a retry topic and the main partition moves on. If `PAID` for order 88213 fails once and `REFUNDED` for the same order succeeds, the refund is applied first, and when `PAID` comes back from the retry topic the customer keeps points for a refunded order.\n\n**How to spot it:** retry topics on a stream where the brief said order matters per key.\n\n**Fix:** for order-sensitive streams use blocking retries on the partition (Trap 5's handler), bounded, then DLT. Or store the last applied version per order and drop stale events. Use non-blocking retries only where events are independent. Not executed: this follows from how retry topics work (the record leaves its partition). Background: [Event-driven architecture](/learn/hld/event-driven-architecture/) · [Messaging & Kafka (book)](/learn/hld/book-09-messaging-kafka-and-event-driven-architecture/)."
+        }
+      ],
+      "origin": "authored"
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Self-score"
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Signal",
+        "0 — miss",
+        "1 — partial",
+        "2 — strong"
+      ],
+      "rows": [
+        [
+          "Clarify",
+          "Started fixing at once.",
+          "Asked when it happens.",
+          "Asked same-event vs two events, time windows, ordering needs, dedupe key."
+        ],
+        [
+          "Explore",
+          "Read the listener only.",
+          "Found the error handler or the group id.",
+          "Mapped group, poll settings, handler, side effects; matched them to log lines."
+        ],
+        [
+          "Plan",
+          "\"Add a dedupe check.\"",
+          "Fix list with no order.",
+          "Causes ranked; idempotency first; each change's new risk stated."
+        ],
+        [
+          "Prompting",
+          "\"Fix the duplicates.\"",
+          "Read-only first, but vague.",
+          "Evidence-first prompts with quoted log lines and VERIFIED/ASSUMED."
+        ],
+        [
+          "Review",
+          "Accepted the thread-pool fix.",
+          "Rejected it without a reason.",
+          "Rejected thread pool and retry topic with the exact failure each causes."
+        ],
+        [
+          "Tests",
+          "None.",
+          "Unit test of the handler only.",
+          "Reproduced redelivery and group duplication with a real broker; redelivery test after fix."
+        ],
+        [
+          "Debugging",
+          "Guessed the cause.",
+          "Right cause, no proof.",
+          "Hypotheses tested one at a time; flipped one setting to confirm."
+        ],
+        [
+          "Communication",
+          "Silent reading.",
+          "Explained at the end.",
+          "Said each hypothesis and what would confirm it before running anything."
+        ],
+        [
+          "Delivery",
+          "\"Fixed.\"",
+          "Summary without residual risk.",
+          "Incident-style debrief: evidence, cause, fix, residual risk, follow-ups."
+        ]
+      ],
+      "origin": "authored",
+      "title": "Score each signal 0–2 (max 18)"
+    },
+    {
+      "type": "markdown",
+      "origin": "authored",
+      "md": "**Passing bar (practice):** 13/18 or more, no 0 in Review or Debugging, and you found Traps 1, 2 and 3 and rejected Trap 6. Shipping the thread-pool hand-off is an automatic fail: it trades duplicates for silent loss."
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Interviewer follow-ups"
+    },
+    {
+      "type": "markdown",
+      "origin": "authored",
+      "md": "Full answers are in the cards below.\n\n- How do you tell redelivery from the producer publishing twice?\n- Why mostly at traffic peaks?\n- Why mostly during deploys?\n- Can't we just turn on exactly-once?\n- What is your dedupe key, and where is it stored?\n- The agent wants a thread pool so the listener returns fast. OK?\n- Why not non-blocking retry topics?\n- One malformed message is stuck. What happens?\n- Can the receipt email be exactly once?\n- How did you reproduce it?\n- How long do you keep `processed_event` rows?"
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Ideal debrief"
+    },
+    {
+      "type": "callout",
+      "variant": "interview",
+      "title": "Say this in about 60 seconds",
+      "md": "\"The duplicates were the same events delivered twice: same event IDs and offsets. Two causes. At peaks, the listener's synchronous email call made a 500-record batch run past max.poll.interval, so the consumer was kicked out and the batch was redelivered; I reproduced that with an embedded broker. During deploys, the group id included the app version, so old and new pods were separate groups and both processed every event; also reproduced. The handler wasn't idempotent, so every redelivery doubled points. The fix: a stable group id and concurrency matching partitions; processing is now idempotent, with the event ID recorded in the same transaction as the points change; the email goes through an outbox; smaller poll batches; and bounded retries with a dead-letter topic instead of retrying a bad message forever. I rejected the agent's thread-pool idea because it commits offsets before the work is done. A rare duplicate receipt is still possible; points are exact. Follow-ups: cleanup of processed events, DLT alerting and a lag dashboard.\"",
+      "origin": "authored"
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "What fails you"
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Failure",
+        "What it looks like",
+        "Do instead"
+      ],
+      "rows": [
+        [
+          "Fixing before evidence",
+          "Adding a dedupe check in minute 3.",
+          "Same event or two events? Logs, offsets, then hypotheses."
+        ],
+        [
+          "Hands-Off (Canva's term)",
+          "Accepting the agent's thread pool + retry topic.",
+          "Ask what each change does to loss and ordering."
+        ],
+        [
+          "Exactly-once myth",
+          "\"Turn on Kafka transactions.\"",
+          "Exactly-once covers Kafka-to-Kafka; idempotent consumer for the DB."
+        ],
+        [
+          "In-memory dedupe",
+          "A `HashSet` of seen IDs.",
+          "Lost on restart, not shared across pods, not thread-safe: use the DB."
+        ],
+        [
+          "Trading duplicates for loss",
+          "Committing early or skipping on error.",
+          "At-least-once plus idempotency; DLT for poison."
+        ],
+        [
+          "No reproduction",
+          "\"I think it's rebalancing.\"",
+          "A test that shows the count going from 5 to 20."
+        ],
+        [
+          "Silent debugging",
+          "Reading logs without narrating.",
+          "Say the hypothesis and what would confirm it."
+        ]
+      ],
+      "origin": "authored"
+    },
+    {
+      "type": "markdown",
+      "origin": "authored",
+      "md": "**Knowledge links:** [Kafka & Event-Driven Systems](/learn/trending/backend-kafka-events/) · [Message Queues](/learn/hld/message-queues/) · [Outbox Pattern](/learn/hld/outbox-pattern/) · [Dead Letter Queues](/learn/hld/dead-letter-queues/) · [Spring Transactions](/learn/spring/spring-33-transactions/) · [Trusting and verifying AI output](/learn/ai-coding/c01-trusting-and-verifying-ai-output/)"
+    }
+  ],
+  "questions": [
+    {
+      "id": "q01",
+      "q": "\"How do you know it's redelivery and not the producer publishing twice?\"",
+      "a": "**Say:** I compared the duplicates in the logs: same eventId, same partition and offset, handled twice. That's one record delivered twice, so the consumer side is the problem. Different offsets with the same business data would mean the producer sent it twice, and the fix would be in the order service.\n\n**Prompt:**\n```text\nRead-only. From the logs, list each duplicated order with eventId,\npartition, offset and pod for every delivery. Quote the lines.\nClassify each as redelivery (same offset) or republished (different offsets).\n```\n\n**Approach:**\n1. Pull orderId, eventId, partition, offset for each duplicate.\n2. Same offset → redelivery (consumer). Different offsets → producer duplicates.\n3. Say the conclusion out loud before going further.\n4. If it's the producer, note idempotent producer / outbox there as a follow-up.\n\n**Verify:** open two duplicate log lines yourself and compare the offsets.\n\n**Remember:** Same offset twice = consumer; two offsets = producer.",
+      "followUps": [],
+      "difficulty": "intermediate",
+      "tag": "P1 · Common",
+      "cue": {
+        "keywords": [
+          "same eventId",
+          "offset",
+          "producer"
+        ],
+        "hook": "Same offset: consumer. Two offsets: producer",
+        "icon": "compare"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q02",
+      "q": "\"Why do the duplicates appear mostly at traffic peaks?\"",
+      "a": "**Say:** At quiet times each poll returns a few records. At peaks it returns up to 500, and each one makes a slow email call, so the batch can run past max.poll.interval. The consumer is then removed from the group, its offset commit fails, and the batch is redelivered. The logs show exactly that, and I reproduced it.\n\n**Approach:**\n1. Find the slow I/O in the listener.\n2. Do the maths: records per poll × worst-case time vs `max.poll.interval.ms`.\n3. Match the log: \"leaving the group\", `CommitFailedException`.\n4. Reproduce with small numbers in a test.\n\n**Verify:** the repro test shows more handler calls than events, and fewer when `max.poll.records` drops to 1.\n\n**Remember:** Batch time > max.poll.interval → kicked out → redelivered.",
+      "followUps": [],
+      "difficulty": "advanced",
+      "tag": "P0 · Core",
+      "cue": {
+        "keywords": [
+          "max.poll.interval",
+          "commit fails",
+          "reproduced"
+        ],
+        "hook": "Slow batch, kicked out, redelivered",
+        "icon": "number"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q03",
+      "q": "\"And why mostly during deploys?\"",
+      "a": "**Say:** The group id contains the app version. During a rolling deploy, old and new pods are in different consumer groups, and each group gets every event, so anything published during the overlap is processed twice. The new group also starts at latest, so it can skip events too. The fix is one stable group id for all versions.\n\n**Approach:**\n1. Resolve the group id from config yourself.\n2. Remember: each group gets every event; inside a group, partitions are shared.\n3. Fix: `groupId = \"loyalty-service\"`.\n4. Check concurrency ≤ partitions while you're there.\n\n**Verify:** a test with two group ids shows 20 calls for 10 events; with one id, 10.\n\n**Remember:** One service, one stable group id.",
+      "followUps": [],
+      "difficulty": "intermediate",
+      "tag": "P1 · Common",
+      "cue": {
+        "keywords": [
+          "group id",
+          "every event",
+          "stable"
+        ],
+        "hook": "One service, one stable group id",
+        "icon": "compare"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q04",
+      "q": "\"Can't we just enable exactly-once in Kafka?\"",
+      "a": "**Say:** Not for this. Kafka's exactly-once covers reading from Kafka and writing to Kafka, with offsets in the same transaction. Our side effects are a PostgreSQL update and an email, and Kafka can't roll those back. So we keep at-least-once delivery and make our processing idempotent, with the event ID recorded in the same database transaction.\n\n**Approach:**\n1. Say what Kafka transactions cover: Kafka records and offsets.\n2. Say what they don't: databases, HTTP calls, emails.\n3. Design: at-least-once + idempotent consumer.\n4. Link: [Delivery Semantics](/learn/hld/delivery-semantics/).\n\n**Verify:** the handler's dedupe insert and business update are in one transaction; a redelivery test adds points once.\n\n**Remember:** Exactly-once stops at Kafka's edge; idempotency covers the rest.",
+      "followUps": [],
+      "difficulty": "intermediate",
+      "tag": "P1 · Common",
+      "cue": {
+        "keywords": [
+          "writing to Kafka",
+          "idempotent",
+          "same database transaction"
+        ],
+        "hook": "Exactly-once stops at Kafka's edge",
+        "icon": "warn"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q05",
+      "q": "\"What is your dedupe key, and where is it stored?\"",
+      "a": "**Say:** The producer's eventId, which is unique and stable per event. I store it in a processed_event table with a primary key, inserted with ON CONFLICT DO NOTHING in the same transaction as the points update. If the insert affects no rows, we've seen it and skip. Not in memory: that's lost on restart and not shared across pods.\n\n**Approach:**\n1. Confirm the key is really unique per event (ask; check the producer).\n2. PK on `event_id`; claim-first in the same transaction.\n3. 0 rows → return without side effects.\n4. Plan cleanup (see the retention card).\n\n**Verify:** a test applies the same event twice and checks points and outbox rows once.\n\n**Remember:** Dedupe in the same transaction, keyed by eventId.",
+      "followUps": [],
+      "difficulty": "advanced",
+      "tag": "P0 · Core",
+      "cue": {
+        "keywords": [
+          "eventId",
+          "ON CONFLICT DO NOTHING",
+          "same transaction"
+        ],
+        "hook": "Claim the eventId in the same transaction",
+        "icon": "flow"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q06",
+      "q": "\"The agent suggests a thread pool so the listener returns fast. Fine?\"",
+      "a": "**Say:** No. The listener returns before the work runs, so the offset is committed early: a crash loses those events. Exceptions inside the task disappear into a Future, so retries and the DLT never see them. And eight threads break per-order ordering. I'd rather make the listener fast by moving the email to an outbox and keep processing on the listener thread.\n\n**Prompt:**\n```text\nDo not modify files. For the proposed thread-pool version, explain:\n(1) when the offset is committed relative to the work, (2) where an exception\nthrown inside the task goes, (3) what happens to ordering for one orderId.\nPoint to the spring-kafka behaviour you rely on and mark it VERIFIED or ASSUMED.\n```\n\n**Approach:**\n1. Ask: when is the offset committed relative to the work?\n2. Ask: where do exceptions go?\n3. Ask: what happens to per-key order?\n4. Offer the alternative: fast handler, outbox, more partitions if needed.\n\n**Verify:** I tested the hand-off: the committed offset moved while the task was still blocked.\n\n**Remember:** Never commit before the work is done.",
+      "followUps": [],
+      "difficulty": "intermediate",
+      "tag": "P1 · Common",
+      "cue": {
+        "keywords": [
+          "committed early",
+          "Future",
+          "ordering"
+        ],
+        "hook": "Never commit before the work is done",
+        "icon": "warn"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q07",
+      "q": "\"Why not use non-blocking retry topics? They stop one failure blocking the partition.\"",
+      "a": "**Say:** Because order matters per order here. A retry topic moves the failing PAID off its partition while the REFUNDED for the same order goes ahead, so they apply in the wrong order. For this stream I use bounded blocking retries, then a dead-letter topic. Retry topics are fine where events are independent.\n\n**Approach:**\n1. Ask whether order matters per key (it did, in the clarify step).\n2. Order matters → blocking retries, bounded, then DLT.\n3. Independent events → retry topics are fine.\n4. Alternative: store the last applied version per key and drop stale events.\n\n**Verify:** the error handler is a `DefaultErrorHandler` with a bounded back-off and a recoverer, not `@RetryableTopic`, on this listener.\n\n**Remember:** Order matters → block briefly, then DLT.",
+      "followUps": [],
+      "difficulty": "intermediate",
+      "tag": "P1 · Common",
+      "cue": {
+        "keywords": [
+          "order matters",
+          "retry topic",
+          "blocking retries"
+        ],
+        "hook": "Order matters: block briefly, then DLT",
+        "icon": "flow"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q08",
+      "q": "\"One malformed message is stuck. What happens with the current config, and what do you do?\"",
+      "a": "**Say:** With unlimited retries, it's retried forever and every later event on that partition waits behind it, so lag grows. In my test the next record never ran. I'd bound the retries, mark parse errors as not retryable, send failures to a dead-letter topic, and alert on it. Then fix or replay the message from the DLT.\n\n**Approach:**\n1. Spot `UNLIMITED_ATTEMPTS` in the back-off.\n2. Bounded back-off + `DeadLetterPublishingRecoverer`.\n3. `addNotRetryableExceptions(JsonProcessingException.class)`.\n4. Alert on DLT traffic; check the DLT name your version uses.\n\n**Verify:** a test sends a poison record then a good one: the good one is processed and the poison one is on the DLT.\n\n**Remember:** Poison goes to the DLT, not round in circles.",
+      "followUps": [],
+      "difficulty": "intermediate",
+      "tag": "P1 · Common",
+      "cue": {
+        "keywords": [
+          "retried forever",
+          "dead-letter topic",
+          "not retryable"
+        ],
+        "hook": "Poison goes to the DLT",
+        "icon": "warn"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q09",
+      "q": "\"Can the receipt email be sent exactly once?\"",
+      "a": "**Say:** Not strictly: an email provider is outside our transaction. I can make it close: the email request is written to an outbox in the same transaction as the points, so it's never lost or doubled by Kafka redelivery. The relay can still send twice if it crashes after sending, so I'd pass the eventId as a dedupe key if the provider supports one.\n\n**Approach:**\n1. Say \"not strictly\" and why.\n2. Outbox row in the same transaction as the business change.\n3. Relay sends, marks sent; at-least-once remains.\n4. Provider dedupe key if available; otherwise accept a rare duplicate.\n\n**Verify:** only the relay calls the email client; the listener no longer does.\n\n**Remember:** Outbox makes it exact-ish; the provider is the last mile.",
+      "followUps": [],
+      "difficulty": "intermediate",
+      "tag": "P1 · Common",
+      "cue": {
+        "keywords": [
+          "outbox",
+          "same transaction",
+          "dedupe key"
+        ],
+        "hook": "Outbox in the transaction, provider dedupes",
+        "icon": "flow"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q10",
+      "q": "\"How did you reproduce it?\"",
+      "a": "**Say:** With an embedded Kafka broker in a test. One partition, a listener taking 1.2 seconds per record, max.poll.records 5 and max.poll.interval 3 seconds: five events were handled four times each. Then I changed one setting and the duplicates went away, so I know the test is about that cause. A second test with two group ids showed every event twice.\n\n**Approach:**\n1. Shrink the real numbers into a fast test.\n2. Count handler calls per event.\n3. Change one variable; watch the effect.\n4. Keep the test as a regression check.\n\n**Verify:** the counts are on your screen, from a run you started.\n\n**Remember:** Shrink the numbers, count the calls, flip one setting.",
+      "followUps": [],
+      "difficulty": "intermediate",
+      "tag": "P1 · Common",
+      "cue": {
+        "keywords": [
+          "embedded Kafka",
+          "max.poll.records",
+          "one setting"
+        ],
+        "hook": "Shrink, count, flip one setting",
+        "icon": "list"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q11",
+      "q": "\"processed_event grows forever. How long do you keep rows?\"",
+      "a": "**Say:** Longer than any realistic redelivery window: the topic's retention plus a safety margin, because a replay from the oldest retained offset must still be caught. Then a scheduled delete in small batches, or a time-partitioned table where old partitions are dropped. I'd agree the number with whoever owns topic retention.\n\n**Approach:**\n1. Rule: keep ≥ topic retention + margin.\n2. Clean up in batches or by dropping time partitions.\n3. Index on `processed_at` if deleting by time.\n4. Write the decision down for the owners.\n\n**Verify:** the cleanup job and its retention value are in config, with a comment linking it to topic retention.\n\n**Remember:** Keep dedupe rows longer than the topic keeps events.",
+      "followUps": [],
+      "difficulty": "intermediate",
+      "tag": "P1 · Common",
+      "cue": {
+        "keywords": [
+          "retention",
+          "small batches",
+          "time-partitioned"
+        ],
+        "hook": "Dedupe outlives the topic's retention",
+        "icon": "number"
+      },
+      "origin": "authored"
+    }
+  ],
+  "revise": {
+    "mustKnow": [
+      "First check same eventId + same offset (redelivery) vs different offsets (producer duplicates).",
+      "Batch time above max.poll.interval.ms → consumer leaves the group → commit fails → batch redelivered.",
+      "Each consumer group gets every event: never put a version or hostname in the group id.",
+      "Concurrency above the partition count leaves consumers idle.",
+      "Kafka delivery is at-least-once in practice: make the consumer idempotent.",
+      "Dedupe: eventId with a primary key, claimed with ON CONFLICT DO NOTHING in the same transaction as the business change.",
+      "Kafka exactly-once covers Kafka-to-Kafka only, not DB updates or emails.",
+      "External side effects go through an outbox; the relay is still at-least-once.",
+      "Bounded retries + dead-letter topic; parse errors not retryable; alert on the DLT.",
+      "Never hand work to a thread pool from a listener: the offset commits before the work is done.",
+      "Retry topics reorder events for a key; use blocking retries where order matters."
+    ],
+    "traps": [
+      "Slow email call inside the listener.",
+      "groupId = loyalty-${app.version}.",
+      "points = points + n with no dedupe key.",
+      "Email sent before the DB update, outside any transaction.",
+      "FixedBackOff with UNLIMITED_ATTEMPTS and no DLT.",
+      "Agent's executor hand-off (commit before processing).",
+      "Agent's @RetryableTopic on an order-sensitive stream."
+    ],
+    "memoryCue": "SPLIT-ID: Same offset? Poll batch vs interval, Lone stable group, Idempotent consumer, Transaction holds dedupe + change + outbox, DLT not infinite loops.",
+    "sheet": [
+      "0–6 symptom · 6–16 evidence · 16–28 reproduce · 28–34 causes + reject agent fix · 34–50 fix · 50–55 verify · 55–60 debrief"
+    ]
+  }
+}

@@ -1,0 +1,874 @@
+{
+  "id": "ai-coding.e02-mock-payment-retry-in-an-existing-repo",
+  "subject": "ai-coding",
+  "slug": "e02-mock-payment-retry-in-an-existing-repo",
+  "title": "Mock: Payment Retry in an Existing Repo",
+  "summary": "A timed 60-minute existing-repo mock: make PSP retries safe in a Spring Boot payments service. Six planted bugs (retry without idempotency key, retrying declines, self-invoked @Transactional, no jitter, swallowed exception, key without UNIQUE), failing tests first, and the 60-second debrief.",
+  "difficulty": "advanced",
+  "estMinutes": {
+    "learn": 25,
+    "revise": 4
+  },
+  "origin": "authored",
+  "tags": [
+    "ai-coding",
+    "interview",
+    "mock",
+    "payments",
+    "idempotency",
+    "retries",
+    "transactions"
+  ],
+  "group": "E · Mock Interviews",
+  "subgroup": "Timed full mocks",
+  "order": 501,
+  "sources": [],
+  "related": [
+    "hld.fundamentals.idempotency",
+    "hld.questions.q-idempotency-retries",
+    "hld.book.31-design-a-payment-system",
+    "hld.patterns.p-preventing-duplicate-processing",
+    "hld.fundamentals.circuit-breaker-pattern",
+    "spring.course.spring-33",
+    "spring.course.spring-34",
+    "spring.course.spring-22",
+    "spring.course.spring-40",
+    "trending.backend-microservices-resilience",
+    "ai-coding.b07-integrate-a-third-party-api",
+    "ai-coding.a08-debugging-with-ai"
+  ],
+  "learn": [
+    {
+      "type": "markdown",
+      "origin": "authored",
+      "md": "**How to use this mock:** 60-minute timer, screen shared or recorded, your real agent setup. Read the repo excerpt as if it were the real repo, and keep the **Planted traps** reveals closed until you have your own list.\n\nFormat: a feature in an existing codebase you did not write, with AI allowed. Debug-and-extend rounds on an existing repo are described publicly by several companies and prep sites; the brief, code and timings here are illustrative practice material, not any company's real question.\n\nKnowledge lives elsewhere; this page is what to do and say. Background: [Idempotency](/learn/hld/idempotency/) · [Idempotency and Safe Retries](/learn/hld/q-idempotency-retries/) · scenario playbook: [Integrate a Third-Party API](/learn/ai-coding/b07-integrate-a-third-party-api/)."
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "The brief"
+    },
+    {
+      "type": "callout",
+      "variant": "interview",
+      "title": "What the interviewer says",
+      "md": "\"This is our payments service. Checkout fails a few times a day because the payment provider times out. Product wants automatic retries so a blip doesn't fail the order. Mobile clients also retry `POST /payments` on their side when the network drops. Make retries safe. Someone already started this with an agent; it's in `PaymentService`. Use your AI tools, and tell me what you'd ship.\"",
+      "origin": "authored"
+    },
+    {
+      "type": "markdown",
+      "origin": "authored",
+      "md": "**You are given:** `payments-service` (Spring Boot 3, Java 21, PostgreSQL, Flyway, JUnit 5, Testcontainers), about 40 classes, a green test suite, a clean git tree. The PSP (payment service provider) is behind `PspClient`; tests use a fake.\n\n**Done means:** no double charge under provider timeouts or client retries; transient failures retried safely; declines fail fast; tests prove it; you can explain every line."
+    },
+    {
+      "type": "code",
+      "lang": "java",
+      "code": "@Service\n@RequiredArgsConstructor\n@Slf4j\npublic class PaymentService {\n    private final PaymentRepository payments;\n    private final PspClient psp;\n\n    public PaymentResponse pay(String merchantId, String idemKey, PayRequest req) {\n        if (idemKey != null) {\n            Optional<Payment> existing = payments.findByMerchantIdAndIdempotencyKey(merchantId, idemKey);\n            if (existing.isPresent()) return PaymentResponse.from(existing.get());\n        }\n        return chargeWithRetry(merchantId, idemKey, req);\n    }\n\n    @Transactional\n    public PaymentResponse chargeWithRetry(String merchantId, String idemKey, PayRequest req) {\n        Payment p = payments.save(Payment.pending(merchantId, idemKey, req));\n        for (int attempt = 1; attempt <= 3; attempt++) {\n            try {\n                PspCharge charge = psp.charge(req.cardToken(), req.amountMinor(), req.currency());\n                p.markCaptured(charge.id());\n                payments.save(p);\n                return PaymentResponse.from(p);\n            } catch (Exception e) {\n                log.warn(\"charge attempt {} failed\", attempt);\n                sleepQuietly(1000);\n            }\n        }\n        p.markFailed();\n        payments.save(p);\n        return PaymentResponse.from(p);\n    }\n\n    private static void sleepQuietly(long ms) {\n        try { Thread.sleep(ms); } catch (InterruptedException ignored) { }\n    }\n}",
+      "origin": "authored",
+      "caption": "Repo excerpt — PaymentService.java (as found)"
+    },
+    {
+      "type": "code",
+      "lang": "java",
+      "code": "public interface PspClient {\n    /**\n     * @throws PspTimeoutException   connect or read timeout (outcome unknown)\n     * @throws PspServerException    5xx or 429 from the provider\n     * @throws PspDeclinedException  card declined (402)\n     * @throws PspRejectedException  any other 4xx (bad request, auth)\n     */\n    PspCharge charge(String cardToken, long amountMinor, String currency, @Nullable String idempotencyKey);\n\n    default PspCharge charge(String cardToken, long amountMinor, String currency) {\n        return charge(cardToken, amountMinor, currency, null);\n    }\n}",
+      "origin": "authored",
+      "caption": "Repo excerpt — PspClient.java"
+    },
+    {
+      "type": "code",
+      "lang": "sql",
+      "code": "-- V3__payment_idempotency.sql\nALTER TABLE payment ADD COLUMN idempotency_key VARCHAR(64);\nCREATE INDEX idx_payment_idempotency_key ON payment (merchant_id, idempotency_key);",
+      "origin": "authored",
+      "caption": "Repo excerpt — the last migration"
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Ask this",
+        "Why it matters",
+        "If they say \"you decide\""
+      ],
+      "rows": [
+        [
+          "Does the PSP accept an idempotency key? What is its window?",
+          "Decides whether a retry after a timeout is safe at all.",
+          "Assume yes (the client has the parameter); check its docs."
+        ],
+        [
+          "Which PSP errors are transient?",
+          "Retry classification.",
+          "Timeouts, 5xx, 429 retry; declines and other 4xx never."
+        ],
+        [
+          "What timeout does the caller (checkout) use?",
+          "Total retry time must fit inside it.",
+          "Assume 10 s; keep our budget under it."
+        ],
+        [
+          "Is `Idempotency-Key` required from clients?",
+          "Without it, client retries can't be deduplicated.",
+          "Required for `POST /payments`; 400 if missing."
+        ],
+        [
+          "Is there a reconciliation job for stuck payments?",
+          "Where unknown outcomes go.",
+          "Add an UNKNOWN status and name the job as follow-up."
+        ]
+      ],
+      "origin": "authored",
+      "title": "Clarifying questions (no AI yet)"
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Time plan"
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Min",
+        "Phase",
+        "Checkpoint before moving on"
+      ],
+      "rows": [
+        [
+          "0–5",
+          "1 — Clarify",
+          "Assumptions written; done criteria agreed."
+        ],
+        [
+          "5–14",
+          "2 — Explore and trace",
+          "One request traced controller → service → PspClient → DB, with file paths you opened."
+        ],
+        [
+          "14–20",
+          "3 — Plan and classify failures",
+          "Failure table agreed: retry / fail / unknown for each PSP error."
+        ],
+        [
+          "20–30",
+          "4 — Failing tests first",
+          "Red tests: timeout-after-charge, duplicate concurrent request, decline not retried."
+        ],
+        [
+          "30–47",
+          "5 — Fix in small steps",
+          "Each step green before the next: constraint, transaction split, keyed retry with jitter."
+        ],
+        [
+          "47–55",
+          "6 — Review and run",
+          "Full suite green on screen; diff read line by line."
+        ],
+        [
+          "55–60",
+          "7 — Deliver",
+          "Debrief; rollout plan; follow-ups named."
+        ]
+      ],
+      "origin": "authored",
+      "title": "60 minutes, illustrative"
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Phase 1 — Clarify (0–5 min)"
+    },
+    {
+      "type": "markdown",
+      "origin": "authored",
+      "md": "**Say:** \"Retrying a payment is only safe if a retry can't charge twice, so before any code I want to know whether the provider supports idempotency keys and which errors are really transient.\""
+    },
+    {
+      "type": "code",
+      "lang": "text",
+      "code": "Create NOTES.md at the repo root with exactly this content. Touch no other file.\n# Assumptions (agreed with interviewer)\n- PSP accepts an idempotency key; key window: [answer]\n- Transient: PspTimeoutException, PspServerException (5xx, 429). Never retry declines / 4xx.\n- Caller (checkout) timeout: [answer] s; our total retry budget stays below it.\n- Idempotency-Key header is required on POST /payments (400 if missing).\n- Unknown outcomes -> status UNKNOWN; reconciliation job is a follow-up.\n# Done = no double charge, safe transient retries, tests prove it.",
+      "origin": "authored",
+      "caption": "Prompt (copy-ready)"
+    },
+    {
+      "type": "markdown",
+      "origin": "authored",
+      "md": "**Verify:** ask the questions in the brief table first, then fill the answers in; `git diff` shows only `NOTES.md`. You'll point at it later when a follow-up changes an assumption."
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Phase 2 — Explore and trace (5–14 min)"
+    },
+    {
+      "type": "markdown",
+      "origin": "authored",
+      "md": "**Say:** \"I'll have the agent map the payment path read-only, then I'll open the files it names to check it's right.\""
+    },
+    {
+      "type": "code",
+      "lang": "text",
+      "code": "Read-only. Do not modify any files.\nTrace POST /payments end to end. Give file:line for:\n1. Controller method and how Idempotency-Key is read.\n2. Every PaymentService method on the path, and where transactions start.\n   Note any call to a @Transactional method on `this`.\n3. Every PspClient method and the exceptions each can throw.\n4. The payment table: columns, indexes, constraints (from Flyway files).\n5. Existing tests for this path and how the PSP is faked.\n6. Retry/resilience libraries on the classpath (pom.xml).\nMark each point VERIFIED or ASSUMED. List risks you see, no fixes yet.",
+      "origin": "authored",
+      "caption": "Prompt (copy-ready)"
+    },
+    {
+      "type": "markdown",
+      "origin": "authored",
+      "md": "**Verify:** open `PaymentService` and the V3 migration yourself; confirm whether the agent noticed the self-call `pay()` → `chargeWithRetry()` and that V3 creates a plain index, not a unique one. If the agent missed either, say so out loud: that's a review signal."
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Phase 3 — Plan and classify failures (14–20 min)"
+    },
+    {
+      "type": "markdown",
+      "origin": "authored",
+      "md": "**Say:** \"Here's the failure table I want the code to follow. The key point: a timeout means we don't know if money moved, so we only retry it with the same idempotency key, and if we still don't know, we mark it unknown, not failed.\""
+    },
+    {
+      "type": "code",
+      "lang": "text",
+      "code": "/plan\nPlan the change. Do not edit files.\nRules:\n- Claim the idempotency key first: INSERT ... ON CONFLICT (merchant_id,\n  idempotency_key) DO NOTHING, backed by a UNIQUE constraint (new migration).\n  Existing key + same body -> return stored result; still PENDING -> 409;\n  different body -> 422.\n- Three steps: tx1 insert PENDING and commit; call PSP outside any transaction;\n  tx2 record the result. Transactions live in a separate bean (no self-calls).\n- PSP key = \"pay-\" + payment id, the same on every attempt.\n- Retry only PspTimeoutException and PspServerException: max 3 attempts,\n  exponential backoff with full jitter, cap 2 s, total under 8 s.\n- Declined/Rejected: no retry, status FAILED.\n- Retries exhausted on timeout: status UNKNOWN, logged with the exception.\nList files, migration, the order of steps, and the test for each step.",
+      "origin": "authored",
+      "caption": "Prompt (copy-ready)"
+    },
+    {
+      "type": "table",
+      "headers": [
+        "PSP outcome",
+        "Retry?",
+        "Final status"
+      ],
+      "rows": [
+        [
+          "Success",
+          "—",
+          "CAPTURED"
+        ],
+        [
+          "`PspTimeoutException`",
+          "Yes, same key",
+          "CAPTURED if a retry succeeds, else UNKNOWN"
+        ],
+        [
+          "`PspServerException` (5xx, 429)",
+          "Yes, same key; honour `Retry-After` if given",
+          "CAPTURED or UNKNOWN"
+        ],
+        [
+          "`PspDeclinedException`",
+          "Never",
+          "FAILED"
+        ],
+        [
+          "`PspRejectedException` (other 4xx)",
+          "Never; it's our bug or config",
+          "FAILED, alert"
+        ]
+      ],
+      "origin": "authored",
+      "title": "Failure classification"
+    },
+    {
+      "type": "markdown",
+      "origin": "authored",
+      "md": "**Verify:** the plan has a new migration (never edit V3, it has already run); no PSP call inside `@Transactional`; the key is derived from the payment, not generated per attempt; FAILED and UNKNOWN are different. Background: [Spring Transactions](/learn/spring/spring-33-transactions/) · [AOP proxies](/learn/spring/spring-22-aop-cross-cutting-proxies/)."
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Phase 4 — Failing tests first (20–30 min)"
+    },
+    {
+      "type": "markdown",
+      "origin": "authored",
+      "md": "**Say:** \"I want three tests that fail on the current code: a timeout after the provider already charged, two identical requests at once, and a decline. If they don't fail now, they won't prove the fix.\""
+    },
+    {
+      "type": "code",
+      "lang": "text",
+      "code": "Write tests only. Do not change production code.\nUse the existing fake PSP pattern (or add FakePspClient in src/test) that\nrecords every charge and honours idempotency keys like a real PSP.\nTestcontainers PostgreSQL, no H2.\n1. Fake charges the card, then throws PspTimeoutException on the first call.\n   Expect exactly ONE recorded charge and status CAPTURED.\n2. Two threads, same merchant + Idempotency-Key, released by a CountDownLatch.\n   Expect ONE payment row and ONE charge.\n3. Fake throws PspDeclinedException. Expect exactly one PSP call, status FAILED.\nRun them and paste the output. They should FAIL now; tell me why each fails.",
+      "origin": "authored",
+      "caption": "Prompt (copy-ready)"
+    },
+    {
+      "type": "markdown",
+      "origin": "authored",
+      "md": "**Verify:** all three are red for the right reason (two charges; two rows; three calls), not because of a compile error or a broken fixture. Read the fake: it must behave like a PSP that honours keys, or test 1 proves nothing."
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Phase 5 — Fix in small steps (30–47 min)"
+    },
+    {
+      "type": "markdown",
+      "origin": "authored",
+      "md": "**Say:** \"I'll do this in three small commits' worth of change, running the tests after each: the unique constraint, then the transaction split, then the keyed retry with jitter.\""
+    },
+    {
+      "type": "code",
+      "lang": "text",
+      "code": "Step 1 of 3 only: migration V4 adding\nCONSTRAINT uk_payment_merchant_idem UNIQUE (merchant_id, idempotency_key)\nplus request_hash VARCHAR(64), and PaymentTx.claim(...) using\nINSERT ... ON CONFLICT DO NOTHING via a native @Modifying query.\nDo not touch the retry yet. Show the diff, run the tests, paste output.\n(Then: \"Step 2 of 3: move transactions into PaymentTx and call the PSP\noutside them.\" Then: \"Step 3 of 3: RetryPolicy per the plan.\")",
+      "origin": "authored",
+      "caption": "Prompt (copy-ready)"
+    },
+    {
+      "type": "markdown",
+      "origin": "authored",
+      "md": "**Verify:** after each step, run the suite yourself and see the matching test turn green; `git diff` shows only the files for that step. Check that existing duplicates would block the V4 migration in production (run a `GROUP BY ... HAVING count(*) > 1` query first) and say so."
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Phase 6 — Review and run (47–55 min)"
+    },
+    {
+      "type": "markdown",
+      "origin": "authored",
+      "md": "**Say:** \"Before I call it done I'll read the diff the way a payments reviewer would: money paths, exception paths, transaction boundaries.\""
+    },
+    {
+      "type": "code",
+      "lang": "text",
+      "code": "Review the full diff. Do not modify files.\nFor every exception that can reach PaymentService.pay, say: is it retried,\nwhat status results, is it logged with the stack trace.\nConfirm no PSP call happens inside a transaction and no @Transactional\nmethod is called on `this`. Confirm the PSP key is identical across attempts.\nOutput: file:line | finding | severity | VERIFIED/ASSUMED.",
+      "origin": "authored",
+      "caption": "Prompt (copy-ready)"
+    },
+    {
+      "type": "markdown",
+      "origin": "authored",
+      "md": "**Verify:** run the full suite yourself and quote the numbers; grep the diff for `catch (Exception`, `@Transactional`, `Thread.sleep` and `InterruptedException`, and read each hit."
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Phase 7 — Deliver (55–60 min)"
+    },
+    {
+      "type": "markdown",
+      "origin": "authored",
+      "md": "**Say:** \"Let me summarise what changed, what I proved, and what I'd want before this goes live.\""
+    },
+    {
+      "type": "code",
+      "lang": "text",
+      "code": "Draft a PR description (do not commit): problem, root causes found,\nchanges, tests added with their real results, migration risk, rollout plan,\nfollow-ups (reconciliation job for UNKNOWN). Max 25 lines.",
+      "origin": "authored",
+      "caption": "Prompt (copy-ready)"
+    },
+    {
+      "type": "markdown",
+      "origin": "authored",
+      "md": "**Verify:** every claim in the PR text matches something you saw on screen; follow-ups are marked as not done."
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Planted traps"
+    },
+    {
+      "type": "markdown",
+      "origin": "authored",
+      "md": "The repo excerpt above holds six planted problems. Write your list first. Reproductions were run in a scratch project (Spring Boot 3.5, PostgreSQL 16 via Testcontainers, plus plain-Java simulations of the PSP) unless marked otherwise."
+    },
+    {
+      "type": "expandable",
+      "title": "Trap 1 — Non-idempotent retry: the double charge",
+      "blocks": [
+        {
+          "type": "markdown",
+          "origin": "authored",
+          "md": "**The bug:** `psp.charge(...)` is called without an idempotency key. A read timeout often means the PSP *did* charge and the response was lost. The retry charges again.\n\n**Verified (simulation):** a fake PSP that charges and then times out on the first call: without a key, 2 charges on the card; with a stable key, 1 charge (2 calls, the second deduplicated).\n\n**How to spot it:** any retry around a call that moves money or sends something; ask \"what if the first call succeeded and only the response was lost?\"\n\n**Fix:** a key derived from *our* payment, created once and sent on every attempt. Many PSPs support this (Stripe's `Idempotency-Key` header is the well-known example); confirm this provider's support and how long it keeps keys. If it has no keys, look the charge up by your own reference before retrying."
+        },
+        {
+          "type": "code",
+          "lang": "java",
+          "code": "String pspKey = \"pay-\" + payment.getId();          // same value on every attempt\nPspCharge charge = retry.call(() ->\n        psp.charge(payment.getCardToken(), payment.getAmountMinor(), payment.getCurrency(), pspKey));",
+          "origin": "authored",
+          "caption": "Fix — one key per payment, reused"
+        }
+      ],
+      "origin": "authored"
+    },
+    {
+      "type": "expandable",
+      "title": "Trap 2 — Retrying errors that will never succeed",
+      "blocks": [
+        {
+          "type": "markdown",
+          "origin": "authored",
+          "md": "**The bug:** `catch (Exception e)` retries a decline or a 400 exactly like a timeout. A declined card gets three attempts at the issuer, and some card schemes and issuers look at repeated declines, so it can make things worse. A 400 is our bug and will fail three times in a row.\n\n**How to spot it:** a retry loop with no classification of the exception.\n\n**Fix:** retry only `PspTimeoutException` and `PspServerException` (5xx, 429, honouring `Retry-After`). Declines and other 4xx fail at once, with the reason stored. Not executed beyond a trivial count; this follows from the exception contract in `PspClient`."
+        }
+      ],
+      "origin": "authored"
+    },
+    {
+      "type": "expandable",
+      "title": "Trap 3 — @Transactional that never starts, and a network call inside it if it did",
+      "blocks": [
+        {
+          "type": "markdown",
+          "origin": "authored",
+          "md": "**The bug, part 1:** `pay()` calls `chargeWithRetry()` on `this`. Spring's `@Transactional` works through a proxy, and a self-call skips the proxy, so there is no transaction at all. **Verified:** inside the method, `TransactionSynchronizationManager.isActualTransactionActive()` was `false` via the self-call and `true` when the same method was called through the bean.\n\n**Part 2:** if someone \"fixes\" it by calling through the proxy, it gets worse: the PSP call and up to 3 seconds of `sleep` run inside a DB transaction, holding a pooled connection. A rollback cannot undo a charge, so you can end up with money taken and no payment row.\n\n**How to spot it:** `@Transactional` on a method called from the same class; any remote call or sleep between transaction start and commit.\n\n**Fix:** a separate bean owns the short transactions; the PSP call sits between them."
+        },
+        {
+          "type": "code",
+          "lang": "java",
+          "code": "@Component\n@RequiredArgsConstructor\nclass PaymentTx {\n    private final PaymentRepository payments;\n\n    @Transactional\n    public Claim claim(String merchantId, String idemKey, PayRequest req) {\n        int inserted = payments.insertIfAbsent(merchantId, idemKey, req.hash(), req.orderId(),\n                req.amountMinor(), req.currency(), req.cardToken());     // ON CONFLICT DO NOTHING\n        Payment p = payments.findByMerchantIdAndIdempotencyKey(merchantId, idemKey).orElseThrow();\n        return inserted == 1 ? Claim.fresh(p) : Claim.existing(p, req.hash());\n    }\n\n    @Transactional\n    public PaymentResponse record(long paymentId, PaymentOutcome outcome) {\n        Payment p = payments.findById(paymentId).orElseThrow();\n        p.apply(outcome);                      // CAPTURED / FAILED / UNKNOWN\n        return PaymentResponse.from(p);\n    }\n}\n\n@Service\n@RequiredArgsConstructor\n@Slf4j\npublic class PaymentService {\n    private final PaymentTx tx;                // separate bean: calls go through the proxy\n    private final PspClient psp;\n    private final RetryPolicy retry;\n\n    public PaymentResponse pay(String merchantId, String idemKey, PayRequest req) {\n        Claim claim = tx.claim(merchantId, idemKey, req);           // tx 1, committed\n        if (!claim.isFresh()) return claim.replay();                 // stored result, 409 or 422\n        Payment p = claim.payment();\n        String pspKey = \"pay-\" + p.getId();\n        try {\n            PspCharge c = retry.call(() -> psp.charge(p.getCardToken(), p.getAmountMinor(), p.getCurrency(), pspKey));\n            return tx.record(p.getId(), PaymentOutcome.captured(c.id()));   // tx 2\n        } catch (PspDeclinedException | PspRejectedException e) {\n            return tx.record(p.getId(), PaymentOutcome.failed(e.getCode()));\n        } catch (PspTimeoutException | PspServerException e) {\n            log.warn(\"PSP outcome unknown, payment {}\", p.getId(), e);\n            return tx.record(p.getId(), PaymentOutcome.unknown());   // reconciliation asks the PSP later\n        }\n    }\n}",
+          "origin": "authored",
+          "caption": "Fix — short transactions in their own bean, PSP call outside"
+        },
+        {
+          "type": "markdown",
+          "origin": "authored",
+          "md": "Background: [AOP proxies](/learn/spring/spring-22-aop-cross-cutting-proxies/) · [Transactions](/learn/spring/spring-33-transactions/)."
+        }
+      ],
+      "origin": "authored"
+    },
+    {
+      "type": "expandable",
+      "title": "Trap 4 — Fixed delay, no backoff, no jitter",
+      "blocks": [
+        {
+          "type": "markdown",
+          "origin": "authored",
+          "md": "**The bug:** every failed call waits exactly 1 s. When the PSP has a blip, all callers fail together and retry together, hitting it again at the same moment. Three attempts plus 2 s of sleep can also run past the caller's timeout, so the client retries too and the load multiplies.\n\n**Verified (simulation):** 1,000 callers failing at the same time: with a fixed 1 s delay all 1,000 retried in the same 100 ms window; with full jitter over 0–1,600 ms the busiest 100 ms window had 83.\n\n**Fix:** exponential backoff with full jitter, a cap and a total time budget below the caller's timeout. If Spring Retry or Resilience4j is already in `pom.xml`, configure that instead of hand-rolling, and check its API in the version you have."
+        },
+        {
+          "type": "code",
+          "lang": "java",
+          "code": "final class RetryPolicy {\n    private static final int MAX_ATTEMPTS = 3;\n    private static final long BASE_MS = 200, CAP_MS = 2_000;\n\n    <T> T call(Supplier<T> op) {\n        for (int attempt = 1; ; attempt++) {\n            try {\n                return op.get();\n            } catch (PspTimeoutException | PspServerException e) {   // transient only\n                if (attempt >= MAX_ATTEMPTS) throw e;\n                long ceiling = Math.min(CAP_MS, BASE_MS << attempt);     // 400, 800, ...\n                sleep(ThreadLocalRandom.current().nextLong(ceiling + 1)); // full jitter\n            }\n        }\n    }\n\n    private static void sleep(long ms) {\n        try {\n            Thread.sleep(ms);\n        } catch (InterruptedException ie) {\n            Thread.currentThread().interrupt();                  // keep the interrupt\n            throw new IllegalStateException(\"interrupted during PSP retry\", ie);\n        }\n    }\n}",
+          "origin": "authored",
+          "caption": "Fix — bounded, jittered, transient-only"
+        }
+      ],
+      "origin": "authored"
+    },
+    {
+      "type": "expandable",
+      "title": "Trap 5 — The swallowed exception",
+      "blocks": [
+        {
+          "type": "markdown",
+          "origin": "authored",
+          "md": "**Four bugs in one `catch`:**\n1. The `try` also covers `markCaptured` and `save`. If saving fails *after* a successful charge, the loop charges again. **Verified (simulation):** a post-charge failure on the first two attempts gave 3 charges on the card.\n2. `log.warn(\"charge attempt {} failed\", attempt)` drops the exception, so nobody can tell a decline from a timeout.\n3. `sleepQuietly` swallows `InterruptedException`, so shutdown can't stop the thread.\n4. After a timeout the code writes FAILED, but the money may have moved. The customer retries and pays twice.\n\n**How to spot it:** `catch (Exception`; a log line with no exception argument; an empty `catch (InterruptedException`.\n\n**Fix:** keep the `try` around the PSP call only; log with the exception as the last argument; restore the interrupt; use UNKNOWN for \"we don't know\" and reconcile it with the PSP later (see the fixes in Traps 3 and 4)."
+        }
+      ],
+      "origin": "authored"
+    },
+    {
+      "type": "expandable",
+      "title": "Trap 6 — Idempotency key without a unique constraint",
+      "blocks": [
+        {
+          "type": "markdown",
+          "origin": "authored",
+          "md": "**The bug:** V3 adds a plain index, and `pay()` does find-then-insert. Two identical client retries arriving together both see \"not found\" and both insert, then both charge.\n\n**Verified (PostgreSQL 16):** two threads at a barrier doing count-then-insert on the same key: 2 rows without a unique constraint; with one, 1 row and a `DuplicateKeyException` for the loser. With the fix below, `INSERT ... ON CONFLICT DO NOTHING` returned 1 for one thread and 0 for the other, leaving 1 row. Rows with a NULL key do not conflict with each other, so make the key required at the API.\n\n**Fix:** a new migration (never edit V3; it has already run), then claim-first."
+        },
+        {
+          "type": "code",
+          "lang": "sql",
+          "code": "-- V4__payment_idempotency_unique.sql\n-- Run first in prod: SELECT merchant_id, idempotency_key, count(*) FROM payment\n--   WHERE idempotency_key IS NOT NULL GROUP BY 1, 2 HAVING count(*) > 1;\nALTER TABLE payment ADD COLUMN request_hash VARCHAR(64);\nALTER TABLE payment ADD CONSTRAINT uk_payment_merchant_idem UNIQUE (merchant_id, idempotency_key);\nDROP INDEX idx_payment_idempotency_key;   -- the unique constraint has its own index",
+          "origin": "authored",
+          "caption": "Fix — the constraint"
+        },
+        {
+          "type": "code",
+          "lang": "java",
+          "code": "@Modifying\n@Query(value = \"\"\"\n    INSERT INTO payment (merchant_id, idempotency_key, request_hash, order_id,\n                         amount_minor, currency, card_token, status, created_at)\n    VALUES (:merchantId, :key, :hash, :orderId, :amount, :currency, :cardToken, 'PENDING', now())\n    ON CONFLICT (merchant_id, idempotency_key) DO NOTHING\n    \"\"\", nativeQuery = true)\nint insertIfAbsent(String merchantId, String key, String hash, String orderId,\n                   long amount, String currency, String cardToken);",
+          "origin": "authored",
+          "caption": "Fix — claim the key in one statement"
+        },
+        {
+          "type": "markdown",
+          "origin": "authored",
+          "md": "On a large live table you'd build the unique index concurrently, outside a transaction, before attaching it; say that, don't build it in the interview. Background: [Preventing Duplicate Processing](/learn/hld/p-preventing-duplicate-processing/)."
+        }
+      ],
+      "origin": "authored"
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Self-score"
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Signal",
+        "0 — miss",
+        "1 — partial",
+        "2 — strong"
+      ],
+      "rows": [
+        [
+          "Clarify",
+          "Started coding at once.",
+          "Asked about retries generally.",
+          "Asked about PSP keys, transient errors, caller timeout, required header."
+        ],
+        [
+          "Explore",
+          "Trusted the agent's summary.",
+          "Read `PaymentService` only.",
+          "Traced the path with file paths and confirmed the self-call and the plain index yourself."
+        ],
+        [
+          "Plan",
+          "\"Add @Retryable.\"",
+          "Retry plan without failure classes.",
+          "Failure table with retry / FAILED / UNKNOWN, transaction split, key reuse."
+        ],
+        [
+          "Prompting",
+          "\"Make payments retry safely.\"",
+          "Specific prompts, big steps.",
+          "One step per prompt, scope fence, \"run tests and paste output\" each time."
+        ],
+        [
+          "Review",
+          "Accepted the agent's fix.",
+          "Found 2–3 traps.",
+          "Found all six, including self-invocation and the post-charge catch."
+        ],
+        [
+          "Tests",
+          "No new tests.",
+          "Tests written after the fix.",
+          "Red first: timeout-after-charge, concurrent duplicate, decline; then green."
+        ],
+        [
+          "Debugging",
+          "Guessed.",
+          "Found causes by reading only.",
+          "Reproduced each cause with a test before fixing it."
+        ],
+        [
+          "Communication",
+          "Silent.",
+          "Explained after the fact.",
+          "Said the risk (\"money may have moved\") before each change."
+        ],
+        [
+          "Delivery",
+          "\"It works.\"",
+          "Summary only.",
+          "Debrief plus migration risk, rollout and reconciliation follow-up."
+        ]
+      ],
+      "origin": "authored",
+      "title": "Score each signal 0–2 (max 18)"
+    },
+    {
+      "type": "markdown",
+      "origin": "authored",
+      "md": "**Passing bar (practice):** 13/18 or more, no 0 in Review or Tests, and you found Traps 1, 3 and 6 yourself. A double-charge path left in the final code is an automatic fail, whatever the score."
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Interviewer follow-ups"
+    },
+    {
+      "type": "markdown",
+      "origin": "authored",
+      "md": "Full answers are in the cards below.\n\n- Why can't you just retry the charge on timeout?\n- Which errors do you retry, and which not?\n- Is there actually a transaction in `chargeWithRetry`?\n- Should the PSP call be inside the DB transaction?\n- Two identical requests at the same millisecond: what happens?\n- Same key, different body?\n- Why jitter, if you already back off?\n- Retries ran out after timeouts. Is the payment failed?\n- How did you test \"charged, then timed out\"?\n- The agent suggests `@Retryable` on the method. Good idea?\n- How do you roll this out?"
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Ideal debrief"
+    },
+    {
+      "type": "callout",
+      "variant": "interview",
+      "title": "Say this in about 60 seconds",
+      "md": "\"The draft could charge a customer twice in three ways: it retried without an idempotency key, it retried after the charge had already succeeded if the save failed, and two identical client requests could both get through because the key had no unique constraint. It also had a transaction that never started, because of a self-call. Now the key is claimed first with INSERT ON CONFLICT on a unique constraint; the payment is committed as PENDING; the provider is called outside any transaction with a key derived from the payment, retried only on timeouts and 5xx with jittered backoff inside the caller's time budget; and the result is written in a second short transaction. Declines fail immediately. If we still don't know the outcome, it's UNKNOWN, not FAILED. I wrote three failing tests first and they're green now on real PostgreSQL. Before going live I'd check existing duplicate keys before the migration, add metrics on retries and UNKNOWN, and build the reconciliation job.\"",
+      "origin": "authored"
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "What fails you"
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Failure",
+        "What it looks like",
+        "Do instead"
+      ],
+      "rows": [
+        [
+          "Hands-Off (Canva's term)",
+          "\"Add retries\" to the agent, accept the diff.",
+          "Failure table first; you decide what is retried."
+        ],
+        [
+          "Missing the money question",
+          "Never asking what a timeout means for the charge.",
+          "Say \"money may have moved\" and design for it."
+        ],
+        [
+          "Proxy blindness",
+          "Can't explain why `@Transactional` did nothing.",
+          "Look for self-calls; move transactions to a bean."
+        ],
+        [
+          "Editing an applied migration",
+          "Changing V3 instead of adding V4.",
+          "New migration; check existing data first."
+        ],
+        [
+          "Green without red",
+          "Tests written after the fix that never failed.",
+          "Red first, for the right reason."
+        ],
+        [
+          "FAILED for unknown",
+          "Marking a timed-out payment as failed.",
+          "UNKNOWN + reconciliation."
+        ],
+        [
+          "Scope creep",
+          "Agent rewrites the controller and adds a library.",
+          "Scope fence in every prompt; reject unrelated diff hunks."
+        ]
+      ],
+      "origin": "authored"
+    },
+    {
+      "type": "markdown",
+      "origin": "authored",
+      "md": "**Knowledge links:** [Design a Payment System](/learn/hld/book-31-design-a-payment-system/) · [Circuit Breaker](/learn/hld/circuit-breaker-pattern/) · [Microservices & Resilience](/learn/trending/backend-microservices-resilience/) · [Propagation & Isolation](/learn/spring/spring-34-transactional-propagation-isolation/) · [Testing Spring Boot](/learn/spring/spring-40-testing/) · [Debugging with AI](/learn/ai-coding/a08-debugging-with-ai/)"
+    }
+  ],
+  "questions": [
+    {
+      "id": "q01",
+      "q": "\"The provider timed out. Why can't you just call charge again?\"",
+      "a": "**Say:** Because a timeout doesn't tell us the charge failed. Often the provider charged the card and we lost the response. Retrying without an idempotency key can charge twice. So every attempt sends the same key, derived from our payment ID, and the provider returns the first result instead of charging again.\n\n**Approach:**\n1. Say what a timeout means: outcome unknown.\n2. Make the key stable: created once, from our payment, reused on every attempt.\n3. Confirm the provider supports keys and for how long it keeps them.\n4. No key support: look the charge up by our reference before retrying.\n\n**Verify:** a fake PSP that charges then times out records exactly one charge after the retry.\n\n**Remember:** Timeout = unknown; retry only with the same key.",
+      "followUps": [],
+      "difficulty": "advanced",
+      "tag": "P0 · Core",
+      "cue": {
+        "keywords": [
+          "doesn't tell us",
+          "idempotency key",
+          "same key"
+        ],
+        "hook": "Timeout means unknown; same key every attempt",
+        "icon": "flow"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q02",
+      "q": "\"Which errors do you retry, and which don't you?\"",
+      "a": "**Say:** I retry only what can succeed next time: timeouts, connection errors, 5xx and 429, where I respect Retry-After. I never retry a decline or another 4xx: a decline won't change in a second, and a 400 is our bug. Timeouts are retried only because we send an idempotency key.\n\n**Prompt:**\n```text\nDo not modify files. For each exception PspClient.charge can throw,\nsay whether the current PaymentService retries it and what status the\npayment ends with. Table: exception | retried? | final status | file:line.\n```\n\n**Approach:**\n1. Write the failure table before code.\n2. Map each `PspClient` exception to retry / fail.\n3. Make the retry catch name the transient types, not `Exception`.\n4. Test that a decline makes exactly one call.\n\n**Verify:** a decline test counts one PSP call; grep the diff for `catch (Exception` and justify every hit.\n\n**Remember:** Retry transient only; declines fail fast.",
+      "followUps": [],
+      "difficulty": "intermediate",
+      "tag": "P1 · Common",
+      "cue": {
+        "keywords": [
+          "5xx and 429",
+          "decline",
+          "Retry-After"
+        ],
+        "hook": "Transient retries; declines fail fast",
+        "icon": "list"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q03",
+      "q": "\"Is there actually a transaction in chargeWithRetry?\"",
+      "a": "**Say:** No. pay() calls it on this, and Spring's @Transactional works through a proxy, so a self-call skips it. I checked: inside the method there was no active transaction on the self-call, and there was one when called through the bean. The fix is to put the transactional methods in a separate bean.\n\n**Approach:**\n1. Find every `@Transactional` method called from its own class.\n2. Prove it: log `TransactionSynchronizationManager.isActualTransactionActive()` in a test.\n3. Move the transactional steps to a separate bean.\n4. Don't use \"self-inject the proxy\" tricks unless the team already does.\n\n**Verify:** a test asserts a transaction is active inside the method when called the new way.\n\n**Remember:** Self-call skips the proxy, so no transaction.",
+      "followUps": [],
+      "difficulty": "advanced",
+      "tag": "P0 · Core",
+      "cue": {
+        "keywords": [
+          "proxy",
+          "self-call",
+          "separate bean"
+        ],
+        "hook": "Self-calls skip the proxy",
+        "icon": "warn"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q04",
+      "q": "\"Should the PSP call be inside the database transaction?\"",
+      "a": "**Say:** No. It would hold a database connection for the whole network wait plus retries, and under load that drains the pool. Worse, a rollback can't undo a charge. So I commit PENDING first, call the provider outside any transaction, and record the result in a second short transaction. If we crash in between, the PENDING row is what reconciliation picks up.\n\n**Approach:**\n1. Commit intent (PENDING) before any remote call.\n2. Remote call with retries, no transaction open.\n3. Record the outcome in a new short transaction.\n4. Name the crash window and how reconciliation closes it.\n\n**Verify:** the diff has no PSP call between a transaction's start and commit; the test still sees the PENDING row if the fake PSP throws.\n\n**Remember:** Commit intent, call outside, record the result.",
+      "followUps": [],
+      "difficulty": "intermediate",
+      "tag": "P1 · Common",
+      "cue": {
+        "keywords": [
+          "hold a database connection",
+          "rollback can't undo",
+          "PENDING"
+        ],
+        "hook": "Commit intent, call outside, record after",
+        "icon": "flow"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q05",
+      "q": "\"Two identical requests with the same key arrive at the same millisecond. What happens?\"",
+      "a": "**Say:** Only one can win. The key has a unique constraint, and I claim it with INSERT ON CONFLICT DO NOTHING, so one insert returns 1 and the other 0. The winner charges; the loser reads the existing row and returns its stored result, or 409 while it's still pending. I tested this with two threads on real PostgreSQL.\n\n**Approach:**\n1. Unique constraint on (merchant_id, idempotency_key).\n2. Claim with one statement, not find-then-insert.\n3. Loser path: done → replay; pending → 409; different body → 422.\n4. Make the key required at the API: NULL keys never conflict.\n\n**Verify:** the latch test shows one payment row and one PSP charge.\n\n**Remember:** Unique constraint plus claim-first: one winner.",
+      "followUps": [],
+      "difficulty": "intermediate",
+      "tag": "P1 · Common",
+      "cue": {
+        "keywords": [
+          "unique constraint",
+          "ON CONFLICT DO NOTHING",
+          "409"
+        ],
+        "hook": "Claim the key first; one winner",
+        "icon": "warn"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q06",
+      "q": "\"Same idempotency key, but a different amount in the body. What do you do?\"",
+      "a": "**Say:** That's a client bug or misuse, so I reject it with 422 instead of returning the old result. I store a hash of the meaningful request fields with the key and compare it on every repeat. Returning the old payment would hide the bug; charging the new amount would break idempotency.\n\n**Approach:**\n1. Hash the fields that define the payment (amount, currency, order, card token).\n2. Store it with the claim.\n3. Repeat with a different hash → 422 with a clear message.\n4. Test it.\n\n**Verify:** a test sends the same key with two amounts and gets 422 on the second.\n\n**Remember:** Same key, different body = 422.",
+      "followUps": [],
+      "difficulty": "intermediate",
+      "tag": "P1 · Common",
+      "cue": {
+        "keywords": [
+          "422",
+          "hash",
+          "different body"
+        ],
+        "hook": "Same key, different body: 422",
+        "icon": "warn"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q07",
+      "q": "\"Why jitter? Isn't exponential backoff enough?\"",
+      "a": "**Say:** Backoff spaces retries out, but if everyone failed at the same moment, they still retry at the same moments. Jitter spreads them. In a quick simulation, a thousand callers with a fixed delay all retried in the same 100 ms; with full jitter the busiest 100 ms had under a hundred. I also cap the total time so it stays under the caller's timeout.\n\n**Approach:**\n1. Exponential: spacing grows per attempt.\n2. Full jitter: random wait between 0 and the current ceiling.\n3. Cap per wait and a total budget under the caller's timeout.\n4. Use the team's retry library if one is already there.\n\n**Verify:** the retry code uses a random wait, a cap and a max attempt count; the worst case adds up below the caller's timeout.\n\n**Remember:** Backoff spaces; jitter spreads; budget caps.",
+      "followUps": [],
+      "difficulty": "intermediate",
+      "tag": "P1 · Common",
+      "cue": {
+        "keywords": [
+          "Jitter spreads",
+          "full jitter",
+          "caller's timeout"
+        ],
+        "hook": "Backoff spaces, jitter spreads",
+        "icon": "number"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q08",
+      "q": "\"Retries ran out after timeouts. Is the payment failed?\"",
+      "a": "**Say:** We don't know, so it isn't FAILED. If we say failed, the customer pays again and may be charged twice. I mark it UNKNOWN, log it with the exception, and a reconciliation job asks the provider by our key or reference and settles it to CAPTURED or FAILED. Checkout can show \"processing\" meanwhile.\n\n**Approach:**\n1. Three outcomes, not two: CAPTURED, FAILED, UNKNOWN.\n2. UNKNOWN only for timeouts/5xx after the last attempt.\n3. Reconciliation job queries the PSP; alert if UNKNOWN stays too long.\n4. Tell product what the user sees.\n\n**Verify:** a test with a PSP that always times out ends with status UNKNOWN, not FAILED, and one log line with a stack trace.\n\n**Remember:** Unknown is a status, not a failure.",
+      "followUps": [],
+      "difficulty": "intermediate",
+      "tag": "P1 · Common",
+      "cue": {
+        "keywords": [
+          "UNKNOWN",
+          "reconciliation",
+          "charged twice"
+        ],
+        "hook": "Unknown is a status, not a failure",
+        "icon": "compare"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q09",
+      "q": "\"How did you test 'the provider charged, then timed out'?\"",
+      "a": "**Say:** With a fake PspClient in test code that behaves like a real provider: it records each charge, deduplicates by idempotency key, and on the first call charges then throws a timeout. The assertion is on the fake's charge count, which is the thing that matters, plus the payment status in PostgreSQL.\n\n**Prompt:**\n```text\nIn src/test only: FakePspClient implementing PspClient. It records charges,\nreturns the stored charge for a repeated idempotency key, and can be told\nto throw PspTimeoutException AFTER recording the first charge.\nShow the class; do not touch production code.\n```\n\n**Approach:**\n1. Fake at the `PspClient` boundary (or an HTTP stub if the repo already uses one).\n2. The fake must honour keys, or the test proves nothing.\n3. Assert on charges recorded, not on calls made.\n4. Make it fail first on the old code.\n\n**Verify:** the test is red on the original `PaymentService` (two charges) and green on the new one (one charge).\n\n**Remember:** Assert charges on the fake, not calls.",
+      "followUps": [],
+      "difficulty": "intermediate",
+      "tag": "P1 · Common",
+      "cue": {
+        "keywords": [
+          "fake PspClient",
+          "charge count",
+          "first call"
+        ],
+        "hook": "Count charges on the fake",
+        "icon": "list"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q10",
+      "q": "\"The agent suggests @Retryable on chargeWithRetry. Good idea?\"",
+      "a": "**Say:** Not as proposed. @Retryable is also proxy-based, so the same self-call problem applies. And on that method it would retry the whole thing, including inserting the payment row. I want retries around the provider call only, transient errors only, with the same key. If Spring Retry is already in the project, I'd use it on a small PSP adapter method.\n\n**Approach:**\n1. Spot the proxy issue again.\n2. Check what the retry would wrap: the insert must not be inside it.\n3. Put retry on a narrow adapter method in another bean.\n4. Configure include/exclude exceptions and backoff with jitter.\n\n**Verify:** the retry annotation (if used) sits on a method in a different bean that contains only the PSP call.\n\n**Remember:** Retry the remote call, never the whole use case.",
+      "followUps": [],
+      "difficulty": "intermediate",
+      "tag": "P1 · Common",
+      "cue": {
+        "keywords": [
+          "proxy-based",
+          "provider call only",
+          "adapter"
+        ],
+        "hook": "Retry the call, not the use case",
+        "icon": "flow"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q11",
+      "q": "\"How would you roll this out?\"",
+      "a": "**Say:** First check production for existing duplicate keys, because the unique constraint migration fails if there are any. Then ship behind a flag, watch retry count, UNKNOWN count and PSP error rates, and have the reconciliation job ready before enabling retries for everyone.\n\n**Approach:**\n1. Pre-check data for the migration.\n2. Flag the retry behaviour; start with a small share of traffic.\n3. Dashboards: retries, UNKNOWN, duplicates rejected, PSP latency.\n4. Rollback = flag off; the constraint stays.\n\n**Verify:** the PR text lists the pre-check query, the metrics and the rollback step.\n\n**Remember:** Pre-check, flag, watch, reconcile.",
+      "followUps": [],
+      "difficulty": "intermediate",
+      "tag": "P1 · Common",
+      "cue": {
+        "keywords": [
+          "existing duplicate keys",
+          "flag",
+          "UNKNOWN count"
+        ],
+        "hook": "Pre-check, flag, watch, reconcile",
+        "icon": "flow"
+      },
+      "origin": "authored"
+    }
+  ],
+  "revise": {
+    "mustKnow": [
+      "A timeout means the outcome is unknown: the provider may have charged.",
+      "Retry money-moving calls only with an idempotency key created once and reused on every attempt.",
+      "Retry only timeouts, 5xx and 429; never declines or other 4xx.",
+      "`@Transactional` on a self-called method does nothing: the proxy is skipped.",
+      "No remote call inside a DB transaction: commit PENDING, call, record in a second transaction.",
+      "Claim the client key with a UNIQUE constraint and INSERT ... ON CONFLICT DO NOTHING, never find-then-insert.",
+      "Same key + different body → 422; still in progress → 409.",
+      "Exponential backoff with full jitter, a cap, and a total budget under the caller's timeout.",
+      "Narrow the try to the remote call; log with the exception; restore the interrupt.",
+      "Exhausted retries after timeouts → UNKNOWN + reconciliation, never FAILED."
+    ],
+    "traps": [
+      "Retry without an idempotency key (double charge).",
+      "catch (Exception) covering the post-charge save (re-charge).",
+      "Self-invoked @Transactional.",
+      "PSP call and sleep inside a transaction.",
+      "Fixed 1 s delay, no jitter.",
+      "Plain index instead of UNIQUE on the idempotency key.",
+      "Editing an already-applied migration."
+    ],
+    "memoryCue": "KEY-TX-U: same Key every attempt, Transactions short and outside the call, Unknown is a status.",
+    "sheet": [
+      "0–5 clarify · 5–14 trace · 14–20 failure table · 20–30 red tests · 30–47 three small fixes · 47–55 review · 55–60 debrief"
+    ]
+  }
+}

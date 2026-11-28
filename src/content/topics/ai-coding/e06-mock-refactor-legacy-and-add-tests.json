@@ -1,0 +1,660 @@
+{
+  "id": "ai-coding.e06-mock-refactor-legacy-and-add-tests",
+  "subject": "ai-coding",
+  "slug": "e06-mock-refactor-legacy-and-add-tests",
+  "title": "Mock: Refactor Legacy Code and Add Tests",
+  "summary": "75-minute mock: get a 110-line untested InvoiceService under characterization tests first, then refactor in small green steps, finding hidden static state, a clock dependency, and a rounding rule that looks like a bug but is relied on.",
+  "difficulty": "advanced",
+  "estMinutes": {
+    "learn": 25,
+    "revise": 5
+  },
+  "origin": "authored",
+  "tags": [
+    "ai-coding",
+    "mock-interview",
+    "refactoring",
+    "legacy-code",
+    "characterization-tests",
+    "testing"
+  ],
+  "group": "E · Mock Interviews",
+  "subgroup": "Timed full mocks",
+  "order": 505,
+  "sources": [],
+  "related": [
+    "lld.book.03-solid-coupling-and-the-simplicity-principles",
+    "java.course.lecture-15",
+    "interview-qa.step-23-junit-and-mockito",
+    "spring.course.spring-40",
+    "lld.book.concurrency-race-conditions",
+    "trending.backend-coding-patterns"
+  ],
+  "learn": [
+    {
+      "type": "markdown",
+      "md": "**Format:** refactor legacy code and add tests, AI tool allowed (reported formats include refactoring or extending code under changing requirements, and writing or repairing tests). **Time:** 75 min. **What it tests:** do you pin behaviour *before* you change it, do you find the hidden inputs (static state, the clock), and do you protect behaviour that looks wrong but is relied on, even when the agent wants to \"fix\" it.\n\nKnowledge links: [SOLID and coupling](/learn/lld/03-solid-coupling-and-the-simplicity-principles/), [static and final](/learn/java/lecture-15-static-final/), [JUnit and Mockito](/learn/interview-qa/step-23-junit-and-mockito/), [Testing Spring Boot](/learn/spring/spring-40-testing/), [Race conditions](/learn/lld/concurrency-race-conditions/).",
+      "origin": "authored"
+    },
+    {
+      "type": "heading",
+      "text": "The brief",
+      "origin": "authored"
+    },
+    {
+      "type": "markdown",
+      "md": "> \"`InvoiceService` is 8 years old, has no tests, and everyone is afraid to touch it. Next quarter we need to add a new customer tier. Make it safe to change: get it under test and refactor it so the next person can work on it. Do not change what it produces. You have 75 minutes and your AI tool.\"\n\nIt is called from three places (checkout, the monthly billing job, a back-office \"re-issue\" screen). Its output feeds the finance ERP.",
+      "origin": "authored"
+    },
+    {
+      "type": "code",
+      "lang": "java",
+      "code": "package com.acme.billing;\n\nimport java.math.BigDecimal;\nimport java.math.RoundingMode;\nimport java.text.ParseException;\nimport java.text.SimpleDateFormat;\nimport java.time.DayOfWeek;\nimport java.time.LocalDate;\nimport java.time.ZoneId;\nimport java.time.temporal.ChronoUnit;\nimport java.util.ArrayList;\nimport java.util.Date;\nimport java.util.HashMap;\nimport java.util.List;\nimport java.util.Map;\n\npublic class InvoiceService {\n\n    private static final Map<String, BigDecimal> TAX_CACHE = new HashMap<>();\n    private static int nextNumber = 1000;\n    private static final SimpleDateFormat DATE_FMT = new SimpleDateFormat(\"dd/MM/yyyy\");\n\n    private final TaxRateDao taxRateDao;\n    private final InvoiceDao invoiceDao;\n    private final Mailer mailer;\n    private final List<String> errors = new ArrayList<>();\n\n    public InvoiceService(TaxRateDao taxRateDao, InvoiceDao invoiceDao, Mailer mailer) {\n        this.taxRateDao = taxRateDao;\n        this.invoiceDao = invoiceDao;\n        this.mailer = mailer;\n    }\n\n    public Invoice createInvoice(Customer customer, List<Line> lines) {\n        if (customer == null) throw new IllegalArgumentException(\"customer required\");\n        if (lines == null || lines.isEmpty()) throw new IllegalArgumentException(\"no lines\");\n\n        BigDecimal subtotal = BigDecimal.ZERO;\n        StringBuilder text = new StringBuilder();\n        for (Line l : lines) {\n            if (l.qty() == 0) continue;\n            BigDecimal lineTotal = l.unitPrice().multiply(BigDecimal.valueOf(l.qty()))\n                    .setScale(2, RoundingMode.HALF_DOWN);\n            subtotal = subtotal.add(lineTotal);\n            text.append(l.sku()).append(\" x\").append(l.qty()).append(\" = \").append(lineTotal).append('\\n');\n        }\n\n        BigDecimal discount = BigDecimal.ZERO;\n        if (\"GOLD\".equals(customer.tier()) && subtotal.compareTo(new BigDecimal(\"100\")) > 0) {\n            discount = subtotal.multiply(new BigDecimal(\"0.10\"));\n        } else if (\"SILVER\".equals(customer.tier())) {\n            discount = subtotal.multiply(new BigDecimal(\"0.05\"));\n        }\n        LocalDate today = LocalDate.now();\n        if (today.getDayOfWeek() == DayOfWeek.FRIDAY && subtotal.compareTo(new BigDecimal(\"50\")) > 0) {\n            discount = discount.add(new BigDecimal(\"5.00\"));\n        }\n        discount = discount.setScale(2, RoundingMode.HALF_DOWN);\n\n        BigDecimal rate = TAX_CACHE.get(customer.country());\n        if (rate == null) {\n            rate = taxRateDao.rateFor(customer.country());\n            TAX_CACHE.put(customer.country(), rate);\n        }\n        BigDecimal net = subtotal.subtract(discount);\n        BigDecimal tax = net.multiply(rate).setScale(2, RoundingMode.HALF_DOWN);\n        BigDecimal total = net.add(tax);\n\n        String number = \"INV-\" + (nextNumber++);\n        LocalDate due = today.plusDays(customer.paymentTermsDays());\n        if (due.getDayOfWeek() == DayOfWeek.SATURDAY) due = due.plusDays(2);\n        else if (due.getDayOfWeek() == DayOfWeek.SUNDAY) due = due.plusDays(1);\n        String dueText = DATE_FMT.format(Date.from(due.atStartOfDay(ZoneId.systemDefault()).toInstant()));\n\n        text.append(\"Subtotal: \").append(subtotal).append('\\n')\n            .append(\"Discount: \").append(discount).append('\\n')\n            .append(\"Tax: \").append(tax).append('\\n')\n            .append(\"Total: \").append(total).append('\\n')\n            .append(\"Due: \").append(dueText);\n\n        Invoice invoice = new Invoice(number, subtotal, discount, tax, total, dueText, text.toString());\n        invoiceDao.save(invoice);\n        if (customer.email() != null) {\n            try {\n                mailer.send(customer.email(), \"Invoice \" + number, invoice.text());\n            } catch (Exception e) {\n                errors.add(number + \": \" + e.getMessage());\n            }\n        }\n        return invoice;\n    }\n\n    public BigDecimal lateFee(Invoice invoice) {\n        LocalDate due;\n        try {\n            due = DATE_FMT.parse(invoice.dueDate()).toInstant().atZone(ZoneId.systemDefault()).toLocalDate();\n        } catch (ParseException e) {\n            return BigDecimal.ZERO;\n        }\n        long daysLate = ChronoUnit.DAYS.between(due, LocalDate.now());\n        if (daysLate <= 0) return BigDecimal.ZERO;\n        long weeks = (daysLate + 6) / 7;\n        BigDecimal fee = invoice.total().multiply(new BigDecimal(\"0.02\")).multiply(BigDecimal.valueOf(weeks));\n        return fee.min(invoice.total().multiply(new BigDecimal(\"0.10\"))).setScale(2, RoundingMode.HALF_DOWN);\n    }\n\n    public List<String> getErrors() {\n        return errors;\n    }\n}",
+      "origin": "authored",
+      "caption": "InvoiceService.java (the whole class, 110 lines)"
+    },
+    {
+      "type": "code",
+      "lang": "java",
+      "code": "package com.acme.billing;\nimport java.math.BigDecimal;\nrecord Customer(String id, String tier, String country, int paymentTermsDays, String email) {}\nrecord Line(String sku, int qty, BigDecimal unitPrice) {}\nrecord Invoice(String number, BigDecimal subtotal, BigDecimal discount, BigDecimal tax, BigDecimal total, String dueDate, String text) {}\ninterface TaxRateDao { BigDecimal rateFor(String country); }\ninterface Mailer { void send(String to, String subject, String body) throws Exception; }\ninterface InvoiceDao { void save(Invoice invoice); }",
+      "origin": "authored",
+      "caption": "Types it uses"
+    },
+    {
+      "type": "callout",
+      "variant": "note",
+      "md": "Answers you get **only if you ask**: \"The ERP recomputes every line and flags any difference, so line rounding must match.\" · \"Negative quantities are returns. The returns flow relies on credit lines.\" · \"Production runs 3 instances behind a load balancer.\" · \"The billing job runs on 8 threads.\"",
+      "origin": "authored",
+      "title": "Interviewer's hidden facts"
+    },
+    {
+      "type": "heading",
+      "text": "Time plan",
+      "origin": "authored"
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Minutes",
+        "Phase",
+        "You must have at the end"
+      ],
+      "rows": [
+        [
+          "0–5",
+          "1 · Clarify the contract",
+          "What must not change, who consumes it, hidden facts asked for"
+        ],
+        [
+          "5–15",
+          "2 · Map responsibilities and hidden inputs",
+          "List: responsibilities, static state, time, I/O, odd behaviour"
+        ],
+        [
+          "15–22",
+          "3 · Add minimal seams",
+          "Clock constructor + static reset hook; nothing else changed"
+        ],
+        [
+          "22–40",
+          "4 · Characterization tests",
+          "Golden-master tests green on the unchanged logic, odd cases pinned"
+        ],
+        [
+          "40–62",
+          "5 · Refactor in small steps",
+          "4–6 steps, tests green after each, one commit each"
+        ],
+        [
+          "62–70",
+          "6 · Unit tests for the extracted parts",
+          "Pure functions tested directly"
+        ],
+        [
+          "70–75",
+          "7 · Deliver",
+          "Diff reviewed, debrief, list of deliberate non-changes"
+        ]
+      ],
+      "origin": "authored"
+    },
+    {
+      "type": "callout",
+      "variant": "tip",
+      "md": "At minute 40 you must have green characterization tests. If you don't, stop and finish them: refactoring without them is the one thing this round is designed to catch.",
+      "origin": "authored",
+      "title": "Checkpoint"
+    },
+    {
+      "type": "heading",
+      "text": "Phase 1 — Clarify the contract (0–5 min)",
+      "origin": "authored"
+    },
+    {
+      "type": "markdown",
+      "md": "**Say:** \"Before I touch it I want to know what 'don't change what it produces' covers: the numbers, the invoice text, the number format, the due date? And who consumes them? Some odd-looking things here may be relied on, so I'll pin them, not fix them.\"\n\nAsk: Who reads the output (ERP? customers?) and how strictly? Is the rounding intentional? What are negative quantities? How many instances and threads run it? Can I change constructors (callers use Spring injection)?\n\n**Prompt:**\n```text\nRead-only. Do not modify any files.\nFind every caller of InvoiceService (constructor and each public method) in the repo and\nshow file:line. For each caller, say which outputs it uses (fields of Invoice, getErrors()).\nAlso list any configuration or bean definitions that create InvoiceService.\n```\n\n**Verify:** open the callers. Note that `getErrors()` and `Invoice.text()` are used, so they are part of the contract too.",
+      "origin": "authored"
+    },
+    {
+      "type": "heading",
+      "text": "Phase 2 — Map responsibilities and hidden inputs (5–15 min)",
+      "origin": "authored"
+    },
+    {
+      "type": "markdown",
+      "md": "**Say:** \"I'm looking for everything the method depends on that isn't a parameter: static fields, the clock, the time zone, I/O. Those are what make it untestable and what break when we refactor.\"\n\n**Prompt:**\n```text\nRead-only. Analyse InvoiceService.java. Output three lists, each item with line numbers:\n1. Responsibilities (validation, pricing, discounts, tax, numbering, due date, formatting,\n   persistence, mail, late fees).\n2. Hidden inputs and shared state: static fields, calls to now(), default time zone,\n   anything not thread-safe, anything that differs between instances or test runs.\n3. Behaviour that looks like a bug or an odd rule. Do NOT propose fixes; for each, write the\n   question I should ask the business.\n```\n\n**Verify:** check its list against the code yourself. You should have at least: `TAX_CACHE`, `nextNumber`, shared `SimpleDateFormat`, two `LocalDate.now()` calls, `ZoneId.systemDefault()`, `HALF_DOWN` on every line, negative and zero quantities, the swallowed mail exception, and the `errors` list that grows forever. If the agent calls `HALF_DOWN` \"a bug to fix\", that's your cue: it's a question, not a fix.",
+      "origin": "authored"
+    },
+    {
+      "type": "heading",
+      "text": "Phase 3 — Add minimal seams (15–22 min)",
+      "origin": "authored"
+    },
+    {
+      "type": "markdown",
+      "md": "**Say:** \"I can't test the date logic or isolate tests without two tiny, mechanical changes: inject a `Clock`, defaulting to the system clock, and a package-private reset for the static state. Neither changes behaviour, and I'll keep the diff that small.\"\n\n**Prompt:**\n```text\nMake exactly these two mechanical changes to InvoiceService and nothing else:\n1. Add a package-private constructor that also takes java.time.Clock; the existing public\n   constructor delegates to it with Clock.systemDefaultZone(). Replace the two\n   LocalDate.now() calls with LocalDate.now(clock).\n2. Add a package-private static resetStaticStateForTests() that clears TAX_CACHE and sets\n   nextNumber back to 1000.\nShow me the full diff. Do not reformat, rename or reorder anything.\n```",
+      "origin": "authored"
+    },
+    {
+      "type": "code",
+      "lang": "diff",
+      "code": "+    private final Clock clock;\n+\n     public InvoiceService(TaxRateDao taxRateDao, InvoiceDao invoiceDao, Mailer mailer) {\n+        this(taxRateDao, invoiceDao, mailer, Clock.systemDefaultZone());\n+    }\n+\n+    InvoiceService(TaxRateDao taxRateDao, InvoiceDao invoiceDao, Mailer mailer, Clock clock) {\n         this.taxRateDao = taxRateDao;\n         this.invoiceDao = invoiceDao;\n         this.mailer = mailer;\n+        this.clock = clock;\n+    }\n+\n+    static void resetStaticStateForTests() {   // temporary: deleted once the static state is gone\n+        TAX_CACHE.clear();\n+        nextNumber = 1000;\n     }\n ...\n-        LocalDate today = LocalDate.now();\n+        LocalDate today = LocalDate.now(clock);\n ...\n-        long daysLate = ChronoUnit.DAYS.between(due, LocalDate.now());\n+        long daysLate = ChronoUnit.DAYS.between(due, LocalDate.now(clock));",
+      "origin": "authored",
+      "caption": "The only change before tests"
+    },
+    {
+      "type": "markdown",
+      "md": "**Verify:** read the diff line by line: only these lines changed. `Clock.systemDefaultZone()` keeps the old behaviour, since `LocalDate.now()` uses the same default zone. The code compiles and callers are untouched.",
+      "origin": "authored"
+    },
+    {
+      "type": "heading",
+      "text": "Phase 4 — Characterization tests (22–40 min)",
+      "origin": "authored"
+    },
+    {
+      "type": "markdown",
+      "md": "**Say:** \"These tests record what the code does today, including the odd parts, not what I think it should do. I choose inputs that hit every branch: tiers, the Friday promo, weekend due dates, the late-fee cap, a credit line, a zero line, and a value that rounds differently under HALF_DOWN.\"\n\n**Prompt:**\n```text\nWrite characterization (golden-master) JUnit 5 tests for InvoiceService. Rules:\n- Assert what the code returns TODAY. Never \"correct\" an expected value; if a result looks\n  wrong, keep it and add a comment \"pinned: looks odd, ask business\".\n- Use the Clock constructor with fixed dates: a Thursday and a Friday, a due date that falls\n  on a Saturday, and late-fee dates 1 day late, 0 days late and past the 10% cap.\n- Include a line 3 x 0.335 (rounding case), a negative-quantity line and a zero-quantity line.\n- Assert the full invoice text and every amount, and getErrors() when the mailer throws.\n- Call resetStaticStateForTests() in each setup.\nRun the tests on the CURRENT code and show me the output. Do not change InvoiceService.\n```",
+      "origin": "authored"
+    },
+    {
+      "type": "code",
+      "lang": "java",
+      "code": "class InvoiceServiceCharacterizationTest {\n    // 2026-11-26 is a Thursday, 2026-11-27 a Friday, 2026-12-26 a Saturday\n    static Clock at(String date) {\n        return Clock.fixed(LocalDate.parse(date).atTime(10, 0).atZone(ZoneId.systemDefault()).toInstant(),\n                           ZoneId.systemDefault());\n    }\n    List<Invoice> saved = new ArrayList<>();\n    TaxRateDao rates = country -> country.equals(\"DE\") ? new BigDecimal(\"0.19\") : new BigDecimal(\"0.20\");\n    Mailer mailer = (to, subject, body) -> {};\n\n    InvoiceService serviceAt(String date) {\n        InvoiceService.resetStaticStateForTests();\n        return new InvoiceService(rates, saved::add, mailer, at(date));\n    }\n\n    static final Customer GOLD_DE = new Customer(\"c1\", \"GOLD\", \"DE\", 30, null);\n    static final List<Line> LINES = List.of(\n            new Line(\"A\", 3, new BigDecimal(\"0.335\")),    // 1.005 -> HALF_DOWN -> 1.00 (pinned: ERP relies on it)\n            new Line(\"B\", 2, new BigDecimal(\"60.00\")),\n            new Line(\"R\", -1, new BigDecimal(\"10.00\")),   // return = credit line (pinned)\n            new Line(\"Z\", 0, new BigDecimal(\"99\")));      // skipped entirely (pinned)\n\n    @Test\n    void thursdayGoldInvoice() {\n        Invoice inv = serviceAt(\"2026-11-26\").createInvoice(GOLD_DE, LINES);\n        assertEquals(\"INV-1000\", inv.number());\n        assertEquals(new BigDecimal(\"111.00\"), inv.subtotal());\n        assertEquals(new BigDecimal(\"11.10\"), inv.discount());\n        assertEquals(new BigDecimal(\"18.98\"), inv.tax());          // 99.90 x 0.19 = 18.981\n        assertEquals(new BigDecimal(\"118.88\"), inv.total());\n        assertEquals(\"28/12/2026\", inv.dueDate());                 // due Sat 26 Dec -> moved to Mon 28\n        assertEquals(\"A x3 = 1.00\\nB x2 = 120.00\\nR x-1 = -10.00\\nSubtotal: 111.00\\nDiscount: 11.10\\n\"\n                   + \"Tax: 18.98\\nTotal: 118.88\\nDue: 28/12/2026\", inv.text());\n    }\n\n    @Test\n    void fridayPromoAddsFiveOff() {\n        assertEquals(new BigDecimal(\"16.10\"), serviceAt(\"2026-11-27\").createInvoice(GOLD_DE, LINES).discount());\n    }\n\n    @Test\n    void lateFeeIsTwoPercentPerStartedWeekCappedAtTenPercent() {\n        Invoice inv = serviceAt(\"2026-11-26\").createInvoice(GOLD_DE, LINES);\n        assertEquals(BigDecimal.ZERO, serviceAt(\"2026-12-28\").lateFee(inv));              // on the due date\n        assertEquals(new BigDecimal(\"2.38\"), serviceAt(\"2026-12-29\").lateFee(inv));       // 1 day late = 1 week\n        assertEquals(new BigDecimal(\"11.89\"), serviceAt(\"2027-03-01\").lateFee(inv));      // capped at 10%\n    }\n}",
+      "origin": "authored",
+      "caption": "Characterization tests (verified: green on the original logic, and again on the refactored class)"
+    },
+    {
+      "type": "markdown",
+      "md": "**Verify:** run them yourself and read the output. Then check the tests can fail: change `HALF_DOWN` to `HALF_UP` locally, and `thursdayGoldInvoice` must go red; undo it. Run the suite twice and in random order (`@TestMethodOrder(MethodOrderer.Random.class)` or your build's option): results must not depend on order. Commit: *\"test: characterization tests for InvoiceService\"*.",
+      "origin": "authored"
+    },
+    {
+      "type": "heading",
+      "text": "Phase 5 — Refactor in small steps (40–62 min)",
+      "origin": "authored"
+    },
+    {
+      "type": "markdown",
+      "md": "**Say:** \"Now small steps, each one behaviour-preserving, with the characterization tests run after every step and a commit each time. If a test goes red, I undo the step instead of debugging forward.\"",
+      "origin": "authored"
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Step",
+        "Change",
+        "Why",
+        "Risk to watch"
+      ],
+      "rows": [
+        [
+          "1",
+          "`SimpleDateFormat` → `DateTimeFormatter` (format and parse a `LocalDate`)",
+          "Shared `SimpleDateFormat` is not thread-safe; the billing job runs 8 threads",
+          "Same pattern `dd/MM/yyyy`"
+        ],
+        [
+          "2",
+          "Extract `DueDates.dueDate(issued, termsDays)`",
+          "Pure, testable weekend rule",
+          "Saturday +2, Sunday +1"
+        ],
+        [
+          "3",
+          "Extract pure `Pricing.of(customer, lines, today, taxRate)`; name `LEGACY_ROUNDING = HALF_DOWN`",
+          "Pricing rules in one place for the new tier",
+          "Discount on subtotal, tax on net, order of rounding"
+        ],
+        [
+          "4",
+          "Move `TAX_CACHE` into an injected `TaxRates` instance (`ConcurrentHashMap.computeIfAbsent`)",
+          "No cross-instance or cross-test leakage, thread-safe",
+          "One bean in production, so same caching"
+        ],
+        [
+          "5",
+          "Move `nextNumber` behind `InvoiceNumbers` (`AtomicInteger` for now)",
+          "Thread-safe; ready for a DB sequence",
+          "Format `INV-<n>`"
+        ],
+        [
+          "6",
+          "Delete `resetStaticStateForTests()`",
+          "No static state left",
+          "—"
+        ]
+      ],
+      "origin": "authored"
+    },
+    {
+      "type": "markdown",
+      "md": "**Prompt (one per step):**\n```text\nRefactoring step 3 only: extract the pricing logic (line totals, subtotal, discounts, tax,\ntotal, line text) from createInvoice into a package-private record Pricing with a static\nfactory Pricing.of(Customer, List<Line>, LocalDate today, BigDecimal taxRate).\nKeep the exact arithmetic and rounding order; introduce a constant\nLEGACY_ROUNDING = RoundingMode.HALF_DOWN with a comment that the ERP relies on it.\nDo not change any test. Do not touch other methods. Run the characterization tests and\nshow the output, then show me the diff.\n```",
+      "origin": "authored"
+    },
+    {
+      "type": "code",
+      "lang": "java",
+      "code": "public class InvoiceService {\n    // ERP recomputes every line with HALF_DOWN and flags differences: keep it, on purpose.\n    static final RoundingMode LEGACY_ROUNDING = RoundingMode.HALF_DOWN;\n    private static final DateTimeFormatter DATE_FMT = DateTimeFormatter.ofPattern(\"dd/MM/yyyy\"); // immutable\n\n    private final TaxRates taxRates;\n    private final InvoiceNumbers numbers;\n    private final InvoiceDao invoiceDao;\n    private final Mailer mailer;\n    private final Clock clock;\n    private final List<String> errors = new ArrayList<>();   // kept: getErrors() is part of the contract\n\n    public Invoice createInvoice(Customer customer, List<Line> lines) {\n        if (customer == null) throw new IllegalArgumentException(\"customer required\");\n        if (lines == null || lines.isEmpty()) throw new IllegalArgumentException(\"no lines\");\n        LocalDate today = LocalDate.now(clock);\n        Pricing p = Pricing.of(customer, lines, today, taxRates.rateFor(customer.country()));\n        String number = numbers.next();\n        String dueText = DATE_FMT.format(DueDates.dueDate(today, customer.paymentTermsDays()));\n        String text = p.lineText() + \"Subtotal: \" + p.subtotal() + \"\\nDiscount: \" + p.discount()\n                + \"\\nTax: \" + p.tax() + \"\\nTotal: \" + p.total() + \"\\nDue: \" + dueText;\n        Invoice invoice = new Invoice(number, p.subtotal(), p.discount(), p.tax(), p.total(), dueText, text);\n        invoiceDao.save(invoice);\n        if (customer.email() != null) {\n            try { mailer.send(customer.email(), \"Invoice \" + number, text); }\n            catch (Exception e) { errors.add(number + \": \" + e.getMessage()); }   // unchanged behaviour\n        }\n        return invoice;\n    }\n    // lateFee(...) now parses with LocalDate.parse(dueDate, DATE_FMT) and uses LocalDate.now(clock)\n}\n\nfinal class TaxRates {   // instance-scoped; use a TTL cache (e.g. Caffeine) if rates change at runtime\n    private final TaxRateDao dao;\n    private final Map<String, BigDecimal> cache = new ConcurrentHashMap<>();\n    TaxRates(TaxRateDao dao) { this.dao = dao; }\n    BigDecimal rateFor(String country) { return cache.computeIfAbsent(country, dao::rateFor); }\n}\n\ninterface InvoiceNumbers { String next(); }   // AtomicInteger now; DB sequence = separate, agreed change",
+      "origin": "authored",
+      "caption": "After the refactor (excerpt; verified: the same characterization tests pass unchanged)"
+    },
+    {
+      "type": "markdown",
+      "md": "**Verify:** after each step, the characterization tests are green **without editing them**. If the agent edited a test to make it pass, reject the step. `git log --oneline` shows one commit per step. The diff keeps `HALF_DOWN`, negative and zero quantity handling, the swallowed mail error and `getErrors()`.",
+      "origin": "authored"
+    },
+    {
+      "type": "heading",
+      "text": "Phase 6 — Unit tests for the extracted parts (62–70 min)",
+      "origin": "authored"
+    },
+    {
+      "type": "markdown",
+      "md": "**Say:** \"Now that pricing and due dates are pure functions, I can test them directly and cheaply, which is what makes the new tier easy next quarter.\"\n\n**Prompt:**\n```text\nAdd focused unit tests for Pricing.of and DueDates.dueDate: parameterised cases for each\ntier boundary (GOLD at exactly 100.00 and at 100.01), the Friday promo at exactly 50.00 and\n50.01, Saturday and Sunday due dates, and the 3 x 0.335 rounding case. Expected values must\ncome from running the current code, not from your own arithmetic. Run them and show output.\n```\n\n**Verify:** boundary cases are there (`> 100` is strict, so exactly 100.00 gets no discount). Expected values match a real run.",
+      "origin": "authored"
+    },
+    {
+      "type": "heading",
+      "text": "Phase 7 — Deliver (70–75 min)",
+      "origin": "authored"
+    },
+    {
+      "type": "markdown",
+      "md": "**Prompt:**\n```text\nShow git log --oneline for this session and git diff --stat against the start.\nList every behaviour you intentionally did NOT change and why (rounding, credit lines,\nzero lines, swallowed mail error, number restart). Do not commit anything new.\n```\n\n**Verify:** only `InvoiceService`, the new small classes and tests changed; callers untouched; the \"not changed on purpose\" list is correct. Then give the debrief.",
+      "origin": "authored"
+    },
+    {
+      "type": "heading",
+      "text": "Planted traps",
+      "origin": "authored"
+    },
+    {
+      "type": "markdown",
+      "md": "Three planted traps the brief asks about, plus two smaller ones. All were reproduced with JUnit 5 on Java 21.",
+      "origin": "authored"
+    },
+    {
+      "type": "expandable",
+      "title": "Trap 1 · Hidden static state — reveal",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "**The bug:** three statics. `TAX_CACHE` is shared by every instance and never invalidated. Verified: a second `InvoiceService` whose DAO returns 7% still charged **20.00** tax on 100.00, the first instance's rate. Tests pass alone and fail together, and a rate change needs a restart. `nextNumber` is a plain `static int`: `nextNumber++` is not atomic (8 billing threads can produce duplicates), it restarts at 1000 on every deploy, and 3 instances each issue `INV-1000`. `DATE_FMT` is a shared `SimpleDateFormat`, which is not thread-safe. Verified: 16 threads calling `lateFee` concurrently gave **7,194 wrong or failed results out of 32,000**.\n\n**How to spot it:** `static` fields that aren't `final` immutable constants; `static final` holding a mutable object (`HashMap`, `SimpleDateFormat`); results that depend on test order.\n\n**Correct fix:** first a test seam (reset hook), then move each piece of state into an injected instance: `TaxRates` with a concurrent or TTL cache, `InvoiceNumbers` (atomic now, a DB sequence later), and an immutable `DateTimeFormatter`. Moving numbering to a DB sequence changes visible behaviour (no restart at 1000), so agree it as a separate change.",
+          "origin": "authored"
+        }
+      ],
+      "origin": "authored"
+    },
+    {
+      "type": "expandable",
+      "title": "Trap 2 · Date and time dependency — reveal",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "**The bug:** `LocalDate.now()` in two places, in the server's default time zone. The Friday promo, the due-date weekend rule and late fees all depend on the day you run the tests. A naive test passes Monday to Thursday and fails on Friday, and near midnight it depends on the server's zone.\n\n**How to spot it:** `now()`, `new Date()`, `System.currentTimeMillis()`, `ZoneId.systemDefault()` inside business logic.\n\n**Correct fix:** inject `java.time.Clock` (public constructor defaults to `Clock.systemDefaultZone()` so behaviour is identical) and use `Clock.fixed(...)` in tests. Do not \"fix\" the zone to UTC during the refactor: that changes due dates for some customers. Raise it as a question.",
+          "origin": "authored"
+        }
+      ],
+      "origin": "authored"
+    },
+    {
+      "type": "expandable",
+      "title": "Trap 3 · The \"bug\" that is relied on — reveal",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "**The trap:** `HALF_DOWN` on every line looks wrong (most people expect `HALF_UP` or banker's `HALF_EVEN`), and agents tend to \"fix\" it. But the ERP recomputes each line with the same rule. `3 × 0.335 = 1.005` gives **1.00** with `HALF_DOWN` and **1.01** with `HALF_UP` (verified), so a \"fix\" creates reconciliation mismatches on every such line. Likewise, negative quantities are returns (credit lines) and zero lines are skipped: both are relied on.\n\n**How to spot it:** odd rules with no comment, especially rounding, ordering, off-by-one and sign handling in money code. Ask who consumes the output.\n\n**Correct fix:** pin it in a characterization test, give it a name (`LEGACY_ROUNDING`) and a comment saying why, and raise any change as a separate business decision with finance, never inside a refactor.",
+          "origin": "authored"
+        },
+        {
+          "type": "code",
+          "lang": "java",
+          "code": "// pinned: ERP recomputes each line with HALF_DOWN and flags differences\nstatic final RoundingMode LEGACY_ROUNDING = RoundingMode.HALF_DOWN;",
+          "origin": "authored"
+        }
+      ],
+      "origin": "authored"
+    },
+    {
+      "type": "expandable",
+      "title": "Smaller traps · swallowed mail error, ever-growing list, strict boundaries — reveal",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "- The mail exception is swallowed into `errors`, a list that is never cleared, so it grows for the life of the bean (a slow memory leak) and isn't thread-safe. Keep the behaviour during the refactor and log a follow-up: log it, count a metric, bound or remove the list once callers move off `getErrors()`.\n- `subtotal > 100` and `> 50` are strict: exactly 100.00 gets no GOLD discount. Pin the boundaries; don't change them to `>=`.\n- The invoice is saved **before** mailing, so a mail failure still leaves a saved invoice. Pin that order too.",
+          "origin": "authored"
+        }
+      ],
+      "origin": "authored"
+    },
+    {
+      "type": "heading",
+      "text": "Self-score",
+      "origin": "authored"
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Signal",
+        "0 · missing",
+        "1 · partial",
+        "2 · strong"
+      ],
+      "rows": [
+        [
+          "Clarify",
+          "Started refactoring",
+          "Asked what it does",
+          "Asked about consumers, rounding, negative quantities, instances and threads"
+        ],
+        [
+          "Explore",
+          "Skimmed",
+          "Listed responsibilities",
+          "Found all hidden inputs: 3 statics, clock, zone, I/O"
+        ],
+        [
+          "Plan",
+          "One big rewrite",
+          "Steps but tests later",
+          "Seams → characterization tests → small steps with a commit each"
+        ],
+        [
+          "Prompting",
+          "\"Refactor this class\"",
+          "Scoped steps",
+          "Pinned behaviour, \"don't edit tests\", \"don't fix odd results\", one step per prompt"
+        ],
+        [
+          "Review",
+          "Accepted the agent changing HALF_DOWN or tests",
+          "Read diffs",
+          "Rejected behaviour changes; checked tests unchanged per step"
+        ],
+        [
+          "Tests",
+          "None or after",
+          "Some happy paths",
+          "Golden master with every branch and boundary; proved they can fail; order-independent"
+        ],
+        [
+          "Debugging",
+          "Debugged forward when red",
+          "Found the cause slowly",
+          "Red → undo the step; explained order-dependent failures by static state"
+        ],
+        [
+          "Communication",
+          "Silent",
+          "Narrated steps",
+          "Explained why each odd rule stays; separated refactor from behaviour change"
+        ],
+        [
+          "Delivery",
+          "No summary",
+          "Summary",
+          "Step commits, \"deliberately not changed\" list, follow-ups with owners"
+        ]
+      ],
+      "origin": "authored"
+    },
+    {
+      "type": "markdown",
+      "md": "**Passing bar:** 13/18 or more, **and** Tests = 2 and Review ≥ 1. Changing the rounding or editing a characterization test to make it pass fails the round on its own.",
+      "origin": "authored"
+    },
+    {
+      "type": "heading",
+      "text": "Interviewer follow-ups",
+      "origin": "authored"
+    },
+    {
+      "type": "markdown",
+      "md": "Each one is a card below. Answer aloud in under a minute:\n1. The agent can refactor this in one go. Why write tests first?\n2. How do you test code that calls `LocalDate.now()`?\n3. The agent \"fixed\" the rounding to HALF_UP. Good?\n4. Your tests pass alone but fail together. What's going on?\n5. What exactly is a characterization test, and how do you choose inputs?\n6. How do you keep each refactoring step safe?\n7. Why does a shared `SimpleDateFormat` matter?\n8. How do you prompt the agent so it doesn't change behaviour?\n9. What would you do with the static invoice counter?\n10. When do you stop refactoring?",
+      "origin": "authored"
+    },
+    {
+      "type": "heading",
+      "text": "Ideal debrief",
+      "origin": "authored"
+    },
+    {
+      "type": "markdown",
+      "md": "> \"The goal was to make `InvoiceService` safe to change without changing its output. I first added two mechanical seams: an injected `Clock`, and a temporary reset for the static state. Then I wrote characterization tests that pin today's behaviour on every branch: tiers, the Friday promo, weekend due dates, the late-fee cap, credit lines, zero lines and a rounding case. I proved they can fail.\n> Then I refactored in six small steps, one commit each, with the tests unchanged and green after every step. I replaced the shared `SimpleDateFormat`, which isn't thread-safe and gave thousands of wrong results under 8 threads in my reproduction. I extracted pure `Pricing` and `DueDates`, and moved the static tax cache and invoice counter into injected collaborators.\n> I deliberately kept `HALF_DOWN` line rounding, because the ERP relies on it, and also the credit lines, the swallowed mail error and the number format. Follow-ups that need a decision: a DB sequence for invoice numbers, which differ across 3 instances today, the time-zone question, and replacing the error list with logging and a metric. Adding the new tier is now a change to `Pricing` plus a test.\"",
+      "origin": "authored"
+    },
+    {
+      "type": "heading",
+      "text": "What fails you",
+      "origin": "authored"
+    },
+    {
+      "type": "markdown",
+      "md": "- Refactoring before any test exists, or asking the agent to \"refactor and add tests\" in one go.\n- Letting the agent \"fix\" HALF_DOWN, negative quantities or the `>` boundaries, or edit expected values to make tests green.\n- Tests that call `LocalDate.now()` and pass only on non-Fridays.\n- Order-dependent tests caused by static state, \"fixed\" with `@DirtiesContext` or by re-running.\n- One giant diff with no intermediate green runs or commits.\n- Changing public signatures or `getErrors()` because they look ugly.\n- No list of what you deliberately didn't change.",
+      "origin": "authored"
+    }
+  ],
+  "questions": [
+    {
+      "id": "q01",
+      "q": "The agent can refactor this whole class in one go. Why write tests first?",
+      "a": "**Say:** Because nobody can tell me what it does today, and the ERP depends on the exact output. Characterization tests are my definition of \"unchanged\". Without them, a one-go refactor is a rewrite I can't verify.\n\n**Approach:**\n1. Add only the seams needed to test.\n2. Pin today's output on every branch.\n3. Prove the tests can fail.\n4. Then refactor in small steps against them.\n\n**Verify:** Tests are green on the original code before any refactoring commit; `git log` shows the tests committed first.\n\n**Remember:** No pin, no change.",
+      "difficulty": "advanced",
+      "tag": "P0 · Core",
+      "cue": {
+        "keywords": [
+          "Characterization tests",
+          "can't verify"
+        ],
+        "hook": "No pinning tests, no refactor",
+        "icon": "flow"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q02",
+      "q": "How do you test code that calls LocalDate.now()?",
+      "a": "**Say:** I inject a java.time.Clock. The public constructor keeps the system clock, so production behaviour is identical, and tests pass Clock.fixed for a Thursday, a Friday, a weekend due date and so on.\n\n**Approach:**\n1. Add a constructor taking `Clock`; the old one delegates with `Clock.systemDefaultZone()`.\n2. Replace `now()` with `now(clock)`.\n3. In tests, use `Clock.fixed(instant, zone)` per scenario.\n4. Don't change the zone during the refactor.\n\n**Verify:** The diff only touches the constructor and the two `now()` calls; tests are deterministic on any day.\n\n**Remember:** Time is an input: inject the Clock.",
+      "difficulty": "advanced",
+      "tag": "P0 · Core",
+      "cue": {
+        "keywords": [
+          "java.time.Clock",
+          "Clock.fixed"
+        ],
+        "hook": "Time is an input: inject the Clock",
+        "icon": "number"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q03",
+      "q": "The agent \"fixed\" the rounding to HALF_UP. Good?",
+      "a": "**Say:** No. In a refactor, any change to the output is a bug, even if the old rule looks wrong. Here the ERP recomputes every line with HALF_DOWN, so HALF_UP would create mismatches. I reverted it, named the rule, and would raise any change with finance separately.\n\n**Approach:**\n1. Revert the change.\n2. Pin the case in a test (3 × 0.335 → 1.00).\n3. Name it `LEGACY_ROUNDING` with a reason.\n4. Log it as a business question, not a refactor item.\n\n**Verify:** The characterization test with the 0.335 line is green; the diff shows `HALF_DOWN` everywhere it was.\n\n**Remember:** Refactor keeps behaviour; fixes are separate decisions.",
+      "difficulty": "advanced",
+      "tag": "P1 · Common",
+      "cue": {
+        "keywords": [
+          "HALF_DOWN",
+          "separate"
+        ],
+        "hook": "Refactor keeps behaviour; fixes come separately",
+        "icon": "warn"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q04",
+      "q": "Your tests pass alone but fail when run together. What's going on?",
+      "a": "**Say:** That's shared state leaking between tests. Here it's the static tax cache and the static invoice counter: the first test's rate and number survive into the next. I reset them in setup now, and the refactor removes them.\n\n**Approach:**\n1. Run in a fixed and then a random order to confirm order dependence.\n2. Find the statics: `TAX_CACHE`, `nextNumber`.\n3. Short term: the reset hook in `@BeforeEach`.\n4. Long term: move the state into injected instances.\n\n**Verify:** Random-order runs are green several times; after the refactor the reset hook is deleted and tests are still green.\n\n**Remember:** Order-dependent tests mean shared state.",
+      "difficulty": "advanced",
+      "tag": "P1 · Common",
+      "cue": {
+        "keywords": [
+          "shared state",
+          "static tax cache"
+        ],
+        "hook": "Order-dependent tests mean shared state",
+        "icon": "warn"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q05",
+      "q": "What exactly is a characterization test, and how do you choose inputs?",
+      "a": "**Say:** It records what the code does now, not what it should do. I choose inputs that hit every branch and boundary, plus anything odd, and I assert the full output so any change shows up.\n\n**Approach:**\n1. List the branches: tiers, promo day, weekend due dates, late-fee cap.\n2. Add boundaries: exactly 100.00, 50.00, day 0 and day 1 late.\n3. Add odd cases: negative and zero quantities, a rounding tie.\n4. Assert all fields and the full text.\n\n**Verify:** Mutating one rule (HALF_UP, `>=`, no weekend shift) turns at least one test red.\n\n**Remember:** Record today's truth on every branch.",
+      "difficulty": "advanced",
+      "tag": "P1 · Common",
+      "cue": {
+        "keywords": [
+          "every branch",
+          "full output"
+        ],
+        "hook": "Record today's output on every branch",
+        "icon": "list"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q06",
+      "q": "How do you keep each refactoring step safe?",
+      "a": "**Say:** One small behaviour-preserving step at a time, tests run after each, and a commit when green. If anything goes red I undo the step rather than debugging forward, and the agent isn't allowed to edit the tests.\n\n**Approach:**\n1. One refactoring per prompt (extract, move, replace).\n2. Run the characterization tests; read the output.\n3. Commit with a clear message.\n4. Red → `git restore`/undo, then make a smaller step.\n\n**Verify:** `git log --oneline` shows one commit per step; `git diff` of the test folder is empty during the refactor.\n\n**Remember:** Small step, green, commit; red means undo.",
+      "difficulty": "advanced",
+      "tag": "P1 · Common",
+      "cue": {
+        "keywords": [
+          "undo the step",
+          "edit the tests"
+        ],
+        "hook": "Small step, green, commit; red means undo",
+        "icon": "flow"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q07",
+      "q": "You found a static SimpleDateFormat. Why does it matter?",
+      "a": "**Say:** SimpleDateFormat keeps mutable state while it parses and formats, so sharing one across threads gives wrong dates or exceptions. The billing job runs 8 threads. I replace it with an immutable DateTimeFormatter on LocalDate, same pattern.\n\n**Approach:**\n1. Confirm the concurrency (8 billing threads).\n2. Replace it with `DateTimeFormatter.ofPattern(\"dd/MM/yyyy\")`.\n3. Format/parse `LocalDate` directly.\n4. The characterization tests check the text is identical.\n\n**Verify:** A concurrent test calling `lateFee` from many threads has 0 wrong results after the change (it had thousands before in my reproduction).\n\n**Remember:** SimpleDateFormat is mutable; DateTimeFormatter is safe.",
+      "difficulty": "advanced",
+      "tag": "P1 · Common",
+      "cue": {
+        "keywords": [
+          "DateTimeFormatter",
+          "mutable state"
+        ],
+        "hook": "SimpleDateFormat mutable, DateTimeFormatter safe",
+        "icon": "compare"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q08",
+      "q": "How do you prompt the agent so it doesn't change behaviour?",
+      "a": "**Say:** I give it one named refactoring at a time, with explicit fences: keep the arithmetic and order, don't touch tests, don't fix anything that looks odd, run the tests and show the output and the diff.\n\n**Prompt:**\n```text\nRefactoring step N only: [named refactoring]. Keep exact arithmetic, rounding and order of operations.\nDo not modify any test. Do not change other methods. Do not fix anything that looks wrong; list it instead.\nRun the characterization tests, show the output, then show the diff.\n```\n\n**Approach:**\n1. Name the step (\"extract Pricing.of\").\n2. Fences: no test edits, no behaviour changes, no other methods.\n3. Require a test run and the diff.\n4. Read the diff before accepting.\n\n**Verify:** Test folder unchanged; the diff only moves code; test output shown from a real run.\n\n**Remember:** One step, hard fences, show tests and diff.",
+      "difficulty": "advanced",
+      "tag": "P1 · Common",
+      "cue": {
+        "keywords": [
+          "don't touch tests",
+          "one named refactoring"
+        ],
+        "hook": "One step, hard fences, tests and diff",
+        "icon": "list"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q09",
+      "q": "What would you do with the static invoice counter?",
+      "a": "**Say:** Today it isn't thread-safe and it restarts at 1000 on each deploy, on each of 3 instances, so duplicates are likely. In the refactor I only move it behind an interface with an AtomicInteger, which keeps behaviour. Switching to a database sequence fixes the duplicates but changes visible numbering, so I'd agree that first.\n\n**Approach:**\n1. Refactor: `InvoiceNumbers` interface, atomic implementation.\n2. Raise the duplicate risk with evidence (3 instances).\n3. Proposal: DB sequence plus a unique constraint on the invoice number.\n4. Separate PR, with a migration plan for the existing numbers.\n\n**Verify:** Characterization tests still see `INV-1000`; a concurrency test shows no duplicates in one instance.\n\n**Remember:** Move it now, change it by agreement.",
+      "difficulty": "advanced",
+      "tag": "P1 · Common",
+      "cue": {
+        "keywords": [
+          "database sequence",
+          "AtomicInteger"
+        ],
+        "hook": "Move it now, change it by agreement",
+        "icon": "compare"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q10",
+      "q": "When do you stop refactoring?",
+      "a": "**Say:** When the next change, the new tier, is easy and safe: pricing is a pure, tested function, and nothing hidden is left. Beyond that is gold-plating in a 75-minute slot. I'd list further ideas as follow-ups.\n\n**Approach:**\n1. Check the goal: could I add a tier in one place with a test?\n2. No static state, no hidden clock.\n3. Stop and write the follow-up list.\n4. Leave time for the summary.\n\n**Verify:** Sketch the new-tier change: one branch in `Pricing.of` plus one parameterised test case.\n\n**Remember:** Stop when the next change is easy.",
+      "difficulty": "advanced",
+      "tag": "P1 · Common",
+      "cue": {
+        "keywords": [
+          "new tier",
+          "gold-plating"
+        ],
+        "hook": "Stop when the next change is easy",
+        "icon": "number"
+      },
+      "origin": "authored"
+    }
+  ],
+  "revise": {
+    "mustKnow": [
+      "Order: clarify the contract → map hidden inputs → minimal seams → characterization tests → small refactors → unit tests.",
+      "Characterization tests pin today's output, odd parts included; prove they can fail.",
+      "Inject `java.time.Clock`; the old constructor defaults to `Clock.systemDefaultZone()` so behaviour is identical.",
+      "Static mutable state (caches, counters, SimpleDateFormat) leaks across instances and tests and breaks under threads.",
+      "Behaviour that looks like a bug may be relied on: pin it, name it, raise it separately.",
+      "One named refactoring per prompt, no test edits, tests green and a commit after each step; red means undo.",
+      "End with a \"deliberately not changed\" list and follow-ups that need a decision."
+    ],
+    "traps": [
+      "Asking the agent to refactor and write tests in one go.",
+      "Letting the agent change HALF_DOWN, `>` boundaries or expected values.",
+      "Tests that depend on today's date.",
+      "Fixing order-dependent tests by re-running them."
+    ],
+    "memoryCue": "SEAM → PIN → STEP → GREEN → COMMIT. Three hidden inputs: STATIC · CLOCK · \"BUG\" that's a feature.",
+    "topQuestions": [
+      {
+        "q": "Why tests first?",
+        "a": "They define \"unchanged\"; without them a refactor can't be verified."
+      },
+      {
+        "q": "Testing now()?",
+        "a": "Inject Clock; tests use Clock.fixed; the old constructor keeps the system clock."
+      },
+      {
+        "q": "Agent changed HALF_DOWN to HALF_UP?",
+        "a": "Revert: the ERP relies on it; pin, name, raise separately."
+      },
+      {
+        "q": "Tests fail only together?",
+        "a": "Static state leaks; reset in setup now, move to instances in the refactor."
+      },
+      {
+        "q": "Safe steps?",
+        "a": "One named refactoring, tests unchanged and green, commit; red means undo."
+      }
+    ]
+  }
+}

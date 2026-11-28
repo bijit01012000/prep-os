@@ -1,0 +1,765 @@
+{
+  "id": "ai-coding.e04-mock-slow-endpoint",
+  "subject": "ai-coding",
+  "slug": "e04-mock-slow-endpoint",
+  "title": "Mock: Slow Endpoint (Performance Investigation)",
+  "summary": "60-minute mock: an orders endpoint went from 200 ms to 7 s. Measure first, then fix five planted causes (N+1, missing FK index, unbounded query, a big column loaded anyway, in-memory filtering) and prove the gain.",
+  "difficulty": "advanced",
+  "estMinutes": {
+    "learn": 25,
+    "revise": 5
+  },
+  "origin": "authored",
+  "tags": [
+    "ai-coding",
+    "mock-interview",
+    "performance",
+    "jpa",
+    "postgresql",
+    "n-plus-1",
+    "indexing"
+  ],
+  "group": "E · Mock Interviews",
+  "subgroup": "Timed full mocks",
+  "order": 503,
+  "sources": [],
+  "related": [
+    "spring.course.spring-31",
+    "spring.course.spring-32",
+    "hld.fundamentals.indexing",
+    "hld.fundamentals.query-optimization",
+    "hld.questions.q-api-pagination-versioning",
+    "interview-qa.step-16-spring-data-jpa-and-other-db-level-1",
+    "trending.backend-databases"
+  ],
+  "learn": [
+    {
+      "type": "markdown",
+      "md": "**Format:** performance investigation in an existing repo, AI tool allowed (reported formats include \"read, debug and optimise an existing codebase\"). **Time:** 60 min. **What it tests:** do you *measure before you change*, do you stop the agent from fixing by guesswork, and can you *prove* the gain with numbers.\n\nHow to use this page: start a 60-minute timer, read **The brief** and the code, and write down your suspects before you open any reveal. The knowledge lives elsewhere: [N+1 and lazy loading](/learn/spring/spring-31-jpa-cascading-lazy-n-plus-1/), [Indexing](/learn/hld/indexing/), [Query optimisation](/learn/hld/query-optimization/), [Pagination](/learn/hld/q-api-pagination-versioning/).",
+      "origin": "authored"
+    },
+    {
+      "type": "heading",
+      "text": "The brief",
+      "origin": "authored"
+    },
+    {
+      "type": "markdown",
+      "md": "> \"Customers with big accounts say the Orders page times out. `GET /api/customers/{id}/orders?status=SHIPPED&from=2025-11-01` was about 200 ms p95 a year ago. In staging it is now 4–9 s for large customers, and the pod's memory jumps on every call. Find the cause, fix it, and show me the improvement. You have the repo, a staging-sized Postgres in docker compose, and your AI tool.\"\n\nThe UI shows the **50 newest** matching orders. Spring Boot 3.3, Hibernate 6, PostgreSQL 16.",
+      "origin": "authored"
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Table",
+        "Rows",
+        "Indexes today",
+        "Notes"
+      ],
+      "rows": [
+        [
+          "customers",
+          "2.1 M",
+          "`customers_pkey (id)`",
+          "—"
+        ],
+        [
+          "orders",
+          "41 M",
+          "`orders_pkey (id)`, `idx_orders_created_at (created_at)`",
+          "FK `customer_id → customers(id)`; big B2B accounts have 15–60 k orders; `raw_payload jsonb` averages ~12 KB (stored out of line, TOAST)"
+        ],
+        [
+          "order_items",
+          "165 M",
+          "`order_items_pkey (id)`, `idx_order_items_order_id (order_id)`",
+          "~4 items per order"
+        ]
+      ],
+      "origin": "authored",
+      "title": "Table sizes (staging = production copy)"
+    },
+    {
+      "type": "code",
+      "lang": "java",
+      "code": "@RestController\n@RequestMapping(\"/api/customers/{customerId}/orders\")\nclass OrderController {\n    private final OrderQueryService service;\n    OrderController(OrderQueryService service) { this.service = service; }\n\n    @GetMapping\n    List<OrderSummaryDto> list(@PathVariable long customerId,\n                               @RequestParam OrderStatus status,\n                               @RequestParam @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate from) {\n        return service.recentOrders(customerId, status, from.atStartOfDay(ZoneOffset.UTC).toInstant());\n    }\n}",
+      "origin": "authored",
+      "caption": "OrderController.java"
+    },
+    {
+      "type": "code",
+      "lang": "java",
+      "code": "@Service\nclass OrderQueryService {\n    private final OrderRepository orders;\n    OrderQueryService(OrderRepository orders) { this.orders = orders; }\n\n    @Transactional(readOnly = true)\n    public List<OrderSummaryDto> recentOrders(long customerId, OrderStatus status, Instant from) {\n        return orders.findByCustomerIdAndCreatedAtAfter(customerId, from).stream()\n            .filter(o -> o.getStatus() == status)\n            .sorted(Comparator.comparing(Order::getCreatedAt).reversed())\n            .limit(50)\n            .map(o -> new OrderSummaryDto(\n                o.getId(), o.getStatus(), o.getCreatedAt(),\n                (long) o.getItems().size(),\n                o.getItems().stream().map(OrderItem::getLineTotal)\n                    .reduce(BigDecimal.ZERO, BigDecimal::add)))\n            .toList();\n    }\n}\n\npublic record OrderSummaryDto(Long id, OrderStatus status, Instant createdAt, Long itemCount, BigDecimal total) {}",
+      "origin": "authored",
+      "caption": "OrderQueryService.java"
+    },
+    {
+      "type": "code",
+      "lang": "java",
+      "code": "interface OrderRepository extends JpaRepository<Order, Long> {\n    List<Order> findByCustomerIdAndCreatedAtAfter(Long customerId, Instant from);\n}\n\n@Entity @Table(name = \"orders\")\nclass Order {\n    @Id @GeneratedValue(strategy = GenerationType.IDENTITY) Long id;\n    @ManyToOne(fetch = FetchType.LAZY) Customer customer;\n    @Enumerated(EnumType.STRING) OrderStatus status;\n    Instant createdAt;\n\n    @Basic(fetch = FetchType.LAZY)                 // \"lazy\", so it is not loaded... right?\n    @JdbcTypeCode(SqlTypes.JSON) @Column(columnDefinition = \"jsonb\")\n    String rawPayload;                             // the original checkout request, ~12 KB\n\n    @OneToMany(mappedBy = \"order\") List<OrderItem> items = new ArrayList<>();\n    // getters omitted\n}",
+      "origin": "authored",
+      "caption": "OrderRepository.java + Order.java (excerpt)"
+    },
+    {
+      "type": "code",
+      "lang": "yaml",
+      "code": "spring:\n  jpa:\n    hibernate.ddl-auto: validate\n    # open-in-view not set (Spring Boot default: true, logs a warning at startup)",
+      "origin": "authored",
+      "caption": "application.yml (excerpt)"
+    },
+    {
+      "type": "heading",
+      "text": "Time plan",
+      "origin": "authored"
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Minutes",
+        "Phase",
+        "You must have at the end"
+      ],
+      "rows": [
+        [
+          "0–8",
+          "1 · Clarify and trace",
+          "Target (p95 < 300 ms), contract fixed (50 newest, same totals), call path with suspects"
+        ],
+        [
+          "8–20",
+          "2 · Measure",
+          "Three numbers: latency, SQL statements per request, plan of the main query"
+        ],
+        [
+          "20–25",
+          "3 · Rank and plan",
+          "Findings table ordered by measured cost; plan approved"
+        ],
+        [
+          "25–32",
+          "4 · Fix 1: index",
+          "Online migration; EXPLAIN shows an Index Scan"
+        ],
+        [
+          "32–45",
+          "5 · Fix 2: one query",
+          "Filter, sort, limit and projection in SQL; same-result test green"
+        ],
+        [
+          "45–55",
+          "6 · Prove and guard",
+          "Before/after table; statement-count test that fails on the old code"
+        ],
+        [
+          "55–60",
+          "7 · Deliver",
+          "Diff reviewed, debrief said"
+        ]
+      ],
+      "origin": "authored"
+    },
+    {
+      "type": "callout",
+      "variant": "tip",
+      "md": "If you are behind at minute 32, skip the index and do Fix 2 first: it removes the N+1, the unbounded fetch, the big column and the in-memory filter at once. Say that trade-off out loud.",
+      "origin": "authored",
+      "title": "Checkpoint"
+    },
+    {
+      "type": "heading",
+      "text": "Phase 1 — Clarify and trace (0–8 min)",
+      "origin": "authored"
+    },
+    {
+      "type": "markdown",
+      "md": "**Say:** \"Before I touch code I want a baseline and a contract: the target p95, and confirmation that the response must stay identical, the 50 newest matching orders with the same totals. Then I'll measure. I won't guess.\"\n\nAsk only what changes the fix: target latency? Is page size 50 fixed? Can I add an index (table is hot, so it must be online)? Can the response shape change? (Assume: < 300 ms, 50 fixed, yes online, no.)\n\n**Prompt:**\n```text\nRead-only task. Do not modify any files.\nTrace GET /api/customers/{customerId}/orders from OrderController to the SQL it runs.\nList: every repository call, every lazy association touched while building the response,\nany filtering, sorting or limiting done in Java, and which entity columns get loaded.\nAlso show the spring.jpa.* settings that matter (open-in-view, logging).\nOutput: a numbered call path with file:line references, then \"suspects\", each labelled\nVERIFIED (you saw it in code) or GUESS. No fixes yet.\n```\n\n**Verify:** open every file:line it cites. Confirm yourself: the Java `filter` / `sorted` / `limit(50)` after an unbounded query; `getItems()` inside `map`; `@Basic(fetch = LAZY)` with no bytecode enhancement configured in the build (so it is ignored). Treat anything labelled GUESS as a hypothesis to measure.",
+      "origin": "authored"
+    },
+    {
+      "type": "heading",
+      "text": "Phase 2 — Measure (8–20 min)",
+      "origin": "authored"
+    },
+    {
+      "type": "markdown",
+      "md": "**Say:** \"I'll get three numbers: end-to-end latency, the number of SQL statements per request, and the execution plan of the main query. If the agent proposes a fix now, I'll park it until the numbers say which fix matters.\"\n\n**Prompt:**\n```text\nHelp me measure. Do not change production code.\n1. Give me the properties for a local profile that log each SQL statement and Hibernate's\n   per-session statistics (JDBC statement count).\n2. Give me a curl command for customer 42 (a large account) that prints total time and bytes.\n3. Write the plain SQL Hibernate runs for findByCustomerIdAndCreatedAtAfter, with the\n   parameters filled in, so I can run EXPLAIN (ANALYZE, BUFFERS) in psql.\nFor each output, tell me what number to read and what would confirm or rule out each suspect.\n```",
+      "origin": "authored"
+    },
+    {
+      "type": "code",
+      "lang": "bash",
+      "code": "# application-local.yml\nspring.jpa.properties.hibernate.generate_statistics: true   # session metrics: JDBC statements executed\nlogging.level.org.hibernate.SQL: debug                       # every statement, so repeats are visible\n\n# shell\ncurl -s -o /dev/null -w '%{time_total}s %{size_download}B\\n' \\\n  'localhost:8080/api/customers/42/orders?status=SHIPPED&from=2025-11-01'\n\n# psql\nEXPLAIN (ANALYZE, BUFFERS)\nSELECT * FROM orders WHERE customer_id = 42 AND created_at >= now() - interval '365 days';",
+      "origin": "authored",
+      "caption": "What you run"
+    },
+    {
+      "type": "code",
+      "lang": "text",
+      "code": " Gather (actual time=0.246..18.461 rows=16042 loops=1)\n   Workers Planned: 2\n   ->  Parallel Seq Scan on orders (actual time=0.023..13.242 rows=5347 loops=3)\n         Filter: ((customer_id = 42) AND (created_at >= (now() - '365 days'::interval)))\n         Rows Removed by Filter: 261319\n Execution Time: 19.026 ms",
+      "origin": "authored",
+      "caption": "What you might see: real output from a scaled-down reproduction (PostgreSQL 16, 800 k orders). At 41 M rows the same Seq Scan reads ~50× more pages."
+    },
+    {
+      "type": "markdown",
+      "md": "**Verify:** read the numbers yourself, out loud. In the SQL log, count the repeated `select ... from order_items ... where order_id=?` statements: **1 + one per returned order** is an N+1 (51 statements in the reproduction). In the plan, `Seq Scan` with a large `Rows Removed by Filter` means no usable index. Note that `EXPLAIN ANALYZE` does **not** fetch or send the big `raw_payload` values, so it under-reports what the application pays (PostgreSQL 17+ adds `EXPLAIN (ANALYZE, SERIALIZE)` for that).",
+      "origin": "authored"
+    },
+    {
+      "type": "heading",
+      "text": "Phase 3 — Rank the findings and plan (20–25 min)",
+      "origin": "authored"
+    },
+    {
+      "type": "markdown",
+      "md": "**Say:** \"I can see five costs. I'll fix them in order of measured impact and re-measure after each step, so I can say which change bought what.\"",
+      "origin": "authored"
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Finding",
+        "Evidence you measured",
+        "Fix",
+        "Risk"
+      ],
+      "rows": [
+        [
+          "Unbounded query + big column",
+          "16 k rows × ~12 KB payload hydrated per call; memory spike",
+          "Projection + `LIMIT` in SQL",
+          "Must keep same 50 rows"
+        ],
+        [
+          "In-memory filter and sort",
+          "Status filter and sort in Java",
+          "`WHERE status` + `ORDER BY created_at DESC, id DESC`",
+          "Tie order"
+        ],
+        [
+          "N+1 on items",
+          "51 statements per request",
+          "Join + `GROUP BY` in the projection",
+          "Totals must match"
+        ],
+        [
+          "No index for `customer_id`",
+          "Seq Scan, rows removed by filter",
+          "Composite index, built `CONCURRENTLY`",
+          "Lock / build time"
+        ]
+      ],
+      "origin": "authored"
+    },
+    {
+      "type": "markdown",
+      "md": "**Prompt:**\n```text\n/plan\nMeasurements: [paste statement count, EXPLAIN output, curl timing].\nPropose a fix plan in small steps, one commit each, that keeps the response identical:\nsame 50 orders, same order, same itemCount and total.\nConstraints: no new dependencies; API and DTO unchanged; no FetchType.EAGER; no cache;\nthe index must be built without blocking writes on a 41M-row table.\nFor each step: files touched, expected effect on each measured number, how we verify it.\n```\n\n**Verify:** reject a plan that uses `EAGER`, adds `@Cacheable`, or uses `JOIN FETCH` with a `Pageable` (Hibernate then paginates in memory and warns `HHH90003004`). Check it adds `id` as a tie-breaker so \"same order\" is really true.",
+      "origin": "authored"
+    },
+    {
+      "type": "heading",
+      "text": "Phase 4 — Fix 1: the index, online (25–32 min)",
+      "origin": "authored"
+    },
+    {
+      "type": "markdown",
+      "md": "**Say:** \"Postgres does not create indexes for foreign-key columns, only for primary keys and unique constraints. I'll add one composite index that matches the query: equality columns first, then the sort column, built concurrently so writes continue.\"\n\n**Prompt:**\n```text\nCreate one Flyway migration that adds an index on\norders (customer_id, status, created_at DESC, id DESC) with CREATE INDEX CONCURRENTLY,\nand make sure that migration runs outside a transaction (CONCURRENTLY cannot run inside one;\ncheck how our Flyway version configures that per script). Touch no other file.\nThen give me the EXPLAIN (ANALYZE, BUFFERS) for the target query: status filter, ORDER BY\ncreated_at DESC, id DESC, LIMIT 50, only the DTO columns.\n```",
+      "origin": "authored"
+    },
+    {
+      "type": "code",
+      "lang": "sql",
+      "code": "-- V42__idx_orders_customer_status_created.sql   (non-transactional migration)\nCREATE INDEX CONCURRENTLY IF NOT EXISTS idx_orders_customer_status_created\n    ON orders (customer_id, status, created_at DESC, id DESC);",
+      "origin": "authored"
+    },
+    {
+      "type": "code",
+      "lang": "text",
+      "code": " Limit (actual time=0.036..0.121 rows=50 loops=1)\n   Buffers: shared hit=56\n   ->  Index Scan using idx_orders_customer_status_created on orders (actual time=0.035..0.115 rows=50 loops=1)\n         Index Cond: ((customer_id = 42) AND (status = 'SHIPPED'::text) AND (created_at >= (now() - '365 days'::interval)))\n Execution Time: 0.166 ms",
+      "origin": "authored",
+      "caption": "After: real output from the same reproduction. No Sort node: the index already returns rows in the requested order."
+    },
+    {
+      "type": "markdown",
+      "md": "**Verify:** `Index Scan using idx_orders_customer_status_created`, no `Sort`, a tiny `Buffers` count. If `CREATE INDEX CONCURRENTLY` fails halfway it leaves an `INVALID` index: check `\\d orders` and drop/recreate it. Say clearly: the index alone does not fix the endpoint, because the Java code still fetches every row.",
+      "origin": "authored"
+    },
+    {
+      "type": "heading",
+      "text": "Phase 5 — Fix 2: one query that does the work (32–45 min)",
+      "origin": "authored"
+    },
+    {
+      "type": "markdown",
+      "md": "**Say:** \"Now I move the filter, sort, limit and aggregation into one query that returns the DTO directly, so we never load entities or the payload. First I pin the current response with a test, so I can prove nothing changed.\"\n\n**Prompt:**\n```text\nStep 1, tests first: write an integration test (Testcontainers Postgres, the project's\nexisting test setup) that seeds one customer with 120 orders across two statuses, 3 items each,\ncalls OrderQueryService.recentOrders and asserts the exact list of ids, their order,\nitemCount and total. Run it on the current code and show me the output.\nStep 2: replace the body of recentOrders with one repository method using a JPQL constructor\nexpression into OrderSummaryDto: filter customer, status and from; left join items for\ncount and sum; group by; order by createdAt desc, id desc; Pageable of 50.\nDo not load Order entities, do not select rawPayload, do not change the controller or DTO.\nRun the same test again and show the output and the SQL log for one call.\n```",
+      "origin": "authored"
+    },
+    {
+      "type": "code",
+      "lang": "java",
+      "code": "interface OrderRepository extends JpaRepository<Order, Long> {\n    @Query(\"\"\"\n        select new com.acme.orders.OrderSummaryDto(\n                 o.id, o.status, o.createdAt, count(i.id), coalesce(sum(i.lineTotal), 0))\n        from Order o left join o.items i\n        where o.customer.id = :customerId and o.status = :status and o.createdAt > :from\n        group by o.id, o.status, o.createdAt\n        order by o.createdAt desc, o.id desc\"\"\")\n    List<OrderSummaryDto> findSummaries(@Param(\"customerId\") Long customerId,\n                                        @Param(\"status\") OrderStatus status,\n                                        @Param(\"from\") Instant from,\n                                        Pageable page);\n}\n\n// OrderQueryService\n@Transactional(readOnly = true)\npublic List<OrderSummaryDto> recentOrders(long customerId, OrderStatus status, Instant from) {\n    return orders.findSummaries(customerId, status, from, PageRequest.of(0, 50));\n}",
+      "origin": "authored",
+      "caption": "The fix (verified: same ids, order and totals as the old code; 1 statement instead of 51)"
+    },
+    {
+      "type": "markdown",
+      "md": "**Verify:** the SQL log shows **one** statement, with no `raw_payload` in the select list. The pinned test is green before and after. Read the diff: controller and DTO untouched, no `EAGER`, no new dependency. Boundary check: the old finder `CreatedAtAfter` means strictly `>`, so the new query keeps `>`. An agent often writes `>=`, which changes the result for an order created exactly at midnight. Add that row to the pinned test.",
+      "origin": "authored"
+    },
+    {
+      "type": "heading",
+      "text": "Phase 6 — Prove and guard (45–55 min)",
+      "origin": "authored"
+    },
+    {
+      "type": "markdown",
+      "md": "**Say:** \"Here are the numbers before and after, and a test that fails if someone brings back the N+1.\"\n\n**Prompt:**\n```text\nAdd a test that calls recentOrders for the seeded customer and asserts, using Hibernate\nStatistics (getPrepareStatementCount after clearing), that at most 2 SQL statements run.\nThen: git stash the production change, run only this test and show me it FAILS on the old code;\ngit stash pop, run it again and show it passes. Do not touch other tests.\n```",
+      "origin": "authored"
+    },
+    {
+      "type": "code",
+      "lang": "java",
+      "code": "@Test\nvoid recentOrders_runsAConstantNumberOfQueries() {\n    Statistics stats = emf.unwrap(SessionFactory.class).getStatistics();   // needs generate_statistics=true in the test profile\n    stats.clear();\n    List<OrderSummaryDto> result = service.recentOrders(42L, OrderStatus.SHIPPED, from);\n    assertThat(result).hasSize(50);\n    assertThat(stats.getPrepareStatementCount()).isLessThanOrEqualTo(2);\n}",
+      "origin": "authored",
+      "caption": "Guard test"
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Metric",
+        "Before",
+        "After",
+        "How measured"
+      ],
+      "rows": [
+        [
+          "SQL statements per request",
+          "51",
+          "1",
+          "Hibernate statistics (Spring Boot 3.3 reproduction)"
+        ],
+        [
+          "Main query plan",
+          "Parallel Seq Scan, 19 ms on 800 k rows",
+          "Index Scan, 0.17 ms",
+          "EXPLAIN (ANALYZE, BUFFERS), PostgreSQL 16"
+        ],
+        [
+          "Rows + payload pulled for one big customer",
+          "16 k rows, ~49 MB, 7.4 s",
+          "50 rows, 0.4 ms",
+          "psql timing, `SELECT *` vs projection"
+        ],
+        [
+          "End-to-end p95",
+          "[your number]",
+          "[your number]",
+          "curl / load test in staging"
+        ]
+      ],
+      "origin": "authored",
+      "title": "Before/after (reproduction numbers; fill your own in the interview)"
+    },
+    {
+      "type": "heading",
+      "text": "Phase 7 — Deliver (55–60 min)",
+      "origin": "authored"
+    },
+    {
+      "type": "markdown",
+      "md": "**Prompt:**\n```text\nShow me git status and git diff --stat. List every changed file with one line on why.\nFlag anything outside: the migration, OrderRepository, OrderQueryService and the two tests.\nDo not commit.\n```\n\n**Verify:** exactly those files; no reformatting noise; migration is non-transactional; the guard test is in the normal test run. Then give the debrief below.",
+      "origin": "authored"
+    },
+    {
+      "type": "heading",
+      "text": "Planted traps",
+      "origin": "authored"
+    },
+    {
+      "type": "markdown",
+      "md": "Five real problems are hidden in the brief's code. Find them before opening the reveals. Each one was reproduced (Spring Boot 3.3 / Hibernate 6.5 / PostgreSQL 16).",
+      "origin": "authored"
+    },
+    {
+      "type": "expandable",
+      "title": "Trap 1 · Query count grows with the number of rows — reveal",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "**The bug:** N+1. `getItems()` is a lazy `@OneToMany`; touching it inside `map` fires one `select ... from order_items where order_id=?` per order. 50 rows = 1 + 50 statements (measured: 51).\n\n**How to spot it:** SQL log shows the same statement repeated with different ids; Hibernate statistics count = 1 + N. In production it hides behind fast single queries that add up.\n\n**Correct fix:** fetch what the response needs in one query: a DTO projection with `left join` + `count` / `sum` + `group by` (shown in Phase 5). A `@EntityGraph` or `JOIN FETCH` also removes the N+1 when you do **not** paginate. `hibernate.default_batch_fetch_size` reduces N+1 to N/size batches: a band-aid. **Not** `FetchType.EAGER`: it loads items for every use of `Order` everywhere and can still run as N+1 for queries.",
+          "origin": "authored"
+        }
+      ],
+      "origin": "authored"
+    },
+    {
+      "type": "expandable",
+      "title": "Trap 2 · The filtered column has no index — reveal",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "**The bug:** `orders.customer_id` is a foreign key, but PostgreSQL does **not** create an index for a foreign key, only for primary keys and unique constraints. The only index is on `created_at`, so the planner scans the table.\n\n**How to spot it:** `EXPLAIN (ANALYZE, BUFFERS)` shows `Seq Scan` / `Parallel Seq Scan` with a huge `Rows Removed by Filter`; `\\d orders` lists no index starting with `customer_id`.\n\n**Correct fix:** a composite index that matches the query: equality columns first (`customer_id, status`), then the range and sort column (`created_at DESC`), then the tie-breaker (`id DESC`), so the `ORDER BY ... LIMIT 50` reads 50 index entries and stops. Build it with `CREATE INDEX CONCURRENTLY` outside a transaction. An index on `status` alone is useless (four values, low selectivity).",
+          "origin": "authored"
+        },
+        {
+          "type": "code",
+          "lang": "sql",
+          "code": "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_orders_customer_status_created\n    ON orders (customer_id, status, created_at DESC, id DESC);",
+          "origin": "authored"
+        }
+      ],
+      "origin": "authored"
+    },
+    {
+      "type": "expandable",
+      "title": "Trap 3 · The query has no limit — reveal",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "**The bug:** `findByCustomerIdAndCreatedAtAfter` returns a `List` of **every** order since `from`: 16 k+ entities for a big account, all hydrated, then `limit(50)` in Java. That is where the memory spike comes from, and it grows with the customer.\n\n**How to spot it:** a repository method returning `List<Entity>` with no `Pageable`, `Limit`, `Top`/`First` keyword or `LIMIT`; `limit(` / `subList(` on a stream after a query.\n\n**Correct fix:** push the limit into SQL (`Pageable`, `PageRequest.of(0, 50)`), with a deterministic `ORDER BY created_at DESC, id DESC`. For \"load more\", use keyset pagination (`where (created_at, id) < (:lastCreatedAt, :lastId)`), not deep `OFFSET`.",
+          "origin": "authored"
+        }
+      ],
+      "origin": "authored"
+    },
+    {
+      "type": "expandable",
+      "title": "Trap 4 · \"Lazy\" big column is loaded anyway — reveal",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "**The bug:** every `Order` load selects `raw_payload` (~12 KB, TOASTed jsonb). `@Basic(fetch = FetchType.LAZY)` is only a hint: Hibernate ignores it unless bytecode enhancement is enabled. Verified: the generated SQL was `select o1_0.id, o1_0.created_at, o1_0.customer_id, o1_0.raw_payload, o1_0.status from orders o1_0 ...`. In the reproduction, `SELECT *` for one big customer moved ~49 MB and took 7.4 s, against 0.1 s for the same rows without the payload.\n\n**How to spot it:** SQL log select list; `pg_column_size(raw_payload)`; response is small but DB network and heap are large. `EXPLAIN ANALYZE` alone hides it, because it does not de-TOAST or send output rows.\n\n**Correct fix:** a DTO projection that selects only the needed columns (Phase 5). If many reads need `Order` entities, move the payload to its own table/entity loaded on demand; enable bytecode enhancement only as a deliberate build decision.",
+          "origin": "authored"
+        }
+      ],
+      "origin": "authored"
+    },
+    {
+      "type": "expandable",
+      "title": "Trap 5 · Filtering and sorting happen in Java — reveal",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "**The bug:** `status` is filtered and the list is sorted in the stream, so the database returns about 4× more rows than needed and cannot use an index for the order. It also hides a correctness detail: equal `createdAt` values come out in an arbitrary order.\n\n**How to spot it:** `.stream().filter(...)`, `.sorted(...)`, `.limit(...)` straight after a repository call; request parameters that never reach the query.\n\n**Correct fix:** `WHERE ... AND o.status = :status ORDER BY o.createdAt DESC, o.id DESC` in the query, with `id` as the tie-breaker so the result is deterministic and testable.",
+          "origin": "authored"
+        }
+      ],
+      "origin": "authored"
+    },
+    {
+      "type": "callout",
+      "variant": "warn",
+      "md": "These look like fixes, but reject them if the agent proposes them:\n- `FetchType.EAGER` on `items`: global side effects, no pagination fix.\n- `JOIN FETCH o.items` + `Pageable`: Hibernate logs `HHH90003004: firstResult/maxResults specified with collection fetch; applying in memory` and fetches everything (reproduced).\n- `@Cacheable` on `recentOrders`: hides the problem, adds staleness, first call still 7 s.\n- Raising the DB pool size or pod memory: treats the symptom.",
+      "origin": "authored",
+      "title": "Agent \"fixes\" to reject"
+    },
+    {
+      "type": "heading",
+      "text": "Self-score",
+      "origin": "authored"
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Signal",
+        "0 · missing",
+        "1 · partial",
+        "2 · strong"
+      ],
+      "rows": [
+        [
+          "Clarify",
+          "Started coding at once",
+          "Asked about latency only",
+          "Target p95, fixed contract, online-index constraint agreed"
+        ],
+        [
+          "Explore",
+          "Let the agent summarise, never opened files",
+          "Read the service only",
+          "Traced controller → service → repository → entity → SQL; checked `open-in-view`"
+        ],
+        [
+          "Plan",
+          "Fixed the first suspect",
+          "List of fixes, no order",
+          "Ranked by measured cost; one change and one re-measure per step"
+        ],
+        [
+          "Prompting",
+          "\"Make it faster\"",
+          "Scoped but no constraints",
+          "Read-only first; constraints (no EAGER, no cache, contract); asked for evidence"
+        ],
+        [
+          "Review",
+          "Accepted EAGER / JOIN FETCH + Pageable",
+          "Read the diff",
+          "Caught `@Basic(LAZY)` ignored, tie-breaker, `>` vs `>=`"
+        ],
+        [
+          "Tests",
+          "None",
+          "Test after the change",
+          "Pinned the response first; statement-count guard proven to fail on the old code"
+        ],
+        [
+          "Debugging",
+          "Guessed the cause",
+          "Measured once",
+          "Latency + statement count + EXPLAIN before *and* after each fix"
+        ],
+        [
+          "Communication",
+          "Silent while the agent worked",
+          "Narrated actions",
+          "Narrated hypotheses and numbers; said what was VERIFIED vs GUESS"
+        ],
+        [
+          "Delivery",
+          "No summary",
+          "Summary without numbers",
+          "Before/after table, scope check, limitations and next steps"
+        ]
+      ],
+      "origin": "authored"
+    },
+    {
+      "type": "markdown",
+      "md": "**Passing bar:** 13/18 or more, **and** no 0 in Debugging, Tests or Review. Measuring before changing is the core of this round: a 0 there fails it on its own.",
+      "origin": "authored"
+    },
+    {
+      "type": "heading",
+      "text": "Interviewer follow-ups",
+      "origin": "authored"
+    },
+    {
+      "type": "markdown",
+      "md": "Expect these while you work or right after. Each one is a card below (Say → Prompt → Approach → Verify → Remember). Answer out loud in under a minute:\n1. You haven't measured yet: what's your first move?\n2. The agent wants `FetchType.EAGER`. Accept?\n3. Why not `JOIN FETCH` with a `Pageable`?\n4. Which index exactly, and why that column order?\n5. How do you add it to a 41 M-row table that takes writes all day?\n6. How do you prove the fix didn't change results?\n7. EXPLAIN is fast now, but the endpoint is still slowish. Why?\n8. How do you stop this regressing?\n9. The UI now wants page 2, 3 and so on. How do you paginate?\n10. Why not just add a cache?",
+      "origin": "authored"
+    },
+    {
+      "type": "heading",
+      "text": "Ideal debrief",
+      "origin": "authored"
+    },
+    {
+      "type": "markdown",
+      "md": "> \"The endpoint was slow for large customers because of five things, which I confirmed by measuring first: an unbounded query that loaded every order since the date, a 12 KB JSON payload loaded with each order because the 'lazy' annotation is ignored without bytecode enhancement, filtering and sorting in Java, an N+1 on order items (51 statements per call), and no index on `customer_id`, which caused a sequential scan.\n> I fixed it in two steps. First, an online composite index on customer, status, created-at and id. Second, one projection query that filters, sorts, aggregates and limits in the database. I pinned the old response with an integration test first, and it still passes, so results are identical. Statements went from 51 to 1, the query from a sequential scan to a 0.2 ms index scan, and p95 from [X] to [Y].\n> A guard test fails if the N+1 returns. Not done yet: keyset pagination for 'load more', and checking `open-in-view`. I'd also watch the index build and `pg_stat_statements` after release.\"",
+      "origin": "authored"
+    },
+    {
+      "type": "heading",
+      "text": "What fails you",
+      "origin": "authored"
+    },
+    {
+      "type": "markdown",
+      "md": "- **Changing code before measuring**: \"it's probably the index\" followed by a fix, with no before number.\n- Accepting `EAGER`, a cache, or `JOIN FETCH` + `Pageable` because \"the agent said it removes the N+1\".\n- Claiming \"it's faster\" without the same measurement before and after.\n- Changing the response (different 50 rows, order, or totals) without noticing, because nothing pinned it.\n- `CREATE INDEX` without `CONCURRENTLY` on a hot 41 M-row table: a write outage in production.\n- Letting the agent rewrite the controller, DTO and unrelated files (\"while I was there\").\n- Going silent for ten minutes while the agent explores.",
+      "origin": "authored"
+    }
+  ],
+  "questions": [
+    {
+      "id": "q01",
+      "q": "You haven't measured anything yet. What's your first move?",
+      "a": "**Say:** I'll measure before I change anything: latency for a big customer, the SQL statements per request, and the plan of the main query. Then I fix what the numbers point at.\n\n**Prompt:**\n```text\nHelp me measure, do not fix. Do not change production code. Give me: logging properties for SQL and\nHibernate session statistics, a curl that prints time and bytes for customer 42, and the plain SQL\nfor the main query so I can EXPLAIN (ANALYZE, BUFFERS) it. Tell me what number confirms each suspect.\n```\n\n**Approach:**\n1. Agree the target (p95) and the response contract.\n2. Turn on SQL logging and Hibernate statistics in a local profile.\n3. curl a large customer and record time and bytes.\n4. Run `EXPLAIN (ANALYZE, BUFFERS)` on the main query.\n5. Write the findings table before any fix.\n\n**Verify:** Read the numbers yourself in the log and psql, not the agent's summary of them. Keep the before numbers on screen.\n\n**Remember:** No before number, no fix.",
+      "difficulty": "advanced",
+      "tag": "P0 · Core",
+      "cue": {
+        "keywords": [
+          "SQL statements per request",
+          "EXPLAIN (ANALYZE, BUFFERS)"
+        ],
+        "hook": "Measure first: latency, statement count, plan",
+        "icon": "number"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q02",
+      "q": "The agent suggests changing items to FetchType.EAGER to kill the N+1. Do you accept?",
+      "a": "**Say:** No. EAGER changes every place that loads an Order, still doesn't paginate, and with queries it can still run as N+1. I want this one endpoint to fetch exactly what it needs.\n\n**Approach:**\n1. Reject the change and say why.\n2. Ask for a DTO projection with join + group by instead.\n3. Keep the entity mapping lazy (the JPA default for collections).\n\n**Verify:** Statement count drops to 1 in the SQL log, and `git diff` shows no change to the entity's fetch type.\n\n**Remember:** Fix the query, not the mapping.",
+      "difficulty": "advanced",
+      "tag": "P0 · Core",
+      "cue": {
+        "keywords": [
+          "EAGER",
+          "DTO projection"
+        ],
+        "hook": "Fix the query, not the mapping",
+        "icon": "warn"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q03",
+      "q": "Why not just JOIN FETCH the items and pass a Pageable?",
+      "a": "**Say:** Because with a collection fetch Hibernate can't put the limit in SQL. It loads all matching rows and paginates in memory, and it logs warning HHH90003004 when it does. That's the unbounded query again.\n\n**Approach:**\n1. Use a projection that aggregates items (count, sum) with `LIMIT` in SQL.\n2. If entities are really needed: page the ids first, then fetch those ids with their items.\n3. Otherwise, `JOIN FETCH` only without pagination.\n\n**Verify:** Look for `HHH90003004: firstResult/maxResults specified with collection fetch; applying in memory` in the log, and check the SQL has `fetch first ? rows only`/`limit`.\n\n**Remember:** Collection fetch + paging = paging in memory.",
+      "difficulty": "advanced",
+      "tag": "P1 · Common",
+      "cue": {
+        "keywords": [
+          "HHH90003004",
+          "paginates in memory"
+        ],
+        "hook": "Collection fetch plus paging means paging in memory",
+        "icon": "warn"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q04",
+      "q": "Which index exactly, and why that column order?",
+      "a": "**Say:** `(customer_id, status, created_at DESC, id DESC)`. Equality columns first, then the range and sort column, then the tie-breaker. The database can then read 50 entries in order and stop, with no sort.\n\n**Approach:**\n1. Write the target query first (WHERE, ORDER BY, LIMIT).\n2. Put equality predicates first, then the range/sort column.\n3. Add `id` to match the deterministic ORDER BY.\n4. Check you don't duplicate an existing index.\n\n**Verify:** EXPLAIN shows `Index Scan using ...`, no `Sort` node, `Limit` with ~50 rows and a small `Buffers` count.\n\n**Remember:** Equality, then range/sort, then tie-breaker.",
+      "difficulty": "advanced",
+      "tag": "P1 · Common",
+      "cue": {
+        "keywords": [
+          "Equality columns first",
+          "no sort"
+        ],
+        "hook": "Equality first, then range and sort",
+        "icon": "list"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q05",
+      "q": "How do you add that index to a 41M-row table that takes writes all day?",
+      "a": "**Say:** With CREATE INDEX CONCURRENTLY in its own non-transactional migration, so writes continue. It takes longer, and if it fails it leaves an invalid index that I check for and rebuild.\n\n**Prompt:**\n```text\nWrite a single Flyway migration with CREATE INDEX CONCURRENTLY IF NOT EXISTS for that index,\nconfigured to run outside a transaction for our Flyway version. Touch nothing else.\nAlso give me the SQL to check the index is valid afterwards.\n```\n\n**Approach:**\n1. Separate migration file containing only the index.\n2. Configure that migration to run outside a transaction.\n3. Run it in staging first and time it.\n4. After it finishes, check the index is valid, then deploy the query change.\n\n**Verify:** `\\d orders` shows the index and no `INVALID`; production write latency stayed flat during the build.\n\n**Remember:** Hot table: CONCURRENTLY, own migration, check valid.",
+      "difficulty": "advanced",
+      "tag": "P1 · Common",
+      "cue": {
+        "keywords": [
+          "CONCURRENTLY",
+          "invalid index"
+        ],
+        "hook": "Hot table: build the index concurrently",
+        "icon": "flow"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q06",
+      "q": "How do you prove the fix didn't change the results?",
+      "a": "**Say:** Before I changed anything, I pinned the current response in an integration test: the ids, their order, item counts and totals for a seeded customer. The same test passes after the change.\n\n**Prompt:**\n```text\nWrite an integration test against the real Postgres test setup that seeds one customer with 120 orders\n(two statuses, equal timestamps for some), calls recentOrders and asserts exact ids, order, itemCount\nand total. Run it on the CURRENT code and show me the output. Do not change production code.\n```\n\n**Approach:**\n1. Seed data with ties and two statuses.\n2. Assert the exact list on the old code, and run it green.\n3. Change the implementation.\n4. Run the same test again; also check a boundary such as `>` vs `>=` on `from`.\n\n**Verify:** Test output from both runs, not the agent saying \"tests pass\". The test fails if I flip the sort or drop the status filter.\n\n**Remember:** Pin the old answer before you change the code.",
+      "difficulty": "advanced",
+      "tag": "P1 · Common",
+      "cue": {
+        "keywords": [
+          "pinned the current response",
+          "same test passes"
+        ],
+        "hook": "Pin the old answer first",
+        "icon": "compare"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q07",
+      "q": "EXPLAIN now says 0.2 ms but the endpoint is still slowish. Why could that be?",
+      "a": "**Say:** EXPLAIN only measures the query inside the database. It doesn't send rows or de-TOAST big columns, and it doesn't include the connection pool, JSON serialisation or lazy loads after the transaction. I'd look at the whole request.\n\n**Approach:**\n1. Compare DB time to request time (logs or metrics).\n2. Check the SQL log for statements fired outside the service, for example by open-in-view during serialisation.\n3. Check pool wait time and response size.\n4. Profile only if those don't explain it.\n\n**Verify:** SQL log for one request shows only the expected statement; request time minus DB time is small.\n\n**Remember:** Fast plan does not mean a fast endpoint.",
+      "difficulty": "advanced",
+      "tag": "P1 · Common",
+      "cue": {
+        "keywords": [
+          "open-in-view",
+          "de-TOAST"
+        ],
+        "hook": "Fast plan does not mean a fast endpoint",
+        "icon": "warn"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q08",
+      "q": "How would you stop this regressing?",
+      "a": "**Say:** Three layers: a test that asserts the number of statements, monitoring of slow queries in the database, and a p95 alert on the endpoint.\n\n**Approach:**\n1. Statement-count test with Hibernate statistics, shown to fail on the old code.\n2. `pg_stat_statements` / slow-query log reviewed after releases.\n3. p95 latency SLO alert per endpoint.\n4. Code-review rule: no unbounded `List<Entity>` finders on big tables.\n\n**Verify:** Show the guard test failing on the old commit (`git stash`) and passing on the new one.\n\n**Remember:** A guard test must fail on the bug.",
+      "difficulty": "advanced",
+      "tag": "P1 · Common",
+      "cue": {
+        "keywords": [
+          "Statement-count test",
+          "pg_stat_statements"
+        ],
+        "hook": "Guard test must fail on the old code",
+        "icon": "list"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q09",
+      "q": "The UI now wants page 2, 3 and so on. How do you paginate?",
+      "a": "**Say:** Keyset pagination: the client sends the last (created_at, id) it saw, and the next query asks for rows strictly before it, using the same index. OFFSET gets slower the deeper you go, and rows shift when new orders arrive.\n\n**Approach:**\n1. Return a cursor such as the last `createdAt` and `id`.\n2. Next query: `where (created_at, id) < (:c, :i) order by created_at desc, id desc limit 50`.\n3. Keep the same index.\n4. Document that the cursor is opaque.\n\n**Verify:** EXPLAIN for a deep page still shows an Index Scan and ~50 rows; a test that inserts a row between pages finds no duplicates.\n\n**Remember:** Deep pages: cursor, not OFFSET.",
+      "difficulty": "advanced",
+      "tag": "P1 · Common",
+      "cue": {
+        "keywords": [
+          "Keyset pagination",
+          "OFFSET"
+        ],
+        "hook": "Deep pages need a cursor, not OFFSET",
+        "icon": "flow"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q10",
+      "q": "Why not just add a cache instead?",
+      "a": "**Say:** A cache hides the cost but doesn't remove it. The first call per customer is still 7 seconds, memory still spikes, and now I have staleness when an order ships. I'd fix the query first, then cache only if the numbers still need it.\n\n**Approach:**\n1. Fix the root cause and re-measure.\n2. If still needed: decide the key, TTL and invalidation (order status changes).\n3. Measure the hit rate.\n\n**Verify:** Cold-cache latency meets the target without the cache.\n\n**Remember:** Cache after the fix, never instead of it.",
+      "difficulty": "advanced",
+      "tag": "P1 · Common",
+      "cue": {
+        "keywords": [
+          "hides the cost",
+          "staleness"
+        ],
+        "hook": "Cache after the fix, never instead",
+        "icon": "compare"
+      },
+      "origin": "authored"
+    }
+  ],
+  "revise": {
+    "mustKnow": [
+      "Measure before changing: request latency, SQL statements per request, and `EXPLAIN (ANALYZE, BUFFERS)` of the main query.",
+      "N+1 = 1 + one query per row from a lazy association touched in a loop; fix with a projection (join + group by) or a fetch plan, not EAGER.",
+      "PostgreSQL does not index foreign-key columns automatically; build composite indexes as equality columns, then range/sort column, then tie-breaker.",
+      "Push filter, sort and limit into SQL; `limit(50)` on a stream after an unbounded finder still loads everything.",
+      "`@Basic(fetch = LAZY)` is ignored without bytecode enhancement; select only the needed columns.",
+      "`JOIN FETCH` a collection with a `Pageable` paginates in memory (warning HHH90003004).",
+      "Hot table: `CREATE INDEX CONCURRENTLY` in its own non-transactional migration, then check it is valid.",
+      "Pin the old response with a test before the change; guard with a statement-count test that fails on the old code."
+    ],
+    "traps": [
+      "Fixing the first suspect before measuring.",
+      "Accepting EAGER, a cache, or JOIN FETCH + Pageable as the N+1 fix.",
+      "Trusting EXPLAIN alone: it doesn't send rows or de-TOAST big columns.",
+      "Changing the 50 rows or their order without noticing (missing tie-breaker, `>` vs `>=`)."
+    ],
+    "memoryCue": "MEASURE → RANK → one fix → RE-MEASURE → PIN & GUARD. Five culprits: N+1 · no index · no limit · fat column · Java filter.",
+    "topQuestions": [
+      {
+        "q": "First move on a slow endpoint?",
+        "a": "Baseline: latency, statement count, EXPLAIN (ANALYZE, BUFFERS); fix only what the numbers point at."
+      },
+      {
+        "q": "Agent proposes EAGER for N+1?",
+        "a": "Reject: global side effects, no pagination; use a projection with join + group by."
+      },
+      {
+        "q": "Index for customer + status + newest 50?",
+        "a": "(customer_id, status, created_at DESC, id DESC), built CONCURRENTLY."
+      },
+      {
+        "q": "Prove results unchanged?",
+        "a": "Pin ids, order and totals in a test on the old code; the same test passes after."
+      },
+      {
+        "q": "Stop regression?",
+        "a": "Statement-count test that fails on the old code, pg_stat_statements, p95 alert."
+      }
+    ]
+  }
+}

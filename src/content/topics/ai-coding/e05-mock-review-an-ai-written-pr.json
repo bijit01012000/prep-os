@@ -1,0 +1,702 @@
+{
+  "id": "ai-coding.e05-mock-review-an-ai-written-pr",
+  "subject": "ai-coding",
+  "slug": "e05-mock-review-an-ai-written-pr",
+  "title": "Mock: Review an AI-Written PR",
+  "summary": "45-minute mock: review a green, AI-written wallet-transfer PR with seven planted defects (self-invoked @Transactional, balance race, SQL injection, no validation, swallowed exception, scope creep, tests that cannot fail), prove the blockers, write the review.",
+  "difficulty": "advanced",
+  "estMinutes": {
+    "learn": 25,
+    "revise": 5
+  },
+  "origin": "authored",
+  "tags": [
+    "ai-coding",
+    "mock-interview",
+    "code-review",
+    "transactions",
+    "security",
+    "concurrency"
+  ],
+  "group": "E · Mock Interviews",
+  "subgroup": "Timed full mocks",
+  "order": 504,
+  "sources": [],
+  "related": [
+    "spring.course.spring-33",
+    "spring.course.spring-34",
+    "spring.course.spring-16",
+    "spring.course.spring-17",
+    "spring.course.spring-22",
+    "lld.book.concurrency-race-conditions",
+    "trending.backend-security",
+    "spring.course.spring-40"
+  ],
+  "learn": [
+    {
+      "type": "markdown",
+      "md": "**Format:** review a draft PR or AI-generated code, AI tool allowed (reported in some interviews and recommended by interview-platform vendors as \"debug and explain\"). **Time:** 45 min. **What it tests:** can you find what matters in someone else's AI-written diff, *prove* the serious defects, and write a review the author can act on, without rubber-stamping the agent's own review.\n\nKnowledge links: [Transactions and proxies](/learn/spring/spring-33-transactions/), [Propagation and isolation](/learn/spring/spring-34-transactional-propagation-isolation/), [Validation](/learn/spring/spring-16-dtos-validation/), [Exception handling](/learn/spring/spring-17-exception-handling/), [Race conditions](/learn/lld/concurrency-race-conditions/), [Backend security](/learn/trending/backend-security/).",
+      "origin": "authored"
+    },
+    {
+      "type": "heading",
+      "text": "The brief",
+      "origin": "authored"
+    },
+    {
+      "type": "markdown",
+      "md": "> \"A teammate used a coding agent to build PR #482, *Add wallet transfer endpoint*. CI is green. Review it as if it were going to production tomorrow: find the defects, rank them by severity, propose fixes, and decide approve or request changes. You can run the code and use your AI tool. 45 minutes.\"\n\nSpring Boot 3, Spring Data JPA, PostgreSQL. Wallet balances are real money. The diff is below (excerpted, unchanged lines trimmed).",
+      "origin": "authored"
+    },
+    {
+      "type": "code",
+      "lang": "text",
+      "code": " src/main/java/com/acme/config/SecurityConfig.java    |  1 +\n src/main/java/com/acme/orders/OrderService.java      |  6 +-\n src/main/java/com/acme/wallet/TransferController.java | 33 +++++\n src/main/java/com/acme/wallet/WalletService.java     | 22 +++\n src/main/java/com/acme/wallet/WalletTxDao.java        | 19 +++\n src/main/resources/application.yml                   |  2 +-\n src/test/java/com/acme/wallet/WalletServiceTest.java | 27 +++++\n 7 files changed, 107 insertions(+), 4 deletions(-)",
+      "origin": "authored",
+      "caption": "git diff --stat main...pr-482"
+    },
+    {
+      "type": "code",
+      "lang": "diff",
+      "code": "+@RestController\n+@RequestMapping(\"/api/wallets\")\n+public class TransferController {\n+    private final WalletService walletService;\n+    private final WalletTxDao walletTxDao;\n+    // constructor omitted\n+\n+    @PostMapping(\"/transfer\")\n+    public ResponseEntity<TransferResponse> transfer(@RequestBody TransferRequest req) {\n+        try {\n+            walletService.transfer(req.fromWalletId(), req.toWalletId(), req.amount());\n+            return ResponseEntity.ok(new TransferResponse(\"COMPLETED\"));\n+        } catch (Exception e) {\n+            return ResponseEntity.ok(new TransferResponse(\"PENDING\"));\n+        }\n+    }\n+\n+    @GetMapping(\"/{walletId}/transactions\")\n+    public List<WalletTxDto> history(@PathVariable long walletId,\n+                                     @RequestParam(defaultValue = \"TRANSFER\") String type,\n+                                     @RequestParam(defaultValue = \"created_at DESC\") String sort) {\n+        return walletTxDao.find(walletId, type, sort);\n+    }\n+}\n+\n+public record TransferRequest(long fromWalletId, long toWalletId, BigDecimal amount) {}\n+public record TransferResponse(String status) {}",
+      "origin": "authored",
+      "caption": "TransferController.java (new)"
+    },
+    {
+      "type": "code",
+      "lang": "diff",
+      "code": "@@ public class WalletService {\n     private final WalletRepository wallets;\n+    private final WalletTxRepository txs;\n+\n+    public void transfer(long fromId, long toId, BigDecimal amount) {\n+        log.info(\"transfer {} -> {} amount {}\", fromId, toId, amount);\n+        executeTransfer(fromId, toId, amount);\n+    }\n+\n+    @Transactional\n+    public void executeTransfer(long fromId, long toId, BigDecimal amount) {\n+        Wallet from = wallets.findById(fromId).orElseThrow();\n+        if (from.getBalance().compareTo(amount) < 0) {\n+            throw new InsufficientFundsException(fromId);\n+        }\n+        from.setBalance(from.getBalance().subtract(amount));\n+        wallets.save(from);\n+        Wallet to = wallets.findById(toId).orElseThrow(() -> new WalletNotFoundException(toId));\n+        to.setBalance(to.getBalance().add(amount));\n+        wallets.save(to);\n+        txs.save(WalletTx.transfer(fromId, toId, amount));\n+    }",
+      "origin": "authored",
+      "caption": "WalletService.java"
+    },
+    {
+      "type": "code",
+      "lang": "diff",
+      "code": "+@Repository\n+public class WalletTxDao {\n+    private final JdbcTemplate jdbc;\n+    public WalletTxDao(JdbcTemplate jdbc) { this.jdbc = jdbc; }\n+\n+    public List<WalletTxDto> find(long walletId, String type, String sort) {\n+        String sql = \"SELECT id, type, amount, created_at FROM wallet_tx WHERE wallet_id = \" + walletId\n+                + \" AND type = '\" + type + \"' ORDER BY \" + sort;\n+        return jdbc.query(sql, (rs, n) -> new WalletTxDto(rs.getLong(\"id\"), rs.getString(\"type\"),\n+                rs.getBigDecimal(\"amount\"), rs.getTimestamp(\"created_at\").toInstant()));\n+    }\n+}",
+      "origin": "authored",
+      "caption": "WalletTxDao.java (new)"
+    },
+    {
+      "type": "code",
+      "lang": "diff",
+      "code": "--- a/src/main/resources/application.yml\n+++ b/src/main/resources/application.yml\n   jpa:\n     hibernate:\n-      ddl-auto: validate\n+      ddl-auto: update\n\n--- a/src/main/java/com/acme/config/SecurityConfig.java\n+++ b/src/main/java/com/acme/config/SecurityConfig.java\n         http.authorizeHttpRequests(auth -> auth\n                 .requestMatchers(\"/actuator/health\").permitAll()\n+                .requestMatchers(\"/api/wallets/**\").permitAll()\n                 .anyRequest().authenticated())\n\n--- a/src/main/java/com/acme/orders/OrderService.java\n+++ b/src/main/java/com/acme/orders/OrderService.java\n-    public Order place(PlaceOrderCommand cmd) {\n-        Order o = Order.from(cmd);\n-        return orders.save(o);\n+    public Order place(PlaceOrderCommand command) {\n+        Order order = Order.from(command);\n+        return orders.save(order);\n     }",
+      "origin": "authored",
+      "caption": "application.yml, SecurityConfig.java, OrderService.java"
+    },
+    {
+      "type": "code",
+      "lang": "diff",
+      "code": "+@ExtendWith(MockitoExtension.class)\n+class WalletServiceTest {\n+    @Mock WalletRepository wallets;\n+    @Mock WalletTxRepository txs;\n+    @InjectMocks WalletService service;\n+\n+    @Test\n+    void transferWorks() {\n+        Wallet w = new Wallet(1L, new BigDecimal(\"100.00\"));\n+        when(wallets.findById(any())).thenReturn(Optional.of(w));\n+        service.transfer(1L, 2L, new BigDecimal(\"10.00\"));\n+        verify(wallets, atLeastOnce()).save(any());\n+    }\n+\n+    @Test\n+    void concurrentTransfersAreSafe() {\n+        Wallet w = new Wallet(1L, new BigDecimal(\"100.00\"));\n+        when(wallets.findById(any())).thenReturn(Optional.of(w));\n+        for (int i = 0; i < 10; i++) service.transfer(1L, 2L, new BigDecimal(\"10.00\"));\n+        assertNotNull(w.getBalance());\n+    }\n+}",
+      "origin": "authored",
+      "caption": "WalletServiceTest.java (new)"
+    },
+    {
+      "type": "heading",
+      "text": "Time plan",
+      "origin": "authored"
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Minutes",
+        "Phase",
+        "You must have at the end"
+      ],
+      "rows": [
+        [
+          "0–4",
+          "1 · Frame the review",
+          "PR intent, risk level (money), the bar (production tomorrow)"
+        ],
+        [
+          "4–10",
+          "2 · Map the diff and scope",
+          "File list sorted into in-scope / out-of-scope; first two findings"
+        ],
+        [
+          "10–20",
+          "3 · Read the money path yourself",
+          "Your own findings list before the agent's"
+        ],
+        [
+          "20–30",
+          "4 · Adversarial agent review + triage",
+          "Merged list; every agent claim VERIFIED or rejected"
+        ],
+        [
+          "30–38",
+          "5 · Prove the top two",
+          "Two failing tests: partial commit, concurrent overdraw"
+        ],
+        [
+          "38–45",
+          "6 · Write the review",
+          "Severity-ranked comments with fixes; Request changes"
+        ]
+      ],
+      "origin": "authored"
+    },
+    {
+      "type": "callout",
+      "variant": "tip",
+      "md": "At minute 20 you should already have at least four findings of your own. If you have fewer, you are reading too slowly: go risk class by risk class (transactions, concurrency, input, security, errors, tests, scope).",
+      "origin": "authored",
+      "title": "Checkpoint"
+    },
+    {
+      "type": "heading",
+      "text": "Phase 1 — Frame the review (0–4 min)",
+      "origin": "authored"
+    },
+    {
+      "type": "markdown",
+      "md": "**Say:** \"This moves money, so I'll review it to the production bar: correctness under concurrency and failure first, then security, then tests, then style. I'll read the core path myself before asking the agent, so its review doesn't anchor mine.\"\n\nAsk: Is the transfer synchronous, or is \"PENDING\" a real async state? Who may transfer from a wallet: only its owner? Can I run the branch locally against Postgres? (Assume: synchronous, owner only, yes.)\n\n**Prompt:**\n```text\nRead-only. Do not modify files. Check out branch pr-482 and list what this PR claims to do,\nbased only on the code: endpoints added, service methods, tables touched, config changed.\nDo not judge quality yet. Output a short table: file, change, why it seems to be there.\n```\n\n**Verify:** the table matches `git diff --stat` (7 files). Anything that does not belong to \"wallet transfer\" is a scope question for Phase 2.",
+      "origin": "authored"
+    },
+    {
+      "type": "heading",
+      "text": "Phase 2 — Map the diff and check scope (4–10 min)",
+      "origin": "authored"
+    },
+    {
+      "type": "markdown",
+      "md": "**Say:** \"Three files have nothing to do with transfers: security config, `application.yml` and `OrderService`. Two of them change production behaviour. I'll flag those first, because they are the easiest to miss in a green PR.\"",
+      "origin": "authored"
+    },
+    {
+      "type": "code",
+      "lang": "bash",
+      "code": "git diff --stat main...pr-482\ngit diff main...pr-482 -- src/main/resources src/main/java/com/acme/config\ngit diff -w main...pr-482 -- src/main/java/com/acme/orders     # -w hides whitespace noise; what is left is a rename",
+      "origin": "authored",
+      "caption": "Commands you run yourself"
+    },
+    {
+      "type": "markdown",
+      "md": "**Verify:** `permitAll(\"/api/wallets/**\")` makes the money endpoint public. `ddl-auto: update` lets Hibernate alter the production schema at startup, outside migrations. The `OrderService` rename is harmless but unrelated noise. All three: revert from this PR.",
+      "origin": "authored"
+    },
+    {
+      "type": "heading",
+      "text": "Phase 3 — Read the money path yourself (10–20 min)",
+      "origin": "authored"
+    },
+    {
+      "type": "markdown",
+      "md": "**Say:** \"I'm reading controller → service → repository for one transfer, asking for each line: what happens if two requests run at once, if the second save fails, and if the input is hostile.\"\n\nRead in this order and write your list: `TransferController.transfer` → `WalletService.transfer` → `executeTransfer` → `WalletTxDao.find` → the tests. Don't prompt yet. Use the self-check below.",
+      "origin": "authored"
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Risk class",
+        "Question to ask of each line"
+      ],
+      "rows": [
+        [
+          "Transactions",
+          "Is the method that does both writes really running in one transaction? Through the proxy?"
+        ],
+        [
+          "Concurrency",
+          "Read, check, write: what if two transfers read the same balance?"
+        ],
+        [
+          "Input",
+          "Negative, zero, null, huge, same from/to? Who owns `fromWalletId`?"
+        ],
+        [
+          "Injection",
+          "Any string built into SQL, JPQL, a shell or a log pattern?"
+        ],
+        [
+          "Errors",
+          "Which exceptions are caught, and what does the client see?"
+        ],
+        [
+          "Tests",
+          "Would these tests fail if the code were wrong?"
+        ],
+        [
+          "Scope",
+          "Does every changed file belong to the PR's purpose?"
+        ]
+      ],
+      "origin": "authored"
+    },
+    {
+      "type": "heading",
+      "text": "Phase 4 — Adversarial agent review, then triage (20–30 min)",
+      "origin": "authored"
+    },
+    {
+      "type": "markdown",
+      "md": "**Say:** \"Now I'll ask the agent to attack the diff by risk class, with evidence, and I'll check each claim against the code. I expect some false positives and I want to see if it finds anything I missed.\"\n\n**Prompt:**\n```text\nReview the diff main...pr-482 as a hostile senior reviewer. Do not modify files.\nCheck, in this order: transaction boundaries (including Spring proxy behaviour),\nconcurrency on balances, input validation and authorisation, SQL injection,\nexception handling and HTTP status, test quality, and files outside the PR's purpose.\nFor each finding give: file:line, the exact failure scenario (inputs, timing),\nseverity (BLOCKER / MAJOR / MINOR), and a minimal fix. Mark each one VERIFIED (you traced it)\nor SUSPECTED. Do not report style issues.\n```\n\n**Verify:** for every item, open the line and replay the scenario in your head or in a test. Merge with your own list. Typical agent misses: the self-invocation (it often says \"`@Transactional` present, OK\"), and that the mocked test can never catch it. Typical false positive: \"N+1\" in `findById` calls.",
+      "origin": "authored"
+    },
+    {
+      "type": "heading",
+      "text": "Phase 5 — Prove the top two (30–38 min)",
+      "origin": "authored"
+    },
+    {
+      "type": "markdown",
+      "md": "**Say:** \"Two findings are blockers that a reviewer might dispute, so I'll prove them with failing tests on the PR branch: money disappearing on a failed transfer, and overdraw under concurrency.\"\n\n**Prompt:**\n```text\nOn branch pr-482, add an integration test class (SpringBootTest + the project's Postgres\nTestcontainers setup, no mocks) with two tests, without changing production code:\n1. transfer from wallet 1 (balance 100.00) to a wallet id that does not exist must throw\n   and leave wallet 1 at 100.00.\n2. 20 threads, started together with a CountDownLatch, each transfer 10.00 from wallet 1\n   (balance 100.00) to wallet 2; afterwards wallet 1 must be >= 0 and wallet1 + wallet2 = 200.00.\nDo not annotate the test class with @Transactional. Run both and show me the output.\nI expect both to FAIL on this branch; if one passes, tell me why instead of changing it.\n```",
+      "origin": "authored"
+    },
+    {
+      "type": "code",
+      "lang": "java",
+      "code": "@Test\nvoid failedTransferLeavesNoPartialDebit() {\n    assertThrows(WalletNotFoundException.class,\n        () -> walletService.transfer(1L, 999L, new BigDecimal(\"30.00\")));\n    assertThat(wallets.findById(1L).orElseThrow().getBalance()).isEqualByComparingTo(\"100.00\");\n    // on pr-482: FAILS, balance is 70.00: the debit committed on its own\n}",
+      "origin": "authored",
+      "caption": "Test 1 (verified: on the PR code the balance is 70.00 after the failed transfer)"
+    },
+    {
+      "type": "markdown",
+      "md": "**Verify:** both tests fail on the PR branch for the reason you predicted (read the assertion message, not just \"red\"). Then they become the acceptance tests the author's fix must pass. Never say \"this is broken\" without the evidence on screen.",
+      "origin": "authored"
+    },
+    {
+      "type": "heading",
+      "text": "Phase 6 — Write the review (38–45 min)",
+      "origin": "authored"
+    },
+    {
+      "type": "markdown",
+      "md": "**Say:** \"Request changes. Five blockers, two majors, one minor. Each comment has the scenario, the evidence and a concrete fix, so the author or their agent can act on it.\"\n\n**Prompt:**\n```text\nDraft PR review comments from this verified findings list: [paste]. One comment per\nfinding, ordered BLOCKER > MAJOR > MINOR. Each: file:line, one-sentence problem, the failure\nscenario, the evidence (test name / repro), the fix. Neutral tone, no blame, under 80 words\neach. Do not post anything; show me the text.\n```\n\n**Verify:** every comment is one you verified yourself; severities are yours, not the agent's; the summary comment states the decision and the two acceptance tests.",
+      "origin": "authored"
+    },
+    {
+      "type": "heading",
+      "text": "Planted traps",
+      "origin": "authored"
+    },
+    {
+      "type": "markdown",
+      "md": "Seven real defects. Try to find all of them before opening the reveals. The transaction, injection and race defects were reproduced (Spring Boot 3.3 + PostgreSQL 16).",
+      "origin": "authored"
+    },
+    {
+      "type": "expandable",
+      "title": "Defect 1 · BLOCKER · `@Transactional` that never starts — reveal",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "**The bug:** `transfer()` has no annotation and calls `executeTransfer()` on `this`. Spring's `@Transactional` works through a proxy, and a call from inside the same object never goes through the proxy, so **no transaction starts**. Each `wallets.save()` commits on its own (repository methods have their own transaction). If the credit side fails, the debit stays. Verified: a transfer of 30.00 to a missing wallet threw, and the sender's balance was **70.00** afterwards; `TransactionSynchronizationManager.isActualTransactionActive()` was `false` inside `executeTransfer`.\n\n**How to spot it:** an annotated method called via `this` from an unannotated public method in the same class; a mocked unit test can never show it, because there is no proxy.\n\n**Correct fix:** put `@Transactional` on the public entry point that callers use (or move the transactional work to another bean). Keep the exception unchecked, or set `rollbackFor`, because by default only `RuntimeException` and `Error` roll back.",
+          "origin": "authored"
+        },
+        {
+          "type": "code",
+          "lang": "java",
+          "code": "@Transactional\npublic void transfer(long fromId, long toId, BigDecimal amount) {\n    // both writes and the ledger row now commit or roll back together\n}",
+          "origin": "authored"
+        }
+      ],
+      "origin": "authored"
+    },
+    {
+      "type": "expandable",
+      "title": "Defect 2 · BLOCKER · Read-check-write race on the balance — reveal",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "**The bug:** read the balance, check it in Java, write the computed value. Two concurrent transfers both read 100.00, both pass the check, both write. That is a lost update, and with enough concurrency an overdraw. There is no row lock and no `@Version`. Fixing Defect 1 alone does **not** fix this: under READ COMMITTED a transaction does not stop another one from reading the same row.\n\n**How to spot it:** `findById` → `if (balance < amount)` → `setBalance(...)` → `save`, with no `@Lock`, no `@Version`, no conditional update.\n\n**Correct fix (pick one and say why):** (a) a conditional update `... set balance = balance - :amount where id = :id and balance >= :amount` and treat 0 rows as insufficient funds: atomic, no retry; (b) `@Lock(PESSIMISTIC_WRITE)` (`SELECT ... FOR UPDATE`) on both wallets; (c) `@Version` with a bounded retry in a **new** transaction. With two rows, lock or update them in **ascending id order** to avoid deadlocks between A→B and B→A.",
+          "origin": "authored"
+        },
+        {
+          "type": "code",
+          "lang": "java",
+          "code": "@Modifying\n@Query(\"update Wallet w set w.balance = w.balance - :amount where w.id = :id and w.balance >= :amount\")\nint debitIfSufficient(@Param(\"id\") long id, @Param(\"amount\") BigDecimal amount);\n\n@Modifying\n@Query(\"update Wallet w set w.balance = w.balance + :amount where w.id = :id\")\nint credit(@Param(\"id\") long id, @Param(\"amount\") BigDecimal amount);\n\n@Transactional\npublic void transfer(long fromId, long toId, BigDecimal amount) {\n    // touch rows in ascending id order; any failure rolls back both updates\n    if (fromId < toId) { debitOrThrow(fromId, amount); creditOrThrow(toId, amount); }\n    else               { creditOrThrow(toId, amount); debitOrThrow(fromId, amount); }\n    txs.save(WalletTx.transfer(fromId, toId, amount));\n}",
+          "origin": "authored"
+        }
+      ],
+      "origin": "authored"
+    },
+    {
+      "type": "expandable",
+      "title": "Defect 3 · BLOCKER · SQL injection in the history query — reveal",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "**The bug:** `type` and `sort` are concatenated into SQL. `type=x' OR '1'='1` returns **every wallet's** transactions (reproduced: 1,000 rows instead of 10). `sort` goes into `ORDER BY`, where an attacker can run a subquery (reproduced with a time-based `pg_sleep` payload).\n\n**How to spot it:** `+` or `String.format` building SQL from request parameters; `JdbcTemplate.query(String)` / `createNativeQuery(String)` with no bind parameters.\n\n**Correct fix:** bind values with `?` / named parameters. Identifiers such as the sort column **cannot** be bound, so map an allow-list of client values to fixed SQL fragments, and reject anything else with 400. Also add a `LIMIT`.",
+          "origin": "authored"
+        },
+        {
+          "type": "code",
+          "lang": "java",
+          "code": "private static final Map<String, String> SORTS = Map.of(\n        \"newest\", \"created_at DESC, id DESC\", \"oldest\", \"created_at ASC, id ASC\", \"amount\", \"amount DESC, id DESC\");\n\npublic List<WalletTxDto> find(long walletId, TxType type, String sort) {\n    String orderBy = Optional.ofNullable(SORTS.get(sort))\n            .orElseThrow(() -> new IllegalArgumentException(\"unsupported sort: \" + sort));\n    return jdbc.query(\"SELECT id, type, amount, created_at FROM wallet_tx WHERE wallet_id = ? AND type = ? ORDER BY \"\n            + orderBy + \" LIMIT 100\", MAPPER, walletId, type.name());\n}",
+          "origin": "authored"
+        }
+      ],
+      "origin": "authored"
+    },
+    {
+      "type": "expandable",
+      "title": "Defect 4 · BLOCKER · No validation and no ownership check — reveal",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "**The bug:** no `@Valid`, no constraints. A **negative amount** passes the balance check and moves money from the receiver to the sender. Zero, `from == to`, and amounts with 5 decimals also pass. Primitive `long` ids default to 0 when missing. Worst of all, `fromWalletId` comes from the request body and is never checked against the logged-in user, so anyone can spend anyone's wallet (made public by Defect 6).\n\n**How to spot it:** a request record with no annotations; `@RequestBody` without `@Valid`; the actor's identity never read.\n\n**Correct fix:** Bean Validation on the DTO plus `@Valid`, business rules in the service, and an ownership check against the authenticated principal.",
+          "origin": "authored"
+        },
+        {
+          "type": "code",
+          "lang": "java",
+          "code": "public record TransferRequest(\n        @NotNull Long fromWalletId,\n        @NotNull Long toWalletId,\n        @NotNull @Positive @Digits(integer = 12, fraction = 2) BigDecimal amount) {}\n\n@PostMapping(\"/transfer\")\npublic TransferResponse transfer(@Valid @RequestBody TransferRequest req, @AuthenticationPrincipal Jwt jwt) {\n    walletService.transfer(currentUserId(jwt), req.fromWalletId(), req.toWalletId(), req.amount());\n    return new TransferResponse(\"COMPLETED\");\n}\n// service: if (from == to) reject; if wallet(from).ownerId != userId -> 403",
+          "origin": "authored"
+        }
+      ],
+      "origin": "authored"
+    },
+    {
+      "type": "expandable",
+      "title": "Defect 5 · MAJOR · Swallowed exception returns 200 \"PENDING\" — reveal",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "**The bug:** `catch (Exception e)` returns **200 OK** with `PENDING` and logs nothing. Insufficient funds, a missing wallet and a database outage all look like success to the client. There is no async process behind \"PENDING\", so a client that retries can transfer twice. Operations sees no error rate.\n\n**How to spot it:** a catch-all that returns a success status, an empty catch, or a log line without the exception.\n\n**Correct fix:** remove the catch-all. Map known errors in a `@RestControllerAdvice` (insufficient funds → 409 or 422, not found → 404, validation → 400); let unknown errors become 500 and be logged with the stack trace. Add an idempotency key header if clients must retry safely.",
+          "origin": "authored"
+        }
+      ],
+      "origin": "authored"
+    },
+    {
+      "type": "expandable",
+      "title": "Defect 6 · BLOCKER · Scope creep: security and schema config changed — reveal",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "**The bug:** three unrelated files. `permitAll(\"/api/wallets/**\")` makes transfers and history **unauthenticated**. `ddl-auto: update` lets Hibernate alter the production schema at startup, with no review or migration history, and it never drops or fixes what it got wrong. The `OrderService` rename is harmless noise that makes the diff harder to review. Agents often make such \"to get it running\" edits and the author doesn't notice.\n\n**How to spot it:** `git diff --stat` first; any config or security file in a feature PR needs a reason.\n\n**Correct fix:** revert all three from this PR. Configure local runs with a local profile or test security config. Schema changes go through a Flyway/Liquibase migration. Renames go in their own PR.",
+          "origin": "authored"
+        }
+      ],
+      "origin": "authored"
+    },
+    {
+      "type": "expandable",
+      "title": "Defect 7 · MAJOR · Tests that cannot fail — reveal",
+      "blocks": [
+        {
+          "type": "markdown",
+          "md": "**The bug:** `findById(any())` returns the **same** wallet for sender and receiver, so every transfer is a no-op on one object. `assertNotNull(balance)` and `verify(save)` pass for almost any implementation. The \"concurrent\" test is a sequential loop. And because the service is a plain object built by Mockito, there is no Spring proxy, so the transaction bug is invisible. CI green proves nothing here.\n\n**How to spot it:** ask \"what change to the code would make this test fail?\" If the answer is \"almost none\", the test is decoration.\n\n**Correct fix:** integration tests against the real bean and real Postgres (Testcontainers): partial-failure rollback, a concurrent test with a start latch, negative amount → 400, an injection string in `sort` → 400, unauthenticated → 401.",
+          "origin": "authored"
+        },
+        {
+          "type": "code",
+          "lang": "java",
+          "code": "@Test\nvoid concurrentTransfersNeverOverdraw() throws Exception {\n    int threads = 20;\n    ExecutorService pool = Executors.newFixedThreadPool(threads);\n    CountDownLatch ready = new CountDownLatch(threads), start = new CountDownLatch(1);\n    List<Future<Boolean>> results = new ArrayList<>();\n    for (int i = 0; i < threads; i++) results.add(pool.submit(() -> {\n        ready.countDown(); start.await();\n        try { walletService.transfer(OWNER, 1L, 2L, new BigDecimal(\"10.00\")); return true; }\n        catch (InsufficientFundsException e) { return false; }\n    }));\n    ready.await(); start.countDown();\n    long ok = 0; for (Future<Boolean> f : results) if (f.get(30, TimeUnit.SECONDS)) ok++;\n    pool.shutdown();\n    assertThat(ok).isEqualTo(10);\n    assertThat(balance(1L)).isEqualByComparingTo(\"0.00\");\n    assertThat(balance(1L).add(balance(2L))).isEqualByComparingTo(\"200.00\");\n}",
+          "origin": "authored"
+        }
+      ],
+      "origin": "authored"
+    },
+    {
+      "type": "heading",
+      "text": "Self-score",
+      "origin": "authored"
+    },
+    {
+      "type": "table",
+      "headers": [
+        "Signal",
+        "0 · missing",
+        "1 · partial",
+        "2 · strong"
+      ],
+      "rows": [
+        [
+          "Clarify",
+          "No questions",
+          "Asked what the PR does",
+          "Asked about PENDING semantics, ownership, and the bar (prod tomorrow)"
+        ],
+        [
+          "Explore",
+          "Read only the agent's summary",
+          "Read the main files",
+          "`diff --stat` first; read the money path end to end yourself"
+        ],
+        [
+          "Plan",
+          "Read top to bottom",
+          "Some prioritising",
+          "Risk classes in order; time-boxed; scope flagged in the first 10 min"
+        ],
+        [
+          "Prompting",
+          "\"Review this PR\"",
+          "Asked for a review by area",
+          "Adversarial, risk-ordered, evidence + VERIFIED/SUSPECTED, no style"
+        ],
+        [
+          "Review",
+          "Found ≤ 2 defects",
+          "Found 4–5",
+          "Found ≥ 6 incl. self-invocation and the race; rejected agent false positives"
+        ],
+        [
+          "Tests",
+          "Trusted green CI",
+          "Said the tests are weak",
+          "Wrote two failing integration tests that prove the blockers"
+        ],
+        [
+          "Debugging",
+          "Claimed bugs without evidence",
+          "Explained the scenario",
+          "Reproduced with exact inputs and timing; read the failure message"
+        ],
+        [
+          "Communication",
+          "Vague or blaming",
+          "Clear but unranked",
+          "Severity-ranked, scenario + evidence + fix, neutral tone"
+        ],
+        [
+          "Delivery",
+          "No decision",
+          "Decision without reasons",
+          "Request changes, blockers listed, acceptance tests named"
+        ]
+      ],
+      "origin": "authored"
+    },
+    {
+      "type": "markdown",
+      "md": "**Passing bar:** 13/18 or more, **and** Review ≥ 1 with both the transaction and the race defects found. Approving this PR, or missing both blockers, fails the round on its own.",
+      "origin": "authored"
+    },
+    {
+      "type": "heading",
+      "text": "Interviewer follow-ups",
+      "origin": "authored"
+    },
+    {
+      "type": "markdown",
+      "md": "Each one is a card below. Answer aloud in under a minute:\n1. Where do you start on a 7-file AI-written PR?\n2. The agent's review says \"looks good, minor style issues\". Now what?\n3. Explain exactly why the `@Transactional` doesn't work here.\n4. How would you fix the race, and which option would you pick?\n5. The sort column can't be a bind parameter. How do you make it safe?\n6. The tests pass and CI is green. Why isn't that enough?\n7. The author says the security and yml changes were needed to run it locally.\n8. Your fix now deadlocks when A→B and B→A run together. Why, and what do you do?\n9. What would you let through now, and what must block the merge?\n10. How do you use AI in a review without being anchored by it?",
+      "origin": "authored"
+    },
+    {
+      "type": "heading",
+      "text": "Ideal debrief",
+      "origin": "authored"
+    },
+    {
+      "type": "markdown",
+      "md": "> \"I'm requesting changes. There are five blockers. First, `@Transactional` is on a method called through `this`, so the proxy is bypassed and no transaction runs. I proved it: a failed transfer left the sender 30.00 short. Second, the balance check is read-check-write with no lock or version, so concurrent transfers lose updates. My latch test shows the overdraw. Third, the history query concatenates `type` and `sort` into SQL, which is injectable. Fourth, there's no validation or ownership check, so negative amounts or someone else's wallet go through. Fifth, out-of-scope config: `/api/wallets/**` becomes public and `ddl-auto` becomes `update`.\n> There are two majors: a catch-all that returns 200 PENDING for every failure, and tests that can't fail, because they use mocks, the same wallet on both sides and a sequential 'concurrency' test. The `OrderService` rename is a minor: revert it to keep the diff clean.\n> The fixes: transactional entry point, a conditional update in id order, bound parameters with a sort allow-list, Bean Validation plus an owner check, and an exception advice. My two failing tests are the acceptance criteria.\"",
+      "origin": "authored"
+    },
+    {
+      "type": "heading",
+      "text": "What fails you",
+      "origin": "authored"
+    },
+    {
+      "type": "markdown",
+      "md": "- Pasting the diff into the agent and repeating its verdict (\"looks good\").\n- Seeing `@Transactional` and assuming it works; missing self-invocation.\n- Spending the time on naming, formatting or Lombok, while the money bugs ship.\n- Not opening the config and security files because \"they're tiny\".\n- Claiming a race or rollback bug without a scenario or a test that shows it.\n- Trusting green CI without asking whether the tests could fail.\n- A wall of unranked comments with no decision.",
+      "origin": "authored"
+    }
+  ],
+  "questions": [
+    {
+      "id": "q01",
+      "q": "Where do you start on a 7-file AI-written PR with green CI?",
+      "a": "**Say:** With the file list, not line one. I sort files into in-scope and out-of-scope, then read the money path end to end myself before asking the agent anything.\n\n**Approach:**\n1. `git diff --stat main...pr` and sort files by purpose.\n2. Open config and security changes first: small diffs, big blast radius.\n3. Read controller → service → repository for one request.\n4. Only then run an adversarial agent review.\n\n**Verify:** Every changed file has a reason that belongs to the PR; anything else is a comment.\n\n**Remember:** Stat first, scope second, money path third.",
+      "difficulty": "advanced",
+      "tag": "P0 · Core",
+      "cue": {
+        "keywords": [
+          "in-scope and out-of-scope",
+          "money path"
+        ],
+        "hook": "Stat, scope, then the money path",
+        "icon": "list"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q02",
+      "q": "The agent's review says \"looks good, minor style issues\". Now what?",
+      "a": "**Say:** That tells me the prompt was too vague, not that the code is fine. I re-ask by risk class with a demand for failure scenarios and evidence, and I compare the answer with my own list.\n\n**Prompt:**\n```text\nReview main...pr-482 as a hostile senior reviewer. No style comments. By risk class:\ntransactions incl. Spring proxies, concurrency, validation/authorisation, injection, error handling,\ntests, scope. Each finding: file:line, failure scenario, severity, fix, VERIFIED or SUSPECTED.\n```\n\n**Approach:**\n1. Re-prompt: transactions/proxies, concurrency, input/authz, injection, errors, tests, scope.\n2. Require file:line, scenario, severity, VERIFIED/SUSPECTED.\n3. Verify each claim myself.\n4. Note what it missed. That's useful for my verdict.\n\n**Verify:** Each accepted finding traced in the code or proved by a test; agent severities overridden where wrong.\n\n**Remember:** A vague prompt gets a vague \"LGTM\".",
+      "difficulty": "advanced",
+      "tag": "P0 · Core",
+      "cue": {
+        "keywords": [
+          "risk class",
+          "VERIFIED/SUSPECTED"
+        ],
+        "hook": "Vague prompt, vague LGTM",
+        "icon": "warn"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q03",
+      "q": "Explain exactly why the @Transactional doesn't work here.",
+      "a": "**Say:** Spring applies @Transactional through a proxy around the bean. `transfer()` calls `executeTransfer()` on `this`, which is the raw object, so the call never passes the proxy and no transaction starts. Each save commits on its own.\n\n**Approach:**\n1. Name the mechanism: proxy-based AOP, self-invocation.\n2. Give the effect: debit committed, credit failed, money gone.\n3. Show the evidence: the failing test (sender left at 70.00).\n4. Fix: annotate the public entry point or move the work to another bean.\n\n**Verify:** Inside the method, `TransactionSynchronizationManager.isActualTransactionActive()` is false on the PR code; the rollback test passes after the fix.\n\n**Remember:** Self-call skips the proxy, so no transaction runs.",
+      "difficulty": "advanced",
+      "tag": "P1 · Common",
+      "cue": {
+        "keywords": [
+          "proxy",
+          "self-invocation"
+        ],
+        "hook": "Self-call skips the proxy, so no transaction",
+        "icon": "flow"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q04",
+      "q": "How would you fix the race on the balance, and which option would you pick?",
+      "a": "**Say:** Here I'd use a conditional update: debit only where the balance is enough, and treat zero rows as insufficient funds. It's atomic in the database and needs no retry. Pessimistic locks or @Version also work, but they cost more under contention or need retries.\n\n**Approach:**\n1. Conditional `UPDATE ... WHERE balance >= :amount`, check the row count.\n2. Do both updates in one transaction, in ascending id order.\n3. Alternative: `SELECT ... FOR UPDATE` on both rows, in id order.\n4. Alternative: `@Version` with a bounded retry in a new transaction.\n\n**Verify:** A latch-started concurrency test against real Postgres: exactly the possible number of successes, no negative balance, total money conserved.\n\n**Remember:** Let the database do check-and-write in one step.",
+      "difficulty": "advanced",
+      "tag": "P1 · Common",
+      "cue": {
+        "keywords": [
+          "conditional update",
+          "ascending id order"
+        ],
+        "hook": "Database does check-and-write in one step",
+        "icon": "compare"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q05",
+      "q": "The sort parameter can't be a bind parameter. How do you make it safe?",
+      "a": "**Say:** Right, you can bind values but not identifiers like column names. So the client sends a key like \"newest\", I map it through an allow-list to a fixed ORDER BY fragment, and anything else gets a 400.\n\n**Approach:**\n1. Bind every value (`?` / named params).\n2. Allow-list map for sort keys → fixed SQL.\n3. Reject unknown keys; add a LIMIT.\n4. Add a test with an injection string.\n\n**Verify:** Injection strings in `type` return no extra rows; unknown `sort` returns 400; the SQL log shows placeholders.\n\n**Remember:** Bind values, allow-list identifiers.",
+      "difficulty": "advanced",
+      "tag": "P1 · Common",
+      "cue": {
+        "keywords": [
+          "allow-list",
+          "bind values"
+        ],
+        "hook": "Bind values, allow-list identifiers",
+        "icon": "list"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q06",
+      "q": "The tests pass and CI is green. Why isn't that enough?",
+      "a": "**Say:** Because these tests can't fail. They mock the repository, return the same wallet for both sides, assert only not-null, and the \"concurrent\" test runs sequentially. They also bypass the Spring proxy, so the transaction bug is invisible to them.\n\n**Approach:**\n1. Ask of each test: what bug would make it fail?\n2. Replace with integration tests on the real bean and Postgres.\n3. Add a rollback test, a latch concurrency test, and validation and authorisation tests.\n4. Show them failing on the PR code.\n\n**Verify:** The new tests fail on the PR branch for the predicted reason, and pass after the fix.\n\n**Remember:** A test that can't fail proves nothing.",
+      "difficulty": "advanced",
+      "tag": "P1 · Common",
+      "cue": {
+        "keywords": [
+          "can't fail",
+          "same wallet"
+        ],
+        "hook": "A test that can't fail proves nothing",
+        "icon": "warn"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q07",
+      "q": "The author says the SecurityConfig and yml changes were needed to run it locally.",
+      "a": "**Say:** Then the fix is local configuration, not production config. As written, the PR makes the wallet endpoints public and lets Hibernate alter the production schema. Both are reverted from this PR, and I'm happy to help set up a local profile.\n\n**Approach:**\n1. Acknowledge the real problem (local run).\n2. Offer the right tool: a local profile or test security config, a Flyway migration.\n3. Mark both as BLOCKER for this PR.\n4. Suggest a separate PR for any genuine config change.\n\n**Verify:** After the revert, `git diff --stat` shows only wallet files; the endpoints return 401 without a token.\n\n**Remember:** Local convenience never goes into prod config.",
+      "difficulty": "advanced",
+      "tag": "P1 · Common",
+      "cue": {
+        "keywords": [
+          "local profile",
+          "public"
+        ],
+        "hook": "Local convenience never goes in prod config",
+        "icon": "compare"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q08",
+      "q": "Your fix now deadlocks when A→B and B→A run at the same time. Why, and what do you do?",
+      "a": "**Say:** Each transaction locks its first row and waits for the other's. PostgreSQL detects the cycle and aborts one. I'd always touch the two wallets in ascending id order, so both transactions queue on the same first row.\n\n**Approach:**\n1. Order the updates or locks by wallet id.\n2. Keep transactions short: no remote calls inside.\n3. Treat a deadlock or serialisation failure as retryable, in a new transaction, bounded.\n4. Add an A→B / B→A concurrency test.\n\n**Verify:** The opposite-direction latch test runs repeatedly with no `deadlock detected` errors, and totals are conserved.\n\n**Remember:** Same lock order everywhere, no cycles.",
+      "difficulty": "advanced",
+      "tag": "P1 · Common",
+      "cue": {
+        "keywords": [
+          "ascending id order",
+          "deadlock"
+        ],
+        "hook": "Same lock order everywhere",
+        "icon": "flow"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q09",
+      "q": "What would you let through now, and what must block the merge?",
+      "a": "**Say:** Anything that can lose money, leak data or open the endpoint blocks: transactions, the race, injection, validation and authorisation, security config. The swallowed exception and weak tests are majors I'd still want in this PR. The rename is a minor: revert, no debate.\n\n**Approach:**\n1. Rank by blast radius × likelihood.\n2. BLOCKER = money, data, security; MAJOR = operability, test gaps; MINOR = noise.\n3. State the decision first, then the list.\n4. Name the acceptance tests.\n\n**Verify:** Every BLOCKER has a reproduction or a clear scenario; the decision is explicit.\n\n**Remember:** Decision first, ranked by blast radius.",
+      "difficulty": "advanced",
+      "tag": "P1 · Common",
+      "cue": {
+        "keywords": [
+          "BLOCKER",
+          "blast radius"
+        ],
+        "hook": "Decision first, ranked by blast radius",
+        "icon": "number"
+      },
+      "origin": "authored"
+    },
+    {
+      "id": "q10",
+      "q": "How do you use AI in a review without being anchored by it?",
+      "a": "**Say:** I form my own list first on the critical path, then use the agent as a second reviewer with a hostile, risk-ordered prompt. I treat its output as claims to verify, and I keep the severities and the decision myself.\n\n**Approach:**\n1. Read the critical path yourself first.\n2. Agent: adversarial prompt, evidence required.\n3. Triage: verify, reject false positives, note misses.\n4. Use the agent to draft comments, then edit them.\n\n**Verify:** Every comment you post is one you checked; the false positives you rejected are noted.\n\n**Remember:** Me first, agent second, decision always mine.",
+      "difficulty": "advanced",
+      "tag": "P1 · Common",
+      "cue": {
+        "keywords": [
+          "own list first",
+          "claims to verify"
+        ],
+        "hook": "Me first, agent second, decision mine",
+        "icon": "compare"
+      },
+      "origin": "authored"
+    }
+  ],
+  "revise": {
+    "mustKnow": [
+      "Start with `git diff --stat`: config, security and unrelated files are the easiest high-impact misses.",
+      "`@Transactional` called via `this` (self-invocation) bypasses the proxy, so no transaction runs and each save commits alone.",
+      "Read-check-write on a balance is a lost-update race; use a conditional UPDATE, a row lock, or @Version with a retry in a new transaction.",
+      "Lock or update multiple rows in a fixed (ascending id) order to avoid deadlocks.",
+      "Bind values; identifiers like ORDER BY columns need an allow-list.",
+      "Validate (@Valid, @Positive, @Digits) and check ownership against the authenticated user.",
+      "A catch-all returning 200 hides failures and invites duplicate retries.",
+      "Ask of every test: what bug makes it fail? Mocks can't show proxy or concurrency bugs."
+    ],
+    "traps": [
+      "Repeating the agent's \"LGTM\".",
+      "Assuming an annotation works because it is present.",
+      "Skipping tiny config diffs.",
+      "Calling something a bug without a scenario or a test."
+    ],
+    "memoryCue": "STAT → SCOPE → MONEY PATH → AGENT (hostile) → PROVE 2 → RANKED REVIEW. Seven sins: proxy · race · inject · validate · swallow · creep · fake tests.",
+    "topQuestions": [
+      {
+        "q": "Why doesn't @Transactional work in the PR?",
+        "a": "Self-invocation: the call via `this` skips the proxy, so no transaction runs; the debit commits on its own."
+      },
+      {
+        "q": "Fix for the balance race?",
+        "a": "Conditional UPDATE with balance >= amount and a row-count check, in id order, in one transaction."
+      },
+      {
+        "q": "Safe dynamic sort?",
+        "a": "Allow-list map of keys to fixed ORDER BY fragments; bind all values."
+      },
+      {
+        "q": "Why are green tests not enough?",
+        "a": "They mock, reuse one wallet, assert not-null and run sequentially, so they can't fail."
+      },
+      {
+        "q": "Verdict?",
+        "a": "Request changes: five blockers, two majors, one minor, with two failing tests as acceptance criteria."
+      }
+    ]
+  }
+}
