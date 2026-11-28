@@ -31,3 +31,8 @@ The browser keeps a local copy as an offline cache; the server copy is the sourc
 
 ## Other backends (R2, Durable Objects, Supabase/Turso…)
 Add a function returning `{ name, load, save }` in `src/storage/index.js`, register it in `BACKENDS`, set `STORAGE_BACKEND`.
+
+## PrepOS Bot tables (same D1 as Job Hunt OS)
+`migrations/jobs/0002_bot.sql` adds `bot_bridge` (latest bridge heartbeat), `bot_threads`, `bot_messages` to
+`prep-os-jobs` (binding `JOBS_DB`). Apply / re-apply (idempotent): `npx wrangler d1 execute JOBS_DB --remote --file=migrations/jobs/0002_bot.sql`.
+Delete all chat history: `DELETE /api/bot/threads` (signed in). Details: docs/BOT.md.

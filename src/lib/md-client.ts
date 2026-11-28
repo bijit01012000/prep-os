@@ -10,7 +10,9 @@ m.use({
     html({ text }: { text: string }) { return esc(text); },
     link({ href, title, tokens }: any) {
       const text = (this as any).parser.parseInline(tokens);
-      if (!/^(https?:|mailto:)/i.test(href)) return text;
+      const internal = /^\/(?!\/)/.test(href) || href.startsWith('#');   // in-site links (bot citations /learn/...#anchor)
+      if (!internal && !/^(https?:|mailto:)/i.test(href)) return text;
+      if (internal) return `<a href="${esc(href)}"${title ? ` title="${esc(title)}"` : ''}>${text}</a>`;
       return `<a href="${esc(href)}"${title ? ` title="${esc(title)}"` : ''} target="_blank" rel="noopener noreferrer">${text}</a>`;
     },
     image({ text }: { text: string }) { return esc(text); },
