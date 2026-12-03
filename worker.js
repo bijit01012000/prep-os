@@ -6,6 +6,7 @@ import { mergeStores } from './src/lib/merge.js';
 import { getStore } from './src/storage/index.js';
 import { jobsApi } from './src/server/jobs/api.js';
 import { runCron } from './src/server/jobs/cron.js';
+import { botApi, botHeartbeat } from './src/server/bot/api.js';
 
 // Job Hunt OS PWA files that browsers fetch WITHOUT cookies (manifest, icons) — contain no personal data.
 // Install assets only (no content): Jobs app + Prep/Reels app manifests and icons.
@@ -118,8 +119,11 @@ const safeEqual = (a, b) => {
 };
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     const url = new URL(request.url);
+    // PrepOS Bot bridge heartbeat (docs/BOT.md): authenticated by the shared secret header, NOT the login cookie,
+    // so it must run before the cookie gate. Everything else under /api/bot/* needs the cookie (below).
+    if (url.pathname === '/api/bot/heartbeat') return botHeartbeat(request, env);
     const expected = await token(env);
 
     if (url.pathname === '/logout') {
@@ -149,6 +153,7 @@ export default {
     const authed = !!(m && safeEqual(m[1], expected));
     if (url.pathname === '/api/progress' || url.pathname.startsWith('/api/progress/')) return authed ? progressApi(request, env, url) : json({ error: 'unauthorized' }, 401);
     if (url.pathname === '/api/jobs' || url.pathname.startsWith('/api/jobs/')) return authed ? jobsApi(request, env, url) : json({ error: 'unauthorized' }, 401);
+    if (url.pathname === '/api/bot' || url.pathname.startsWith('/api/bot/')) return authed ? botApi(request, env, url, ctx) : json({ error: 'unauthorized' }, 401);
     if (PUBLIC_PWA.test(url.pathname) && (request.method === 'GET' || request.method === 'HEAD')) return env.ASSETS.fetch(request);
     if (authed) {
       const asset = await env.ASSETS.fetch(request);

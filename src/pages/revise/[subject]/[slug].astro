@@ -5,7 +5,9 @@ import Markdown from '../../../components/blocks/Markdown.astro';
 import Icon from '../../../components/Icon.astro';
 import TopicControls from '../../../components/TopicControls.tsx';
 import MyVersionPeek from '../../../components/MyVersionPeek.tsx';
-import { getTopics, editableBlocks, STAR_PARTS, type Topic } from '../../../lib/content';
+import { getTopics, editableBlocks, unitsOf, STAR_PARTS, type Topic } from '../../../lib/content';
+import { normText } from '../../../lib/cards.js';
+import { remQKey, remUKey } from '../../../lib/reminders.js';
 import { getSubject } from '../../../lib/subjects';
 import { renderInline } from '../../../lib/md';
 import { href, learnUrl, reviseUrl, visualizeUrl, subjectUrl } from '../../../lib/url';
@@ -23,10 +25,20 @@ const vUrl = hasVisual(topic.subject, topic.slug) ? visualizeUrl(topic.subject, 
 const peekParts = [...editableBlocks(topic)].flatMap(([i, kind]) => (kind === 'star' ? STAR_PARTS.map((f) => `b${i}:${f}`) : [`b${i}`]));
 const isQA = topic.subject === 'interview-qa';
 // Interview Q&A: "Q → cue" pairs — from mustKnow ("question → cue") or, if absent, from question cue hooks.
-const splitArrow = (m: string) => { const i = m.search(/\s(→|->)\s/); return i < 0 ? { q: m, c: '' } : { q: m.slice(0, i), c: m.slice(i).replace(/^\s(→|->)\s/, '') }; };
+const splitArrow = (m: string): { q: string; c: string; qid?: string } => { const i = m.search(/\s(→|->)\s/); return i < 0 ? { q: m, c: '' } : { q: m.slice(0, i), c: m.slice(i).replace(/^\s(→|->)\s/, '') }; };
 const qaPairs = isQA
-  ? (r.mustKnow.length ? r.mustKnow.map(splitArrow) : topic.questions.filter((q) => q.cue?.hook).map((q) => ({ q: q.q, c: q.cue!.hook! })))
+  ? (r.mustKnow.length ? r.mustKnow.map(splitArrow) : topic.questions.map((q, i) => ({ q, i })).filter(({ q }) => q.cue?.hook).map(({ q, i }) => ({ q: q.q, c: q.cue!.hook!, qid: q.id ? q.id.replace(/^q-/, '') : String(i + 1) })))
   : [];
+// One-line reminders (💡): map revise items to their question / DSA problem; a client script paints the slots.
+const qidOf = (q: Topic['questions'][number], i: number) => (q.id ? q.id.replace(/^q-/, '') : String(i + 1));
+const qByText = new Map(topic.questions.map((q, i) => [normText(q.q), qidOf(q, i)]));
+const pairKey = (p: { q: string; qid?: string }) => { const id = p.qid ?? qByText.get(normText(p.q)); return id ? remQKey(topic.id, id) : ''; };
+const units = unitsOf(topic);
+const unitByTitle = new Map(units.map((u) => [normText(u.title), u.id]));
+const mustKey = (m: string) => { const t = /^\*\*(.+?)\*\*\s*(?:—|–|-|:)/.exec(String(m).trim()); const id = t && unitByTitle.get(normText(t[1])); return id ? remUKey(topic.id, id) : ''; };
+const remLabels: Record<string, [string, string]> = {};
+topic.questions.forEach((q, i) => { const id = qidOf(q, i); remLabels[remQKey(topic.id, id)] = [q.q.length > 110 ? q.q.slice(0, 107) + '…' : q.q, `${lUrl}#q-${id}`]; });
+units.forEach((u) => { remLabels[remUKey(topic.id, u.id)] = [u.title, `${lUrl}#${u.id}`]; });
 const empty = !qaPairs.length && !r.mustKnow.length && !r.traps.length && !r.compare.length && !r.complexity.length && !r.codePatterns.length && !r.topQuestions.length && !r.memoryCue;
 ---
 <Base title={`${topic.title} — Revise`} description={topic.summary} activeSubject={topic.subject} activeTopic={topic.id} modeLinks={{ learn: lUrl, revise: rUrl, visualize: vUrl, current: 'revise' }}>
@@ -56,11 +68,19 @@ const empty = !qaPairs.length && !r.mustKnow.length && !r.traps.length && !r.com
       </section>
     )}
 
+    {Object.keys(remLabels).length > 0 && (
+      <section class="rv-card rv-rem" aria-labelledby="rv-rem" data-rem-all={topic.id} hidden>
+        <h2 id="rv-rem" class="rv-card__t"><span aria-hidden="true">💡</span>My reminders</h2>
+        <ul class="rv-rem__list" data-rem-list></ul>
+        <script is:inline type="application/json" data-rem-labels set:html={JSON.stringify(remLabels).replace(/</g, '\\u003c')} />
+      </section>
+    )}
+
     {qaPairs.length > 0 && (
       <section class="rv-card rv-card--must" aria-labelledby="rv-qa" style="margin-bottom:var(--space-4)">
         <h2 id="rv-qa" class="rv-card__t"><Icon name="check" />Question → cue</h2>
         <ol class="qa-pairs">
-          {qaPairs.map((p) => <li><span class="qa-pairs__q" set:html={renderInline(p.q)} />{p.c && <span class="qa-pairs__c"><span aria-hidden="true">→ </span><span set:html={renderInline(p.c)} /></span>}</li>)}
+          {qaPairs.map((p) => { const k = pairKey(p); return <li><span class="qa-pairs__q" set:html={renderInline(p.q)} />{p.c && <span class="qa-pairs__c"><span aria-hidden="true">→ </span><span set:html={renderInline(p.c)} /></span>}{k && <span class="rem-show" data-rem-slot={k} hidden></span>}</li>; })}
         </ol>
       </section>
     )}
@@ -69,7 +89,7 @@ const empty = !qaPairs.length && !r.mustKnow.length && !r.traps.length && !r.com
       {r.mustKnow.length > 0 && !isQA && (
         <section class="rv-card rv-card--must" aria-labelledby="rv-must">
           <h2 id="rv-must" class="rv-card__t"><Icon name="check" />Must know</h2>
-          <ol class="must">{r.mustKnow.map((m) => <li set:html={renderInline(m)} />)}</ol>
+          <ol class="must">{r.mustKnow.map((m) => { const k = units.length ? mustKey(m) : ''; return k ? <li><span set:html={renderInline(m)} /><span class="rem-show" data-rem-slot={k} hidden></span></li> : <li set:html={renderInline(m)} />; })}</ol>
         </section>
       )}
       {r.traps.length > 0 && (
@@ -141,6 +161,36 @@ const empty = !qaPairs.length && !r.mustKnow.length && !r.traps.length && !r.com
 </Base>
 
 <script>
+  // 💡 One-line reminders: fill the inline slots (Q → cue list, DSA must-know bullets) and list any other reminders of this topic.
+  import { load, subscribe } from '../../../lib/progress';
+  import { reminderOf, topicReminders } from '../../../lib/reminders.js';
+  const remAll = document.querySelector<HTMLElement>('[data-rem-all]');
+  const paintRem = () => {
+    const notes = load().notes;
+    const shown = new Set<string>();
+    document.querySelectorAll<HTMLElement>('[data-rem-slot]').forEach((el) => {
+      const k = el.dataset.remSlot!, t = reminderOf(notes, k);
+      el.hidden = !t;
+      el.innerHTML = '';
+      if (t) { shown.add(k); const b = document.createElement('span'); b.className = 'rem-show__k'; b.textContent = '💡 My reminder:'; el.append(b, t); }
+    });
+    if (!remAll) return;
+    let labels: Record<string, [string, string]> = {};
+    try { labels = JSON.parse(remAll.querySelector('[data-rem-labels]')?.textContent || '{}'); } catch { /* ignore */ }
+    const rest = topicReminders(notes, remAll.dataset.remAll!).filter((r) => !shown.has(r.key) && labels[r.key]);
+    const ul = remAll.querySelector('[data-rem-list]')!;
+    ul.innerHTML = '';
+    for (const r of rest) {
+      const li = document.createElement('li');
+      const a = document.createElement('a'); a.href = labels[r.key][1]; a.textContent = labels[r.key][0]; a.className = 'rv-rem__q';
+      const t = document.createElement('span'); t.className = 'rem-show'; t.textContent = '💡 ' + r.text;
+      li.append(a, t); ul.append(li);
+    }
+    remAll.hidden = !rest.length;
+  };
+  paintRem();
+  subscribe(paintRem);
+
   // "Back to full lesson" returns to the section you were reading (saved by the Learn page).
   const root = document.querySelector<HTMLElement>('[data-topic]');
   if (root) {
@@ -200,4 +250,9 @@ const empty = !qaPairs.length && !r.mustKnow.length && !r.traps.length && !r.com
   .cx__v { font-family: var(--font-mono); font-size: 20px; font-weight: 700; color: var(--accent); }
   .cx__note { font-size: 12.5px; color: var(--text-muted); }
   .rv__done { margin-top: var(--space-6); }
+  .rv-rem { margin-bottom: var(--space-4); border-color: color-mix(in oklab, var(--warning) 45%, var(--border)); }
+  .rv-rem .rv-card__t { color: var(--warning); }
+  .rv-rem__list { margin: 0; padding: 0; list-style: none; display: grid; gap: 10px; }
+  .rv-rem__list :global(.rv-rem__q) { font-weight: 650; color: var(--text); overflow-wrap: anywhere; }
+  .rv-rem[hidden] { display: none; }
 </style>

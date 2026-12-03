@@ -35,5 +35,11 @@ export function useEntry(key: string, delay = 700) {
     pending.current = { md, use };
     flush();
   }
-  return { entry, ready, save, saveNow, flush };
+  /** Drop a pending (not yet written) debounced save. */
+  function cancel() {
+    if (timer.current) clearTimeout(timer.current);
+    timer.current = undefined;
+    pending.current = null;
+  }
+  return { entry, ready, save, saveNow, flush, cancel };
 }

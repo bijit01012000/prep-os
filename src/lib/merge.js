@@ -9,7 +9,7 @@
 //   days: string[],                                   // YYYY-MM-DD study days  → union
 //   recent: string[],                                 // derived: topic ids by lastStudied desc (max 20)
 //   qa: { [topicId]: { [qid]: { last, streak, due, seen, updatedAt } } },  // practice state → last-write-wins by updatedAt
-//   notes: { [key]: { md, use, updatedAt } },        // user notes / edited answers, key = 'n:<topic>[#q:<qid>]' | 'e:<topic>#q:<qid>' | 'e:<topic>#b<idx>[:part]' → last-write-wins on updatedAt
+//   notes: { [key]: { md, use, updatedAt } },        // user notes / edited answers, key = 'n:<topic>[#q:<qid>]' | 'e:<topic>#q:<qid>' | 'e:<topic>#b<idx>[:part]' (edited answers / code) | 'r:<topic>#q:<qid>' | 'r:<topic>#u:<unitId>' (one-line reminders) → last-write-wins on updatedAt
 //   plan: { cfg: { [field]: { v, t } }, checks: { ['YYYY-MM-DD:kind']: { v: boolean, t } } },  // daily-plan settings + non-topic block checks → last-write-wins per entry
 //   cards: { [cardId]: { s:'n'|'r'|'k', b:0-5, n, z, r, w, k, l, u } },  // random-flashcard state (only cards the user acted on) → last-write-wins on u
 //   probs: { ['<topicId>#<unitId>']: { d, r, n, c, t, u } },  // per-problem progress (done / revise flag, next review date, revisions, title) → last-write-wins on u

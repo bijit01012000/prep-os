@@ -5,11 +5,12 @@ import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { load, subscribe, getCard, rateCard, restoreCard, markCardKnownManually, getEntry, editKey, cardsReviewedToday, type CardState } from '../lib/progress';
 import { drawCard, requeueGap, TYPES } from '../lib/cards.js';
 import { renderUserMd, highlightKw } from '../lib/md-client';
+import { reminderOf, cardRemKey } from '../lib/reminders.js';
 import { href, learnUrl } from '../lib/url';
 import './shuffle.css';
 
 // ---------------------------------------------------------------- data
-interface Card { id: string; type: string; topic: string; subject: string; front: string; back: string; fu: string[]; hook: string; kw: string[]; title: string; slug: string; group: string; ex: [string, string, string] | null }
+interface Card { id: string; type: string; topic: string; anchor?: string; subject: string; front: string; back: string; fu: string[]; hook: string; kw: string[]; title: string; slug: string; group: string; ex: [string, string, string] | null }
 interface Manifest { subjects: [string, string, number, string, Record<string, number>][]; topics: [string, string][] }
 interface Filters { subjects: string[]; types: string[]; revisionOnly: boolean; includeMastered: boolean; n: number }
 const ALL_TYPES = ['q', 'rq', 'x', 'd'];
@@ -35,7 +36,7 @@ function loadSubject(id: string): Promise<Card[]> {
     subjP.set(id, fetchJson(href(`/cards/${id}.json`)).then((d) =>
       d.c.map((c: any[]) => {
         const m = d.t[c[2]] ?? ['', '', ''];
-        return { id: c[0], type: c[1], topic: c[2], subject: id, front: c[3], back: c[4], fu: c[5] || [], hook: c[6] || '', kw: c[7] || [], ex: c[10] || null, title: m[0], slug: m[1], group: m[2] } as Card;
+        return { id: c[0], type: c[1], topic: c[2], subject: id, front: c[3], back: c[4], fu: c[5] || [], hook: c[6] || '', kw: c[7] || [], ex: c[10] || null, anchor: c[9] || '', title: m[0], slug: m[1], group: m[2] } as Card;
       })).catch((e) => { subjP.delete(id); throw e; }));
   }
   return subjP.get(id)!;
@@ -262,6 +263,7 @@ function Play({ S, bump, onEnd, onSetup }: { S: Session; bump: () => void; onEnd
   const useMine = !!mine?.md && mine.use && !showOrig;
   const frontHtml = useMemo(() => renderUserMd(card.front), [card.id]);
   const backHtml = useMemo(() => highlightKw(renderUserMd(useMine ? mine!.md : card.back), useMine ? 0 : card.kw), [card.id, useMine]);
+  const rem = reminderOf(load().notes, cardRemKey(card));
   const stateLabel = st?.s === 'r' ? 'Revision' : st?.s === 'k' ? `Known · box ${st.b}` : 'New';
 
   return (
@@ -288,6 +290,7 @@ function Play({ S, bump, onEnd, onSetup }: { S: Session; bump: () => void; onEnd
         ) : (
           <div class="sh-face sh-back" data-scroll>
             <div class="sh-q sh-q--small prose" dangerouslySetInnerHTML={{ __html: frontHtml }} />
+            {rem ? <p class="rem-show sh-rem"><span class="rem-show__k">💡 My reminder:</span>{rem}</p> : null}
             {mine?.md ? (
               <div class="sh-mine"><span class="chip chip--added">{useMine ? 'My version' : 'Original'}</span> <button type="button" class="sh-link" data-noswipe onClick={() => setShowOrig((v) => !v)}>{useMine ? 'Show original' : 'Show my version'}</button></div>
             ) : null}

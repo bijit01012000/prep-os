@@ -11,6 +11,7 @@ import {
 import { renderUserMd, highlightKw } from '../lib/md-client';
 import { href, learnUrl } from '../lib/url';
 import { TYPES } from '../lib/cards.js';
+import { reminderOf, cardRemKey } from '../lib/reminders.js';
 import './reels.css';
 
 type Item = { k: 'card'; id: string; boss?: boolean } | { k: 'summary'; n: number } | { k: 'healthy' };
@@ -388,6 +389,7 @@ function Reel({ c, boss, st, active, acted, expanded, onExpand, onCover, onRemin
   const [more, setMore] = useState(false);
   const mine = c.type === 'q' ? getEntry(editKey(c.topic, `q:${c.id.split('#q:')[1]}`), st) : undefined;
   const html = useMemo(() => highlightKw(renderUserMd(mine?.md && mine.use ? mine.md : c.back), mine?.md && mine.use ? 0 : c.kw), [c.id, mine?.md]);
+  const rem = reminderOf(st.notes, cardRemKey(c));
   const state = st.cards?.[c.id] as CardState | undefined;
   const p0 = !!c.p0 || !!st.p0s?.[c.id]?.v;
   const known = state?.s === 'k', rev = state?.s === 'r';
@@ -420,6 +422,7 @@ function Reel({ c, boss, st, active, acted, expanded, onExpand, onCover, onRemin
       </header>
       <div class="rl-body">
         <h2 class="rl-q" dangerouslySetInnerHTML={{ __html: renderUserMd(c.front).replace(/^<p>|<\/p>\s*$/g, '') }} />
+        {rem && <p class="rem-show rl-rem"><span class="rem-show__k">💡 My reminder:</span>{rem}</p>}
         <div class={`rl-cap${expanded ? ' is-open' : long ? ' is-clamped' : ''}`} ref={capRef}>
           {mine?.md && mine.use && <span class="rl-mine">My version</span>}
           <div class="rl-a" dangerouslySetInnerHTML={{ __html: html }} />
