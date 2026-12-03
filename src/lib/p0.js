@@ -8,14 +8,13 @@
 //   trending — questions whose `tag` starts with "P0" (researched most-asked)
 // Users can star more (prepos:v1 `p0s`).
 import { hashStr, normText } from './cards.js';
+import { PRIVATE_P0_RULES } from './personal.js';
 
 export const P0_SOURCE = 1;
 export const P0_RULE = 2;
 export const RULES = [
   'Interview Q&A Level-I PDFs (Steps 1, 6, 8, 12, 14, 16, 18, 21): every question',
-  'Behavioral Parts I–II (motivation, fit, projects, technical judgment)',
-  'Tixolve: overview, s01 (elevator pitch), s02 (architecture)',
-  'Projects: AutoRCA',
+  ...PRIVATE_P0_RULES, // personal subjects (personal.js; empty in the guest build)
   'DSA: the first 3 non-theory problems of every topic',
   'Java & Spring lectures: the “Explain it” card of every lecture',
   'Researched most-asked (P0): Most-Asked Questions (Senior Backend + AI) questions tagged “P0 · Very common”',

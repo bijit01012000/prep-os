@@ -16,11 +16,13 @@
 //  4. After the learn days, ~10 % extra days (min 2) form the revision week: revise-rounds (difficult first, subjects interleaved) + drills.
 //  5. The plan is always regenerated from today on the *remaining* topics, so missed days compress automatically (no stale days).
 
-export const BOOST = { 'interview-qa': 1.8, behavioral: 1.8, tixolve: 1.6, projects: 1.5, salary: 1.5 };
+import { PRIVATE_BOOST, PRIVATE_PRESET_WEIGHTS } from './personal.js'; // personal subjects (empty in the guest build)
+
+export const BOOST = { 'interview-qa': 1.8, ...PRIVATE_BOOST };
 
 export const PRESETS = {
-  backend: { label: 'Backend SDE', weights: { java: 1.3, spring: 1.3, dsa: 1.3, hld: 1.3, lld: 1.3, 'interview-qa': 1.2, behavioral: 1, tixolve: 1, projects: 1, salary: 0.7, ai: 0.4, 'cs-fundamentals': 0.6, 'docker-k8s': 0.6 } },
-  ai: { label: 'AI-heavy', weights: { ai: 2, hld: 1.2, lld: 0.8, java: 0.8, spring: 0.8, dsa: 0.7, 'interview-qa': 1, behavioral: 1, tixolve: 0.8, projects: 0.8, salary: 0.6, 'cs-fundamentals': 0.6, 'docker-k8s': 0.8 } },
+  backend: { label: 'Backend SDE', weights: { java: 1.3, spring: 1.3, dsa: 1.3, hld: 1.3, lld: 1.3, 'interview-qa': 1.2, ...PRIVATE_PRESET_WEIGHTS.backend, ai: 0.4, 'cs-fundamentals': 0.6, 'docker-k8s': 0.6 } },
+  ai: { label: 'AI-heavy', weights: { ai: 2, hld: 1.2, lld: 0.8, java: 0.8, spring: 0.8, dsa: 0.7, 'interview-qa': 1, ...PRIVATE_PRESET_WEIGHTS.ai, 'cs-fundamentals': 0.6, 'docker-k8s': 0.8 } },
   balanced: { label: 'Balanced', weights: { hld: 0.8, ai: 0.8 } },
   everything: { label: 'Everything', weights: {} },
 };

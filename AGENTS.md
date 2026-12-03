@@ -22,8 +22,10 @@ all commands run from here.
     keywords, revise presence). Currently `ALL CLEAN`.
   - `node tools/qa/test_visuals.mjs [file ...]` — Visualize validator (all kinds; also runs `viz_kinds`).
   - `node tools/viz_status.mjs` — Visualize rollout progress (writes `content/_audit/viz-status.json`).
-  - `node tools/qa/test_{merge,plan,cards,reels,jobs}.mjs` — pure-logic tests, no framework.
-- Deploy only when asked: full build (no `PUBLIC_BUILD`), then `npx wrangler deploy`.
+  - `node tools/qa/test_{merge,plan,cards,reels,jobs,guest}.mjs` — pure-logic tests, no framework.
+  - `node tools/qa/scan_guest_leaks.mjs` — guest build must have 0 personal-content hits (runs inside `build:all`).
+- Deploy only when asked: `npm run build:all` (owner site + guest site in `dist/__guest/` + leak scan), then
+  `npx wrangler deploy`. Guest login (public subjects only, own progress, no Jobs/Bot): `docs/GUEST.md`.
   `wrangler.jsonc` is **git-ignored** and contains real login creds, KV/D1/R2 ids and VAPID keys;
   `wrangler.example.jsonc` is the sanitized template. Never commit `wrangler.jsonc`, `.dev.vars`,
   or `.env*`.
@@ -100,8 +102,9 @@ all commands run from here.
 
 - `npm run dev` serves static Astro only. The login gate, `/api/progress`, Job Hunt APIs, cron and Web
   Push need the Worker: `wrangler dev` (setup header in `tools/qa/jobs_e2e/run.mjs`; `docs/JOBS.md`).
-- The Cloudflare deploy is the **full** site; `PUBLIC_BUILD=1` is only for public/Pages builds and drops
-  `salary`, `behavioral`, `projects`, `tixolve` (plus their topics).
+- The Cloudflare deploy is the **full** site plus the guest site; `PUBLIC_BUILD=1` drops `salary`, `behavioral`,
+  `projects`, `tixolve` (plus their topics) and swaps personal modules (`tools/public-build.mjs`). Anything that names
+  those subjects in client code goes in `src/lib/personal.js` (empty `personal.public.js` in the guest build).
 - `BASE_PATH` / `SITE_URL` matter only for GitHub-Pages-style subpath builds; Cloudflare serves at `/`.
 - The tree may be dirty with an in-progress Visualize wave: untracked `src/content/visuals/**` and
   `content/_audit/viz-batches/**` are work products — do not "clean" or bulk-delete them.

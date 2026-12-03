@@ -6,6 +6,7 @@ import { Ring, CHECK, blockHref, shuffleHref, fmtDay, fmtLong, hm } from './plan
 import { setPlanCfg, setPlanCheck, isPlanChecked, setStatus, setUnits, streak, todayStr } from '../lib/progress';
 import { PRESETS, DEFAULT_CFG, DEFAULT_UNIT_MIN, buildPlan, requiredHoursForDate, weightOf, addDays, parseDate, scopeTotals, expandUnits } from '../lib/plan.js';
 import { learnUrl, reviseUrl, href } from '../lib/url';
+import { BOOST_NOTE } from '../lib/personal.js';
 import './plan.css';
 
 const DOW = [['Mon', 1], ['Tue', 2], ['Wed', 3], ['Thu', 4], ['Fri', 5], ['Sat', 6], ['Sun', 0]] as const;
@@ -322,7 +323,7 @@ function Setup({ P, pending, setPending, onCreated }: { P: any; pending: Record<
             </div>
           ))}
         </div>
-        <span class="hint">Higher weight = that subject is studied faster. 0 excludes it. Interview Q&amp;A, behavioural, Tixolve and projects are automatically pulled earlier.</span>
+        <span class="hint">Higher weight = that subject is studied faster. 0 excludes it. {BOOST_NOTE}</span>
       </div>
 
       {!configured && <div class="btn-row"><button type="button" class="btn btn--primary" onClick={create}>Create my plan</button></div>}

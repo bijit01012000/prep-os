@@ -1,5 +1,6 @@
 import { getCollection, type CollectionEntry } from 'astro:content';
-import { subjects, getSubject, PRIVATE_SUBJECTS, REMOVED_SUBJECTS } from './subjects';
+import { subjects, getSubject, PRIVATE_SUBJECTS, REMOVED_SUBJECTS, isPublicBuild } from './subjects';
+import { scrubData } from './public-scrub';
 import { hashStr, normText } from './cards.js';
 
 export type TopicEntry = CollectionEntry<'topics'>;
@@ -24,7 +25,8 @@ export async function getTopics(): Promise<Topic[]> {
     const key = `${t.subject}/${t.slug}`;
     if (seen.has(key)) { console.warn(`[prep-os] duplicate route ${key} (${e.id}) — skipped`); continue; }
     seen.add(key);
-    out.push(t);
+    // Guest/public build: strip links + cross-references into the personal material (build-time only, JSON untouched).
+    out.push(isPublicBuild ? scrubData(t) : t);
   }
   // Group rank inside a subject = smallest `order` among its topics (so source order decides group order).
   const gRank = new Map<string, number>();

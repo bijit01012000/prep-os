@@ -7,12 +7,14 @@ import { getStore } from './src/storage/index.js';
 import { jobsApi } from './src/server/jobs/api.js';
 import { runCron } from './src/server/jobs/cron.js';
 import { botApi, botHeartbeat } from './src/server/bot/api.js';
+import { sessionTokens, roleFromCookie, roleFromCredentials, guestAssetPath, guestLocation, guestApi, shouldClearStorage, lastRoleFromCookie,
+  GUEST_PROGRESS_KEY, ROLE_COOKIE } from './src/server/guest.js';
 
 // Job Hunt OS PWA files that browsers fetch WITHOUT cookies (manifest, icons) — contain no personal data.
 // Install assets only (no content): Jobs app + Prep/Reels app manifests and icons.
 const PUBLIC_PWA = /^\/(jobs\/(manifest\.webmanifest|icons\/[\w.-]+\.(png|svg))|pwa\/(manifest\.webmanifest|icons\/[\w.-]+\.png))$/;
 
-const encoder = new TextEncoder();
+const GUEST_MAX_BODY = 512 * 1024;       // guest progress doc cap (shared, guessable account) — override with GUEST_MAX_DOC_BYTES
 const DEFAULT_MAX_BODY = 5 * 1024 * 1024; // 5 MB (a doc with ~5,500 acted flashcards + notes is < 1 MB) (override with MAX_DOC_BYTES; KV allows up to 25 MiB per value)
 
 const json = (obj, status = 200) =>
@@ -20,10 +22,12 @@ const json = (obj, status = 200) =>
 
 // Progress sync: single-user doc behind a pluggable store (src/storage/index.js: KV today, D1/others later).
 // Never overwrites blindly — merges (src/lib/merge.js). Export/import endpoints make backend moves trivial.
-async function progressApi(request, env, url) {
-  const store = getStore(env);
+// The guest (docs/GUEST.md) gets its own document (key GUEST_PROGRESS_KEY), GET/PUT only, with a smaller size cap.
+async function progressApi(request, env, url, role = 'owner') {
+  const guest = role === 'guest';
+  const store = guest ? getStore(env, GUEST_PROGRESS_KEY) : getStore(env);
   if (!store) return json({ error: 'sync-not-configured' }, 501);
-  const maxBody = Number(env.MAX_DOC_BYTES) || DEFAULT_MAX_BODY;
+  const maxBody = guest ? (Number(env.GUEST_MAX_DOC_BYTES) || GUEST_MAX_BODY) : (Number(env.MAX_DOC_BYTES) || DEFAULT_MAX_BODY);
   const readBody = async () => {
     const origin = request.headers.get('origin');
     if (origin && origin !== url.origin) return { err: json({ error: 'bad-origin' }, 403) };
@@ -105,18 +109,27 @@ const page = (next, msg = '') => html(`<!doctype html>
   </form>
 </main></body></html>`);
 
-async function token(env) {
-  const key = await crypto.subtle.importKey('raw', encoder.encode(env.AUTH_PASSWORD), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
-  const sig = await crypto.subtle.sign('HMAC', key, encoder.encode('prepos-session-v1'));
-  return [...new Uint8Array(sig)].map(b => b.toString(16).padStart(2, '0')).join('');
-}
+// Session tokens (src/server/guest.js): owner = HMAC(AUTH_PASSWORD, 'prepos-session-v1') (unchanged),
+// guest = HMAC(GUEST_PASSWORD, 'prepos-guest-v1'). The role is decided by which token the cookie carries.
 
-const safeEqual = (a, b) => {
-  if (a.length !== b.length) return false;
-  let d = 0;
-  for (let i = 0; i < a.length; i++) d |= a.charCodeAt(i) ^ b.charCodeAt(i);
-  return d === 0;
-};
+/** Guest requests: only /api/progress (own key) and assets under ASSETS /__guest/ (the PUBLIC_BUILD site). */
+async function guestFetch(request, env, url) {
+  const api = guestApi(url.pathname, request.method);
+  if (api === 'progress') return progressApi(request, env, url, 'guest');
+  if (api === 'method') return json({ error: 'method-not-allowed' }, 405);
+  if (api === 'not-found') return json({ error: 'not-found' }, 404);
+  if (request.method !== 'GET' && request.method !== 'HEAD') return json({ error: 'method-not-allowed' }, 405);
+  const mapped = guestAssetPath(url.pathname);
+  if (!mapped) return json({ error: 'bad-path' }, 400);
+  const target = new URL(mapped + url.search, url.origin);
+  const asset = await env.ASSETS.fetch(new Request(target, { method: request.method, headers: request.headers }));
+  const res = new Response(asset.body, asset);
+  const loc = res.headers.get('location');
+  if (loc) res.headers.set('location', guestLocation(loc));
+  res.headers.set('x-robots-tag', 'noindex, nofollow');
+  res.headers.set('vary', 'Cookie');
+  return res;
+}
 
 export default {
   async fetch(request, env, ctx) {
@@ -124,33 +137,38 @@ export default {
     // PrepOS Bot bridge heartbeat (docs/BOT.md): authenticated by the shared secret header, NOT the login cookie,
     // so it must run before the cookie gate. Everything else under /api/bot/* needs the cookie (below).
     if (url.pathname === '/api/bot/heartbeat') return botHeartbeat(request, env);
-    const expected = await token(env);
+    const tokens = await sessionTokens(env);
+    const cookie = request.headers.get('cookie') || '';
+    const role = roleFromCookie(cookie, tokens);
 
     if (url.pathname === '/logout') {
-      return html('', 303, { location: '/login', 'set-cookie': 'prepos=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Lax' });
+      const h = new Headers({ location: '/login', 'content-type': 'text/html; charset=utf-8', 'x-robots-tag': 'noindex, nofollow' });
+      h.append('set-cookie', 'prepos=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Lax');
+      if (role === 'guest') h.set('clear-site-data', '"cache", "storage"'); // leave nothing of the guest session in this browser
+      return new Response('', { status: 303, headers: h });
     }
 
     if (url.pathname === '/login') {
       if (request.method === 'POST') {
         const form = await request.formData();
-        const okUser = safeEqual(String(form.get('user') || ''), env.AUTH_USER);
-        const okPass = safeEqual(String(form.get('password') || ''), env.AUTH_PASSWORD);
-        if (okUser && okPass) {
+        const who = roleFromCredentials(form.get('user'), form.get('password'), env); // owner, guest or null (same form)
+        if (who) {
           let next = String(form.get('next') || '/');
           if (!next.startsWith('/') || next.startsWith('//')) next = '/';
-          return html('', 303, {
-            location: next,
-            'set-cookie': `prepos=${expected}; Path=/; Max-Age=2592000; HttpOnly; Secure; SameSite=Lax`,
-          });
+          const h = new Headers({ location: next, 'content-type': 'text/html; charset=utf-8', 'x-robots-tag': 'noindex, nofollow' });
+          h.append('set-cookie', `prepos=${tokens[who]}; Path=/; Max-Age=2592000; HttpOnly; Secure; SameSite=Lax`);
+          // Owner and guest share the origin (localStorage, caches): switching roles in one browser wipes local site data.
+          h.append('set-cookie', `${ROLE_COOKIE}=${who}; Path=/; Max-Age=31536000; Secure; SameSite=Lax`);
+          if (shouldClearStorage(who, lastRoleFromCookie(cookie))) h.set('clear-site-data', '"cache", "storage"');
+          return new Response('', { status: 303, headers: h });
         }
         return page(url.searchParams.get('next') || '/', 'Wrong login ID or password.');
       }
       return page(url.searchParams.get('next') || '/');
     }
 
-    const cookie = request.headers.get('cookie') || '';
-    const m = cookie.match(/(?:^|;\s*)prepos=([0-9a-f]{64})/);
-    const authed = !!(m && safeEqual(m[1], expected));
+    if (role === 'guest') return guestFetch(request, env, url); // guest never reaches the owner's APIs or assets
+    const authed = role === 'owner';
     if (url.pathname === '/api/progress' || url.pathname.startsWith('/api/progress/')) return authed ? progressApi(request, env, url) : json({ error: 'unauthorized' }, 401);
     if (url.pathname === '/api/jobs' || url.pathname.startsWith('/api/jobs/')) return authed ? jobsApi(request, env, url) : json({ error: 'unauthorized' }, 401);
     if (url.pathname === '/api/bot' || url.pathname.startsWith('/api/bot/')) return authed ? botApi(request, env, url, ctx) : json({ error: 'unauthorized' }, 401);
